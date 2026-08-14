@@ -56,6 +56,10 @@ export interface SubtitleTag {
   text: string;
   /** Browse URL carrying this tag's filter (#/browse?key=value). */
   href?: string;
+  /** Hover-popup text: the field name prefixed to the value (e.g.
+   *  "party: The Gathering") so a bare value pill is self-describing when
+   *  inspected. Falls back to `text` when absent. */
+  tooltip?: string;
 }
 
 /** Browse URL for one filter param — #/browse?key=value. The filter keys
@@ -74,7 +78,13 @@ export function buildWatchSubtitleTags(meta: Record<string, unknown>): SubtitleT
   const tags: SubtitleTag[] = [];
   // Owner / uploader attribution (stamped by the upload page or studio).
   const owner = meta.owner && typeof meta.owner === "string" ? meta.owner.trim() : "";
-  if (owner) tags.push({ text: `uploaded by ${owner}`, href: browseFilterUrl("owner", owner) });
+  if (owner) {
+    tags.push({
+      text: `uploaded by ${owner}`,
+      href: browseFilterUrl("owner", owner),
+      tooltip: `owner: ${owner}`,
+    });
+  }
   // A production can be credited to several groups — the catalog/sidecar
   // carries a `groups` array; fall back to the legacy `group`. Each group
   // is its own tag so it links to the group's filtered browse view.
@@ -83,7 +93,9 @@ export function buildWatchSubtitleTags(meta: Record<string, unknown>): SubtitleT
     : meta.group && typeof meta.group === "string"
       ? [meta.group]
       : [];
-  for (const group of groups) tags.push({ text: group, href: browseFilterUrl("group", group) });
+  for (const group of groups) {
+    tags.push({ text: group, href: browseFilterUrl("group", group), tooltip: `group: ${group}` });
+  }
   // A production can run on multiple platforms — the catalog/sidecar
   // carries a `platforms` array; fall back to the legacy `platform`.
   const platforms = Array.isArray(meta.platforms)
@@ -91,16 +103,24 @@ export function buildWatchSubtitleTags(meta: Record<string, unknown>): SubtitleT
     : meta.platform && typeof meta.platform === "string"
       ? [meta.platform]
       : [];
-  for (const platform of platforms) tags.push({ text: platform, href: browseFilterUrl("platform", platform) });
-  if (meta.type && typeof meta.type === "string") tags.push({ text: meta.type, href: browseFilterUrl("type", meta.type) });
+  for (const platform of platforms) {
+    tags.push({ text: platform, href: browseFilterUrl("platform", platform), tooltip: `platform: ${platform}` });
+  }
+  if (meta.type && typeof meta.type === "string") {
+    tags.push({ text: meta.type, href: browseFilterUrl("type", meta.type), tooltip: `type: ${meta.type}` });
+  }
   // Release context (Pouët): the party the production first showed at and
   // its release year — both link to the filtered browse view.
   if (meta.releaseParty && typeof meta.releaseParty === "string") {
     const party = meta.releaseParty.trim();
-    if (party) tags.push({ text: party, href: browseFilterUrl("party", party) });
+    if (party) {
+      tags.push({ text: party, href: browseFilterUrl("party", party), tooltip: `party: ${party}` });
+    }
   }
   const releaseYear = extractYear(meta.releaseDate);
-  if (releaseYear) tags.push({ text: releaseYear, href: browseFilterUrl("year", releaseYear) });
+  if (releaseYear) {
+    tags.push({ text: releaseYear, href: browseFilterUrl("year", releaseYear), tooltip: `year: ${releaseYear}` });
+  }
   // Competition result: a numeric rank, or a pouët result status when the
   // production did not place (codes 97 = disqualified, 98 = n/a, 99 = not
   // shown). The status wins — a disqualified prod must never read "rank #97".
@@ -111,16 +131,16 @@ export function buildWatchSubtitleTags(meta: Record<string, unknown>): SubtitleT
     rankStatus === "not shown" ||
     rankStatus === "n/a"
   ) {
-    tags.push({ text: rankStatus });
+    tags.push({ text: rankStatus, tooltip: `status: ${rankStatus}` });
   } else if (meta.ranked != null && /^\d+$/.test(String(meta.ranked))) {
     // Legacy sidecars stored the pouët result CODE in `ranked` (pouët's
     // real ranks are 1–96; 97/98/99 are the disqualified / n/a / not-shown
     // codes). Decode it so old data never reads "rank #97" either.
     const code = parseInt(String(meta.ranked), 10);
-    if (code === 97) tags.push({ text: "disqualified" });
-    else if (code === 98) tags.push({ text: "n/a" });
-    else if (code === 99) tags.push({ text: "not shown" });
-    else tags.push({ text: `rank #${meta.ranked}` });
+    if (code === 97) tags.push({ text: "disqualified", tooltip: "status: disqualified" });
+    else if (code === 98) tags.push({ text: "n/a", tooltip: "status: n/a" });
+    else if (code === 99) tags.push({ text: "not shown", tooltip: "status: not shown" });
+    else tags.push({ text: `rank #${meta.ranked}`, tooltip: `rank: ${meta.ranked}` });
   }
   return tags;
 }
@@ -160,7 +180,7 @@ export function renderWatch(container: HTMLElement, url: string, query?: URLSear
         <button id="back" class="back-btn" aria-label="Back">←</button>
         <span class="logo-3d">lowres</span>
         <div class="watch-headline">
-          <span class="watch-title" id="watch-title" title="${escapeHtml(name)}">${escapeHtml(name)}</span>
+          <span class="watch-title" id="watch-title" title="title: ${escapeHtml(name)}">${escapeHtml(name)}</span>
           <span id="watch-subtitle" class="watch-subtitle" style="display:none"></span>
         </div>
         <span class="watch-header-spacer" aria-hidden="true"></span>
@@ -359,18 +379,19 @@ class WatchApp {
         this.togglePlay();
         break;
       case "ArrowLeft":
-        // Step to the start of the previous GOP (no prev button — keyboard only).
+        // Step to the start of the previous GOP (no prev button — keyboard
+        // only). Seeking keeps playing — the seek gate in seekTo() holds the
+        // frame until the target GOP's audio lands (native-video behaviour).
         e.preventDefault();
-        this.pause();
         const gopStart = this.decoder.currentGopStartFrame;
         this.seekTo(
           gopStart > 0 ? this.decoder.gopStartFrameOf(gopStart - 1) : 0
         );
         break;
       case "ArrowRight":
-        // Step to the start of the next GOP (no next button — keyboard only).
+        // Step to the start of the next GOP (no next button — keyboard
+        // only). Seeking keeps playing, like the scrubber.
         e.preventDefault();
-        this.pause();
         const nextGop = this.decoder.currentGopStartFrame + this.decoder.currentGopFrameCount;
         this.seekTo(
           nextGop < this.decoder.frameCount ? nextGop : this.decoder.frameCount - 1
@@ -540,7 +561,8 @@ class WatchApp {
       const titleEl = document.getElementById("watch-title");
       if (titleEl && meta.title && typeof meta.title === "string") {
         titleEl.textContent = meta.title;
-        titleEl.title = meta.title;
+        // Hover popup carries the field name ("title: This Title").
+        titleEl.title = `title: ${meta.title}`;
       }
 
       // Show a direct link to the matching Pouët production when the
@@ -580,7 +602,9 @@ class WatchApp {
           el.className = tag.href ? "watch-tag watch-tag-link" : "watch-tag";
           if (tag.href) (el as HTMLAnchorElement).href = tag.href;
           el.textContent = tag.text;
-          el.title = tag.text;
+          // Hover popup carries the field name (e.g. "party: The Gathering")
+          // so a bare value pill is self-describing when inspected.
+          el.title = tag.tooltip ?? tag.text;
           subtitleEl.appendChild(el);
         }
         subtitleEl.style.display = "flex";
@@ -749,8 +773,8 @@ class WatchApp {
     } else {
       // Space / Play button is the PRIMARY pause path — suspend the
       // AudioContext here too, or the current GOP's audio keeps playing out
-      // (see OPUS-REVIEW finding 3). `pause()` also covers the arrow-key /
-      // prev / next / scrubber paths.
+      // (see OPUS-REVIEW finding 3). Seeking (arrow keys / scrubber) does
+      // NOT pause: it re-opens the gate in seekTo() and keeps playing.
       this.timeline.stopBackground();
       this.audio.pause();
       this.timeline.releaseGate();

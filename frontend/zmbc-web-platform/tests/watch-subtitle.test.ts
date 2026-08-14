@@ -158,13 +158,13 @@ describe("buildWatchSubtitleTags (link tags per prod info)", () => {
       releaseDate: "1997-03-15",
     });
     expect(tags).toEqual([
-      { text: "uploaded by Admin User", href: "#/browse?owner=Admin+User" },
-      { text: "Fairlight", href: "#/browse?group=Fairlight" },
-      { text: "TRSI", href: "#/browse?group=TRSI" },
-      { text: "MS-DOS", href: "#/browse?platform=MS-DOS" },
-      { text: "demo", href: "#/browse?type=demo" },
-      { text: "The Gathering", href: "#/browse?party=The+Gathering" },
-      { text: "1997", href: "#/browse?year=1997" },
+      { text: "uploaded by Admin User", href: "#/browse?owner=Admin+User", tooltip: "owner: Admin User" },
+      { text: "Fairlight", href: "#/browse?group=Fairlight", tooltip: "group: Fairlight" },
+      { text: "TRSI", href: "#/browse?group=TRSI", tooltip: "group: TRSI" },
+      { text: "MS-DOS", href: "#/browse?platform=MS-DOS", tooltip: "platform: MS-DOS" },
+      { text: "demo", href: "#/browse?type=demo", tooltip: "type: demo" },
+      { text: "The Gathering", href: "#/browse?party=The+Gathering", tooltip: "party: The Gathering" },
+      { text: "1997", href: "#/browse?year=1997", tooltip: "year: 1997" },
     ]);
   });
 
@@ -182,17 +182,17 @@ describe("buildWatchSubtitleTags (link tags per prod info)", () => {
       rankStatus: "disqualified",
     });
     expect(tags).toEqual([
-      { text: "The Gathering", href: "#/browse?party=The+Gathering" },
-      { text: "1997", href: "#/browse?year=1997" },
-      { text: "disqualified" },
+      { text: "The Gathering", href: "#/browse?party=The+Gathering", tooltip: "party: The Gathering" },
+      { text: "1997", href: "#/browse?year=1997", tooltip: "year: 1997" },
+      { text: "disqualified", tooltip: "status: disqualified" },
     ]);
   });
 
   it("legacy single group/platform fallbacks become link tags", () => {
     const tags = buildWatchSubtitleTags({ group: "Solo", platform: "C64" });
     expect(tags).toEqual([
-      { text: "Solo", href: "#/browse?group=Solo" },
-      { text: "C64", href: "#/browse?platform=C64" },
+      { text: "Solo", href: "#/browse?group=Solo", tooltip: "group: Solo" },
+      { text: "C64", href: "#/browse?platform=C64", tooltip: "platform: C64" },
     ]);
   });
 

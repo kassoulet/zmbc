@@ -67,9 +67,8 @@ export class Renderer {
 
   public crtPreset: CRTPreset = "off";
   /** Viewport scaling mode: `padding` keeps the classic integer-scaled,
-   *  letterboxed canvas; `two-pass` stretches the video across the WHOLE
-   *  viewport (both axes — no letterboxing). Changing it re-fits the
-   *  canvas on the next draw. */
+   *  letterboxed canvas; `two-pass` fills the whole viewport with a
+   *  fractional scale. Changing it re-fits the canvas on the next draw. */
   public scalingMode: ScalingMode = "padding";
 
   constructor(canvas: HTMLCanvasElement) {
@@ -245,20 +244,20 @@ export class Renderer {
    *
    *  - `padding` mode: integer scale (floor), letterboxed — the classic
    *    crisp look, unchanged.
-   *  - `two-pass` mode: the canvas covers the WHOLE viewport area (both
-   *    axes) — the video is stretched to fill it, no letterboxing; the
-   *    shader handles the smoothing. */
+   *  - `two-pass` mode: fractional aspect-fit — the canvas fills the whole
+   *    viewport; the shader handles the smoothing. */
   /** Space actually available to the canvas inside `parent`.
    *
    *  `clientWidth`/`clientHeight` are the content box **plus padding**, so
    *  using them directly overstates the room by the padding on each axis.
-   *  `.viewport` carries `padding: 16px`, which made the canvas up to 32 px
-   *  too large per axis; as a flex item with the default `flex-shrink: 1`
-   *  the browser then shrank it to fit, leaving a fractional CSS box over an
-   *  integer backing store and resampling the whole picture to bridge the
-   *  two. With `image-rendering: pixelated` that resample is nearest at a
-   *  non-integer ratio — uneven pixel columns and moiré on dithered content,
-   *  in every scaling mode (ROADMAP ). */
+   *  `.viewport` has no padding, but the subtraction stays as a guard: if a
+   *  future layout ever adds padding, the canvas must fit the content box —
+   *  as a flex item with the default `flex-shrink: 1` the browser would
+   *  otherwise shrink it, leaving a fractional CSS box over an integer
+   *  backing store and resampling the whole picture to bridge the two. With
+   *  `image-rendering: pixelated` that resample is nearest at a non-integer
+   *  ratio — uneven pixel columns and moiré on dithered content, in every
+   *  scaling mode (ROADMAP ). */
   private _availableSpace(parent: Element | null): { w: number; h: number } {
     if (!parent) return { w: 0, h: 0 };
     let padX = 0;
@@ -320,20 +319,19 @@ export class Renderer {
     // depth, never size beyond the window itself: a content-driven parent
     // (flex column with no definite height) would otherwise feed the canvas
     // size back into `clientHeight` and grow unboundedly on every draw.
-    //
-    // Sharp bilinear stretches the source across the ENTIRE available area
-    // (both axes), not just an aspect-fit: the user asked for the video to
-    // scale to the whole viewport size, bars included. The scaling shader
-    // maps the full texture across the canvas, so the picture covers it.
     const maxH =
       (parent
         ? Math.min(avail.h, window.innerHeight)
         : window.innerHeight) * dpr;
     const maxWCapped = Math.min(maxW, window.innerWidth * dpr);
-    if (maxWCapped <= 0 || maxH <= 0) {
+    const scale = Math.min(maxWCapped / this.videoW, maxH / this.videoH);
+    if (!Number.isFinite(scale) || scale <= 0) {
       return { w: this.videoW, h: this.videoH };
     }
-    return { w: maxWCapped, h: maxH };
+    return {
+      w: Math.max(1, Math.round(this.videoW * scale)),
+      h: Math.max(1, Math.round(this.videoH * scale)),
+    };
   }
 
   /** Reconcile the canvas backing store with the parent's current size,

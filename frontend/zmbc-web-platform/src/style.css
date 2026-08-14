@@ -27,8 +27,12 @@
 }
 
 /* ── Settings gear button ──────────────────────────────────────────── */
+/* Absolute (not fixed) so the gear scrolls with the page like the other
+   header buttons. As a direct <body> child (no positioned ancestor) it
+   anchors to the document top-right and scrolls away with the content;
+   it still lives outside #app so it survives route changes. */
 .settings-btn {
-  position: fixed;
+  position: absolute;
   top: 12px;
   right: 12px;
   z-index: 1000;
@@ -60,8 +64,10 @@
 }
 
 /* ── Settings popup overlay ────────────────────────────────────────── */
+/* Absolute like the gear, so the popup stays anchored just below it even
+   after the page scrolls. */
 .settings-popup {
-  position: fixed;
+  position: absolute;
   top: 54px;
   right: 12px;
   z-index: 1001;
@@ -1194,10 +1200,10 @@ html.colour-rainbow {
   align-items: center;
   justify-content: center;
   background: #000000;
-  /* Maximised video area: the old status bar and keyboard-hint bar rows are
-     gone (error popup + floating hints live INSIDE the viewport), so the
-     padding is all the chrome the video needs to breathe. */
-  padding: 8px;
+  /* No padding: the video fills the whole viewport edge-to-edge. Any gap
+     here shows as a black border around the picture (the old 8px padding
+     did exactly that), and the error popup + floating hints overlay the
+     video instead of needing a margin. */
   /* Anchors the floating kbd-hints + error popup overlays. */
   position: relative;
   /* Hidden (not auto): with a definite parent height the canvas fits the

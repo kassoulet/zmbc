@@ -248,16 +248,18 @@ export class Player {
   private bindEvents(): void {
     this.btnPlay.addEventListener("click", () => this.togglePlay());
     this.btnPrev.addEventListener("click", () => {
-      this.pause();
+      // Single-track prev is a frame seek: keep playing (native behaviour).
+      // Track switching pauses — loading a new file/URL stops playback anyway.
       if (this.playlist.length > 1) {
+        this.pause();
         this.prevTrack();
       } else {
         this.seekTo(Math.max(0, this.currentFrame - 1));
       }
     });
     this.btnNext.addEventListener("click", () => {
-      this.pause();
       if (this.playlist.length > 1) {
+        this.pause();
         this.nextTrack();
       } else {
         const max = this.decoder.frameCount;
@@ -905,8 +907,9 @@ export class Player {
       const max = this.decoder.frameCount;
       switch (e.key) {
         case " ": e.preventDefault(); this.togglePlay(); break;
-        case "ArrowRight": this.pause(); this.seekTo(Math.min(max > 0 ? max - 1 : 0, this.currentFrame + 1)); break;
-        case "ArrowLeft": this.pause(); this.seekTo(Math.max(0, this.currentFrame - 1)); break;
+        // Arrow-key seeking keeps playing, like the scrubber (native behaviour).
+        case "ArrowRight": this.seekTo(Math.min(max > 0 ? max - 1 : 0, this.currentFrame + 1)); break;
+        case "ArrowLeft": this.seekTo(Math.max(0, this.currentFrame - 1)); break;
         case "F1": e.preventDefault(); this.overlay.toggle(); break;
       }
     };

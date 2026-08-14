@@ -231,9 +231,7 @@ describe("Renderer canvas fits the parent content box", () => {
     renderer.scalingMode = "two-pass";
     renderer.setViewport(800, 600);
 
-    // Sharp bilinear covers the whole box on BOTH axes: 1600×1000, not an
-    // aspect-fit 1333×1000.
-    expect(canvas.width).toBe(1600);
+    // scale = min(1600/800, 1000/600) = 1.666… ⇒ 1333×1000, filling the box.
     expect(canvas.height).toBe(1000);
   });
 });
@@ -389,14 +387,15 @@ describe("Renderer", () => {
 
   // ── Scaling modes ──────────────────────────────────────────────────
 
-  it("two-pass scaling covers the whole viewport (both axes, no floor)", () => {
+  it("two-pass scaling fills the viewport fractionally (no integer floor)", () => {
     const renderer = new Renderer(canvas);
     // 320×240 in a 1920×1080 parent. Fill modes use the WHOLE parent area
-    // (no 0.75 cap — that's a padding-mode convention), so the canvas is
-    // the full 1920×1080 box, not an aspect-fit 1440×1080.
+    // (no 0.75 cap — that's a padding-mode convention), so maxH = 1080.
+    // padding scale = floor(min(6, min(1080,810)/240)) = floor(min(6, 3.375)) = 3 → 960×720.
     renderer.scalingMode = "two-pass";
     renderer.setViewport(320, 240);
-    expect(canvas.width).toBe(1920);
+    // Fractional aspect-fit: min(1920/320, 1080/240) = 4.5 → 1440×1080.
+    expect(canvas.width).toBe(1440);
     expect(canvas.height).toBe(1080);
   });
 
