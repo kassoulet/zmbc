@@ -1074,12 +1074,18 @@ html.colour-rainbow {
 
 .watch-header {
   display: flex;
-  align-items: center;
+  /* flex-start (not center): when metadata tags wrap onto extra lines the
+     header grows taller, and centering would push the 💬/✏️ buttons below
+     the gear. Pinning to the top keeps the whole first row (back · logo ·
+     title · buttons) on the ⚙ settings button's span (top:12px, 34px tall
+     → centre ~29px) — the tag rows extend downward underneath. */
+  align-items: flex-start;
   gap: 12px;
-  /* 12px top padding centres the row on the fixed ⚙ settings button (which
-     sits at top:12px, 34px tall → centre ~29px); the 💬/✏️ header buttons
-     are 34px tall too, so all three buttons share one vertical span. */
-  padding: 12px 50px 9px 16px;
+  /* Right padding reserves room for the ⚙ settings button (absolute,
+     right:12px, 34px wide). 58px = 12px gear offset + 34px gear + 12px
+     gap, so the ✏️→⚙ spacing matches the 12px flex gap between the 💬/✏️
+     buttons. */
+  padding: 12px 58px 9px 16px;
   background: var(--bg-elevated);
   border-bottom: 1px solid var(--border);
 }
@@ -1138,17 +1144,19 @@ html.colour-rainbow {
   font-weight: bold;
 }
 
-/* Single-line watch header: the bold title and its metadata tag cluster
-   (owner · groups · platforms · type · party · year · rank) sit side by
-   side, left-aligned just right of the logo. If the tags overflow they
-   wrap below — the header buttons stay aligned with the title line. */
+/* Watch header headline: the bold title and its metadata tag cluster
+   (groups · platforms · type · party · year · rank · uploader) sit side by
+   side, left-aligned just right of the logo. Tags wrap onto extra lines
+   when needed — every tag stays visible, and the title keeps its
+   guaranteed min-width so it is never squeezed off the line. */
 .watch-headline {
   display: flex;
   flex-direction: row;
   align-items: center;
   gap: 8px;
   min-width: 0;
-  max-width: 42vw;
+  /* Room for the whole cluster; the spacer + right buttons cap it. */
+  max-width: calc(100% - 130px);
 }
 
 .watch-headline .watch-title {
@@ -1157,12 +1165,10 @@ html.colour-rainbow {
 
 .watch-subtitle {
   display: none;
-  /* Single row, clipped: a big tag set must never wrap into a tall
-     multi-row cluster that balloons the header and pushes the title off
-     its line. The F1 details overlay lists every platform/group, so a
-     clipped tail is recoverable. */
-  flex-wrap: nowrap;
-  overflow: hidden;
+  /* Tags wrap instead of being clipped: all tags visible, at the cost of
+     a taller header when the set is large. The title's min-width: 8ch
+     keeps it on its line regardless. */
+  flex-wrap: wrap;
   justify-content: flex-start;
   gap: 4px;
   max-width: 100%;
@@ -2728,7 +2734,9 @@ html.colour-rainbow {
   }
 
   .watch-header {
-    padding: 12px 46px 9px 12px;
+    /* 58px right padding keeps the ✏️→⚙ gap equal to the 12px flex gap
+       between the header buttons (same as the desktop rule). */
+    padding: 12px 58px 9px 12px;
   }
 
   .back-btn {

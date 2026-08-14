@@ -37,14 +37,14 @@ describe("formatTimecode (M:SS at the header framerate)", () => {
 });
 
 describe("buildWatchSubtitleParts", () => {
-  it("leads the cluster with the labelled owner name", () => {
+  it("trails the cluster with the labelled owner name", () => {
     const parts = buildWatchSubtitleParts({
       owner: "Editor User",
       group: "Fairlight",
       platform: "MS-DOS",
     });
-    expect(parts[0]).toBe("uploaded by Editor User");
-    expect(parts).toEqual(["uploaded by Editor User", "Fairlight", "MS-DOS"]);
+    expect(parts[parts.length - 1]).toBe("uploaded by Editor User");
+    expect(parts).toEqual(["Fairlight", "MS-DOS", "uploaded by Editor User"]);
   });
 
   it("omits the owner part when no owner is present", () => {
@@ -57,7 +57,7 @@ describe("buildWatchSubtitleParts", () => {
     expect(buildWatchSubtitleParts({ owner: 42 })).toEqual([]);
   });
 
-  it("builds the full cluster in order: owner · groups · platforms · type · party · year · rank (one string per item)", () => {
+  it("builds the full cluster in order: groups · platforms · type · party · year · rank · uploader (one string per item)", () => {
     const parts = buildWatchSubtitleParts({
       owner: "Admin User",
       groups: ["Fairlight", "TRSI"],
@@ -68,7 +68,6 @@ describe("buildWatchSubtitleParts", () => {
       ranked: 3,
     });
     expect(parts).toEqual([
-      "uploaded by Admin User",
       "Fairlight",
       "TRSI",
       "MS-DOS",
@@ -77,6 +76,7 @@ describe("buildWatchSubtitleParts", () => {
       "The Gathering",
       "1997",
       "rank #3",
+      "uploaded by Admin User",
     ]);
   });
 
@@ -86,7 +86,7 @@ describe("buildWatchSubtitleParts", () => {
       group: "Solo",
       platform: "C64",
     });
-    expect(parts).toEqual(["uploaded by Editor User", "Solo", "C64"]);
+    expect(parts).toEqual(["Solo", "C64", "uploaded by Editor User"]);
   });
 
   it("shows the compo status instead of a rank for a disqualified prod", () => {
@@ -158,13 +158,13 @@ describe("buildWatchSubtitleTags (link tags per prod info)", () => {
       releaseDate: "1997-03-15",
     });
     expect(tags).toEqual([
-      { text: "uploaded by Admin User", href: "#/browse?owner=Admin+User", tooltip: "owner: Admin User" },
       { text: "Fairlight", href: "#/browse?group=Fairlight", tooltip: "group: Fairlight" },
       { text: "TRSI", href: "#/browse?group=TRSI", tooltip: "group: TRSI" },
       { text: "MS-DOS", href: "#/browse?platform=MS-DOS", tooltip: "platform: MS-DOS" },
       { text: "demo", href: "#/browse?type=demo", tooltip: "type: demo" },
       { text: "The Gathering", href: "#/browse?party=The+Gathering", tooltip: "party: The Gathering" },
       { text: "1997", href: "#/browse?year=1997", tooltip: "year: 1997" },
+      { text: "uploaded by Admin User", href: "#/browse?owner=Admin+User", tooltip: "owner: Admin User" },
     ]);
   });
 

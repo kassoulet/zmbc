@@ -69,22 +69,18 @@ function browseFilterUrl(key: string, value: string): string {
   return `#/browse?${new URLSearchParams({ [key]: value }).toString()}`;
 }
 
-/** Build the watch-page header metadata tags (owner · groups · platforms ·
- *  type · party · year · rank) from the sidecar / catalog metadata. Fields
- *  with a browse filter (owner, groups, platforms, type, party, year)
- *  become links into the filtered browse view; competition-result parts
- *  (rank, status) stay plain text. Exported for unit tests. */
+/** Build the watch-page header metadata tags (groups · platforms · type ·
+ *  party · year · rank · uploader) from the sidecar / catalog metadata. The
+ *  uploader trails the production facts. Fields with a browse filter
+ *  (owner, groups, platforms, type, party, year) become links into the
+ *  filtered browse view; competition-result parts (rank, status) stay
+ *  plain text. Exported for unit tests. */
 export function buildWatchSubtitleTags(meta: Record<string, unknown>): SubtitleTag[] {
   const tags: SubtitleTag[] = [];
   // Owner / uploader attribution (stamped by the upload page or studio).
+  // Pushed LAST so the uploader trails the production facts (groups ·
+  // platforms · type · party · year · rank · uploader).
   const owner = meta.owner && typeof meta.owner === "string" ? meta.owner.trim() : "";
-  if (owner) {
-    tags.push({
-      text: `uploaded by ${owner}`,
-      href: browseFilterUrl("owner", owner),
-      tooltip: `owner: ${owner}`,
-    });
-  }
   // A production can be credited to several groups — the catalog/sidecar
   // carries a `groups` array; fall back to the legacy `group`. Each group
   // is its own tag so it links to the group's filtered browse view.
@@ -141,6 +137,14 @@ export function buildWatchSubtitleTags(meta: Record<string, unknown>): SubtitleT
     else if (code === 98) tags.push({ text: "n/a", tooltip: "status: n/a" });
     else if (code === 99) tags.push({ text: "not shown", tooltip: "status: not shown" });
     else tags.push({ text: `rank #${meta.ranked}`, tooltip: `rank: ${meta.ranked}` });
+  }
+  // Uploader last, trailing the production facts.
+  if (owner) {
+    tags.push({
+      text: `uploaded by ${owner}`,
+      href: browseFilterUrl("owner", owner),
+      tooltip: `owner: ${owner}`,
+    });
   }
   return tags;
 }
