@@ -68,8 +68,10 @@ export class Renderer {
   public crtPreset: CRTPreset = "off";
   /** Viewport scaling mode: `padding` keeps the classic integer-scaled,
    *  letterboxed canvas; `two-pass` fills the whole viewport with a
-   *  fractional scale. Changing it re-fits the canvas on the next draw. */
-  public scalingMode: ScalingMode = "padding";
+   *  fractional scale. Defaults to `two-pass` (Sharp Bilinear); the player
+   *  overrides it from the saved preference. Changing it re-fits the canvas
+   *  on the next draw. */
+  public scalingMode: ScalingMode = "two-pass";
 
   constructor(canvas: HTMLCanvasElement) {
     const gl = canvas.getContext("webgl2", { antialias: false, preserveDrawingBuffer: false });

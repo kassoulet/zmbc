@@ -103,9 +103,10 @@ beforeEach(() => {
   // restore + applyFilters pass.
   resetBrowsePreferences();
   // Cards fire a best-effort `.meta.json` sidecar fetch to upgrade their
-  // title from the real metadata (upgradeCardTitle). Stub fetch so unit
-  // tests never touch the network; per-describe suites (thumbgrid, title
-  // upgrade) override this stub with their own mock.
+  // title + badges (group/platform/type/year) from the real metadata
+  // (upgradeCardMeta). Stub fetch so unit tests never touch the network;
+  // per-describe suites (thumbgrid, title/metadata upgrade) override this
+  // stub with their own mock.
   vi.stubGlobal("fetch", vi.fn().mockResolvedValue({ ok: false }));
 });
 
@@ -807,6 +808,101 @@ describe("card title upgrade from the .meta.json sidecar", () => {
     });
     const c = await renderCard("https://x.com/t4.zmbc", "Blank Sidecar");
     expect(c.querySelector(".card-title")?.textContent).toBe("Blank Sidecar");
+  });
+});
+
+// ═══════════════════════════════════════════════════════════════════
+describe("card metadata upgrade from the .meta.json sidecar", () => {
+  let fetchMock: ReturnType<typeof vi.fn>;
+
+  beforeEach(() => {
+    fetchMock = vi.fn(async (url: string) => {
+      if (url.includes(".meta.json")) {
+        return {
+          ok: true,
+          json: async () => ({
+            title: "Real Title",
+            groups: ["Fairlight", "TRSI"],
+            platforms: ["MS-DOS", "Amiga"],
+            type: "demo",
+            releaseDate: "1997-03-15",
+          }),
+        };
+      }
+      return { ok: false };
+    });
+    vi.stubGlobal("fetch", fetchMock);
+  });
+
+  afterEach(() => {
+    vi.unstubAllGlobals();
+  });
+
+  // Distinct video URLs per test — the sidecar fetch is memoized per URL.
+  async function renderCard(url: string, entry: Record<string, unknown> = {}) {
+    loadManifest.mockResolvedValue({
+      version: 1,
+      entries: [{ url, title: "Filename_Title", ...entry }],
+    });
+    const c = makeContainer();
+    renderBrowse(c);
+    await flush(20);
+    return c;
+  }
+
+  it("fills platform badges from the sidecar when the manifest has none", async () => {
+    const c = await renderCard("https://x.com/m1.zmbc");
+    const badges = [...c.querySelectorAll(".card-badge.platform")].map((b) => b.textContent);
+    expect(badges).toEqual(["MS-DOS", "Amiga"]);
+  });
+
+  it("fills the group attribution from the sidecar", async () => {
+    const c = await renderCard("https://x.com/m2.zmbc");
+    expect(c.querySelector(".card-group")?.textContent).toBe("by Fairlight, TRSI");
+  });
+
+  it("adds a year badge from the sidecar releaseDate", async () => {
+    const c = await renderCard("https://x.com/m3.zmbc");
+    expect(c.querySelector(".card-badge.year")?.textContent).toBe("1997");
+  });
+
+  it("adds a type badge from the sidecar", async () => {
+    const c = await renderCard("https://x.com/m4.zmbc");
+    expect(c.querySelector(".card-badge.type")?.textContent).toBe("demo");
+  });
+
+  it("merges sidecar values without duplicating what the manifest already has", async () => {
+    const c = await renderCard("https://x.com/m5.zmbc", {
+      platforms: ["Amiga"],
+      groups: ["Fairlight"],
+      type: "demo",
+    });
+    const platforms = [...c.querySelectorAll(".card-badge.platform")].map((b) => b.textContent);
+    expect(platforms).toEqual(["Amiga", "MS-DOS"]);
+    expect(c.querySelector(".card-group")?.textContent).toBe("by Fairlight, TRSI");
+  });
+
+  it("keeps a manifest releaseDate year when the sidecar has none", async () => {
+    fetchMock.mockImplementation(async (url: string) => {
+      if (url.includes(".meta.json")) {
+        return { ok: true, json: async () => ({ title: "T" }) };
+      }
+      return { ok: false };
+    });
+    const c = await renderCard("https://x.com/m6.zmbc", { releaseDate: "2001-08-20" });
+    expect(c.querySelector(".card-badge.year")?.textContent).toBe("2001");
+  });
+
+  it("leaves the card without badges when neither manifest nor sidecar has any", async () => {
+    fetchMock.mockImplementation(async (url: string) => {
+      if (url.includes(".meta.json")) {
+        return { ok: true, json: async () => ({ title: "T" }) };
+      }
+      return { ok: false };
+    });
+    const c = await renderCard("https://x.com/m7.zmbc");
+    expect(c.querySelector(".card-badges")).toBeNull();
+    expect(c.querySelector(".card-group")).toBeNull();
   });
 });
 

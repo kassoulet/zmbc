@@ -91,7 +91,7 @@ export interface UserPreferences {
 /** Valid viewport scaling modes (mirrors `SCALING_MODES` in shaders.ts;
  *  kept as a plain list to avoid a shader-module dependency here). */
 const VALID_SCALING_MODES = ["padding", "two-pass"];
-const DEFAULT_SCALING_MODE = "padding";
+const DEFAULT_SCALING_MODE = "two-pass";
 
 /** Retired modes mapped onto their closest surviving equivalent.
  *
@@ -101,9 +101,10 @@ const DEFAULT_SCALING_MODE = "padding";
  *  order, which the browser cannot verify (BGR panels invert the fringe).
  *
  *  It must be MAPPED, not just dropped from the valid list — the plain
- *  fallback below is `padding`, so anyone who had chosen `subpixel` would be
- *  bounced from a fill-the-viewport mode to a letterboxed one, which is a
- *  jarring and unrelated change. */
+ *  fallback is `DEFAULT_SCALING_MODE`, and when that default was `padding`
+ *  (letterboxed), a `subpixel` user (a fill-the-viewport mode) would have
+ *  been bounced to a jarring, unrelated mode. The default is now `two-pass`,
+ *  so mapping and fallback coincide; the mapping stays as a guard. */
 const RETIRED_SCALING_MODES: Record<string, string> = { subpixel: "two-pass" };
 
 /** Get the persisted player scaling mode (always a valid mode). */

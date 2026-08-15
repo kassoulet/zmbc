@@ -751,14 +751,18 @@ function buildFilterOptions(entries: ManifestEntry[]): void {
   populateMenu("filter-year-menu", sorted(years), "years");
 }
 
-/** Pull the 4-digit release year from an entry's release date
+/** Pull the 4-digit release year from a release-date value
  *  ("1997-03-15" → "1997"); null when absent/unparseable. The separator
  *  anchor keeps day-first strings from yielding a bogus year. */
-function entryYear(entry: ManifestEntry): string | null {
-  const value = entry.releaseDate;
+function yearFromValue(value: unknown): string | null {
   if (typeof value !== "string" && typeof value !== "number") return null;
   const match = String(value).match(/^\s*(\d{4})(?:[-/. ]|$)/);
   return match ? match[1] : null;
+}
+
+/** Pull the 4-digit release year from an entry's release date. */
+function entryYear(entry: ManifestEntry): string | null {
+  return yearFromValue(entry.releaseDate);
 }
 
 function populateMenu(menuId: string, items: string[], stateKey: keyof FilterState): void {
@@ -1281,14 +1285,37 @@ function makeManifestCard(entry: ManifestEntry): HTMLElement {
     setupThumbgridCard(card, imgEl, entry.thumbnail, entry);
   }
 
-  // Real titles live in the `.meta.json` sidecar (the relay-written
-  // manifest keeps a filename-derived one until the metadata merge). Upgrade
-  // the card title when they differ — the same source the watch page prefers.
-  upgradeCardTitle(card, entry);
+  // Real titles + catalog metadata (group / platform / type / year) live in
+  // the `.meta.json` sidecar — the relay-written manifest keeps a filename-
+  // derived title and no filter metadata until the sidecar merge lands.
+  // Upgrade the card from the sidecar (the same source the watch page
+  // prefers).
+  upgradeCardMeta(card, entry);
 
   const open = () => navigate(`/watch?id=${encodeURIComponent(entryId(entry))}`);
   bindCardClick(card, open);
   return card;
+}
+
+/** Badge-row HTML: platform badge(s) (blue), type (gold), release year
+ *  (green). Empty string when nothing applies. */
+function cardBadgesHtml(
+  platforms: string[],
+  type: string | undefined,
+  year: string | null,
+): string {
+  const badges: string[] = [];
+  for (const p of platforms) {
+    badges.push(`<span class="card-badge platform">${escapeHtml(p)}</span>`);
+  }
+  if (type) badges.push(`<span class="card-badge type">${escapeHtml(type)}</span>`);
+  if (year) badges.push(`<span class="card-badge year">${escapeHtml(year)}</span>`);
+  return badges.length ? `<div class="card-badges">${badges.join("")}</div>` : "";
+}
+
+/** "by GroupA, GroupB" attribution line for a card's credited groups. */
+function groupLabel(groups: string[]): string {
+  return groups.length ? `by ${groups.join(", ")}` : "";
 }
 
 function cardInnerHtml(
@@ -1303,22 +1330,18 @@ function cardInnerHtml(
         .join("")}</div>`
     : "";
 
-  // Additional metadata badges for richer cards.
-  const badges: string[] = [];
-  // Dedupe platforms (a production can list the same machine twice) — same
-  // treatment as the `groups` badge right below.
-  for (const p of new Set(entryPlatforms(me))) {
-    badges.push(`<span class="card-badge platform">${escapeHtml(p)}</span>`);
-  }
-  if (me.type) badges.push(`<span class="card-badge type">${escapeHtml(me.type)}</span>`);
-
-  const badgesHtml = badges.length ? `<div class="card-badges">${badges.join("")}</div>` : "";
+  // Metadata badges: platform(s) (blue), type (gold), release year (green).
+  const badgesHtml = cardBadgesHtml(
+    Array.from(new Set(entryPlatforms(me))),
+    me.type,
+    entryYear(me),
+  );
 
   // Group attribution. `entryGroups` prefers the multi-value `groups`
   // array (filtered + trimmed) and falls back to the legacy `group`.
   const groups = Array.from(new Set(entryGroups(me)));
   const groupHtml = groups.length
-    ? `<span class="card-group">by ${groups.map((group) => escapeHtml(group)).join(", ")}</span>`
+    ? `<span class="card-group">${escapeHtml(groupLabel(groups))}</span>`
     : "";
 
   return `
@@ -1345,22 +1368,91 @@ function bindCardClick(card: HTMLElement, handler: () => void): void {
   });
 }
 
-/** Best-effort: swap the card's manifest title for the real one from the
- *  `.meta.json` sidecar when they differ. Relay-written manifests keep a
- *  filename-derived title until the sidecar metadata is merged into the
- *  entry; the watch page already prefers the sidecar title — the cards
- *  should too. Fire-and-forget; the fetch is memoized per URL. */
-async function upgradeCardTitle(card: HTMLElement, entry: ManifestEntry): Promise<void> {
+/** Best-effort: enrich a card with the catalog metadata the relay-written
+ *  manifest is missing — the real title plus group / platform / type / year
+ *  from the `.meta.json` sidecar (the same source the watch page prefers).
+ *  The manifest keeps a filename-derived title and no filter metadata until
+ *  the sidecar merge lands, so cards and their badges are upgraded once the
+ *  sidecar resolves. Fire-and-forget; the fetch is memoized per URL. */
+async function upgradeCardMeta(card: HTMLElement, entry: ManifestEntry): Promise<void> {
   const meta = await loadSidecarMeta(entry);
   if (!meta) return;
+
+  // Title.
   const real = meta.title;
-  if (typeof real !== "string" || !real.trim()) return;
-  const trimmed = real.trim();
-  if (trimmed === entry.title) return;
-  const titleEl = card.querySelector<HTMLElement>(".card-title");
-  if (!titleEl) return;
-  titleEl.textContent = trimmed;
-  titleEl.title = trimmed;
+  if (typeof real === "string" && real.trim()) {
+    const trimmed = real.trim();
+    if (trimmed !== entry.title) {
+      const titleEl = card.querySelector<HTMLElement>(".card-title");
+      if (titleEl) {
+        titleEl.textContent = trimmed;
+        titleEl.title = trimmed;
+      }
+    }
+  }
+
+  // Badges + group: merge sidecar platforms/type/year/groups with whatever
+  // the manifest already carried (a fully-merged manifest wins on its own
+  // fields — the merge never shrinks them).
+  const platforms = mergeStringList(entryPlatforms(entry), meta.platforms);
+  const type = entry.type?.trim() || trimmedString(meta.type);
+  const year = entryYear(entry) || yearFromValue(meta.releaseDate);
+  const groups = mergeStringList(entryGroups(entry), meta.groups);
+
+  updateCardBadges(card, platforms, type, year);
+  updateCardGroup(card, groups);
+}
+
+function trimmedString(v: unknown): string {
+  return typeof v === "string" && v.trim() ? v.trim() : "";
+}
+
+function stringList(v: unknown): string[] {
+  if (!Array.isArray(v)) return [];
+  return v
+    .filter((s): s is string => typeof s === "string" && s.trim().length > 0)
+    .map((s) => s.trim());
+}
+
+function mergeStringList(existing: string[], incoming: unknown): string[] {
+  return Array.from(new Set([...existing, ...stringList(incoming)]));
+}
+
+function updateCardBadges(
+  card: HTMLElement,
+  platforms: string[],
+  type: string | undefined,
+  year: string | null,
+): void {
+  const html = cardBadgesHtml(platforms, type, year);
+  const existing = card.querySelector(".card-badges");
+  if (existing) {
+    existing.outerHTML = html;
+    return;
+  }
+  if (!html) return;
+  const titleEl = card.querySelector(".card-title");
+  if (!titleEl?.parentNode) return;
+  const wrap = document.createElement("div");
+  wrap.innerHTML = html;
+  titleEl.parentNode.insertBefore(wrap.firstElementChild!, titleEl);
+}
+
+function updateCardGroup(card: HTMLElement, groups: string[]): void {
+  const label = groupLabel(groups);
+  const existing = card.querySelector(".card-group");
+  if (existing) {
+    if (label) existing.textContent = label;
+    else existing.remove();
+    return;
+  }
+  if (!label) return;
+  const titleEl = card.querySelector(".card-title");
+  if (!titleEl?.parentNode) return;
+  const span = document.createElement("span");
+  span.className = "card-group";
+  span.textContent = label;
+  titleEl.parentNode.insertBefore(span, titleEl.nextSibling);
 }
 
 // ── Metadata enhancement ───────────────────────────────────────────────

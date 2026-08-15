@@ -185,9 +185,9 @@ export function renderWatch(container: HTMLElement, url: string, query?: URLSear
         <span class="logo-3d">lowres</span>
         <div class="watch-headline">
           <span class="watch-title" id="watch-title" title="title: ${escapeHtml(name)}">${escapeHtml(name)}</span>
-          <span id="watch-subtitle" class="watch-subtitle" style="display:none"></span>
         </div>
         <span class="watch-header-spacer" aria-hidden="true"></span>
+        <span id="watch-subtitle" class="watch-subtitle" style="display:none"></span>
         <a id="watch-pouet" class="pouet-link-header" href="#" target="_blank" rel="noopener noreferrer" hidden title="Comment on this production on Pouët" aria-label="Comment on Pouët">💬</a>
         ${isStudioEnabled() ? `<a href="#/studio?url=${encodeURIComponent(url)}" class="studio-btn-header" title="Edit video metadata" aria-label="Edit video metadata">✏️</a>` : ""}
       </header>

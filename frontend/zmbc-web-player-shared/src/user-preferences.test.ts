@@ -320,8 +320,8 @@ describe("browse preferences", () => {
 // ── Player scaling mode ───────────────────────────────────────────────
 
 describe("player scaling mode", () => {
-  it("defaults to padding when nothing is stored", () => {
-    expect(mod!.getPlayerScaling()).toBe("padding");
+  it("defaults to two-pass when nothing is stored", () => {
+    expect(mod!.getPlayerScaling()).toBe("two-pass");
   });
 
   it("round-trips a saved mode", () => {
@@ -358,7 +358,7 @@ describe("player scaling mode", () => {
     expect(mod!.getPlayerScaling()).toBe("two-pass");
   });
 
-  it("falls back to padding when persisted data carries an unknown mode", async () => {
+  it("falls back to two-pass when persisted data carries an unknown mode", async () => {
     seedPrefs({
       version: 1,
       watchHistory: [],
@@ -366,7 +366,7 @@ describe("player scaling mode", () => {
       playerScaling: "teleport",
     });
     await reset();
-    expect(mod!.getPlayerScaling()).toBe("padding");
+    expect(mod!.getPlayerScaling()).toBe("two-pass");
   });
 
   it("tolerates legacy persisted data without the field", async () => {
@@ -376,7 +376,7 @@ describe("player scaling mode", () => {
       browse: { query: "", platforms: [], types: [], groups: [], visibility: "public" },
     });
     await reset();
-    expect(mod!.getPlayerScaling()).toBe("padding");
+    expect(mod!.getPlayerScaling()).toBe("two-pass");
   });
 });
 

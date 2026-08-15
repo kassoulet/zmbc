@@ -277,6 +277,34 @@ body {
   min-height: 100vh;
 }
 
+/* ── Site footer ──────────────────────────────────────────────────── */
+/* Persistent footer outside #app (like the settings gear) so it survives
+   route changes and appears on every page. */
+.site-footer {
+  text-align: center;
+  padding: 14px 16px 20px;
+  font-size: 12px;
+  color: var(--text-muted);
+  border-top: 1px solid var(--border);
+}
+
+.site-footer a {
+  color: var(--accent);
+  text-decoration: none;
+}
+
+.site-footer a:hover {
+  text-decoration: underline;
+}
+
+/* The watch player and standalone simple player are fixed 100vh viewports;
+   a footer below them would force a scrollbar and push the controls off the
+   first screen. Hide it on those routes. */
+#app.watch ~ .site-footer,
+#app.simple-player ~ .site-footer {
+  display: none;
+}
+
 /* ── Browse view ─────────────────────────────────────────────────────────── */
 
 .browse {
@@ -1091,14 +1119,24 @@ html.colour-rainbow {
 }
 
 .back-btn {
+  /* Match the header's 💬/✏️ action buttons so the back control is the same
+     size and shape (34px tall, rounded, flex-centred) instead of the old
+     slim, square button. */
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  height: 34px;
+  padding: 0 10px;
   background: transparent;
   border: 1px solid var(--border);
+  border-radius: 4px;
   color: var(--text);
-  padding: 2px 12px;
   cursor: pointer;
   font-family: inherit;
-  font-size: 18px;
+  font-size: 16px;
   line-height: 1;
+  flex-shrink: 0;
+  box-sizing: border-box;
   transition: border-color 0.15s ease, color 0.15s ease;
 }
 
@@ -1144,34 +1182,36 @@ html.colour-rainbow {
   font-weight: bold;
 }
 
-/* Watch header headline: the bold title and its metadata tag cluster
-   (groups · platforms · type · party · year · rank · uploader) sit side by
-   side, left-aligned just right of the logo. Tags wrap onto extra lines
-   when needed — every tag stays visible, and the title keeps its
-   guaranteed min-width so it is never squeezed off the line. */
+/* Watch header headline: the bold title, left-aligned just right of the
+   logo. The production-details tag cluster (groups · platforms · type ·
+   party · year · rank · uploader) lives on the RIGHT of the header — after
+   the flex spacer, just before the 💬/✏️ buttons — so the headline wraps
+   only the title. */
 .watch-headline {
   display: flex;
-  flex-direction: row;
   align-items: center;
-  gap: 8px;
+  /* Vertically centre the title within the header row. The base
+     .watch-header stays flex-start so the 💬/✏️ buttons stay on the ⚙
+     gear's span (top:12px) even when the right-side tag cluster wraps onto
+     extra lines; centring only the headline lifts the title onto the
+     buttons' vertical centre instead of pinning it to the top. */
+  align-self: center;
   min-width: 0;
-  /* Room for the whole cluster; the spacer + right buttons cap it. */
-  max-width: calc(100% - 130px);
-}
-
-.watch-headline .watch-title {
-  max-width: 100%;
 }
 
 .watch-subtitle {
   display: none;
-  /* Tags wrap instead of being clipped: all tags visible, at the cost of
-     a taller header when the set is large. The title's min-width: 8ch
-     keeps it on its line regardless. */
+  /* Production-details cluster, right-aligned before the 💬/✏️ buttons —
+     the spacer (flex:1) pushes it to the right edge. Tags wrap onto extra
+     lines instead of being clipped (every tag stays visible, at the cost
+     of a taller header when the set is large); the last line right-aligns. */
   flex-wrap: wrap;
-  justify-content: flex-start;
+  justify-content: flex-end;
+  align-items: center;
   gap: 4px;
-  max-width: 100%;
+  align-self: center;
+  min-width: 0;
+  flex-shrink: 1;
 }
 
 /* One metadata chip per line-2 item. Fields with a browse filter render as
@@ -1810,6 +1850,12 @@ html.colour-rainbow {
   color: #DCA050;
   background: rgba(220, 160, 80, 0.1);
   border: 1px solid rgba(220, 160, 80, 0.2);
+}
+
+.card-badge.year {
+  color: #9BD36B;
+  background: rgba(155, 211, 107, 0.1);
+  border: 1px solid rgba(155, 211, 107, 0.2);
 }
 
 .card-group {
@@ -2737,11 +2783,6 @@ html.colour-rainbow {
     /* 58px right padding keeps the ✏️→⚙ gap equal to the 12px flex gap
        between the header buttons (same as the desktop rule). */
     padding: 12px 58px 9px 12px;
-  }
-
-  .back-btn {
-    padding: 6px 12px;
-    font-size: 18px;
   }
 
   /* Drop zone */

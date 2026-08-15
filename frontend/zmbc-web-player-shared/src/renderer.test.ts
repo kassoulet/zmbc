@@ -362,6 +362,7 @@ describe("Renderer", () => {
 
   it("setViewport sets canvas to viewport dimensions with integer scale", () => {
     const renderer = new Renderer(canvas);
+    renderer.scalingMode = "padding";
     // 800×600 viewport in a 1920×1080 parent.
     // resize() uses:  maxH = min(parent.clientHeight, innerHeight * 0.75)
     //   = min(1080, 1080 * 0.75) = min(1080, 810) = 810
@@ -376,6 +377,7 @@ describe("Renderer", () => {
 
   it("setViewport applies integer upscaling when parent is large enough", () => {
     const renderer = new Renderer(canvas);
+    renderer.scalingMode = "padding";
     // 320×240 viewport in a 1920×1080 parent.
     //   maxH = min(1080, 1080 * 0.75) = 810
     //   scale = floor(min(1920/320, 810/240)) = floor(min(6, 3.375)) = 3
@@ -456,6 +458,7 @@ describe("Renderer", () => {
 
   it("uploadFrame keeps viewport at setViewport dimensions across multiple calls with different frame sizes", () => {
     const renderer = new Renderer(canvas);
+    renderer.scalingMode = "padding";
     renderer.setViewport(800, 600);
 
     // Upload a 400×300 frame — viewport should stay at 800×600
@@ -581,6 +584,7 @@ describe("Renderer", () => {
 
   it("resize uses setViewport dimensions and recalculates integer scale", () => {
     const renderer = new Renderer(canvas);
+    renderer.scalingMode = "padding";
     renderer.setViewport(320, 200);
     // With parent 1920×1080, innerHeight=1080:
     //   maxH = min(1080, 1080 * 0.75) = min(1080, 810) = 810
