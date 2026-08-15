@@ -463,15 +463,6 @@ export function renderBrowse(
             </div>
           </div>
           <div class="filter-dropdown-group">
-            <label class="filter-dropdown-label">Uploader</label>
-            <div class="filter-dropdown" id="filter-uploader">
-              <button class="filter-dropdown-toggle" data-target="uploader" aria-label="Filter by uploader">
-                All <span class="dropdown-arrow">▾</span>
-              </button>
-              <div class="filter-dropdown-menu" id="filter-uploader-menu"></div>
-            </div>
-          </div>
-          <div class="filter-dropdown-group">
             <label class="filter-dropdown-label">Party</label>
             <div class="filter-dropdown" id="filter-party">
               <button class="filter-dropdown-toggle" data-target="party" aria-label="Filter by release party">
@@ -489,6 +480,17 @@ export function renderBrowse(
               <div class="filter-dropdown-menu" id="filter-year-menu"></div>
             </div>
           </div>
+          <!-- remove when we have uploaders
+          <div class="filter-dropdown-group">
+            <label class="filter-dropdown-label">Uploader</label>
+            <div class="filter-dropdown" id="filter-uploader">
+              <button class="filter-dropdown-toggle" data-target="uploader" aria-label="Filter by uploader">
+                All <span class="dropdown-arrow">▾</span>
+              </button>
+              <div class="filter-dropdown-menu" id="filter-uploader-menu"></div>
+            </div>
+          </div>
+          -->
         </div>
         <div class="filter-active" id="filter-active"></div>
         <div class="filter-count" id="filter-count"></div>

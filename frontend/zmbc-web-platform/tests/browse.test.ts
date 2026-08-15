@@ -409,7 +409,8 @@ describe("multi-group support", () => {
     expect(visibleTitles).toEqual(["A"]);
   });
 
-  it("lists every uploader in the filter menu", async () => {
+  // Skipped while the uploader filter is commented out — remove when we have uploaders.
+  it.skip("lists every uploader in the filter menu", async () => {
     loadManifest.mockResolvedValue({
       version: 1,
       entries: [
@@ -427,7 +428,8 @@ describe("multi-group support", () => {
     expect(labels).not.toContain("C");
   });
 
-  it("keeps a card visible when its uploader matches the filter", async () => {
+  // Skipped while the uploader filter is commented out — remove when we have uploaders.
+  it.skip("keeps a card visible when its uploader matches the filter", async () => {
     loadManifest.mockResolvedValue({
       version: 1,
       entries: [
@@ -1081,7 +1083,8 @@ describe("browse pagination", () => {
     expect(params.getAll("platform")).toEqual(["Amiga"]);
   });
 
-  it("writes an uploader filter to the URL", async () => {
+  // Skipped while the uploader filter is commented out — remove when we have uploaders.
+  it.skip("writes an uploader filter to the URL", async () => {
     loadManifest.mockResolvedValue({
       version: 1,
       entries: [
