@@ -136,6 +136,7 @@ describe("loadManifest", () => {
 describe("loadManifest default URL", () => {
   afterEach(() => {
     delete window.ZMBC_MEDIA_BASE_URL;
+    delete window.ZMBC_MANIFEST_PATH;
   });
 
   it("resolves relative to the page when media is same-origin", async () => {
@@ -156,6 +157,22 @@ describe("loadManifest default URL", () => {
 
     expect(fetch).toHaveBeenCalledWith(
       "https://media.example.org/manifest.json",
+      expect.anything(),
+    );
+  });
+
+  it("fetches the catalog key from the media base when a manifest path is set", async () => {
+    // A static host whose media store does not serve the manifest at the
+    // root (the bucket object lives under the media prefix) points the
+    // fetch at the real key instead.
+    window.ZMBC_MEDIA_BASE_URL = "https://media.example.org";
+    window.ZMBC_MANIFEST_PATH = "lowres-stream/manifest.json";
+    stubFetch({ version: 1, entries: [] });
+
+    await loadManifest();
+
+    expect(fetch).toHaveBeenCalledWith(
+      "https://media.example.org/lowres-stream/manifest.json",
       expect.anything(),
     );
   });

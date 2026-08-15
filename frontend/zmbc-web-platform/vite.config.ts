@@ -168,6 +168,7 @@ function devWindowInjection(): Plugin {
     "ZMBC_S3_UPLOAD_URL",
     "ZMBC_MEDIA_BASE_URL",
     "ZMBC_CDN_BASE_URL",
+    "ZMBC_MANIFEST_PATH",
   ] as const) {
     const value = process.env[key];
     if (value) assigns.push(`window.${key} = ${JSON.stringify(value)};`);
@@ -219,6 +220,8 @@ export default defineConfig({
       JSON.stringify(process.env.ZMBC_CDN_BASE_URL || ""),
     __ZMBC_MEDIA_BASE_URL__:
       JSON.stringify(process.env.ZMBC_MEDIA_BASE_URL || ""),
+    __ZMBC_MANIFEST_PATH__:
+      JSON.stringify(process.env.ZMBC_MANIFEST_PATH || ""),
     // Default/forced transcode settings, read through src/transcode-config.ts.
     // Each is an optional JSON string, e.g.
     //   ZMBC_TRANSCODE_DEFAULTS='{"compression":"zstd","zstdLevel":19,"gopSize":256}'

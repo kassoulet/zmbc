@@ -14,6 +14,7 @@ import { describe, it, expect, afterEach } from "vitest";
 
 import {
   linkBase,
+  manifestPath,
   mediaBase,
   resolveLinkUrl,
   resolveMediaUrl,
@@ -27,6 +28,7 @@ afterEach(() => {
   delete window.ZMBC_CDN_BASE_URL;
   delete window.ZMBC_S3_UPLOAD_URL;
   delete window.ZMBC_S3_UPLOAD_BUCKET;
+  delete window.ZMBC_MANIFEST_PATH;
 });
 
 // ═══════════════════════════════════════════════════════════════════
@@ -43,6 +45,23 @@ describe("mediaBase", () => {
   it("strips trailing slashes so joins never double up", () => {
     window.ZMBC_MEDIA_BASE_URL = "https://media.example.org///";
     expect(mediaBase()).toBe("https://media.example.org");
+  });
+});
+
+// ═══════════════════════════════════════════════════════════════════
+describe("manifestPath", () => {
+  it("defaults to the bucket root manifest.json", () => {
+    expect(manifestPath()).toBe("manifest.json");
+  });
+
+  it("reads the runtime window global", () => {
+    window.ZMBC_MANIFEST_PATH = "lowres-stream/manifest.json";
+    expect(manifestPath()).toBe("lowres-stream/manifest.json");
+  });
+
+  it("strips leading/trailing slashes", () => {
+    window.ZMBC_MANIFEST_PATH = "/lowres-stream/manifest.json/";
+    expect(manifestPath()).toBe("lowres-stream/manifest.json");
   });
 });
 

@@ -40,6 +40,7 @@ declare global {
     ZMBC_S3_UPLOAD_BUCKET?: string;
     ZMBC_CDN_BASE_URL?: string;
     ZMBC_MEDIA_BASE_URL?: string;
+    ZMBC_MANIFEST_PATH?: string;
   }
 }
 
@@ -51,6 +52,7 @@ declare const __ZMBC_MEDIA_BASE_URL__: string;
 declare const __ZMBC_CDN_BASE_URL__: string;
 declare const __ZMBC_S3_UPLOAD_URL__: string;
 declare const __ZMBC_S3_UPLOAD_BUCKET__: string;
+declare const __ZMBC_MANIFEST_PATH__: string;
 
 /** Runtime `window` value if set, otherwise the build-time default. */
 function setting(runtime: string | undefined, buildTime: string): string {
@@ -68,7 +70,7 @@ function isAbsolute(path: string): boolean {
 }
 
 /** Join a base and a path, tolerating a leading slash on either side. */
-function join(base: string, path: string): string {
+export function join(base: string, path: string): string {
   if (isAbsolute(path)) return path;
   if (!base) return path;
   return `${base}/${path.replace(/^\/+/, "")}`;
@@ -83,6 +85,23 @@ export function mediaBase(): string {
   const buildTime =
     typeof __ZMBC_MEDIA_BASE_URL__ === "string" ? __ZMBC_MEDIA_BASE_URL__ : "";
   return normalise(setting(window.ZMBC_MEDIA_BASE_URL, buildTime));
+}
+
+/**
+ * Path of the catalog manifest on the media store, resolved against
+ * {@link mediaBase} (or the same origin when no media base is set).
+ *
+ * Defaults to `manifest.json` (the root of the media base — the previous
+ * behaviour). Static hosts can point this at the catalog's real object key
+ * when the store does not serve it at the root, e.g.
+ * `ZMBC_MANIFEST_PATH=lowres-stream/manifest.json` — the manifest is a
+ * bucket object just like the media, so it lives under the same prefix.
+ */
+export function manifestPath(): string {
+  const buildTime =
+    typeof __ZMBC_MANIFEST_PATH__ === "string" ? __ZMBC_MANIFEST_PATH__ : "";
+  return normalise(setting(window.ZMBC_MANIFEST_PATH, buildTime))
+    .replace(/^\/+/, "") || "manifest.json";
 }
 
 /**

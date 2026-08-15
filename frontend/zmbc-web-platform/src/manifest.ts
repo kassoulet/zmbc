@@ -36,7 +36,7 @@
 
 import { TIMEOUT_CATALOG } from "zmbc-web-player-shared/timeouts";
 import { traceFetch } from "zmbc-web-player-shared/fetch-trace";
-import { mediaBase } from "./media-base";
+import { mediaBase, manifestPath, join } from "./media-base";
 
 /** Current manifest wire version. */
 export const MANIFEST_VERSION = 1;
@@ -220,17 +220,19 @@ export async function loadEntryById(
 function resolveManifestUrl(url?: string): string {
   if (url !== undefined) return url;
   const base = mediaBase();
+  const path = manifestPath();
   if (base) {
     // Media lives on another origin (static host + object store): the
-    // manifest comes from there, never from the bundled public/ copy.
-    return `${base}/manifest.json`;
+    // manifest comes from there — at the configured key (the catalog's
+    // bucket object, e.g. lowres-stream/manifest.json) — never from the
+    // bundled public/ copy.
+    return join(base, path);
   }
   // When served from a subdirectory (e.g., /player/), resolve manifest from
-  // the server root so the farm's /manifest.json endpoint is always found.
-  const fromRoot = new URL("/manifest.json", window.location.origin);
+  // the server root so the farm's manifest endpoint is always found.
   // If we're at /player/something, use root; otherwise use relative.
   const isSubdir = window.location.pathname.startsWith("/player");
-  return isSubdir ? fromRoot.href : "./manifest.json";
+  return isSubdir ? `/${path}` : `./${path}`;
 }
 
 /**
