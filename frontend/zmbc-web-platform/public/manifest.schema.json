@@ -166,6 +166,10 @@
             "type": "string",
             "description": "Display name of the user who uploaded / owns the video. Shown on the watch page and used by the browse Uploader filter."
           },
+          "uploadedAt": {
+            "type": "string",
+            "description": "When the .zmbc was uploaded to the bucket (S3 LastModified, ISO timestamp). Written by catalog-sync; shown on the watch page as the upload date."
+          },
           "featured": {
             "type": "boolean",
             "description": "If true, this entry appears in the featured hero section at the top of the browse page."

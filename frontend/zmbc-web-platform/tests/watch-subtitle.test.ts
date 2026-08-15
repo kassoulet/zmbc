@@ -142,6 +142,25 @@ describe("buildWatchSubtitleParts", () => {
     ).toEqual(["G", "not shown"]);
   });
 
+  it("appends the upload timestamp after the uploader when uploadedAt is present", () => {
+    const parts = buildWatchSubtitleParts({
+      uploader: "Admin User",
+      group: "Fairlight",
+      uploadedAt: "2026-08-05T12:34:56.000Z",
+    });
+    expect(parts).toEqual([
+      "Fairlight",
+      "uploaded by Admin User",
+      "uploaded 2026-08-05",
+    ]);
+  });
+
+  it("omits the upload timestamp when absent, empty, or non-string", () => {
+    expect(buildWatchSubtitleParts({ group: "G" })).toEqual(["G"]);
+    expect(buildWatchSubtitleParts({ group: "G", uploadedAt: "  " })).toEqual(["G"]);
+    expect(buildWatchSubtitleParts({ group: "G", uploadedAt: 42 })).toEqual(["G"]);
+  });
+
   it("returns an empty cluster for empty metadata", () => {
     expect(buildWatchSubtitleParts({})).toEqual([]);
   });
@@ -193,6 +212,17 @@ describe("buildWatchSubtitleTags (link tags per prod info)", () => {
     expect(tags).toEqual([
       { text: "Solo", href: "#/browse?group=Solo", tooltip: "group: Solo" },
       { text: "C64", href: "#/browse?platform=C64", tooltip: "platform: C64" },
+    ]);
+  });
+
+  it("renders the upload timestamp as a plain tag (no browse link)", () => {
+    const tags = buildWatchSubtitleTags({
+      group: "G",
+      uploadedAt: "2026-08-05T12:34:56.000Z",
+    });
+    expect(tags).toEqual([
+      { text: "G", href: "#/browse?group=G", tooltip: "group: G" },
+      { text: "uploaded 2026-08-05", tooltip: "uploaded: 2026-08-05T12:34:56.000Z" },
     ]);
   });
 

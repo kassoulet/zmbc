@@ -118,6 +118,10 @@ export interface ManifestEntry {
    *  "private" visibility gates on. Stamped by the studio editor on save and
    *  by the upload page when signed in; shown on the watch page. */
   uploader?: string;
+  /** When the `.zmbc` was uploaded to the bucket (S3 LastModified, ISO
+   *  timestamp). Written by catalog-sync from the object's last-modified
+   *  time; the watch page shows it as the upload date. */
+  uploadedAt?: string;
 }
 
 export interface Manifest {

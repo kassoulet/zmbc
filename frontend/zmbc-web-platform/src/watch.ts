@@ -146,6 +146,21 @@ export function buildWatchSubtitleTags(meta: Record<string, unknown>): SubtitleT
       tooltip: `uploader: ${uploader}`,
     });
   }
+  // Upload timestamp: when the `.zmbc` hit the bucket (S3 LastModified,
+  // carried by the manifest as `uploadedAt`). A site fact, not a production
+  // fact — it trails the uploader and links nowhere (browse has no upload-
+  // date filter). Rendered YYYY-MM-DD with the full timestamp in the tooltip.
+  const uploadedAt =
+    meta.uploadedAt && typeof meta.uploadedAt === "string"
+      ? meta.uploadedAt.trim()
+      : "";
+  if (uploadedAt) {
+    const date = new Date(uploadedAt);
+    const dateText = Number.isNaN(date.getTime())
+      ? uploadedAt.slice(0, 10)
+      : date.toISOString().slice(0, 10);
+    tags.push({ text: `uploaded ${dateText}`, tooltip: `uploaded: ${uploadedAt}` });
+  }
   return tags;
 }
 
@@ -529,8 +544,11 @@ class WatchApp {
       const metaUrl = this.url.replace(/\.zmbc(?:\?.*)?$/, ".meta.json");
 
       // Sidecars are the preferred source, but the catalog also carries
-      // Pouët metadata. Fall back to it so a missing sidecar cannot hide the
-      // production link on a direct watch page.
+      // production metadata. Merge the matching manifest entry UNDERNEATH
+      // the sidecar (sidecar fields win) so fields the sidecar does NOT
+      // carry — most notably the `uploadedAt` timestamp and catalog-only
+      // edits — still reach the header. Best-effort: a missing catalog
+      // cannot hide the sidecar.
       let meta: Record<string, unknown> = {};
       try {
         if (metaUrl !== this.url) {
@@ -541,24 +559,21 @@ class WatchApp {
           if (resp.ok) meta = await resp.json() as Record<string, unknown>;
         }
       } catch {
-        // Continue with the catalog fallback below.
+        // Continue with the catalog merge below.
       }
-      const sidecarPouetId = normalizePouetId(meta.pouet_id);
-      if (sidecarPouetId === 0) {
-        try {
-          const manifest = await loadManifest();
-          const currentUrl = new URL(this.url, window.location.href).href;
-          const entry = manifest.entries.find((candidate) => {
-            try {
-              return new URL(candidate.url, window.location.href).href === currentUrl;
-            } catch {
-              return candidate.url === this.url;
-            }
-          });
-          if (entry) meta = { ...entry, ...meta };
-        } catch {
-          // Catalog fallback is best-effort; the player does not depend on it.
-        }
+      try {
+        const manifest = await loadManifest();
+        const currentUrl = new URL(this.url, window.location.href).href;
+        const entry = manifest.entries.find((candidate) => {
+          try {
+            return new URL(candidate.url, window.location.href).href === currentUrl;
+          } catch {
+            return candidate.url === this.url;
+          }
+        });
+        if (entry) meta = { ...entry, ...meta };
+      } catch {
+        // Catalog fallback is best-effort; the player does not depend on it.
       }
 
       // Update header title
