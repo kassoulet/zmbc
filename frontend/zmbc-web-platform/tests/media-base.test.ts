@@ -14,7 +14,7 @@ import { describe, it, expect, afterEach } from "vitest";
 
 import {
   linkBase,
-  manifestPath,
+  MANIFEST_PATH,
   mediaBase,
   resolveLinkUrl,
   resolveMediaUrl,
@@ -28,7 +28,6 @@ afterEach(() => {
   delete window.ZMBC_CDN_BASE_URL;
   delete window.ZMBC_S3_UPLOAD_URL;
   delete window.ZMBC_S3_UPLOAD_BUCKET;
-  delete window.ZMBC_MANIFEST_PATH;
 });
 
 // ═══════════════════════════════════════════════════════════════════
@@ -49,19 +48,12 @@ describe("mediaBase", () => {
 });
 
 // ═══════════════════════════════════════════════════════════════════
-describe("manifestPath", () => {
-  it("defaults to the bucket root manifest.json", () => {
-    expect(manifestPath()).toBe("manifest.json");
-  });
-
-  it("reads the runtime window global", () => {
-    window.ZMBC_MANIFEST_PATH = "lowres-stream/manifest.json";
-    expect(manifestPath()).toBe("lowres-stream/manifest.json");
-  });
-
-  it("strips leading/trailing slashes", () => {
-    window.ZMBC_MANIFEST_PATH = "/lowres-stream/manifest.json/";
-    expect(manifestPath()).toBe("lowres-stream/manifest.json");
+describe("MANIFEST_PATH", () => {
+  it("is the catalog object key under the media prefix", () => {
+    // The manifest is a bucket object just like the media, so it lives at
+    // the same key the catalog pipeline writes ({S3_OBJECT_KEY_PREFIX}
+    // manifest.json). Fixed const — every deployment reads the same key.
+    expect(MANIFEST_PATH).toBe("lowres-stream/manifest.json");
   });
 });
 

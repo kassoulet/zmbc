@@ -40,7 +40,6 @@ declare global {
     ZMBC_S3_UPLOAD_BUCKET?: string;
     ZMBC_CDN_BASE_URL?: string;
     ZMBC_MEDIA_BASE_URL?: string;
-    ZMBC_MANIFEST_PATH?: string;
   }
 }
 
@@ -52,7 +51,6 @@ declare const __ZMBC_MEDIA_BASE_URL__: string;
 declare const __ZMBC_CDN_BASE_URL__: string;
 declare const __ZMBC_S3_UPLOAD_URL__: string;
 declare const __ZMBC_S3_UPLOAD_BUCKET__: string;
-declare const __ZMBC_MANIFEST_PATH__: string;
 
 /** Runtime `window` value if set, otherwise the build-time default. */
 function setting(runtime: string | undefined, buildTime: string): string {
@@ -88,21 +86,16 @@ export function mediaBase(): string {
 }
 
 /**
- * Path of the catalog manifest on the media store, resolved against
+ * Object key of the catalog manifest on the media store, resolved against
  * {@link mediaBase} (or the same origin when no media base is set).
  *
- * Defaults to `manifest.json` (the root of the media base — the previous
- * behaviour). Static hosts can point this at the catalog's real object key
- * when the store does not serve it at the root, e.g.
- * `ZMBC_MANIFEST_PATH=lowres-stream/manifest.json` — the manifest is a
- * bucket object just like the media, so it lives under the same prefix.
+ * A fixed property of the deployment: the manifest is a bucket object just
+ * like the media, so it lives under the same object-key prefix the catalog
+ * pipeline writes (`{S3_OBJECT_KEY_PREFIX}manifest.json`). Kept as a const
+ * because every deployment reads the same key — there is nothing to
+ * configure.
  */
-export function manifestPath(): string {
-  const buildTime =
-    typeof __ZMBC_MANIFEST_PATH__ === "string" ? __ZMBC_MANIFEST_PATH__ : "";
-  return normalise(setting(window.ZMBC_MANIFEST_PATH, buildTime))
-    .replace(/^\/+/, "") || "manifest.json";
-}
+export const MANIFEST_PATH = "lowres-stream/manifest.json";
 
 /**
  * Base URL for links handed to the user after an upload, without a trailing

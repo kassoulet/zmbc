@@ -36,7 +36,7 @@
 
 import { TIMEOUT_CATALOG } from "zmbc-web-player-shared/timeouts";
 import { traceFetch } from "zmbc-web-player-shared/fetch-trace";
-import { mediaBase, manifestPath, join } from "./media-base";
+import { mediaBase, MANIFEST_PATH, join } from "./media-base";
 
 /** Current manifest wire version. */
 export const MANIFEST_VERSION = 1;
@@ -213,26 +213,25 @@ export async function loadEntryById(
 /**
  * Resolve the URL a manifest call fetches when none is passed: the media
  * base (static host + object store), the server root for /player/
- * deployments, or `./manifest.json` for same-origin. Kept separate from
+ * deployments, or the same-origin catalog key. Kept separate from
  * `loadManifest` so the memoization cache can key on the resolved URL and
  * every default-URL caller shares a single entry.
  */
 function resolveManifestUrl(url?: string): string {
   if (url !== undefined) return url;
   const base = mediaBase();
-  const path = manifestPath();
   if (base) {
     // Media lives on another origin (static host + object store): the
-    // manifest comes from there — at the configured key (the catalog's
-    // bucket object, e.g. lowres-stream/manifest.json) — never from the
-    // bundled public/ copy.
-    return join(base, path);
+    // manifest comes from there — at its object key under the media prefix
+    // (the catalog's bucket object, lowres-stream/manifest.json) — never
+    // from the bundled public/ copy.
+    return join(base, MANIFEST_PATH);
   }
   // When served from a subdirectory (e.g., /player/), resolve manifest from
   // the server root so the farm's manifest endpoint is always found.
   // If we're at /player/something, use root; otherwise use relative.
   const isSubdir = window.location.pathname.startsWith("/player");
-  return isSubdir ? `/${path}` : `./${path}`;
+  return isSubdir ? `/${MANIFEST_PATH}` : `./${MANIFEST_PATH}`;
 }
 
 /**
@@ -257,7 +256,8 @@ export function resetManifestCache(): void {
  * callers on the same page all share the first fetch (or its result).
  *
  * @param url Manifest URL. Defaults to the media base (see `./media-base`) —
- *            i.e. `./manifest.json` for same-origin deployments.
+ *            i.e. `./lowres-stream/manifest.json` for same-origin
+ *            deployments.
  * @throws If the manifest cannot be fetched or its version is unsupported.
  */
 export async function loadManifest(url?: string): Promise<Manifest> {
