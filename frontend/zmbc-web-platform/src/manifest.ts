@@ -55,6 +55,13 @@ export interface ManifestEntry {
   description?: string;
   /** Optional thumbnail URL. */
   thumbnail?: string;
+  /** Thumbgrid cell selection: the GOP whose keyframe the browse card shows
+   *  by default. Merged into the manifest from the `.meta.json` sidecar's
+   *  `thumbnail_gop` by catalog-sync. */
+  thumbnailGop?: number;
+  /** Legacy frame selection (resolved to its containing thumbgrid cell).
+   *  Merged from the sidecar's `thumbnail_keyframe`. */
+  thumbnailKeyframe?: number;
   /** Optional tags for filtering/grouping. */
   tags?: string[];
   /** Optional metadata (used to render card badges). */
@@ -110,7 +117,7 @@ export interface ManifestEntry {
   /** Display name of the user who uploaded / owns the video — the identity
    *  "private" visibility gates on. Stamped by the studio editor on save and
    *  by the upload page when signed in; shown on the watch page. */
-  owner?: string;
+  uploader?: string;
 }
 
 export interface Manifest {

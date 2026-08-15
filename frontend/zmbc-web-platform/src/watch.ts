@@ -63,7 +63,7 @@ export interface SubtitleTag {
 }
 
 /** Browse URL for one filter param — #/browse?key=value. The filter keys
- *  match the browse URL scheme (q / platform / type / group / owner /
+ *  match the browse URL scheme (q / platform / type / group / uploader /
  *  party / year). */
 function browseFilterUrl(key: string, value: string): string {
   return `#/browse?${new URLSearchParams({ [key]: value }).toString()}`;
@@ -72,15 +72,15 @@ function browseFilterUrl(key: string, value: string): string {
 /** Build the watch-page header metadata tags (groups · platforms · type ·
  *  party · year · rank · uploader) from the sidecar / catalog metadata. The
  *  uploader trails the production facts. Fields with a browse filter
- *  (owner, groups, platforms, type, party, year) become links into the
+ *  (uploader, groups, platforms, type, party, year) become links into the
  *  filtered browse view; competition-result parts (rank, status) stay
  *  plain text. Exported for unit tests. */
 export function buildWatchSubtitleTags(meta: Record<string, unknown>): SubtitleTag[] {
   const tags: SubtitleTag[] = [];
-  // Owner / uploader attribution (stamped by the upload page or studio).
+  // Uploader attribution (stamped by the upload page or studio).
   // Pushed LAST so the uploader trails the production facts (groups ·
   // platforms · type · party · year · rank · uploader).
-  const owner = meta.owner && typeof meta.owner === "string" ? meta.owner.trim() : "";
+  const uploader = meta.uploader && typeof meta.uploader === "string" ? meta.uploader.trim() : "";
   // A production can be credited to several groups — the catalog/sidecar
   // carries a `groups` array; fall back to the legacy `group`. Each group
   // is its own tag so it links to the group's filtered browse view.
@@ -139,11 +139,11 @@ export function buildWatchSubtitleTags(meta: Record<string, unknown>): SubtitleT
     else tags.push({ text: `rank #${meta.ranked}`, tooltip: `rank: ${meta.ranked}` });
   }
   // Uploader last, trailing the production facts.
-  if (owner) {
+  if (uploader) {
     tags.push({
-      text: `uploaded by ${owner}`,
-      href: browseFilterUrl("owner", owner),
-      tooltip: `owner: ${owner}`,
+      text: `uploaded by ${uploader}`,
+      href: browseFilterUrl("uploader", uploader),
+      tooltip: `uploader: ${uploader}`,
     });
   }
   return tags;
@@ -598,7 +598,7 @@ class WatchApp {
 
       if (tags.length > 0) {
         // Second line: one pill tag per metadata item. Tags for fields with
-        // a browse filter (owner, groups, platforms, type) are links into
+        // a browse filter (uploader, groups, platforms, type) are links into
         // the filtered browse view; context parts stay plain text.
         subtitleEl.textContent = "";
         for (const tag of tags) {

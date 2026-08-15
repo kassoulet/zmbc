@@ -68,7 +68,7 @@ interface VideoMeta {
   /** Display name of the user who owns/uploaded the video — the identity
    *  "private" visibility gates on. Stamped by the studio editor and shown
    *  on the watch page. */
-  owner?: string;
+  uploader?: string;
   /** Any extra fields from manifest (width, height, etc.) are read-only. */
   [key: string]: unknown;
 }
@@ -1051,12 +1051,12 @@ function buildMetaPayload(): VideoMeta {
       name: editor.name,
       username: editor.username,
     };
-    // Ownership attribution: the configured editor is the video's owner
+    // Ownership attribution: the configured editor is the video's uploader
     // (the identity "private" visibility gates on). Preserved on later
-    // edits — an existing owner is never overwritten, so re-saves don't
+    // edits — an existing uploader is never overwritten, so re-saves don't
     // churn the field and a different editor can't silently take over.
-    if (!payload.owner) {
-      payload.owner = editor.name || editor.username;
+    if (!payload.uploader) {
+      payload.uploader = editor.name || editor.username;
     }
   }
 
@@ -1341,7 +1341,7 @@ function setText(id: string, text: string): void {
 const VISIBILITY_HINTS: Record<string, string> = {
   public: "Shown to everyone on the browse page",
   unlisted: "Hidden from browse, accessible via direct link",
-  private: "Only the owner can see it",
+  private: "Only the uploader can see it",
 };
 
 /** Set the visibility dropdown in the form (and its hint line). */

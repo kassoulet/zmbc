@@ -33,8 +33,8 @@ export interface BrowsePreferences {
   types: string[];
   /** Active group filters. */
   groups: string[];
-  /** Active owner/uploader filters. */
-  owners: string[];
+  /** Active uploader filters. */
+  uploaders: string[];
   /** Active release-party filters. */
   parties: string[];
   /** Active release-year filters. */
@@ -47,7 +47,7 @@ const DEFAULT_BROWSE: BrowsePreferences = {
   platforms: [],
   types: [],
   groups: [],
-  owners: [],
+  uploaders: [],
   parties: [],
   years: [],
 };
@@ -64,7 +64,7 @@ function cloneBrowse(b: BrowsePreferences): BrowsePreferences {
     platforms: [...b.platforms],
     types: [...b.types],
     groups: [...b.groups],
-    owners: [...b.owners],
+    uploaders: [...b.uploaders],
     parties: [...b.parties],
     years: [...b.years],
   };

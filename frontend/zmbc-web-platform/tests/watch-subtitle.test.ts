@@ -1,5 +1,5 @@
 /**
- * Unit tests for the watch page header subtitle cluster — the owner /
+ * Unit tests for the watch page header subtitle cluster — the uploader /
  * uploader attribution plus the metadata parts (groups, platforms, type,
  * release context) joined into the `· a · b · c` line.
  *
@@ -37,9 +37,9 @@ describe("formatTimecode (M:SS at the header framerate)", () => {
 });
 
 describe("buildWatchSubtitleParts", () => {
-  it("trails the cluster with the labelled owner name", () => {
+  it("trails the cluster with the labelled uploader name", () => {
     const parts = buildWatchSubtitleParts({
-      owner: "Editor User",
+      uploader: "Editor User",
       group: "Fairlight",
       platform: "MS-DOS",
     });
@@ -47,19 +47,19 @@ describe("buildWatchSubtitleParts", () => {
     expect(parts).toEqual(["Fairlight", "MS-DOS", "uploaded by Editor User"]);
   });
 
-  it("omits the owner part when no owner is present", () => {
+  it("omits the uploader part when no uploader is present", () => {
     const parts = buildWatchSubtitleParts({ group: "Fairlight" });
     expect(parts).toEqual(["Fairlight"]);
   });
 
-  it("ignores empty or non-string owner values", () => {
-    expect(buildWatchSubtitleParts({ owner: "  " })).toEqual([]);
-    expect(buildWatchSubtitleParts({ owner: 42 })).toEqual([]);
+  it("ignores empty or non-string uploader values", () => {
+    expect(buildWatchSubtitleParts({ uploader: "  " })).toEqual([]);
+    expect(buildWatchSubtitleParts({ uploader: 42 })).toEqual([]);
   });
 
   it("builds the full cluster in order: groups · platforms · type · party · year · rank · uploader (one string per item)", () => {
     const parts = buildWatchSubtitleParts({
-      owner: "Admin User",
+      uploader: "Admin User",
       groups: ["Fairlight", "TRSI"],
       platforms: ["MS-DOS", "Amiga"],
       type: "demo",
@@ -82,7 +82,7 @@ describe("buildWatchSubtitleParts", () => {
 
   it("keeps legacy single group/platform fallbacks working", () => {
     const parts = buildWatchSubtitleParts({
-      owner: "Editor User",
+      uploader: "Editor User",
       group: "Solo",
       platform: "C64",
     });
@@ -148,9 +148,9 @@ describe("buildWatchSubtitleParts", () => {
 });
 
 describe("buildWatchSubtitleTags (link tags per prod info)", () => {
-  it("links fields with a browse filter: owner, groups, platforms, type, party, year", () => {
+  it("links fields with a browse filter: uploader, groups, platforms, type, party, year", () => {
     const tags = buildWatchSubtitleTags({
-      owner: "Admin User",
+      uploader: "Admin User",
       groups: ["Fairlight", "TRSI"],
       platforms: ["MS-DOS"],
       type: "demo",
@@ -164,7 +164,7 @@ describe("buildWatchSubtitleTags (link tags per prod info)", () => {
       { text: "demo", href: "#/browse?type=demo", tooltip: "type: demo" },
       { text: "The Gathering", href: "#/browse?party=The+Gathering", tooltip: "party: The Gathering" },
       { text: "1997", href: "#/browse?year=1997", tooltip: "year: 1997" },
-      { text: "uploaded by Admin User", href: "#/browse?owner=Admin+User", tooltip: "owner: Admin User" },
+      { text: "uploaded by Admin User", href: "#/browse?uploader=Admin+User", tooltip: "uploader: Admin User" },
     ]);
   });
 
@@ -197,7 +197,7 @@ describe("buildWatchSubtitleTags (link tags per prod info)", () => {
   });
 
   it("parts derive from tags (same order, texts only)", () => {
-    const meta = { owner: "O", group: "G", platform: "P", type: "t", ranked: 5 };
+    const meta = { uploader: "O", group: "G", platform: "P", type: "t", ranked: 5 };
     expect(buildWatchSubtitleParts(meta)).toEqual(
       buildWatchSubtitleTags(meta).map((tag) => tag.text),
     );

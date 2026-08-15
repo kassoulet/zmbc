@@ -48,7 +48,17 @@
           },
           "thumbnail": {
             "type": "string",
-            "description": "Optional URL or relative path to a thumbnail image."
+            "description": "Optional URL or relative path to a thumbnail image (the fixed 8-column thumbgrid AVIF)."
+          },
+          "thumbnailGop": {
+            "type": "integer",
+            "minimum": 0,
+            "description": "Thumbgrid cell selection: the GOP whose keyframe the browse card shows by default. Merged from the `.meta.json` sidecar's `thumbnail_gop` by catalog-sync."
+          },
+          "thumbnailKeyframe": {
+            "type": "integer",
+            "minimum": 0,
+            "description": "Legacy frame selection (resolved to its containing thumbgrid cell). Merged from the sidecar's `thumbnail_keyframe`."
           },
           "tags": {
             "type": "array",
@@ -151,6 +161,19 @@
             "minimum": 0,
             "maximum": 10,
             "description": "Popularity score (Pouët vote average, 0-10)."
+          },
+          "uploader": {
+            "type": "string",
+            "description": "Display name of the user who uploaded / owns the video. Shown on the watch page and used by the browse Uploader filter."
+          },
+          "featured": {
+            "type": "boolean",
+            "description": "If true, this entry appears in the featured hero section at the top of the browse page."
+          },
+          "visibility": {
+            "type": "string",
+            "enum": ["public", "private", "unlisted"],
+            "description": "Visibility: \"public\" (default, shown to all), \"private\" (hidden), or \"unlisted\" (accessible via URL, not listed in browse)."
           }
         }
       }

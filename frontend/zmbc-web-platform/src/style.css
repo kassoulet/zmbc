@@ -297,6 +297,20 @@ body {
   text-decoration: underline;
 }
 
+/* Version + commit hash line under the footer's comment/bug-report note.
+   Links inherit `.site-footer a` accent styling; the muted build line just
+   sits a touch smaller and dimmer. */
+.site-footer-build {
+  margin-top: 4px;
+  font-size: 11px;
+  color: var(--text-muted);
+  opacity: 0.85;
+}
+
+.site-footer-build code {
+  font-family: inherit;
+}
+
 /* The watch player and standalone simple player are fixed 100vh viewports;
    a footer below them would force a scrollbar and push the controls off the
    first screen. Hide it on those routes. */
@@ -1863,12 +1877,6 @@ html.colour-rainbow {
   font-size: 11px;
   color: var(--text-muted);
   margin-bottom: 6px;
-}
-
-.card-rating {
-  font-size: 11px;
-  color: #F0C040;
-  margin-top: 4px;
 }
 
 /* Responsive filter bar */

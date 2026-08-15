@@ -81,7 +81,7 @@ describe("default state", () => {
     expect(prefs.platforms).toEqual([]);
     expect(prefs.types).toEqual([]);
     expect(prefs.groups).toEqual([]);
-    expect(prefs.owners).toEqual([]);
+    expect(prefs.uploaders).toEqual([]);
   });
 
   it("does not write to localStorage on read-only access", () => {
@@ -240,7 +240,7 @@ describe("browse preferences", () => {
       platforms: ["Amiga"],
       types: ["demo"],
       groups: ["Fairlight"],
-      owners: ["Admin User"],
+      uploaders: ["Admin User"],
       parties: ["The Gathering"],
       years: ["1997"],
     });
@@ -249,7 +249,7 @@ describe("browse preferences", () => {
     expect(stored.platforms).toEqual(["Amiga"]);
     expect(stored.types).toEqual(["demo"]);
     expect(stored.groups).toEqual(["Fairlight"]);
-    expect(stored.owners).toEqual(["Admin User"]);
+    expect(stored.uploaders).toEqual(["Admin User"]);
     expect(stored.parties).toEqual(["The Gathering"]);
     expect(stored.years).toEqual(["1997"]);
   });
@@ -260,7 +260,7 @@ describe("browse preferences", () => {
       platforms: [],
       types: [],
       groups: ["GroupA"],
-      owners: ["OwnerA"],
+      uploaders: ["OwnerA"],
       parties: ["Assembly"],
       years: ["2001"],
     });
@@ -269,14 +269,14 @@ describe("browse preferences", () => {
       platforms: [],
       types: [],
       groups: [],
-      owners: [],
+      uploaders: [],
       parties: [],
       years: [],
     });
     const stored = mod!.getBrowsePreferences();
     expect(stored.query).toBe("new");
     expect(stored.groups).toEqual([]);
-    expect(stored.owners).toEqual([]);
+    expect(stored.uploaders).toEqual([]);
   });
 
   it("resetBrowsePreferences restores defaults", () => {
@@ -285,7 +285,7 @@ describe("browse preferences", () => {
       platforms: ["MS-DOS"],
       types: ["intro"],
       groups: ["Group"],
-      owners: ["Owner"],
+      uploaders: ["Owner"],
       parties: ["Assembly"],
       years: ["2001"],
     });
@@ -293,7 +293,7 @@ describe("browse preferences", () => {
     const stored = mod!.getBrowsePreferences();
     expect(stored.query).toBe("");
     expect(stored.platforms).toEqual([]);
-    expect(stored.owners).toEqual([]);
+    expect(stored.uploaders).toEqual([]);
   });
 
   it("reset restores clean defaults even after the live arrays were mutated", () => {
@@ -304,12 +304,12 @@ describe("browse preferences", () => {
     // and every later reset returned the stale platform/groups list.
     mod!.getBrowsePreferences().platforms.push("Amiga");
     mod!.getBrowsePreferences().groups.push("Fairlight");
-    mod!.getBrowsePreferences().owners.push("Admin User");
+    mod!.getBrowsePreferences().uploaders.push("Admin User");
     mod!.resetBrowsePreferences();
     const stored = mod!.getBrowsePreferences();
     expect(stored.platforms).toEqual([]);
     expect(stored.groups).toEqual([]);
-    expect(stored.owners).toEqual([]);
+    expect(stored.uploaders).toEqual([]);
     // And a second reset stays clean — nothing leaked into the default.
     mod!.getBrowsePreferences().platforms.push("C64");
     mod!.resetBrowsePreferences();

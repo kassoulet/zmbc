@@ -25,6 +25,8 @@ import { initColour, getCurrentColour, setColour, VALID_PRESETS, PRESET_LABELS, 
 import { isMockAuthEnabled, renderAuthButton } from "./auth";
 import { isCrtEnabled, isUploadEnabled, isStudioEnabled, isLandingMode } from "./features";
 import { SCALING_MODES, scalingModeLabel } from "zmbc-web-player-shared/shaders";
+import { escapeHtml } from "zmbc-web-player-shared/dom";
+import { gitCommit, gitCommitUrl } from "virtual:zmbc-versions";
 
 /** Track the active simple-player instance for cleanup on route change. */
 let activeSimplePlayer: Player | null = null;
@@ -136,7 +138,7 @@ function destroySimplePlayer(): void {
 }
 
 /** Render the browse grid, honouring the URL state (#/browse?page=N&q=…
- *  &platform=…&type=…&group=…&owner=…&party=…&year=…, also accepted on
+ *  &platform=…&type=…&group=…&uploader=…&party=…&year=…, also accepted on
  *  #/). The grid clamps the page and validates the filter values. */
 function renderBrowseRoute(query: URLSearchParams): void {
   const raw = query.get("page");
@@ -151,8 +153,8 @@ function renderBrowseRoute(query: URLSearchParams): void {
   if (types.length > 0) filters.types = types;
   const groups = query.getAll("group").filter((s) => s.length > 0);
   if (groups.length > 0) filters.groups = groups;
-  const owners = query.getAll("owner").filter((s) => s.length > 0);
-  if (owners.length > 0) filters.owners = owners;
+  const uploaders = query.getAll("uploader").filter((s) => s.length > 0);
+  if (uploaders.length > 0) filters.uploaders = uploaders;
   const parties = query.getAll("party").filter((s) => s.length > 0);
   if (parties.length > 0) filters.parties = parties;
   const years = query.getAll("year").filter((s) => s.length > 0);
@@ -296,6 +298,22 @@ initColour();
 /** Render the settings gear button and popup. The button lives outside #app
  *  in index.html so it survives route changes. */
 renderSettingsPopup();
+
+/** Populate the footer's version + commit line. The commit hash is baked in
+ *  at build time (virtual:zmbc-versions) and linked to its commit page when
+ *  the repo URL resolves — mirroring the About page footer. */
+renderFooterBuildInfo();
+
+function renderFooterBuildInfo(): void {
+  const el = document.getElementById("site-footer-build");
+  if (!el) return;
+  const commitHtml = gitCommit
+    ? gitCommitUrl
+      ? `<a href="${escapeHtml(gitCommitUrl)}" target="_blank" rel="noopener">${escapeHtml(gitCommit)}</a>`
+      : `<code>${escapeHtml(gitCommit)}</code>`
+    : "";
+  el.innerHTML = `Version 1 WIP${commitHtml ? ` · commit ${commitHtml}` : ""}`;
+}
 
 function renderSettingsPopup(): void {
   const btn = document.getElementById("settings-btn");

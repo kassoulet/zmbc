@@ -3,7 +3,7 @@
  *
  * Draws from `manifest.json` entries served by the CMS.
  *
- * Features: text search, category filters (platform, type, group, owner,
+ * Features: text search, category filters (platform, type, group, uploader,
  * party, year), active filter chips, result count.
  */
 
@@ -11,8 +11,6 @@ import { navigate } from "./router";
 import { loadManifest, entryPlatforms, entryGroups, entryId, type ManifestEntry } from "./manifest";
 import { Decoder, ZmbcMetadata } from "zmbc-web-player-shared/decoder";
 import { isStudioEnabled, isUploadEnabled } from "./features";
-import { TIMEOUT_META_SIDECAR } from "zmbc-web-player-shared/timeouts";
-import { traceFetch } from "zmbc-web-player-shared/fetch-trace";
 
 import { escapeHtml } from "zmbc-web-player-shared/dom";
 import { canvasToDataURL } from "zmbc-web-player-shared/image-format";
@@ -155,11 +153,12 @@ async function loadThumbnail(url: string, imgEl: HTMLImageElement): Promise<Zmbc
 // cells, fixed geometry: 8 columns × N rows of 160×120 cells, no
 // layout.json sidecar; the cell count derives from the source's `gopCount`
 // from the manifest). Instead of showing the whole sheet squished into the
-// card, we display a SINGLE cell — the configured `thumbnail_gop` (a GOP,
+// card, we display a SINGLE cell — the configured `thumbnailGop` (a GOP,
 // mapped to its sampled cell via `gopStride`, preferred) or legacy
-// `thumbnail_keyframe` (a frame, resolved to its containing cell) from the
-// `.meta.json` sidecar, or the first cell — and scrub through cells with
-// the horizontal mouse position (mirroring the watch scrubber).
+// `thumbnailKeyframe` (a frame, resolved to its containing cell) from the
+// manifest entry (catalog-sync merges the sidecar), or the first cell —
+// and scrub through cells with the horizontal mouse position (mirroring the
+// watch scrubber).
 //
 // Layout parsing + frame→cell mapping live in the shared
 // `zmbc-web-player-shared/thumbnail-grid` module (`loadServerThumbgrid` +
@@ -223,13 +222,13 @@ async function setupThumbgridCard(
   thumbEl.style.backgroundSize = thumbgridBackgroundSize(grid);
   thumbEl.style.backgroundRepeat = "no-repeat";
 
-  // Default cell: the configured thumbnail selection (from the .meta.json
-  // sidecar, best-effort) or the first cell. `thumbnail_gop` maps to the
-  // stride-sampled cell that shows that GOP's keyframe (floor(gop/stride)
-  // — cells beyond the sheet clamp to the last one); legacy
-  // `thumbnail_keyframe` resolves via getGridCell, which clamps
+  // Default cell: the configured thumbnail selection (from the manifest's
+  // `thumbnailGop`/`thumbnailKeyframe`, best-effort) or the first cell.
+  // `thumbnailGop` maps to the stride-sampled cell that shows that GOP's
+  // keyframe (floor(gop/stride) — cells beyond the sheet clamp to the last
+  // one); legacy `thumbnailKeyframe` resolves via getGridCell, which clamps
   // past-the-end frames to the last cell itself.
-  const sel = await loadThumbnailSelection(entry);
+  const sel = thumbnailSelection(entry);
   let defaultCell: { col: number; row: number };
   if (sel?.gop != null) {
     const stride = grid.gopStride ?? 1;
@@ -259,50 +258,19 @@ async function setupThumbgridCard(
   card.addEventListener("mouseleave", onLeave);
 }
 
-/** Memoize parsed `.meta.json` sidecars per URL — many cards share the same
- *  video, and concurrent cards dedupe to one fetch. Store the promise so the
- *  title upgrade and the thumbnail selection share a single request. */
-const _sidecarMetaCache = new Map<string, Promise<Record<string, unknown> | null>>();
-
-/** Best-effort fetch of the `.meta.json` sidecar for an entry (parsed as
- *  JSON). Returns null when absent/unavailable. */
-async function loadSidecarMeta(
+/** Thumbgrid cell selection from the manifest entry (catalog-sync merges
+ *  the `.meta.json` sidecar's `thumbnail_gop` / `thumbnail_keyframe` into
+ *  the manifest as `thumbnailGop` / `thumbnailKeyframe`). Returns null when
+ *  the entry carries neither. */
+function thumbnailSelection(
   entry: ManifestEntry,
-): Promise<Record<string, unknown> | null> {
-  const metaUrl = entry.url.replace(/\.zmbc(?:\?.*)?$/, ".meta.json");
-  if (metaUrl === entry.url) return null;
-  let cached = _sidecarMetaCache.get(metaUrl);
-  if (!cached) {
-    cached = (async () => {
-      try {
-        const resp = await fetch(metaUrl, { signal: AbortSignal.timeout(TIMEOUT_META_SIDECAR) });
-        traceFetch({ kind: "meta", url: metaUrl, status: resp.status });
-        if (!resp.ok) return null;
-        return (await resp.json()) as Record<string, unknown>;
-      } catch {
-        return null;
-      }
-    })();
-    _sidecarMetaCache.set(metaUrl, cached);
-  }
-  return cached;
-}
-
-/** Best-effort fetch of `.meta.json` thumbnail selection: `thumbnail_gop`
- *  (a GOP — preferred; mapped to its sampled thumbgrid cell via
- *  `gopStride`) or the legacy `thumbnail_keyframe` (a frame, resolved to
- *  its containing cell). Returns null when absent/unavailable. */
-async function loadThumbnailSelection(
-  entry: ManifestEntry,
-): Promise<{ gop?: number; frame?: number } | null> {
-  const meta = await loadSidecarMeta(entry);
-  if (!meta) return null;
+): { gop?: number; frame?: number } | null {
   const out: { gop?: number; frame?: number } = {};
-  const gop = meta.thumbnail_gop;
+  const gop = entry.thumbnailGop;
   if (typeof gop === "number" && Number.isFinite(gop) && gop >= 0) {
     out.gop = Math.floor(gop);
   }
-  const frame = meta.thumbnail_keyframe;
+  const frame = entry.thumbnailKeyframe;
   if (typeof frame === "number" && Number.isFinite(frame) && frame >= 0) {
     out.frame = Math.floor(frame);
   }
@@ -316,7 +284,7 @@ interface FilterState {
   platforms: string[];
   types: string[];
   groups: string[];
-  owners: string[];
+  uploaders: string[];
   parties: string[];
   years: string[];
 }
@@ -326,20 +294,20 @@ let _filterState: FilterState = {
   platforms: [],
   types: [],
   groups: [],
-  owners: [],
+  uploaders: [],
   parties: [],
   years: [],
 };
 
 /** Filter-state overrides carried in the browse URL (#/browse?q=…&platform=…
- *  &type=…&group=…&owner=…&party=…&year=…). Absent fields keep the saved
+ *  &type=…&group=…&uploader=…&party=…&year=…). Absent fields keep the saved
  *  preferences. */
 export interface BrowseUrlFilters {
   query?: string;
   platforms?: string[];
   types?: string[];
   groups?: string[];
-  owners?: string[];
+  uploaders?: string[];
   parties?: string[];
   years?: string[];
 }
@@ -393,12 +361,12 @@ export function renderBrowse(
     platforms: savedPrefs.platforms ?? [],
     types: savedPrefs.types ?? [],
     groups: savedPrefs.groups ?? [],
-    owners: savedPrefs.owners ?? [],
+    uploaders: savedPrefs.uploaders ?? [],
     parties: savedPrefs.parties ?? [],
     years: savedPrefs.years ?? [],
   };
 
-  // URL-provided filters (#/browse?q=…&platform=…&group=…&owner=…&party=…
+  // URL-provided filters (#/browse?q=…&platform=…&group=…&uploader=…&party=…
   // &year=…) override the saved preferences — a shared link must show
   // exactly its state.
   const urlFilters = opts?.filters;
@@ -407,7 +375,7 @@ export function renderBrowse(
     if (urlFilters.platforms !== undefined) _filterState.platforms = urlFilters.platforms;
     if (urlFilters.types !== undefined) _filterState.types = urlFilters.types;
     if (urlFilters.groups !== undefined) _filterState.groups = urlFilters.groups;
-    if (urlFilters.owners !== undefined) _filterState.owners = urlFilters.owners;
+    if (urlFilters.uploaders !== undefined) _filterState.uploaders = urlFilters.uploaders;
     if (urlFilters.parties !== undefined) _filterState.parties = urlFilters.parties;
     if (urlFilters.years !== undefined) _filterState.years = urlFilters.years;
   }
@@ -462,7 +430,7 @@ export function renderBrowse(
           <span class="filter-search-icon">🔍</span>
           <input type="text" id="filter-search-input"
                  class="filter-search-input"
-                 placeholder="Search demos by title, group, platform, owner…"
+                 placeholder="Search demos by title, group, platform, uploader…"
                  aria-label="Search demos" />
           <button id="filter-clear-search" class="filter-clear-btn" aria-label="Clear search">✕</button>
         </div>
@@ -495,12 +463,12 @@ export function renderBrowse(
             </div>
           </div>
           <div class="filter-dropdown-group">
-            <label class="filter-dropdown-label">Owner</label>
-            <div class="filter-dropdown" id="filter-owner">
-              <button class="filter-dropdown-toggle" data-target="owner" aria-label="Filter by owner">
+            <label class="filter-dropdown-label">Uploader</label>
+            <div class="filter-dropdown" id="filter-uploader">
+              <button class="filter-dropdown-toggle" data-target="uploader" aria-label="Filter by uploader">
                 All <span class="dropdown-arrow">▾</span>
               </button>
-              <div class="filter-dropdown-menu" id="filter-owner-menu"></div>
+              <div class="filter-dropdown-menu" id="filter-uploader-menu"></div>
             </div>
           </div>
           <div class="filter-dropdown-group">
@@ -614,8 +582,9 @@ function renderFeaturedSection(
     const badgesHtml = badges.length
       ? `<div class="featured-badges">${badges.map((b) => `<span>${escapeHtml(b)}</span>`).join("")}</div>`
       : "";
-    const ratingHtml = entry.popularity
-      ? `<span class="featured-rating">★ ${entry.popularity.toFixed(1)}</span>`
+    const popularityText = formatPopularity(entry.popularity);
+    const ratingHtml = popularityText
+      ? `<span class="featured-rating">★ ${popularityText}</span>`
       : "";
     return `<div class="featured-slide" data-id="${escapeHtml(entryId(entry))}" data-index="${idx}" role="button" tabindex="0">
       <div class="featured-slide-bg" style="${thumbStyle}"></div>
@@ -727,7 +696,7 @@ function buildFilterOptions(entries: ManifestEntry[]): void {
   const platforms = new Set<string>();
   const types = new Set<string>();
   const groups = new Set<string>();
-  const owners = new Set<string>();
+  const uploaders = new Set<string>();
   const parties = new Set<string>();
   const years = new Set<string>();
 
@@ -735,7 +704,7 @@ function buildFilterOptions(entries: ManifestEntry[]): void {
     for (const p of entryPlatforms(e)) platforms.add(p);
     if (e.type) types.add(e.type);
     for (const g of entryGroups(e)) groups.add(g);
-    if (e.owner && e.owner.trim()) owners.add(e.owner.trim());
+    if (e.uploader && e.uploader.trim()) uploaders.add(e.uploader.trim());
     if (e.releaseParty && e.releaseParty.trim()) parties.add(e.releaseParty.trim());
     const year = entryYear(e);
     if (year) years.add(year);
@@ -746,7 +715,7 @@ function buildFilterOptions(entries: ManifestEntry[]): void {
   populateMenu("filter-platform-menu", sorted(platforms), "platforms");
   populateMenu("filter-type-menu", sorted(types), "types");
   populateMenu("filter-group-menu", sorted(groups), "groups");
-  populateMenu("filter-owner-menu", sorted(owners), "owners");
+  populateMenu("filter-uploader-menu", sorted(uploaders), "uploaders");
   populateMenu("filter-party-menu", sorted(parties), "parties");
   populateMenu("filter-year-menu", sorted(years), "years");
 }
@@ -888,7 +857,7 @@ function applyFilters(grid: HTMLElement): void {
     platforms: _filterState.platforms,
     types: _filterState.types,
     groups: _filterState.groups,
-    owners: _filterState.owners,
+    uploaders: _filterState.uploaders,
     parties: _filterState.parties,
     years: _filterState.years,
   });
@@ -897,7 +866,7 @@ function applyFilters(grid: HTMLElement): void {
   const platforms = _filterState.platforms;
   const types = _filterState.types;
   const groups = _filterState.groups;
-  const owners = _filterState.owners;
+  const uploaders = _filterState.uploaders;
   const parties = _filterState.parties;
   const years = _filterState.years;
 
@@ -909,7 +878,7 @@ function applyFilters(grid: HTMLElement): void {
     const group = entryGroups(entry).join(" ").toLowerCase();
     const platform = entryPlatforms(entry).join(" ").toLowerCase();
     const type = ((entry as ManifestEntry).type || "").toLowerCase();
-    const owner = ((entry as ManifestEntry).owner || "").toLowerCase();
+    const uploader = ((entry as ManifestEntry).uploader || "").toLowerCase();
 
     // Text search
     let visible = true;
@@ -920,7 +889,7 @@ function applyFilters(grid: HTMLElement): void {
         group.includes(query) ||
         platform.includes(query) ||
         type.includes(query) ||
-        owner.includes(query);
+        uploader.includes(query);
     }
 
     // Platform filter
@@ -942,9 +911,9 @@ function applyFilters(grid: HTMLElement): void {
       );
     }
 
-    // Owner filter — the uploader/owner display name.
-    if (visible && owners.length > 0) {
-      visible = owners.some((o) => o.toLowerCase() === owner);
+    // Uploader filter — the uploader display name.
+    if (visible && uploaders.length > 0) {
+      visible = uploaders.some((o) => o.toLowerCase() === uploader);
     }
 
     // Party filter — the release party the production first showed at.
@@ -1003,7 +972,7 @@ function renderPage(grid: HTMLElement): void {
 }
 
 /** Serialize the effective filter state + page into browse URL parameters
- *  (#/browse?page=N&q=…&platform=…&type=…&group=…&owner=…). */
+ *  (#/browse?page=N&q=…&platform=…&type=…&group=…&uploader=…). */
 function browseParams(): URLSearchParams {
   const p = new URLSearchParams();
   p.set("page", String(_page));
@@ -1011,7 +980,7 @@ function browseParams(): URLSearchParams {
   for (const platform of _filterState.platforms) p.append("platform", platform);
   for (const type of _filterState.types) p.append("type", type);
   for (const group of _filterState.groups) p.append("group", group);
-  for (const owner of _filterState.owners) p.append("owner", owner);
+  for (const uploader of _filterState.uploaders) p.append("uploader", uploader);
   for (const party of _filterState.parties) p.append("party", party);
   for (const year of _filterState.years) p.append("year", year);
   return p;
@@ -1128,7 +1097,7 @@ const CHIP_STATE_KEY: Record<string, keyof FilterState> = {
   platform: "platforms",
   type: "types",
   group: "groups",
-  owner: "owners",
+  uploader: "uploaders",
   party: "parties",
   year: "years",
 };
@@ -1150,7 +1119,7 @@ function renderChips(): void {
   for (const p of _filterState.platforms) chips.push({ label: p, category: "platform", value: p });
   for (const t of _filterState.types) chips.push({ label: t, category: "type", value: t });
   for (const g of _filterState.groups) chips.push({ label: g, category: "group", value: g });
-  for (const o of _filterState.owners) chips.push({ label: o, category: "owner", value: o });
+  for (const o of _filterState.uploaders) chips.push({ label: o, category: "uploader", value: o });
   for (const party of _filterState.parties) chips.push({ label: party, category: "party", value: party });
   for (const year of _filterState.years) chips.push({ label: year, category: "year", value: year });
 
@@ -1216,7 +1185,7 @@ function renderChips(): void {
       _filterState.platforms = [];
       _filterState.types = [];
       _filterState.groups = [];
-      _filterState.owners = [];
+      _filterState.uploaders = [];
       _filterState.parties = [];
       _filterState.years = [];
 
@@ -1285,13 +1254,6 @@ function makeManifestCard(entry: ManifestEntry): HTMLElement {
     setupThumbgridCard(card, imgEl, entry.thumbnail, entry);
   }
 
-  // Real titles + catalog metadata (group / platform / type / year) live in
-  // the `.meta.json` sidecar — the relay-written manifest keeps a filename-
-  // derived title and no filter metadata until the sidecar merge lands.
-  // Upgrade the card from the sidecar (the same source the watch page
-  // prefers).
-  upgradeCardMeta(card, entry);
-
   const open = () => navigate(`/watch?id=${encodeURIComponent(entryId(entry))}`);
   bindCardClick(card, open);
   return card;
@@ -1353,7 +1315,6 @@ function cardInnerHtml(
       <p class="card-desc">${escapeHtml(me.description || "")}</p>
       ${tagsHtml}
       <div class="card-meta">${formatMeta(me)}</div>
-      ${me.popularity ? `<div class="card-rating">★ ${me.popularity.toFixed(1)} / 10</div>` : ""}
     </div>
   `;
 }
@@ -1366,93 +1327,6 @@ function bindCardClick(card: HTMLElement, handler: () => void): void {
       handler();
     }
   });
-}
-
-/** Best-effort: enrich a card with the catalog metadata the relay-written
- *  manifest is missing — the real title plus group / platform / type / year
- *  from the `.meta.json` sidecar (the same source the watch page prefers).
- *  The manifest keeps a filename-derived title and no filter metadata until
- *  the sidecar merge lands, so cards and their badges are upgraded once the
- *  sidecar resolves. Fire-and-forget; the fetch is memoized per URL. */
-async function upgradeCardMeta(card: HTMLElement, entry: ManifestEntry): Promise<void> {
-  const meta = await loadSidecarMeta(entry);
-  if (!meta) return;
-
-  // Title.
-  const real = meta.title;
-  if (typeof real === "string" && real.trim()) {
-    const trimmed = real.trim();
-    if (trimmed !== entry.title) {
-      const titleEl = card.querySelector<HTMLElement>(".card-title");
-      if (titleEl) {
-        titleEl.textContent = trimmed;
-        titleEl.title = trimmed;
-      }
-    }
-  }
-
-  // Badges + group: merge sidecar platforms/type/year/groups with whatever
-  // the manifest already carried (a fully-merged manifest wins on its own
-  // fields — the merge never shrinks them).
-  const platforms = mergeStringList(entryPlatforms(entry), meta.platforms);
-  const type = entry.type?.trim() || trimmedString(meta.type);
-  const year = entryYear(entry) || yearFromValue(meta.releaseDate);
-  const groups = mergeStringList(entryGroups(entry), meta.groups);
-
-  updateCardBadges(card, platforms, type, year);
-  updateCardGroup(card, groups);
-}
-
-function trimmedString(v: unknown): string {
-  return typeof v === "string" && v.trim() ? v.trim() : "";
-}
-
-function stringList(v: unknown): string[] {
-  if (!Array.isArray(v)) return [];
-  return v
-    .filter((s): s is string => typeof s === "string" && s.trim().length > 0)
-    .map((s) => s.trim());
-}
-
-function mergeStringList(existing: string[], incoming: unknown): string[] {
-  return Array.from(new Set([...existing, ...stringList(incoming)]));
-}
-
-function updateCardBadges(
-  card: HTMLElement,
-  platforms: string[],
-  type: string | undefined,
-  year: string | null,
-): void {
-  const html = cardBadgesHtml(platforms, type, year);
-  const existing = card.querySelector(".card-badges");
-  if (existing) {
-    existing.outerHTML = html;
-    return;
-  }
-  if (!html) return;
-  const titleEl = card.querySelector(".card-title");
-  if (!titleEl?.parentNode) return;
-  const wrap = document.createElement("div");
-  wrap.innerHTML = html;
-  titleEl.parentNode.insertBefore(wrap.firstElementChild!, titleEl);
-}
-
-function updateCardGroup(card: HTMLElement, groups: string[]): void {
-  const label = groupLabel(groups);
-  const existing = card.querySelector(".card-group");
-  if (existing) {
-    if (label) existing.textContent = label;
-    else existing.remove();
-    return;
-  }
-  if (!label) return;
-  const titleEl = card.querySelector(".card-title");
-  if (!titleEl?.parentNode) return;
-  const span = document.createElement("span");
-  span.className = "card-group";
-  span.textContent = label;
-  titleEl.parentNode.insertBefore(span, titleEl.nextSibling);
 }
 
 // ── Metadata enhancement ───────────────────────────────────────────────
@@ -1491,6 +1365,16 @@ function enhanceCardWithMetadata(
 }
 
 // ── Formatting helpers ─────────────────────────────────────────────────
+
+/** One-decimal popularity string ("1.0"), tolerant of string values from
+ *  the catalog DB — `ManifestEntry.popularity` is declared a number but the
+ *  manifest can carry it as a string, and calling `.toFixed()` on the string
+ *  throws a TypeError that renderBrowse's `.catch` swallows, showing the
+ *  offline page. Empty when absent or unparseable. */
+function formatPopularity(popularity: unknown): string {
+  const n = Number(popularity);
+  return Number.isFinite(n) ? n.toFixed(1) : "";
+}
 
 function formatMeta(entry: {
   width?: number; height?: number;

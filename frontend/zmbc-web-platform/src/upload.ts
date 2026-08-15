@@ -93,8 +93,8 @@ interface UploadState {
   appliedRankStatus: RankStatus;
   /** Display name of the signed-in user (uploader), snapshot at page load.
    *  Null when not signed in — the field is simply omitted from the meta
-   *  payload then (the studio stamps the owner on first save). */
-  owner: string | null;
+   *  payload then (the studio stamps the uploader on first save). */
+  uploader: string | null;
 }
 
 // ── State ──────────────────────────────────────────────────────────────
@@ -133,7 +133,7 @@ const DEFAULT_STATE: UploadState = {
   pouet: new PouetSearch(applyUploadPouet),
   appliedPouetId: null,
   appliedRankStatus: null,
-  owner: null,
+  uploader: null,
 };
 
 let state: UploadState = { ...DEFAULT_STATE };
@@ -183,10 +183,10 @@ export async function renderUpload(container: HTMLElement): Promise<void> {
     // Encoder WASM not available — AVI transcode disabled but .zmbc upload still works
   }
 
-  // Snapshot the signed-in user for owner attribution (best-effort — the
+  // Snapshot the signed-in user for uploader attribution (best-effort — the
   // upload page is not auth-gated, so this is null for guests).
   const user = await getCurrentUser();
-  state.owner = user ? (user.name || user.username) : null;
+  state.uploader = user ? (user.name || user.username) : null;
 
   // Back button
   document.getElementById("upload-back")!.addEventListener("click", () => {
@@ -1853,8 +1853,8 @@ function buildMetaPayload(): Record<string, unknown> {
     payload.pouet_id = state.appliedPouetId;
   }
 
-  // Owner/uploader attribution: the signed-in user's display name.
-  if (state.owner) payload.owner = state.owner;
+  // Uploader attribution: the signed-in user's display name.
+  if (state.uploader) payload.uploader = state.uploader;
 
   return payload;
 }

@@ -601,18 +601,18 @@ async def update_manifest_in_s3(
 # ── Manifest metadata merge (.meta.json sidecar → manifest entry) ─────────────
 # The `.zmbc` upsert above only carries the header + a filename-derived title.
 # The metadata the upload portal / studio collect (platforms, type, groups,
-# owner, release party, year, …) arrives in the `.meta.json` sidecar that
+# uploader, release party, year, …) arrives in the `.meta.json` sidecar that
 # follows — and the browse page builds its filter categories (platform / type /
-# group / owner / party / year) from manifest entries only. Without this merge
+# group / uploader / party / year) from manifest entries only. Without this merge
 # relay-written catalogs render every filter menu empty even though the watch
 # page shows the tags (it reads the sidecar directly). Mirror the field set the
-# catalog-sync regenerator preserves; `owner` and `rankStatus` are frontend-only
+# catalog-sync regenerator preserves; `uploader` and `rankStatus` are frontend-only
 # (the META chunk has no slot for them).
 
 _SIDECAR_MANIFEST_FIELDS = (
     "title", "description", "tags", "group", "groups", "pouet_id",
     "platform", "platforms", "type", "releaseDate", "releaseParty",
-    "compo", "ranked", "rankStatus", "popularity", "visibility", "owner",
+    "compo", "ranked", "rankStatus", "popularity", "visibility", "uploader",
 )
 
 
@@ -896,7 +896,7 @@ async def upload_file(
 
         # ── Manifest metadata merge: .meta.json sidecar → manifest entry ──
         # The browse page builds its filter categories (platform / type /
-        # group / owner / party / year) from manifest entries, and the relay's
+        # group / uploader / party / year) from manifest entries, and the relay's
         # .zmbc upsert above only carries the header + a derived title — the
         # metadata the upload form filled in arrives in this sidecar. Merge it
         # into the matching manifest entry so a freshly-uploaded video is

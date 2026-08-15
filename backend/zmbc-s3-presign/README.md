@@ -88,8 +88,8 @@ authoritative source for display).
 The `.zmbc` upsert only carries the file header + a filename-derived title.
 When a `<stem>.meta.json` sidecar arrives, the relay ALSO merges its metadata
 (title, groups, platforms, type, releaseDate, releaseParty, compo, ranked,
-popularity, owner, …) into the matching manifest entry. The browse page
-builds its filter categories (platform / type / group / owner / party /
+popularity, uploader, …) into the matching manifest entry. The browse page
+builds its filter categories (platform / type / group / uploader / party /
 year) from manifest entries only, so without this merge relay-written
 catalogs render every filter menu empty even though the watch page shows the
 tags (it reads the sidecar directly). Best-effort like the META stamp: a

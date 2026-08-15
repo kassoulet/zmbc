@@ -102,11 +102,9 @@ beforeEach(() => {
   // test (e.g. the multi-platform suite) cannot leak into the next test's
   // restore + applyFilters pass.
   resetBrowsePreferences();
-  // Cards fire a best-effort `.meta.json` sidecar fetch to upgrade their
-  // title + badges (group/platform/type/year) from the real metadata
-  // (upgradeCardMeta). Stub fetch so unit tests never touch the network;
-  // per-describe suites (thumbgrid, title/metadata upgrade) override this
-  // stub with their own mock.
+  // Cards render metadata straight from the manifest entry; the only network
+  // activity is the thumbgrid HEAD probe (mocked per-describe). Stub fetch
+  // so unit tests never touch the network.
   vi.stubGlobal("fetch", vi.fn().mockResolvedValue({ ok: false }));
 });
 
@@ -411,37 +409,37 @@ describe("multi-group support", () => {
     expect(visibleTitles).toEqual(["A"]);
   });
 
-  it("lists every owner in the filter menu", async () => {
+  it("lists every uploader in the filter menu", async () => {
     loadManifest.mockResolvedValue({
       version: 1,
       entries: [
-        { url: "a.zmbc", title: "A", owner: "Admin User" },
-        { url: "b.zmbc", title: "B", owner: "Editor User" },
-        { url: "c.zmbc", title: "C" }, // no owner — must not appear
+        { url: "a.zmbc", title: "A", uploader: "Admin User" },
+        { url: "b.zmbc", title: "B", uploader: "Editor User" },
+        { url: "c.zmbc", title: "C" }, // no uploader — must not appear
       ],
     });
     const c = makeContainer();
     renderBrowse(c);
     await flush();
-    const menu = c.querySelector("#filter-owner-menu");
+    const menu = c.querySelector("#filter-uploader-menu");
     const labels = [...menu!.querySelectorAll(".filter-option span")].map((s) => s.textContent);
     expect(labels).toEqual(expect.arrayContaining(["Admin User", "Editor User"]));
     expect(labels).not.toContain("C");
   });
 
-  it("keeps a card visible when its owner matches the filter", async () => {
+  it("keeps a card visible when its uploader matches the filter", async () => {
     loadManifest.mockResolvedValue({
       version: 1,
       entries: [
-        { url: "a.zmbc", title: "Mine", owner: "Admin User" },
-        { url: "b.zmbc", title: "Theirs", owner: "Editor User" },
-        { url: "c.zmbc", title: "Orphan" }, // no owner — never matches
+        { url: "a.zmbc", title: "Mine", uploader: "Admin User" },
+        { url: "b.zmbc", title: "Theirs", uploader: "Editor User" },
+        { url: "c.zmbc", title: "Orphan" }, // no uploader — never matches
       ],
     });
     const c = makeContainer();
     renderBrowse(c);
     await flush();
-    const admin = [...c.querySelectorAll("#filter-owner-menu .filter-option")].find(
+    const admin = [...c.querySelectorAll("#filter-uploader-menu .filter-option")].find(
       (l) => l.querySelector("span")?.textContent === "Admin User",
     );
     (admin!.querySelector(".filter-check") as HTMLInputElement).click();
@@ -453,10 +451,10 @@ describe("multi-group support", () => {
     expect(visibleTitles).toEqual(["Mine"]);
   });
 
-  it("matches text search against the owner name", async () => {
+  it("matches text search against the uploader name", async () => {
     loadManifest.mockResolvedValue({
       version: 1,
-      entries: [{ url: "a.zmbc", title: "A", owner: "Editor User" }],
+      entries: [{ url: "a.zmbc", title: "A", uploader: "Editor User" }],
     });
     const c = makeContainer();
     renderBrowse(c);
@@ -675,35 +673,23 @@ describe("thumbgrid card display", () => {
     expect(thumb.style.backgroundPosition).toBe("0% 0%");
   });
 
-  it("shows the cell for the configured thumbnail_keyframe", async () => {
+  it("shows the cell for the configured thumbnailKeyframe", async () => {
     // GOP 3 covers frames 300-399 → cell col 3, row 0 → 3/7 → 42.857% 0%.
-    fetchMock.mockImplementation(async (url: string, init?: RequestInit) => {
-      if (init?.method === "HEAD") {
-        return { ok: true };
-      }
-      if (url.includes(".meta.json")) {
-        return { ok: true, json: async () => ({ thumbnail_keyframe: 350 }) };
-      }
-      return { ok: false };
-    });
-    const c = await renderThumbgridCard("https://x.com/v-thumbgrid.avif", "https://x.com/v2.zmbc");
+    const c = await renderThumbgridCard(
+      "https://x.com/v-thumbgrid.avif", "https://x.com/v2.zmbc",
+      { thumbnailKeyframe: 350 },
+    );
     const thumb = c.querySelector(".card-thumb.thumbgrid") as HTMLElement;
     expect(thumb.style.backgroundPosition).toBe(`${(3 / 7) * 100}% 0%`);
   });
 
-  it("shows the cell for the configured thumbnail_gop (preferred over keyframe)", async () => {
-    // `thumbnail_gop` maps 1:1 to a cell — GOP 5 → col 5, row 0 → 5/7 →
-    // 71.43% 0% — and wins over a legacy `thumbnail_keyframe`.
-    fetchMock.mockImplementation(async (url: string, init?: RequestInit) => {
-      if (init?.method === "HEAD") {
-        return { ok: true };
-      }
-      if (url.includes(".meta.json")) {
-        return { ok: true, json: async () => ({ thumbnail_gop: 5, thumbnail_keyframe: 999 }) };
-      }
-      return { ok: false };
-    });
-    const c = await renderThumbgridCard("https://x.com/v-thumbgrid.avif", "https://x.com/v4.zmbc");
+  it("shows the cell for the configured thumbnailGop (preferred over keyframe)", async () => {
+    // `thumbnailGop` maps 1:1 to a cell — GOP 5 → col 5, row 0 → 5/7 →
+    // 71.43% 0% — and wins over a legacy `thumbnailKeyframe`.
+    const c = await renderThumbgridCard(
+      "https://x.com/v-thumbgrid.avif", "https://x.com/v4.zmbc",
+      { thumbnailGop: 5, thumbnailKeyframe: 999 },
+    );
     const thumb = c.querySelector(".card-thumb.thumbgrid") as HTMLElement;
     expect(thumb.style.backgroundPosition).toBe(`${(5 / 7) * 100}% 0%`);
   });
@@ -749,158 +735,49 @@ describe("thumbgrid card display", () => {
 });
 
 // ═══════════════════════════════════════════════════════════════════
-describe("card title upgrade from the .meta.json sidecar", () => {
-  let fetchMock: ReturnType<typeof vi.fn>;
-
-  beforeEach(() => {
-    fetchMock = vi.fn(async (url: string) => {
-      if (url.includes(".meta.json")) {
-        return { ok: true, json: async () => ({ title: "The Real Title" }) };
-      }
-      return { ok: false };
-    });
-    vi.stubGlobal("fetch", fetchMock);
-  });
-
-  afterEach(() => {
-    vi.unstubAllGlobals();
-  });
-
-  // Distinct video URLs per test — the sidecar fetch is memoized per URL.
-  async function renderCard(url: string, title: string) {
+describe("card metadata from the manifest entry", () => {
+  // Cards render metadata straight from the manifest entry — catalog-sync
+  // merges the `.meta.json` sidecar into manifest.json, so the browse page
+  // never fetches per-video sidecars.
+  async function renderCard(entry: Record<string, unknown> = {}) {
     loadManifest.mockResolvedValue({
       version: 1,
-      entries: [{ url, title }],
+      entries: [{ url: "https://x.com/m.zmbc", title: "Manifest Title", ...entry }],
     });
     const c = makeContainer();
     renderBrowse(c);
-    // The upgrade chain (fetch → json → DOM write) spans several microtask
-    // ticks on top of the render flow — flush generously.
-    await flush(20);
+    await flush();
     return c;
   }
 
-  // Distinct URLs from the thumbgrid suite — the sidecar fetch is memoized
-  // per URL at module level, so reusing one there would serve its cached
-  // null and defeat the title upgrade.
-  it("replaces a filename-derived manifest title with the real sidecar title", async () => {
-    const c = await renderCard("https://x.com/t1.zmbc", "My_File_Name");
-    expect(c.querySelector(".card-title")?.textContent).toBe("The Real Title");
+  it("renders the manifest title directly (no sidecar upgrade)", async () => {
+    const c = await renderCard();
+    expect(c.querySelector(".card-title")?.textContent).toBe("Manifest Title");
   });
 
-  it("keeps the manifest title when the sidecar is missing", async () => {
-    fetchMock.mockImplementation(async () => ({ ok: false }));
-    const c = await renderCard("https://x.com/t2.zmbc", "Kept Title");
-    expect(c.querySelector(".card-title")?.textContent).toBe("Kept Title");
-  });
-
-  it("keeps the manifest title when it already matches the sidecar", async () => {
-    const c = await renderCard("https://x.com/t3.zmbc", "The Real Title");
-    expect(c.querySelector(".card-title")?.textContent).toBe("The Real Title");
-  });
-
-  it("ignores a blank sidecar title", async () => {
-    fetchMock.mockImplementation(async (url: string) => {
-      if (url.includes(".meta.json")) {
-        return { ok: true, json: async () => ({ title: "   " }) };
-      }
-      return { ok: false };
-    });
-    const c = await renderCard("https://x.com/t4.zmbc", "Blank Sidecar");
-    expect(c.querySelector(".card-title")?.textContent).toBe("Blank Sidecar");
-  });
-});
-
-// ═══════════════════════════════════════════════════════════════════
-describe("card metadata upgrade from the .meta.json sidecar", () => {
-  let fetchMock: ReturnType<typeof vi.fn>;
-
-  beforeEach(() => {
-    fetchMock = vi.fn(async (url: string) => {
-      if (url.includes(".meta.json")) {
-        return {
-          ok: true,
-          json: async () => ({
-            title: "Real Title",
-            groups: ["Fairlight", "TRSI"],
-            platforms: ["MS-DOS", "Amiga"],
-            type: "demo",
-            releaseDate: "1997-03-15",
-          }),
-        };
-      }
-      return { ok: false };
-    });
-    vi.stubGlobal("fetch", fetchMock);
-  });
-
-  afterEach(() => {
-    vi.unstubAllGlobals();
-  });
-
-  // Distinct video URLs per test — the sidecar fetch is memoized per URL.
-  async function renderCard(url: string, entry: Record<string, unknown> = {}) {
-    loadManifest.mockResolvedValue({
-      version: 1,
-      entries: [{ url, title: "Filename_Title", ...entry }],
-    });
-    const c = makeContainer();
-    renderBrowse(c);
-    await flush(20);
-    return c;
-  }
-
-  it("fills platform badges from the sidecar when the manifest has none", async () => {
-    const c = await renderCard("https://x.com/m1.zmbc");
+  it("renders platform badges from the manifest", async () => {
+    const c = await renderCard({ platforms: ["MS-DOS", "Amiga"] });
     const badges = [...c.querySelectorAll(".card-badge.platform")].map((b) => b.textContent);
     expect(badges).toEqual(["MS-DOS", "Amiga"]);
   });
 
-  it("fills the group attribution from the sidecar", async () => {
-    const c = await renderCard("https://x.com/m2.zmbc");
+  it("renders the group attribution from the manifest", async () => {
+    const c = await renderCard({ groups: ["Fairlight", "TRSI"] });
     expect(c.querySelector(".card-group")?.textContent).toBe("by Fairlight, TRSI");
   });
 
-  it("adds a year badge from the sidecar releaseDate", async () => {
-    const c = await renderCard("https://x.com/m3.zmbc");
-    expect(c.querySelector(".card-badge.year")?.textContent).toBe("1997");
-  });
-
-  it("adds a type badge from the sidecar", async () => {
-    const c = await renderCard("https://x.com/m4.zmbc");
+  it("renders a type badge from the manifest", async () => {
+    const c = await renderCard({ type: "demo" });
     expect(c.querySelector(".card-badge.type")?.textContent).toBe("demo");
   });
 
-  it("merges sidecar values without duplicating what the manifest already has", async () => {
-    const c = await renderCard("https://x.com/m5.zmbc", {
-      platforms: ["Amiga"],
-      groups: ["Fairlight"],
-      type: "demo",
-    });
-    const platforms = [...c.querySelectorAll(".card-badge.platform")].map((b) => b.textContent);
-    expect(platforms).toEqual(["Amiga", "MS-DOS"]);
-    expect(c.querySelector(".card-group")?.textContent).toBe("by Fairlight, TRSI");
+  it("renders a year badge from the manifest releaseDate", async () => {
+    const c = await renderCard({ releaseDate: "1997-03-15" });
+    expect(c.querySelector(".card-badge.year")?.textContent).toBe("1997");
   });
 
-  it("keeps a manifest releaseDate year when the sidecar has none", async () => {
-    fetchMock.mockImplementation(async (url: string) => {
-      if (url.includes(".meta.json")) {
-        return { ok: true, json: async () => ({ title: "T" }) };
-      }
-      return { ok: false };
-    });
-    const c = await renderCard("https://x.com/m6.zmbc", { releaseDate: "2001-08-20" });
-    expect(c.querySelector(".card-badge.year")?.textContent).toBe("2001");
-  });
-
-  it("leaves the card without badges when neither manifest nor sidecar has any", async () => {
-    fetchMock.mockImplementation(async (url: string) => {
-      if (url.includes(".meta.json")) {
-        return { ok: true, json: async () => ({ title: "T" }) };
-      }
-      return { ok: false };
-    });
-    const c = await renderCard("https://x.com/m7.zmbc");
+  it("leaves the card without badges when the manifest carries none", async () => {
+    const c = await renderCard();
     expect(c.querySelector(".card-badges")).toBeNull();
     expect(c.querySelector(".card-group")).toBeNull();
   });
@@ -1204,18 +1081,18 @@ describe("browse pagination", () => {
     expect(params.getAll("platform")).toEqual(["Amiga"]);
   });
 
-  it("writes an owner filter to the URL", async () => {
+  it("writes an uploader filter to the URL", async () => {
     loadManifest.mockResolvedValue({
       version: 1,
       entries: [
-        { url: "a.zmbc", title: "A", owner: "Admin User" },
-        { url: "b.zmbc", title: "B", owner: "Editor User" },
+        { url: "a.zmbc", title: "A", uploader: "Admin User" },
+        { url: "b.zmbc", title: "B", uploader: "Editor User" },
       ],
     });
     const c = makeContainer();
     renderBrowse(c);
     await flush(4);
-    const admin = [...c.querySelectorAll("#filter-owner-menu .filter-option")].find(
+    const admin = [...c.querySelectorAll("#filter-uploader-menu .filter-option")].find(
       (l) => l.querySelector("span")?.textContent === "Admin User",
     );
     (admin!.querySelector(".filter-check") as HTMLInputElement).click();
@@ -1223,19 +1100,19 @@ describe("browse pagination", () => {
     const params = new URLSearchParams(
       window.location.hash.slice(window.location.hash.indexOf("?") + 1),
     );
-    expect(params.getAll("owner")).toEqual(["Admin User"]);
+    expect(params.getAll("uploader")).toEqual(["Admin User"]);
   });
 
-  it("applies a URL-provided owner filter", async () => {
+  it("applies a URL-provided uploader filter", async () => {
     loadManifest.mockResolvedValue({
       version: 1,
       entries: [
-        { url: "a.zmbc", title: "Mine", owner: "Admin User" },
-        { url: "b.zmbc", title: "Theirs", owner: "Editor User" },
+        { url: "a.zmbc", title: "Mine", uploader: "Admin User" },
+        { url: "b.zmbc", title: "Theirs", uploader: "Editor User" },
       ],
     });
     const c = makeContainer();
-    renderBrowse(c, { filters: { owners: ["Admin User"] } });
+    renderBrowse(c, { filters: { uploaders: ["Admin User"] } });
     await flush(4);
     const titles = [...c.querySelectorAll(".card-title")].map((el) => el.textContent);
     expect(titles).toEqual(["Mine"]);
@@ -1295,7 +1172,7 @@ describe("URL/pref-driven filters restore dropdown UI state", () => {
       platforms: [],
       types: [],
       groups: [],
-      owners: [],
+      uploaders: [],
       parties: ["Assembly"],
       years: [],
     });
