@@ -11,7 +11,7 @@ or backport commitments.
 We take security concerns seriously. If you discover a vulnerability,
 please report it privately **before** filing a public issue:
 
-- **Email**: Open a [GitHub Security Advisory](https://github.com/kassoulet/zmbv/security/advisories/new)
+- **Email**: Open a [GitHub Security Advisory](https://github.com/kassoulet/zmbc/security/advisories/new)
   (preferred) or contact the maintainers directly via the email listed on
   the repository's GitHub profile.
 

@@ -1,6 +1,6 @@
 # ZMBC Video Platform — Archive, serve, and play pixel-perfect captures
 
-[![CI](https://github.com/kassoulet/zmbv/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/kassoulet/zmbv/actions)
+[![CI](https://github.com/kassoulet/zmbc/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/kassoulet/zmbc/actions)
 [![Rust](https://img.shields.io/badge/MSRV-1.97.0-dea584?logo=rust&logoColor=white)](rust-toolchain.toml)
 [![License](https://img.shields.io/badge/license-MIT%2FApache--2.0-blue)](LICENSE-MIT)
 [![Built with DeepSeek](https://vibecoded.fyi/badges/terminal/llms/deepseek.svg)](https://vibecoded.fyi/)
@@ -164,11 +164,15 @@ All files are lossless — bit-identical to source. Full breakdown: [`docs/COMPR
 | Crate | Directory | Role |
 |---|---|---|
 | `zmbc-core` | `crates/zmbc-core` | Container + codec library (also compiles to wasm32) |
+| `zmbc-avi` | `crates/zmbc-avi` | In-process AVI demuxer + content zoom detection (native & WASM encoders) |
+| `zmbv-decoder` | `crates/zmbv-decoder` | Self-contained ZMBV bitstream decoder (DOSBox captures) |
 | `zmbc-encoder` | `crates/zmbc-encoder` | CLI transcoder: `pack` / `info` / `verify` |
 | `zmbc-player` | `crates/zmbc-player` | Desktop viewer (`egui`/`eframe`) |
 | `zmbc-inspect` | `crates/zmbc-inspect` | Multiformat analyzer for `.zmbc` |
 | `zmbc-decoder-wasm` | `crates/zmbc-decoder-wasm` | `wasm-bindgen` browser decoder |
 | `zmbc-encoder-wasm` | `crates/zmbc-encoder-wasm` | `wasm-bindgen` browser encoder |
+| `zmbc-worker-sheet` | `crates/zmbc-worker-sheet` | Server-side per-GOP thumbnail-sheet encoder (WebP q75 / PNG8) |
+| `zmbc-worker` | `crates/zmbc-worker` | Cloudflare Worker: fast-validate uploads + thumbnail sheets + D1 catalog |
 | `zmbc-web-platform` | `frontend/zmbc-web-platform` | Browse-and-watch web app (Vite + TypeScript) |
 | `zmbc-web-player-shared` | `frontend/zmbc-web-player-shared` | Shared TS decoder/renderer/shaders |
 | `zmbc-encode-farm` | `backend/zmbc-encode-farm` | Python FastAPI batch encode pipeline |
@@ -199,7 +203,7 @@ All files are lossless — bit-identical to source. Full breakdown: [`docs/COMPR
 | [`docs/COMPRESSION_BENCHMARK.md`](docs/COMPRESSION_BENCHMARK.md) | Per-fixture compression data |
 | [`docs/KANBAN.md`](docs/KANBAN.md) | Visual kanban board + Gantt chart |
 | [`docs/DEPS.md`](docs/DEPS.md) | External dependency reference |
-| [`CONTRIBUTING.md`](docs/CONTRIBUTING.md) | Contributor guidelines |
+| [`CONTRIBUTING.md`](CONTRIBUTING.md) | Contributor guidelines |
 
 ---
 

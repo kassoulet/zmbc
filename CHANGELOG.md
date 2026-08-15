@@ -6,8 +6,10 @@ The format follows [Keep a Changelog](https://keepachangelog.com/), and
 versioning follows [Semantic Versioning 2.0](https://semver.org/) per
 [`VERSIONING.md`](./VERSIONING.md).
 
-All five workspace crates (`zmbc-core`, `zmbc-encoder`, `zmbc-player`,
-`zmbc-inspect`, `zmbc-decoder-wasm`) are released in lockstep at the same version.
+All ten workspace crates (`zmbc-core`, `zmbc-encoder`, `zmbc-player`,
+`zmbc-inspect`, `zmbc-decoder-wasm`, `zmbc-encoder-wasm`, `zmbc-avi`,
+`zmbv-decoder`, `zmbc-worker`, `zmbc-worker-sheet`) are released in lockstep
+at the same version.
 
 ---
 
@@ -1192,6 +1194,6 @@ distinguish a zoomed GOP from a natively-smaller one, e.g. a 320×200
 ### Security
 -->
 
-[Unreleased]: https://github.com/kassoulet/zmbv/compare/v0.1.0...HEAD
-[0.2.0]: https://github.com/kassoulet/zmbv/compare/v0.1.0...HEAD
-[0.1.0]: https://github.com/kassoulet/zmbv/releases/tag/v0.1.0
+[Unreleased]: https://github.com/kassoulet/zmbc/compare/v0.1.0...HEAD
+[0.2.0]: https://github.com/kassoulet/zmbc/compare/v0.1.0...HEAD
+[0.1.0]: https://github.com/kassoulet/zmbc/releases/tag/v0.1.0

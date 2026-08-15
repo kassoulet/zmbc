@@ -19,9 +19,9 @@ collection of pixel-perfect video captures.
 ## 1. Fork & Clone
 
 ```bash
-# 1. Fork the repo on GitHub (https://github.com/kassoulet/zmbv)
+# 1. Fork the repo on GitHub (https://github.com/kassoulet/zmbc)
 # 2. Clone your fork
-git clone https://github.com/YOUR_USER/zmbv.git my-zmbc-site
+git clone https://github.com/YOUR_USER/zmbc.git my-zmbc-site
 cd my-zmbc-site
 
 # 3. Install dependencies
@@ -698,7 +698,7 @@ upstream changes:
 
 | Resource | Where |
 |---|---|
-| GitHub Issues | [github.com/kassoulet/zmbv/issues](https://github.com/kassoulet/zmbv/issues) |
+| GitHub Issues | [github.com/kassoulet/zmbc/issues](https://github.com/kassoulet/zmbc/issues) |
 | Architecture docs | [`docs/ARCHITECTURE.md`](ARCHITECTURE.md) |
 | Format spec | [`docs/FORMAT.md`](FORMAT.md) |
 | Roadmap | [`docs/ROADMAP.md`](ROADMAP.md) |

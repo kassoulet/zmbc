@@ -61,7 +61,7 @@ appointed representative at an online or offline event.
 Instances of abusive, harassing, or otherwise unacceptable behavior may be
 reported to the community leaders responsible for enforcement via the
 maintainer's GitHub profile contact or a private
-[GitHub Security Advisory](https://github.com/kassoulet/zmbv/security/advisories/new)
+[GitHub Security Advisory](https://github.com/kassoulet/zmbc/security/advisories/new)
 for sensitive reports. All complaints will be reviewed and investigated
 promptly and fairly.
 
