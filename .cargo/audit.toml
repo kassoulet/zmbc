@@ -1,0 +1,16 @@
+# cargo-audit configuration. Kept in sync with the `[advisories] ignore`
+# list in deny.toml — the two gates must never disagree about what is
+# accepted and why. Each ID's reason lives in deny.toml.
+[advisories]
+ignore = [
+    # quick-xml <0.41 DoS advisories — build-time wayland protocol parsing
+    # only; upgrade blocked by the winit 0.30 -> wayland-scanner pin.
+    "RUSTSEC-2026-0194",
+    "RUSTSEC-2026-0195",
+    # audiopus_sys (via `opus`) unmaintained; no safe upgrade.
+    "RUSTSEC-2026-0150",
+    # paste unmaintained (maintenance notice only).
+    "RUSTSEC-2024-0436",
+    # ttf-parser unmaintained; no safe upgrade.
+    "RUSTSEC-2026-0192",
+]

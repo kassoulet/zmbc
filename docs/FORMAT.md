@@ -622,10 +622,11 @@ GOP from a different rate would leave a hole or overlap at its boundary.
 Both encoder paths write `gop_framerate_* = header.framerate.*` verbatim, so
 a disagreement cannot be produced by this encoder.
 
-This decode model is implemented in `zmbc-decoder-wasm`
-(`decode_opus_gop_pcm`, f32) and `zmbc-player` (`decode_raw_opus`, i16),
-with a deliberately independent mirror in `zmbc-encoder`'s
-`e2e_opus_audio_pipeline.rs`.
+This decode model is implemented in `zmbc-player` (`decode_raw_opus`, i16)
+and, on the web, by the browser's WebCodecs `AudioDecoder` fed from the
+wasm decoder's raw-packet passthrough (the pure-Rust wasm decode path
+`decode_opus_gop_pcm` was removed in ), with a deliberately
+independent mirror in `zmbc-encoder`'s `e2e_opus_audio_pipeline.rs`.
 
 **Retired: one packet per video frame.** Earlier files padded *each video
 frame's* PCM up to a libopus-legal duration and emitted one packet per
@@ -637,13 +638,11 @@ this change must be re-encoded. The padding was measured as acoustically
 transparent, so this change is purely about bitrate (see the ROADMAP
 2026-08-05 sample-accurate-Opus entry).
 
-**Pure-Rust decode dependency.** `zmbc-decoder-wasm` decodes via the
-pure-Rust `opus-decoder` crate, vendored at `vendor/opus-decoder`
-(`[patch.crates-io]` in the workspace root) with a one-line clamp of
-the CELT collapse-mask block count to 8 (`b.min(8)`, matching libopus
-`Nbytes = IMIN(b, 8)`); upstream overflow-panics in debug builds on
-transient-heavy packets. The desktop player decodes with `opus` 0.3
-(libopus) instead.
+**Decode dependency.** The wasm decoder does **not** decode Opus itself — it
+hands raw §6.35 packets to the browser's WebCodecs `AudioDecoder` (the only
+Opus path; a pure-Rust `opus-decoder` fallback was vendored here once, and
+removed in after measuring 0.76× real-time). The desktop player
+decodes with `opus` 0.3 (libopus).
 
 ### Seek index — `"ZIDX"` chunk (§E.7, at start)
 

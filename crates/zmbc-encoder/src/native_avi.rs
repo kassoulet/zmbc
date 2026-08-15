@@ -190,7 +190,7 @@ pub(crate) fn read_frames_native(
         };
         let bpp = dec.bpp();
         let bpp_bytes = match bpp {
-            8 | 15 | 16 | 24 | 32 => (bpp as usize + 7) / 8, // 8→1, 15/16→2, 24→3, 32→4
+            8 | 15 | 16 | 24 | 32 => (bpp as usize).div_ceil(8), // 8→1, 15/16→2, 24→3, 32→4
             other => {
                 let _ = tx.send(Err(format!(
                     "native decode {path}: unsupported ZMBV bpp {other}"
@@ -319,21 +319,22 @@ mod tests {
     /// the zlib-compressed stream whose FIRST 768 inflated bytes are the
     /// palette (8bpp) followed by the raw 8-bit pixels.
     fn zmbv_keyframe(width: u16, height: u16) -> Vec<u8> {
-        let mut out = Vec::new();
-        out.push(0x01); // flags: keyframe
-        out.push(0x00); // pad byte (not interpreted)
-        out.push(1); // comp: zlib
-        out.push(1); // format version byte (v0.1)
-        out.push(4); // fmt: 8bpp
-        out.push(8); // block width
-        out.push(8); // block height
-                     // Inflated payload: palette(768) + raw pixels (constant gray)
+        let mut out = vec![
+            0x01, // flags: keyframe
+            0x00, // pad byte (not interpreted)
+            1,    // comp: zlib
+            1,    // format version byte (v0.1)
+            4,    // fmt: 8bpp
+            8,    // block width
+            8,    // block height
+        ];
+        // Inflated payload: palette(768) + raw pixels (constant gray)
         let palette: Vec<u8> = (0..256)
             .flat_map(|i| [i as u8, (255 - i as u8), (i as u8) / 2])
             .collect();
         let n = width as usize * height as usize;
         let mut raw = palette;
-        raw.extend(std::iter::repeat(128u8).take(n));
+        raw.resize(raw.len() + n, 128u8);
         out.extend_from_slice(&zlib_compress(&raw));
         out
     }
@@ -348,14 +349,15 @@ mod tests {
             width as usize * height as usize * 2,
             "raw keyframe must be width*height*2 bytes (LE pixel words)"
         );
-        let mut out = Vec::new();
-        out.push(0x01); // flags: keyframe
-        out.push(0x00); // pad byte (not interpreted)
-        out.push(1); // comp: zlib
-        out.push(1); // format version byte (v0.1)
-        out.push(fmt); // fmt: 5 = 15bpp rgb555, 6 = 16bpp rgb565
-        out.push(8); // block width
-        out.push(8); // block height
+        let mut out = vec![
+            0x01, // flags: keyframe
+            0x00, // pad byte (not interpreted)
+            1,    // comp: zlib
+            1,    // format version byte (v0.1)
+            fmt,  // fmt: 5 = 15bpp rgb555, 6 = 16bpp rgb565
+            8,    // block width
+            8,    // block height
+        ];
         out.extend_from_slice(&zlib_compress(pixels));
         out
     }
@@ -506,9 +508,7 @@ mod tests {
                 .position(|w| w == b"ZMBV")
                 .expect("fourcc present")
                 + search_from;
-            for i in 0..4 {
-                non_zmbv[pos + i] = b"XVID"[i];
-            }
+            non_zmbv[pos..pos + 4].copy_from_slice(b"XVID");
             search_from = pos + 4;
             patched += 1;
         }

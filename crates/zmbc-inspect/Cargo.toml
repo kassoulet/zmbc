@@ -2,6 +2,7 @@
 name = "zmbc-inspect"
 version = "0.1.0"
 license = "MIT OR Apache-2.0"
+repository = "https://github.com/kassoulet/zmbc"
 edition = "2021"
 rust-version = "1.97.0"
 description = "Multiformat inspection tool for ZMBC files. Emits HTML reports with frame-size stats, decoded snapshots, and CRC verification."

@@ -2,6 +2,13 @@
 
 Lightweight local orchestrator and web dashboard for batch video processing.
 
+> ⚠️ **Trust boundary.** The dashboard is an **unauthenticated operator tool** —
+> its admin routes (`POST /api/restart`, `POST /settings`, `POST /api/jobs/remove`,
+> `GET /logs/{filename}`) can cancel workers, rewrite config, delete jobs and
+> read logs. It therefore binds to **localhost by default** (`FARM_HOST`, default
+> `127.0.0.1`) and must only ever be reached from a trusted network or through a
+> reverse proxy that adds its own auth. Do not expose port 8000 directly.
+
 ## Pipelines
 
 ```
@@ -16,7 +23,7 @@ AVI (avi-raw/)
  └─> [ZMBC worker] ──> avi-to-zmbc.sh ──> outputs/lowres-stream/{name}/
  │                                           └── {name}.zmbc
  │
- └─> [Concat worker] ──> zmbc-encoder pack ──> outputs/lowres-stream/{prod_name}.zmbc
+ └─> [Concat worker] ──> zmbc-encoder encode ──> outputs/lowres-stream/{prod_name}.zmbc
                                                 (for multi-part productions)
 ```
 
@@ -50,7 +57,7 @@ Files sharing a production name (e.g. `astral_001`, `astral_004`) are **auto-gro
 - Python 3.12 + FastAPI + Jinja2 + PyYAML
 - Server-rendered HTML with HTMX polling (auto-refresh every 5s)
 - No database — the filesystem is authoritative
-- Workers: MKV (shell → ffmpeg), ZMBC (shell → zmbc-encoder), Metadata (Pouët API), Concat (zmbc-encoder pack)
+- Workers: MKV (shell → ffmpeg), ZMBC (shell → zmbc-encoder), Metadata (Pouët API), Concat (zmbc-encoder encode)
 
 ## Setup
 
@@ -121,6 +128,8 @@ Full spec in [`specs.md`](specs.md).
 | Report | `/report` | Per-file compression report with MKV/ZMBC comparison |
 | Failed | `/failed` | Failed jobs with log links |
 | Video Info | `/video/{filename}` | Per-file detail page with settings and pipeline status |
-| Logs | `/logs/{filename}` | Raw encode logs |
-```
+| Logs | `/logs/{filename}` | Raw encode logs (path stays inside `data_dir/logs` — traversal rejected) |
+
+> Set `FARM_HOST` (default `127.0.0.1`) to bind the dashboard to another
+> interface when a reverse proxy fronts it.
 

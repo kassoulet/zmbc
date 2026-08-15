@@ -7,7 +7,7 @@ Runs in a Web Worker so the UI stays responsive. Uses a streaming GOP pipeline: 
 ## API
 
 ```js
-import init, { encode_avi_with_progress } from 'zmbc-web-encoder';
+import init, { encode_avi_with_progress } from 'zmbc-encoder-wasm';
 
 await init();
 

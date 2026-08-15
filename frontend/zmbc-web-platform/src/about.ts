@@ -14,7 +14,7 @@ import {
 
 // ── Demo state ──────────────────────────────────────────────────────────
 
-const DEMO_URL = "/fixtures/gop_3frames.zmbc";
+const DEMO_URL = "/data/demo.zmbc";
 
 interface DemoState {
   decoder: Decoder | null;

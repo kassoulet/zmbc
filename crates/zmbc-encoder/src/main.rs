@@ -55,7 +55,7 @@ pub(crate) fn build_header(
     audio_sample_rate: u32,
     framerate: Framerate,
     frame_count: u32,
-    emit_footer: bool,
+    _emit_footer: bool,
     per_gop_framerate: bool,
     per_gop_audio: bool,
 ) -> ZmbcHeader {

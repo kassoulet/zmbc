@@ -358,7 +358,7 @@ pub fn encode_avi(
             } else {
                 None
             };
-            let palette_owned: Option<[u8; 768]> = palette_ref.map(|p| *p);
+            let palette_owned: Option<[u8; 768]> = palette_ref.copied();
 
             // per-GOP integer-zoom decision — vote over ALL frames
             // of this GOP (raw layout, `bpp` bytes per pixel) and downscale
@@ -455,7 +455,7 @@ pub fn encode_avi(
         } else {
             None
         };
-        let palette_owned: Option<[u8; 768]> = palette_ref.map(|p| *p);
+        let palette_owned: Option<[u8; 768]> = palette_ref.copied();
 
         // per-GOP integer-zoom decision (same as the main loop).
         let (gop_w, gop_h, sealed_frames) = seal_gop_zoom(
@@ -677,7 +677,7 @@ fn seal_gop_zoom(
         return (src_w, src_h, frames);
     };
     let n = n as u16;
-    if n < 2 || src_w % n != 0 || src_h % n != 0 {
+    if n < 2 || !src_w.is_multiple_of(n) || !src_h.is_multiple_of(n) {
         return (src_w, src_h, frames);
     }
     let (bw, bh) = (src_w / n, src_h / n);

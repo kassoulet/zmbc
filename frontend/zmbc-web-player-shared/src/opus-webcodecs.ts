@@ -3,16 +3,16 @@
  *
  * ## Why
  *
- * The wasm decoder carries a pure-Rust Opus implementation
- * (`vendor/opus-decoder`). Browser telemetry measured it at **~26 ms per 20 ms
- * packet**: a 255-packet GOP spends ~6.7 s decoding 5.1 s of audio, i.e. 0.76×
- * real-time. Natively the same crate manages only 2.9× real-time against
- * libopus's ~200×, so wasm is not the whole story — but below real-time is the
- * part that matters, because it cannot be hidden by *any* scheduling. Decode-
- * ahead, a larger lookahead, incremental frame delivery: each still needs 6.7 s
- * of CPU per 5.1 s of playback. The deficit only moves.
+ * The wasm decoder used to carry a pure-Rust Opus implementation
+ * (`vendor/opus-decoder`); it was removed after browser telemetry
+ * measured it at **~26 ms per 20 ms packet**: a 255-packet GOP spends ~6.7 s
+ * decoding 5.1 s of audio, i.e. 0.76× real-time. Below real-time cannot be
+ * hidden by *any* scheduling — decode-ahead, a larger lookahead, incremental
+ * frame delivery each still need 6.7 s of CPU per 5.1 s of playback. The
+ * deficit only moves.
  *
- * `AudioDecoder` hands the packets to the browser's native Opus decoder.
+ * `AudioDecoder` is now the **only** Opus path: it hands the packets to the
+ * browser's native Opus decoder.
  *
  * ## This is not the path that was removed
  *
@@ -28,20 +28,19 @@
  *
  * The `OpusHead` we synthesise declares **`pre_skip = 0`** and the encoder
  * lookahead is dropped here instead, by {@link fitPlanar}. That keeps the trim
- * and pad arithmetic in one place and bit-identical to the wasm fallback and
- * the desktop decoder (`zmbc_core::opus`), rather than splitting it across two
- * implementations that could disagree about a boundary sample. It also avoids
- * depending on how each browser applies container-declared pre-skip.
+ * and pad arithmetic in one place and bit-identical to the desktop decoder
+ * (`zmbc_core::opus`), rather than splitting it across two implementations
+ * that could disagree about a boundary sample. It also avoids depending on
+ * how each browser applies container-declared pre-skip.
  *
  * Output is **planar** little-endian f32 — channel 0 in full, then channel 1 —
- * matching `decode_opus_gop_pcm` exactly, so the worker can substitute this
- * result for the wasm one without any downstream change.
+ * the layout the player's `AudioBuffer.copyToChannel` consumes directly.
  */
 
 /** Samples per channel in every §6.35 Opus packet: 20 ms at 48 kHz. */
 export const OPUS_PACKET_SAMPLES = 960;
 
-/** A GOP's undecoded Opus audio, as handed over by `set_opus_passthrough`. */
+/** A GOP's undecoded Opus audio, as handed over by the wasm decoder. */
 export interface RawOpusGop {
   /** The GOP's raw Opus packets, concatenated. */
   payload: Uint8Array;
@@ -107,9 +106,10 @@ export function opusHeadDescription(
 /**
  * Assemble the planar result from per-channel decoded chunks.
  *
- * Mirrors `decode_opus_gop_pcm`: drop `preSkip` frames once from the head, then
- * make the GOP's timeline slot authoritative — truncate a long stream, leave a
- * short one padded with silence (the output starts zero-filled).
+ * Mirrors the desktop decoder (`zmbc_core::opus`): drop `preSkip` frames once
+ * from the head, then make the GOP's timeline slot authoritative — truncate a
+ * long stream, leave a short one padded with silence (the output starts
+ * zero-filled).
  *
  * `chunks[c]` is channel `c`'s decoded frames in order.
  */

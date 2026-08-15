@@ -2,6 +2,7 @@
 name = "zmbc-worker"
 version = "0.1.0"
 license = "MIT OR Apache-2.0"
+repository = "https://github.com/kassoulet/zmbc"
 edition = "2021"
 description = "Cloudflare Worker (workers-rs): fast-validates .zmbc uploads and writes per-GOP WebP q75/PNG8 thumbnail sheets to R2, with the catalog row written through to D1."
 rust-version = "1.97.0"

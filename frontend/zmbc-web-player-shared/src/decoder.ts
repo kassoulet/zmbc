@@ -1134,7 +1134,7 @@ export class Decoder {
   private _audioOnlyCompletedBlock: number = -1;
   /** Audio-only pre-decodes that landed. Surfaced for diagnostics. */
   private _audioOnlyDecodes: number = 0;
-  private _audioBackend: "webcodecs" | "wasm" = "wasm";
+  private _audioBackend: "webcodecs" | "unavailable" = "unavailable";
   /** Total GOP blocks opened as a stream since load. Incremented at the
    *  single `_openStream` chokepoint. With per-GOP frame counts in the seek
    *  index, a far backward seek opens only the target block, so this counter
@@ -1437,7 +1437,7 @@ export class Decoder {
         headerBytes: this.remote.headerBytes!,
         indexEntries: this.remote.indexEntries,
       });
-      this._audioBackend = reply?.audioBackend === "webcodecs" ? "webcodecs" : "wasm";
+      this._audioBackend = reply?.audioBackend === "webcodecs" ? "webcodecs" : "unavailable";
     } else if (this.wasm) {
       try {
         this.stateful = this.wasm.ZmbcWasmDecoder.newStreaming(
@@ -2521,7 +2521,7 @@ export class Decoder {
    *  smooth playback and a multi-second stall at every GOP boundary. Always
    *  `wasm` without a worker, since the passthrough is negotiated there.
    */
-  get audioBackend(): "webcodecs" | "wasm" {
+  get audioBackend(): "webcodecs" | "unavailable" {
     return this._audioBackend;
   }
 

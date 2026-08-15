@@ -717,7 +717,7 @@ mod tests {
         let zmbc = crate::encoder::encode_avi(&avi, &opts, None).unwrap();
 
         // first 44 bytes are the ZMBC chunk wrapper
-        let chunk_header_size = zmbc_core::chunk::CHUNK_HEADER_SIZE as usize; // 12
+        let chunk_header_size = zmbc_core::chunk::CHUNK_HEADER_SIZE; // 12
         assert!(zmbc.len() >= chunk_header_size + 32);
 
         // Chunk fourcc

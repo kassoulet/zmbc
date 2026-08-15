@@ -329,7 +329,6 @@ mod tests {
         let video_16 = enc_16.encode_gop_atomic_video(&refs_16, None).unwrap();
         let gop_16 = GopBlock::with_audio(1, video_16, GopAudioStream::default(), 16, 16, 0xFF);
 
-        let mut buf: Vec<u8> = Vec::new();
         let header = build_header(
             32,
             32,
@@ -426,7 +425,6 @@ mod tests {
         let video_b = enc_b.encode_gop_atomic_video(&refs_b, None).unwrap();
         let gop_b = GopBlock::with_audio(3, video_b, GopAudioStream::default(), 8, 8, 0xFF);
 
-        let mut buf: Vec<u8> = Vec::new();
         let header = build_header(
             w,
             h,

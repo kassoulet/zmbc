@@ -492,7 +492,7 @@ mod tests {
         let file = File::create(&path).unwrap();
         let mut writer = BufWriter::new(file);
         // Fake ZMBC header chunk (32-byte content).
-        write_chunk(&mut writer, b"ZMBC", &vec![0u8; zmbc_core::HEADER_SIZE - 4]).unwrap();
+        write_chunk(&mut writer, b"ZMBC", &[0u8; zmbc_core::HEADER_SIZE - 4]).unwrap();
 
         let header_seed = [0u8; zmbc_core::HEADER_SIZE];
         let mut footer = FooterIndexTracker::new(header_seed, true, &path_str);
@@ -516,7 +516,7 @@ mod tests {
                 frame_count: 5,
             });
             footer.recorded_frame_count += 5;
-            write_chunk(&mut writer, b"GOP\0", &vec![0xAAu8; 30]).unwrap();
+            write_chunk(&mut writer, b"GOP\0", &[0xAAu8; 30]).unwrap();
         }
         // The return value is the number of padding bytes compacted:
         // reserved 10 entries (4 + 50 = 54) vs 3 actual (4 + 15 = 19) → 35.
@@ -560,7 +560,7 @@ mod tests {
         while pos < expected_end {
             assert_eq!(&data[pos..pos + 4], b"GOP\0", "chunk @ {pos} is GOP");
             let len = u32::from_le_bytes(data[pos + 4..pos + 8].try_into().unwrap());
-            pos += CHUNK_HEADER_SIZE as usize + len as usize;
+            pos += CHUNK_HEADER_SIZE + len as usize;
             seen += 1;
         }
         assert_eq!(pos, expected_end, "chunk walk lands exactly on EOF");
@@ -588,7 +588,7 @@ mod tests {
 
         let file = File::create(&path).unwrap();
         let mut writer = BufWriter::new(file);
-        write_chunk(&mut writer, b"ZMBC", &vec![0u8; zmbc_core::HEADER_SIZE - 4]).unwrap();
+        write_chunk(&mut writer, b"ZMBC", &[0u8; zmbc_core::HEADER_SIZE - 4]).unwrap();
 
         let header_seed = [0u8; zmbc_core::HEADER_SIZE];
         let mut footer = FooterIndexTracker::new(header_seed, true, &path_str);
@@ -602,7 +602,7 @@ mod tests {
                 frame_count: 5,
             });
             footer.recorded_frame_count += 5;
-            write_chunk(&mut writer, b"GOP\0", &vec![0xAAu8; 30]).unwrap();
+            write_chunk(&mut writer, b"GOP\0", &[0xAAu8; 30]).unwrap();
         }
         footer.finalize(&mut writer).unwrap();
         // META appended after finalize.
@@ -631,7 +631,7 @@ mod tests {
 
         let file = File::create(&path).unwrap();
         let mut writer = BufWriter::new(file);
-        write_chunk(&mut writer, b"ZMBC", &vec![0u8; zmbc_core::HEADER_SIZE - 4]).unwrap();
+        write_chunk(&mut writer, b"ZMBC", &[0u8; zmbc_core::HEADER_SIZE - 4]).unwrap();
 
         let header_seed = [0u8; zmbc_core::HEADER_SIZE];
         let mut footer = FooterIndexTracker::new(header_seed, true, &path_str);
@@ -643,7 +643,7 @@ mod tests {
                 frame_count: 5,
             });
             footer.recorded_frame_count += 5;
-            write_chunk(&mut writer, b"GOP\0", &vec![0xAAu8; 30]).unwrap();
+            write_chunk(&mut writer, b"GOP\0", &[0xAAu8; 30]).unwrap();
         }
         footer.finalize(&mut writer).unwrap();
         writer.flush().unwrap();
@@ -673,7 +673,7 @@ mod tests {
 
         let file = File::create(&path).unwrap();
         let mut writer = BufWriter::new(file);
-        write_chunk(&mut writer, b"ZMBC", &vec![0u8; zmbc_core::HEADER_SIZE - 4]).unwrap();
+        write_chunk(&mut writer, b"ZMBC", &[0u8; zmbc_core::HEADER_SIZE - 4]).unwrap();
 
         let header_seed = [0u8; zmbc_core::HEADER_SIZE];
         let mut footer = FooterIndexTracker::new(header_seed, true, &path_str);
@@ -686,7 +686,7 @@ mod tests {
                 frame_count: 5,
             });
             footer.recorded_frame_count += 5;
-            write_chunk(&mut writer, b"GOP\0", &vec![0xAAu8; 30]).unwrap();
+            write_chunk(&mut writer, b"GOP\0", &[0xAAu8; 30]).unwrap();
         }
         let err = footer.finalize(&mut writer).unwrap_err();
         assert!(err.contains("invariant"), "{err}");
@@ -706,7 +706,7 @@ mod tests {
 
         let file = File::create(&path).unwrap();
         let mut writer = BufWriter::new(file);
-        write_chunk(&mut writer, b"ZMBC", &vec![0u8; zmbc_core::HEADER_SIZE - 4]).unwrap();
+        write_chunk(&mut writer, b"ZMBC", &[0u8; zmbc_core::HEADER_SIZE - 4]).unwrap();
 
         let header_seed = [0u8; zmbc_core::HEADER_SIZE];
         let mut footer = FooterIndexTracker::new(header_seed, true, &path_str);
@@ -717,7 +717,7 @@ mod tests {
                 frame_count: 5,
             });
             footer.recorded_frame_count += 5;
-            write_chunk(&mut writer, b"GOP\0", &vec![0xAAu8; 30]).unwrap();
+            write_chunk(&mut writer, b"GOP\0", &[0xAAu8; 30]).unwrap();
         }
         let err = footer.finalize(&mut writer).unwrap_err();
         assert!(err.contains("index reservation exceeded"), "{err}");

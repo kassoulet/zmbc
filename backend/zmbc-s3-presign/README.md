@@ -6,11 +6,19 @@ object store via `put_object` with SigV4.
 
 ## Routes
 
-| Method | Path      | Purpose                                                                 |
-|--------|-----------|-------------------------------------------------------------------------|
-| `POST` | `/`       | Return `{ url, fields, bucket, objectKey }` — the upload portal calls this to "negotiate" upload credentials |
-| `POST` | `/upload` | Receive the actual multipart file upload, validate it, relay to S3, and stamp `.meta.json` metadata into the sibling `.zmbc` |
-| `GET`  | `/health` | Health-check / liveness probe                                          |
+| Method | Path      | Auth | Purpose                                                                 |
+|--------|-----------|------|-------------------------------------------------------------------------|
+| `POST` | `/`       | Bearer token | Return `{ url, fields, bucket, objectKey }` — the upload portal calls this to "negotiate" upload credentials |
+| `POST` | `/upload` | Bearer token | Receive the actual multipart file upload, validate it, relay to S3, and stamp `.meta.json` metadata into the sibling `.zmbc` |
+| `GET`  | `/health` | —    | Health-check / liveness probe                                          |
+
+> ⚠️ **Auth (required).** Both POST routes write into `UPLOAD_BUCKET`, so
+> they require `Authorization: Bearer <token>` where the token is
+> `PRESIGN_API_TOKEN`. Fail-closed: when `PRESIGN_API_TOKEN` is unset the
+> write routes return `503 PRESIGN_API_TOKEN is not configured` — the relay
+> never silently accepts unauthenticated writes. The upload portal sends
+> this token from its `ZMBC_S3_UPLOAD_TOKEN` config (`window.ZMBC_S3_UPLOAD_TOKEN`
+> or the build-time env var — see `frontend/zmbc-web-platform/src/media-base.ts`).
 
 ## Environment variables
 
@@ -20,9 +28,12 @@ object store via `put_object` with SigV4.
 | `S3_SECRET_KEY`        | `rustfsadmin`           | S3 secret key                                          |
 | `S3_REGION`            | `us-east-1`             | AWS region                                             |
 | `S3_ENDPOINT_URL`      | —                       | Custom endpoint (RustFS, MinIO, etc.)                  |
-| `UPLOAD_BUCKET`        | `upload.lowres.stream`  | Bucket that receives uploads                           |
-| `OBJECT_KEY_PREFIX`    | `lowres-stream/`        | Prefix prepended to every object key                   |
+| `UPLOAD_BUCKET`        | `upload.example.invalid` | Bucket that receives uploads (placeholder — must be set) |
+| `OBJECT_KEY_PREFIX`    | `media.example.invalid/` | Prefix prepended to every object key (placeholder — must be set) |
 | `PORT`                 | `8001`                  | HTTP listen port                                       |
+| `PRESIGN_API_TOKEN`    | — (required)            | Bearer token required on both POST routes; unset = write routes 503 |
+| `CORS_ALLOW_ORIGINS`   | `http://localhost:5173` | Comma-separated origins allowed to call the relay       |
+| `MAX_UPLOAD_BYTES`     | `8589934592` (8 GiB)    | Max payload the relay will spool/relay (413 beyond)     |
 | `MANIFEST_KEY`         | `{OBJECT_KEY_PREFIX}manifest.json` | S3 key of the global catalog manifest (see below) |
 | `UPLOAD_MANIFEST`      | `1`                     | `0` disables the post-upload manifest update           |
 | `ZMBC_INSPECT_BIN`     | `zmbc-inspect`          | Path to the `zmbc-inspect` binary used for validation  |
@@ -98,10 +109,11 @@ merge failure logs an error and never fails the sidecar upload.
 ## Usage
 
 ```bash
-python app.py
+PRESIGN_API_TOKEN=my-secret python app.py
 # or
-uvicorn app:app --host 0.0.0.0 --port 8001
+PRESIGN_API_TOKEN=my-secret uvicorn app:app --host 0.0.0.0 --port 8001
 ```
 
 The local dev stack (`backend/deploy/dev/up.sh`) starts this service on port
-8001, pointed at the local RustFS instance on port 9000.
+8001, pointed at the local RustFS instance on port 9000, and sets a fixed
+`PRESIGN_API_TOKEN=dev-presign-token` (override via env).

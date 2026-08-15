@@ -480,6 +480,7 @@ mod tests {
         use crate::gop_block::{GopAudioStream, GopBlock, GopVideoStream};
 
         let mut header = make_header(8, 8, 0);
+        header.flags = header_flags;
         header.gop_count = gops.len() as u32;
         let mut header_buf = Vec::new();
         header.write(&mut header_buf).unwrap();

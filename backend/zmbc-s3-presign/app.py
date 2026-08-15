@@ -10,14 +10,22 @@ Two routes:
   POST /upload    → receive the actual multipart file upload, relay to S3
   GET  /health    → health-check / liveness probe
 
+Both POST routes require `Authorization: Bearer <PRESIGN_API_TOKEN>` — the
+relay writes into the media bucket, so unauthenticated writes are refused
+fail-closed (503 when the token is unset, 401 on mismatch).
+
 Environment variables:
   S3_ACCESS_KEY       — S3 access key                      [default: rustfsadmin]
   S3_SECRET_KEY       — S3 secret key                      [default: rustfsadmin]
   S3_REGION           — AWS region                         [default: us-east-1]
   S3_ENDPOINT_URL     — Custom endpoint (for RustFS, MinIO, etc.)
-  UPLOAD_BUCKET       — Bucket to receive uploads          [default: upload.lowres.stream]
-  OBJECT_KEY_PREFIX   — Prefix prepended to every object key [default: lowres-stream/]
+  UPLOAD_BUCKET       — Bucket to receive uploads          [default: upload.example.invalid]
+  OBJECT_KEY_PREFIX   — Prefix prepended to every object key [default: media.example.invalid/]
   PORT                — HTTP listen port                    [default: 8001]
+  PRESIGN_API_TOKEN   — bearer token required on POST / and POST /upload
+                        (required — no default; unset = write routes 503)
+  CORS_ALLOW_ORIGINS  — comma-separated allowed origins     [default: http://localhost:5173]
+  MAX_UPLOAD_BYTES    — max payload the relay will spool    [default: 8 GiB]
 
 Usage:
   python app.py
@@ -30,6 +38,7 @@ import asyncio
 import hashlib
 import json as json_lib
 import re
+import secrets
 import shutil
 import struct
 import subprocess
@@ -52,9 +61,35 @@ ACCESS_KEY = os.environ.get("S3_ACCESS_KEY", "rustfsadmin")
 SECRET_KEY = os.environ.get("S3_SECRET_KEY", "rustfsadmin")
 REGION = os.environ.get("S3_REGION", "us-east-1")
 ENDPOINT_URL = os.environ.get("S3_ENDPOINT_URL", None)
-UPLOAD_BUCKET = os.environ.get("UPLOAD_BUCKET", "upload.lowres.stream")
-OBJECT_KEY_PREFIX = os.environ.get("OBJECT_KEY_PREFIX", "lowres-stream/")
+# Placeholder defaults: this code stays platform-generic — real bucket
+# names are deployment-specific and must come from env vars / deploy
+# scripts (see backend/deploy/dev/up.sh). An unset variable fails loudly
+# with a bogus-looking bucket rather than silently adopting upstream's.
+UPLOAD_BUCKET = os.environ.get("UPLOAD_BUCKET", "upload.example.invalid")
+OBJECT_KEY_PREFIX = os.environ.get("OBJECT_KEY_PREFIX", "media.example.invalid/")
 PORT = int(os.environ.get("PORT", "8001"))
+
+# ── Auth / hardening ─────────────────────────────────────────────────────────
+# The relay is a WRITE endpoint into the media bucket: both POST routes
+# (`/` and `/upload`) require `Authorization: Bearer <PRESIGN_API_TOKEN>`.
+# Fail-closed: when the token is unset the write routes refuse to serve
+# with a clear 503 instead of silently accepting unauthenticated writes.
+# CORS is pinned to the configured site origin(s) (comma-separated), and
+# object keys are validated to stay inside the prefix. MAX_UPLOAD_BYTES
+# bounds how large a payload the relay will spool to disk.
+PRESIGN_API_TOKEN = os.environ.get("PRESIGN_API_TOKEN", "")
+CORS_ALLOW_ORIGINS = [
+    o.strip()
+    for o in os.environ.get("CORS_ALLOW_ORIGINS", "http://localhost:5173").split(",")
+    if o.strip()
+]
+try:
+    MAX_UPLOAD_BYTES = int(os.environ.get("MAX_UPLOAD_BYTES", str(8 * 1024 * 1024 * 1024)))
+except ValueError:
+    log.warning("MAX_UPLOAD_BYTES=%r is not numeric — using 8 GiB",
+                os.environ.get("MAX_UPLOAD_BYTES"))
+    MAX_UPLOAD_BYTES = 8 * 1024 * 1024 * 1024
+MAX_UPLOAD_BYTES = max(MAX_UPLOAD_BYTES, 1)
 
 # ── server-side upload validation + thumbnails ───────────────────────
 # Before relaying a `.zmbc` upload to S3, the relay runs the fast
@@ -129,8 +164,8 @@ app = FastAPI(title="ZMBC S3 Presign/Relay")
 
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["*"],
-    allow_credentials=True,
+    allow_origins=CORS_ALLOW_ORIGINS,
+    allow_credentials=False,
     allow_methods=["*"],
     allow_headers=["*"],
 )
@@ -709,6 +744,51 @@ class PresignResponse(BaseModel):
     objectKey: str
 
 
+# ── Auth ──────────────────────────────────────────────────────────────────────
+
+
+def _require_token(request: Request) -> None:
+    """Enforce `Authorization: Bearer <PRESIGN_API_TOKEN>` on write routes.
+
+    Fail-closed: an unset token refuses the request with a clear 503 (the
+    relay must not silently accept unauthenticated writes); a wrong token
+    is a 401.
+    """
+    if not PRESIGN_API_TOKEN:
+        raise HTTPException(
+            status_code=503,
+            detail="PRESIGN_API_TOKEN is not configured — refusing unauthenticated upload",
+        )
+    auth = request.headers.get("authorization", "")
+    if not auth.startswith("Bearer "):
+        raise HTTPException(status_code=401, detail="missing bearer token")
+    presented = auth[len("Bearer "):].strip()
+    if not secrets.compare_digest(presented, PRESIGN_API_TOKEN):
+        raise HTTPException(status_code=401, detail="invalid bearer token")
+
+
+def _validate_object_key(key: str) -> str:
+    """Validate an object key stays inside the configured prefix.
+
+    The relay only ever writes `{OBJECT_KEY_PREFIX}{filename}`; anything
+    that would escape the prefix (a `..` segment or any `/` beyond the
+    prefix itself) is rejected rather than normalized. Returns the
+    normalized key (prefix guaranteed) or raises 400.
+    """
+    if not key.startswith(OBJECT_KEY_PREFIX):
+        log.warning("Key '%s' missing prefix — prepending '%s'", key, OBJECT_KEY_PREFIX)
+        key = f"{OBJECT_KEY_PREFIX}{key}"
+    rest = key[len(OBJECT_KEY_PREFIX):]
+    if not rest:
+        raise HTTPException(status_code=400, detail="empty object key")
+    if ".." in rest or "/" in rest:
+        raise HTTPException(
+            status_code=400,
+            detail="object key must be a bare filename inside the prefix",
+        )
+    return key
+
+
 # ── Routes ────────────────────────────────────────────────────────────────────
 
 
@@ -731,7 +811,8 @@ async def create_presigned_post(req: PresignRequest, request: Request):
     ``boto3.S3.Client.generate_presigned_post()`` and return the
     real presigned S3 URL + fields.
     """
-    object_key = f"{OBJECT_KEY_PREFIX}{req.filename}"
+    _require_token(request)
+    object_key = _validate_object_key(f"{OBJECT_KEY_PREFIX}{req.filename}")
 
     # Derive relay URL from the incoming request so it works regardless
     # of port, TLS termination, or reverse-proxy setup.
@@ -752,21 +833,16 @@ async def create_presigned_post(req: PresignRequest, request: Request):
 
 @app.post("/upload")
 async def upload_file(
+    request: Request,
     key: str = Form(...),
     content_type: str = Form("application/octet-stream", alias="Content-Type"),
     cache_control: str = Form("public, max-age=31536000, immutable", alias="Cache-Control"),
     file: UploadFile = File(...),
 ):
     """Receive a multipart file upload from the browser and relay it to S3."""
+    _require_token(request)
+    key = _validate_object_key(key)
     client = get_s3_client()
-
-    # Normalize the object key: the presign negotiation always builds
-    # `{OBJECT_KEY_PREFIX}{filename}`, so a bare-filename key (missing
-    # the prefix) indicates a non-conforming client — prepend the
-    # prefix rather than letting the object land at bucket root.
-    if not key.startswith(OBJECT_KEY_PREFIX):
-        log.warning("Key '%s' missing prefix — prepending '%s'", key, OBJECT_KEY_PREFIX)
-        key = f"{OBJECT_KEY_PREFIX}{key}"
 
     is_zmbc = key.lower().endswith(".zmbc")
 
@@ -782,6 +858,19 @@ async def upload_file(
     else:
         body = await file.read()
         size = len(body)
+
+    # ── Size cap: never spool/relay more than MAX_UPLOAD_BYTES ──
+    # An anonymous caller must not be able to exhaust the relay's disk via
+    # attacker-sized payloads (the `.zmbc` path streams to a temp file
+    # before this check — the cap bounds how far that can go).
+    if size > MAX_UPLOAD_BYTES:
+        _unlink_quietly(tmp_path)
+        log.warning("Upload rejected: too large key=%s size=%d > %d",
+                    key, size, MAX_UPLOAD_BYTES)
+        raise HTTPException(
+            status_code=413,
+            detail=f"upload exceeds MAX_UPLOAD_BYTES ({MAX_UPLOAD_BYTES})",
+        )
 
     log.info("Relay upload: key=%s filename=%s content-type=%s size=%.1f KB",
              key, file.filename or "?", content_type, size / 1024)

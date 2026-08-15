@@ -125,6 +125,7 @@ impl<R: Read + Seek> AviReader<R> {
     /// Read the next raw chunk from `movi`. Returns `(fourcc, payload)` for
     /// ANY chunk — video (`00dc`/`00db`), audio (`01wb`/`01bd`), or other.
     /// Returns `None` when all chunks have been consumed.
+    #[allow(clippy::type_complexity)]
     pub fn next_chunk(&mut self) -> Result<Option<([u8; 4], Vec<u8>)>, String> {
         if self.movi_remaining == 0 {
             return Ok(None);

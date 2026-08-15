@@ -38,6 +38,7 @@ declare global {
   interface Window {
     ZMBC_S3_UPLOAD_URL?: string;
     ZMBC_S3_UPLOAD_BUCKET?: string;
+    ZMBC_S3_UPLOAD_TOKEN?: string;
     ZMBC_CDN_BASE_URL?: string;
     ZMBC_MEDIA_BASE_URL?: string;
   }
@@ -51,6 +52,7 @@ declare const __ZMBC_MEDIA_BASE_URL__: string;
 declare const __ZMBC_CDN_BASE_URL__: string;
 declare const __ZMBC_S3_UPLOAD_URL__: string;
 declare const __ZMBC_S3_UPLOAD_BUCKET__: string;
+declare const __ZMBC_S3_UPLOAD_TOKEN__: string;
 
 /** Runtime `window` value if set, otherwise the build-time default. */
 function setting(runtime: string | undefined, buildTime: string): string {
@@ -124,6 +126,18 @@ export function uploadBucket(): string {
   const buildTime =
     typeof __ZMBC_S3_UPLOAD_BUCKET__ === "string" ? __ZMBC_S3_UPLOAD_BUCKET__ : "";
   return setting(window.ZMBC_S3_UPLOAD_BUCKET, buildTime);
+}
+
+/**
+ * Bearer token for the presign relay's write endpoints. Empty when the
+ * relay is not configured to require one (e.g. local dev). Sent as
+ * `Authorization: Bearer <token>` on the presign negotiation and the
+ * upload POST.
+ */
+export function uploadToken(): string {
+  const buildTime =
+    typeof __ZMBC_S3_UPLOAD_TOKEN__ === "string" ? __ZMBC_S3_UPLOAD_TOKEN__ : "";
+  return setting(window.ZMBC_S3_UPLOAD_TOKEN, buildTime);
 }
 
 /**

@@ -3,6 +3,7 @@ import base64
 import json as json_lib
 import os
 import re
+import shlex
 import shutil
 import signal
 import subprocess
@@ -796,7 +797,18 @@ def ensure_dirs(config: dict) -> None:
 
 
 def log_path(data_dir: str, filename: str, stage: str) -> Path:
-    return Path(data_dir) / "logs" / f"{filename}.{stage}.log"
+    """Resolve a log file path, refusing to escape the logs directory.
+
+    `filename` arrives from the URL (`/logs/{filename:path}`) and is
+    attacker-influenced; a `../` traversal must not reach outside
+    `{data_dir}/logs`. The appended `.{stage}.log` suffix constrains reads
+    anyway, but resolve + assert containment so the guard is explicit.
+    """
+    logs_dir = (Path(data_dir) / "logs").resolve()
+    candidate = (logs_dir / f"{filename}.{stage}.log").resolve()
+    if not candidate.is_relative_to(logs_dir):
+        raise ValueError(f"log path escapes logs dir: {filename}")
+    return candidate
 
 
 def extract_avi_metadata(filepath: str) -> dict:
@@ -910,11 +922,9 @@ def _get_zmbc_header_info(filepath: str) -> dict:
     """
     import subprocess
     try:
-        encoder_dir = "/home/gautier/target/release"
         env = os.environ.copy()
-        env["PATH"] = f"{encoder_dir}:{env.get('PATH', '')}"
         proc = subprocess.run(
-            ["zmbc-encoder", "info", "-i", filepath],
+            [_resolve_encoder_binary(), "info", "-i", filepath],
             capture_output=True, text=True, timeout=30, env=env,
         )
         if proc.returncode != 0:
@@ -977,14 +987,12 @@ async def _stamp_zmbc_meta_chunk(zmbc_path: str, pouet_meta: dict) -> None:
         return
 
     # Build tags set command: zmbc-encoder tags set --input <path> --meta k=v ...
-    cmd = ["zmbc-encoder", "tags", "set", "--input", zmbc_path]
+    cmd = [_resolve_encoder_binary(), "tags", "set", "--input", zmbc_path]
     for k, v in const_fields.items():
         cmd.extend(["--meta", f"{k}={v}"])
 
     try:
-        encoder_dir = "/home/gautier/target/release"
         env = os.environ.copy()
-        env["PATH"] = f"{encoder_dir}:{env.get('PATH', '')}"
         # Offload the subprocess to a thread so we never block the async event loop.
         proc = await asyncio.to_thread(
             subprocess.run,
@@ -1041,17 +1049,32 @@ def _aggregate_gop_sizes(records: list) -> tuple[list[int], list[int], list[int]
 def _resolve_inspect_binary() -> str:
     """Resolve the `zmbc-inspect` binary for the per-GOP report data.
 
-    Priority: `ZMBC_INSPECT` env override, then PATH lookup, then the
+    Priority: `ZMBC_INSPECT_BIN` env override, then PATH lookup, then the
     local release build dir (dev convenience). Falls back to the bare
     command name so a failure surfaces gracefully in the caller.
     """
-    exe = os.environ.get("ZMBC_INSPECT") or shutil.which("zmbc-inspect")
+    exe = (os.environ.get("ZMBC_INSPECT_BIN")
+           or os.environ.get("ZMBC_INSPECT")
+           or shutil.which("zmbc-inspect"))
     if exe:
         return exe
     dev_bin = Path.home() / "target" / "release" / "zmbc-inspect"
     if dev_bin.is_file():
         return str(dev_bin)
     return "zmbc-inspect"
+
+
+def _resolve_encoder_binary() -> str:
+    """Resolve the `zmbc-encoder` binary for encode / tags / info runs.
+
+    Priority: `ZMBC_ENCODER_BIN` env override, then PATH lookup, then the
+    bare command name so a failure surfaces gracefully in the caller.
+    Mirrors `_resolve_inspect_binary` and the presign relay's
+    `ZMBC_ENCODER_BIN` / `ZMBC_INSPECT_BIN` handling.
+    """
+    return (os.environ.get("ZMBC_ENCODER_BIN")
+            or shutil.which("zmbc-encoder")
+            or "zmbc-encoder")
 
 
 def _collect_gop_report_data(zmbc_path: str) -> dict:
@@ -1408,7 +1431,10 @@ async def worker_loop(state: AppState, config: dict, worker_id: str, task_type: 
 
         input_dir = Path(config["incoming_dir"]) if config.get("incoming_dir") else data_dir_path / "incoming"
         input_path = str(input_dir / filename)
-        cmd = cmd_tpl.replace("{input}", input_path)
+        # The command templates are shell scripts (`avi-to-mkv.sh {input}`),
+        # so the filename lands inside a shell string — quote it or a file
+        # named `x; rm -rf ~ .avi` would execute (see OPUS review H2).
+        cmd = cmd_tpl.replace("{input}", shlex.quote(input_path))
         log_file = log_path(data_dir, filename, task_type)
         log_file.parent.mkdir(parents=True, exist_ok=True)
 
@@ -1421,8 +1447,13 @@ async def worker_loop(state: AppState, config: dict, worker_id: str, task_type: 
             subprocess_env["ZMBC_FARM_ZSTD_LEVEL"] = str(config.get("zstd_level", 19))
             subprocess_env["ZMBC_FARM_EXTRACT_THUMBNAILS"] = str(config.get("extract_thumbnails", True)).lower()
             subprocess_env["ZMBC_FARM_THUMB_INTERVAL"] = str(config.get("thumb_interval", 1))
-            encoder_dir = "/home/gautier/target/release"
-            subprocess_env["PATH"] = f"{encoder_dir}:{subprocess_env.get('PATH', '')}"
+            # The shell templates invoke `zmbc-encoder` by bare name; when
+            # ZMBC_ENCODER_BIN points at a specific build, expose its
+            # directory on PATH so the scripted pipeline resolves it.
+            encoder_bin = os.environ.get("ZMBC_ENCODER_BIN")
+            if encoder_bin:
+                subprocess_env["PATH"] = (
+                    f"{os.path.dirname(encoder_bin)}:{subprocess_env.get('PATH', '')}")
             proc = await asyncio.create_subprocess_shell(
                 cmd,
                 stdout=asyncio.subprocess.PIPE,
@@ -1870,7 +1901,7 @@ async def concat_worker_loop(
 
     Gets a production name from the concat queue, reads source AVI files
     directly from the incoming directory (no MKV dependency), and runs:
-      zmbc-encoder pack --from-video <avi1> <avi2> --loose-concat -o <output>
+      zmbc-encoder encode --from-video <avi1> <avi2> --loose-concat -o <output>
     """
     data_dir = config["data_dir"]
     data_dir_path = Path(data_dir)
@@ -1927,7 +1958,7 @@ async def concat_worker_loop(
         # Build encoder command with audio codec from config
         audio_codec = config.get("concat_audio_codec", "opus")
         opus_bitrate = config.get("concat_opus_bitrate", 128)
-        cmd = ["zmbc-encoder", "pack"]
+        cmd = [_resolve_encoder_binary(), "encode"]
         for inp in input_paths:
             cmd.extend(["--from-video", inp])
         cmd.extend(["-o", str(output_path)])
@@ -1949,8 +1980,6 @@ async def concat_worker_loop(
         t0 = time.time()
         try:
             subprocess_env = os.environ.copy()
-            encoder_dir = "/home/gautier/target/release"
-            subprocess_env["PATH"] = f"{encoder_dir}:{subprocess_env.get('PATH', '')}"
 
             proc = await asyncio.create_subprocess_exec(
                 *cmd,
@@ -2249,8 +2278,14 @@ def create_app(state: AppState, config: dict) -> FastAPI:
     @app.get("/logs/{filename:path}", response_class=HTMLResponse)
     async def log_viewer(request: Request, filename: str):
         parts = []
-        for stage in ("mkv", "zmbc"):
-            p = log_path(config["data_dir"], filename, stage)
+        try:
+            candidates = [(stage, log_path(config["data_dir"], filename, stage))
+                          for stage in ("mkv", "zmbc")]
+        except ValueError:
+            # Traversal attempt — refuse loudly rather than read outside
+            # the logs directory.
+            raise HTTPException(status_code=400, detail="invalid log filename")
+        for stage, p in candidates:
             if p.exists():
                 parts.append(f"===== {stage.upper()} LOG =====\n\n{p.read_text()}")
         content = "\n\n".join(parts) if parts else "No log files found."
@@ -2859,7 +2894,11 @@ async def main():
 
     import uvicorn
     app = create_app(state, config)
-    server_cfg = uvicorn.Config(app, host="0.0.0.0", port=8000, log_level="info")
+    # Local operator tool: the admin API (restart / settings / job removal /
+    # log viewer) has no auth, so bind to localhost by default. Set FARM_HOST
+    # to reach it from another machine (e.g. a reverse proxy in front).
+    farm_host = os.environ.get("FARM_HOST", "127.0.0.1")
+    server_cfg = uvicorn.Config(app, host=farm_host, port=8000, log_level="info")
     server = uvicorn.Server(server_cfg)
     await server.serve()
 

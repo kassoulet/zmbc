@@ -1992,7 +1992,7 @@ fn write_zmbc_reencode(
     // §6.35 Opus: raw per-frame packets live in the per-GOP time-audio
     // block, so Opus files ALWAYS carry it (regardless of the CLI flag).
     let emit_time_audio = per_gop_time_audio || audio_codec == AudioCodec::Opus;
-    let mut header = build_header(
+    let header = build_header(
         width,
         height,
         pixel_format,
@@ -3168,15 +3168,17 @@ mod opus_reencode_tests {
         let lo = 480usize; // skip encoder warm-up
         let ideal = |n: usize| (2.0 * std::f64::consts::PI * FREQ * n as f64 / RATE).sin();
         let (mut num, mut den) = (0f64, 0f64);
-        for n in lo..total {
-            num += ideal(n) * flat[n] as f64;
+        for (i, &sample) in flat[lo..total].iter().enumerate() {
+            let n = lo + i;
+            num += ideal(n) * sample as f64;
             den += ideal(n) * ideal(n);
         }
         let scale = num / den;
         let (mut err, mut sig) = (0f64, 0f64);
-        for n in lo..total {
+        for (i, &sample) in flat[lo..total].iter().enumerate() {
+            let n = lo + i;
             let want = scale * ideal(n);
-            err += (flat[n] as f64 - want).powi(2);
+            err += (sample as f64 - want).powi(2);
             sig += want * want;
         }
         let db = 10.0 * (err / sig).log10();

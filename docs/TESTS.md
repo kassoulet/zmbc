@@ -345,7 +345,7 @@ Report tests (in `zmbc-encoder/src/report/tests.rs`):
 Located in `zmbc-encoder/tests/`.
 
 #### `e2e_concat_multi_input.rs`
-**What it tests:** Multi-input `pack --from-video a b …` concat path — the
+**What it tests:** Multi-input `encode --from-video a b …` concat path — the
 §6.32 `--loose-concat` / `--multi-res` flags and the streaming-decoder
 byte-parity across the concat GOP boundary.
 
@@ -383,7 +383,7 @@ codec-aware `audio_ok` fix.
 
 | Test | What it covers |
 |------|---------------|
-| `e2e_verify_opus_codec` | Encodes via `pack --audio-codec opus --opus-bitrate 96`, asserts `verify -i` exits 0, no `[FAIL]` block, "bit-rot-free" summary, stale "FLAC magic" string never leaks |
+| `e2e_verify_opus_codec` | Encodes via `encode --audio-codec opus --opus-bitrate 96`, asserts `verify -i` exits 0, no `[FAIL]` block, "bit-rot-free" summary, stale "FLAC magic" string never leaks |
 
 #### `e2e_lossless_round_trip.rs`
 **The main audio/video integrity e2e test.** See [dedicated section](#zmbc-encoder--e2e-lossless-round-trip).
@@ -432,7 +432,7 @@ cargo test -p zmbc-encoder --test e2e_verify_all_fixtures -- --ignored --nocaptu
 The **crown-jewel test** (`zmbc-encoder/tests/e2e_lossless_round_trip.rs`). Verifies lossless audio+video round-trip for 19 fixture configurations.
 
 **What it does per fixture row:**
-1. `zmbc-encoder pack --from-video <fixture.mkv> -o <tmp.zmbc> [--mode zlib]`
+1. `zmbc-encoder encode --from-video <fixture.mkv> -o <tmp.zmbc> [--mode zlib]`
 2. Verify: `zmbc-encoder verify -i <tmp.zmbc>` — CRC, per-GOP CRC, full decode walk
 3. Decode frame 0 RGBA → compare against ffmpeg-derived ground truth
 4. Extract source PCM at native bit depth via ffmpeg → bit-exact compare against decoded FLAC audio

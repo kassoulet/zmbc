@@ -540,7 +540,7 @@ dependencies = [
 ]
 
 [[package]]
-name = "zmbc-web-encoder"
+name = "zmbc-encoder-wasm"
 version = "0.1.0"
 dependencies = [
  "byteorder",

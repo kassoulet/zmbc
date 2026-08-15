@@ -14,7 +14,7 @@
  * the wiring on the `hidden` property of the inner elements directly, not
  * computed visibility — same level as `encode-forced-mode.test.ts`.
  *
- * The `zmbc-web-encoder` WASM module is mocked so `renderUpload()`'s
+ * The `zmbc-encoder-wasm` WASM module is mocked so `renderUpload()`'s
  * `await encoderInit()` resolves without loading real WASM. `PouetSearch`
  * (constructed at module scope in `DEFAULT_STATE`) only stores its callback
  * in the constructor, so it is jsdom-safe without mocking.
@@ -27,7 +27,7 @@ import { describe, it, expect, vi, afterEach } from "vitest";
 // Mock the encoder WASM module: `renderUpload` awaits `encoderInit()` (the
 // default export) at the top of the render path. `probe_avi_details` is only
 // used by the file-drop flow, never here.
-vi.mock("zmbc-web-encoder", () => ({
+vi.mock("zmbc-encoder-wasm", () => ({
   default: vi.fn(async () => {}),
   probe_avi_details: vi.fn(() => null),
 }));

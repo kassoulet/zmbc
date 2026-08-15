@@ -18,7 +18,9 @@
 name: CI
 
 on:
-  workflow_dispatch:
+  push:
+    branches: [main]
+  pull_request:
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
@@ -31,9 +33,6 @@ jobs:
   test:
     name: cargo test --workspace
     runs-on: ubuntu-latest
-    # Temporarily disabled (2026-08-05). Flip `false` to `true` (or drop
-    # this line) to re-enable CI.
-    if: false
     steps:
       - name: Check out the repository
         uses: actions/checkout@v7
@@ -90,14 +89,13 @@ jobs:
           pip install prek==0.4.1
           prek validate-config .pre-commit-config.yaml
 
-      - name: Install Rust toolchain (reads rust-toolchain.toml)
-        # The exact toolchain version is governed by `rust-toolchain.toml`
-        # at the repo root. Using the `@master` tag reads the pinned
-        # channel from that file automatically — no dual-maintenance
-        # needed. Keep `@master` pinned to a specific action tag if you
-        # need reproducibility; dtolnay/rust-toolchain is widely used
-        # and stable.
+      - name: Install Rust toolchain (1.97.0, per rust-toolchain.toml)
+        # dtolnay/rust-toolchain requires the `toolchain` input — it does
+        # not read rust-toolchain.toml. Keep it in sync with
+        # rust-toolchain.toml.
         uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: 1.97.0
 
       - name: Cache cargo registry and build artifacts
         uses: Swatinem/rust-cache@v2
@@ -161,6 +159,21 @@ jobs:
         # target compiles, and every test passes.
         run: cargo test --workspace
 
+      - name: Clippy the excluded wasm-only crates (M10)
+        # `zmbc-encoder-wasm` and `zmbc-worker` are deliberately NOT
+        # workspace members (wasm32-only, see the `exclude` list in the
+        # root Cargo.toml), so `cargo clippy --workspace` never touches
+        # them. zmbc-worker carries the upload-validation and D1
+        # catalog path — the security-relevant server side — so it must
+        # not rot silently. Build + lint both against wasm32.
+        run: |
+          cargo clippy --target wasm32-unknown-unknown \
+            --manifest-path crates/zmbc-encoder-wasm/Cargo.toml \
+            --all-targets -- -D warnings
+          cargo clippy --target wasm32-unknown-unknown \
+            --manifest-path crates/zmbc-worker/Cargo.toml \
+            --all-targets -- -D warnings
+
       - name: Install wasm-pack and wasm32 target for wasm-bindgen-test
         # T.5a: Close the wasm-bindgen-test CI gap. The zmbc-decoder-wasm
         # crate has a comprehensive wasm_tests module (streaming
@@ -194,10 +207,10 @@ jobs:
             -frames:v 2 -pix_fmt rgb565le -c:v rawvideo \
             avi-zmbc/test-fixture.avi
           cargo run --quiet --bin zmbc-encoder -- \
-            pack --from-video avi-zmbc/test-fixture.avi \
+            encode --from-video avi-zmbc/test-fixture.avi \
             -o avi-zmbc/test-fixture-zlib.zmbc --mode zlib
           cargo run --quiet --bin zmbc-encoder -- \
-            pack --from-video avi-zmbc/test-fixture.avi \
+            encode --from-video avi-zmbc/test-fixture.avi \
             -o avi-zmbc/test-fixture-zstd.zmbc
 
       - name: Run verify-all e2e test
@@ -218,9 +231,6 @@ jobs:
   web:
     name: zmbc-web-platform (tsc + build + wasm-encoder test)
     runs-on: ubuntu-latest
-    # Temporarily disabled (2026-08-05). Flip `false` to `true` (or drop
-    # this line) to re-enable CI.
-    if: false
     defaults:
       run:
         working-directory: frontend/zmbc-web-platform

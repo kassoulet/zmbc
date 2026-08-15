@@ -4,11 +4,9 @@
 > `.zmbc` video archive, with their own branding, S3 buckets, and content.
 >
 > **Infra split (2026-08-01):** Roadmap references below to infra/platform
-> work now live in
-> [`../../lowres-platform/ROADMAP.md`](../../lowres-platform/ROADMAP.md) and
-> [`../../lowres-platform/KANBAN.md`](../../lowres-platform/KANBAN.md)
-> (milestones 0.1.0 / 0.2.0 / 0.3.0). § IDs kept verbatim; `ROADMAP.md`
-> here holds stubs pointing at them.
+> work now live in a private companion repo
+> (`lowres-platform`; milestones 0.1.0 / 0.2.0 / 0.3.0). § IDs kept
+> verbatim; `ROADMAP.md` here holds stubs pointing at them.
 
 This guide walks you through **forking this repo** → **configuring it for
 your site** → **rebranding the UI** → **deploying it** to serve your own
@@ -27,7 +25,7 @@ cd my-zmbc-site
 # 3. Install dependencies
 cargo build --release --workspace    # Rust tools (~3 min first build)
 cd frontend/zmbc-web-platform && npm install   # Web player (~30 s)
-cd ..
+cd ../..
 ```
 
 **Prerequisites:**
@@ -35,7 +33,7 @@ cd ..
 | Tool | Version | Notes |
 |---|---|---|
 | Rust | ≥ 1.97.0 (see `rust-toolchain.toml`) | `rustup install 1.97.0` |
-| ffmpeg | ≥ 4.x with `zmbv` codec | `ffmpeg -codecs 2>/dev grep -i zmbv` |
+| ffmpeg | ≥ 4.x with `zmbv` codec | `ffmpeg -codecs 2>/dev/null | grep -i zmbv` |
 | Node.js | ≥ 18 (22 recommended) | For the Vite web player |
 | npm | ≥ 8 (ships with Node ≥ 18) | `npm install` |
 | wasm-pack | ≥ 0.12 | Build WASM decoder + encoder binaries |
@@ -113,6 +111,7 @@ Vite bakes it into the bundle:
 ```bash
 ZMBC_MEDIA_BASE_URL=https://media.my-site.example \
 ZMBC_S3_UPLOAD_URL=https://api.my-site.example/presign \
+ZMBC_S3_UPLOAD_TOKEN=my-presign-token \
   npm run build
 ```
 
@@ -126,6 +125,7 @@ environments:
   window.ZMBC_MEDIA_BASE_URL = "https://media.my-site.example";
   window.ZMBC_S3_UPLOAD_URL = "https://api.my-site.example/presign";
   window.ZMBC_S3_UPLOAD_BUCKET = "upload.my-site.example";
+  window.ZMBC_S3_UPLOAD_TOKEN = "my-presign-token"; // must match the relay's PRESIGN_API_TOKEN
   window.ZMBC_TRANSCODE_DEFAULTS = { "compression": "zstd", "zstdLevel": 19, "gopSize": 256 };
   window.ZMBC_TRANSCODE_FORCED = { "compression": "zstd" }; // hides the transcode settings UI
   // Read-only deployment: hide the upload portal and studio editor.
@@ -429,8 +429,11 @@ the upstream `lowres.stream` instance runs: **Cloudflare Pages** for the bundle,
 #    see §4.5). This is baked into the bundle at build time.
 export ZMBC_MEDIA_BASE_URL=https://media.my-site.example
 
-# 2. Optional: the upload portal (#/upload) needs a presign endpoint
+# 2. Optional: the upload portal (#/upload) needs a presign endpoint.
+#    The relay's write routes are bearer-token gated (PRESIGN_API_TOKEN on
+#    the service); the SPA sends the same value as ZMBC_S3_UPLOAD_TOKEN.
 export ZMBC_S3_UPLOAD_URL=https://api.my-site.example/presign
+export ZMBC_S3_UPLOAD_TOKEN=my-presign-token
 
 # 3. Build
 cd frontend/zmbc-web-platform
@@ -514,8 +517,8 @@ operator informed. Shipped in the platform repo at
 
 Run it with Docker (multi-stage image builds the zmbc tools + the service,
 `docker-compose up -d --build`) or natively (`pip install -r requirements.txt`,
-`python app.py`). See the
-[catalog-sync README](../../lowres-platform/catalog-sync/README.md).
+`python app.py`). Its README and source live in the `lowres-platform` repo
+(a private companion repo, checked out as a sibling of this one).
 
 ---
 

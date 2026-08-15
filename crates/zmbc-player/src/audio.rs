@@ -117,6 +117,7 @@ pub(crate) struct AudioEngine {
 }
 
 impl AudioEngine {
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn new(
         frames: &[zmbc_core::ContainerBlock],
         audio_codec: AudioCodec,
@@ -334,7 +335,7 @@ impl AudioEngine {
                                     gop_frames.push(frame);
                                 }
                                 gop_frames.reverse();
-                                (gop_frames, OPUS_DECODE_RATE, ch_val as u16)
+                                (gop_frames, OPUS_DECODE_RATE, ch_val)
                             })
                         }
                         None => Err(

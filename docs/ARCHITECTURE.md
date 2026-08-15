@@ -9,10 +9,9 @@
 > [`README.md`](../README.md).
 >
 > **Infra split (2026-08-01):** Roadmap references to infra/platform work
-> below (§B.2, , , , , , ) now live in
-> [`../../lowres-platform/ROADMAP.md`](../../lowres-platform/ROADMAP.md) and
-> [`../../lowres-platform/KANBAN.md`](../../lowres-platform/KANBAN.md)
-> (milestones 0.1.0 / 0.2.0 / 0.3.0). § IDs kept verbatim; `ROADMAP.md`
+> below (§B.2, , , , , , ) now live in a
+> private companion repo (`lowres-platform`; milestones
+> 0.1.0 / 0.2.0 / 0.3.0). § IDs kept verbatim; `ROADMAP.md`
 > here holds stubs pointing at them.
 
 **Downstream deployment:** The primary deployment of this platform is
@@ -961,7 +960,7 @@ flowchart TB
     BUILD --> WASM["wasm-pack build crates/zmbc-decoder-wasm"]
     WASM --> WASM_OUT["zmbc_decoder_wasm_bg.wasm"]
     BUILD --> ENC_WASM["wasm-pack build crates/zmbc-encoder-wasm"]
-    ENC_WASM --> ENC_WASM_OUT["zmbc_web_encoder_bg.wasm"]
+    ENC_WASM --> ENC_WASM_OUT["zmbc_encoder_wasm_bg.wasm"]
 
     WASM_OUT --> BROWSER["frontend/zmbc-web-platform/
 (Vite + TS)

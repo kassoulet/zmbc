@@ -35,7 +35,6 @@
 use std::io::Cursor;
 use std::path::Path;
 
-use crc32c::crc32c_append;
 use zmbc_core::container_block::ContainerBlock;
 use zmbc_core::{write_chunk, INDEX_ENTRY_SIZE_AT_START, ZIDX_AT_START_COUNT_SIZE};
 use zmbc_core::{

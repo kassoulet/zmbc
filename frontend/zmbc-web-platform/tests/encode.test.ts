@@ -1,5 +1,5 @@
 /**
- * End-to-end test for the zmbc-web-encoder wasm module.
+ * End-to-end test for the zmbc-encoder-wasm wasm module.
  *
  * Builds a minimal AVI file containing a single uncompressed ZMBV keyframe
  * (pal8, 4×1 px), then exercises the full wasm API:
@@ -32,7 +32,7 @@ import {
 // ── Wasm module load (dev build, works around V8/Node externref bug) ──
 
 const wasmPath = fileURLToPath(
-  new URL("../pkg-encoder-dev/zmbc_web_encoder_bg.wasm", import.meta.url),
+  new URL("../pkg-encoder-dev/zmbc_encoder_wasm_bg.wasm", import.meta.url),
 );
 const wasmModule = new WebAssembly.Module(readFileSync(wasmPath));
 
@@ -168,7 +168,7 @@ describe("estimatePeakMemory", () => {
 
 // ── Integration tests ──────────────────────────────────────────────────
 
-describe("zmbc-web-encoder wasm API", () => {
+describe("zmbc-encoder-wasm wasm API", () => {
   let aviBytes: Uint8Array;
 
   beforeAll(() => {
@@ -176,14 +176,14 @@ describe("zmbc-web-encoder wasm API", () => {
   });
 
   it("probe_avi detects ZMBV in the fixture", async () => {
-    const { default: init, probe_avi } = await import("zmbc-web-encoder");
+    const { default: init, probe_avi } = await import("zmbc-encoder-wasm");
     await init(wasmModule);
 
     expect(probe_avi(aviBytes)).toBe(true);
   });
 
   it("probe_avi returns false for non-AVI garbage", async () => {
-    const { default: init, probe_avi } = await import("zmbc-web-encoder");
+    const { default: init, probe_avi } = await import("zmbc-encoder-wasm");
     await init(wasmModule);
 
     expect(probe_avi(new Uint8Array(0))).toBe(false);
@@ -191,7 +191,7 @@ describe("zmbc-web-encoder wasm API", () => {
   });
 
   it("probe_avi_details returns correct metadata", async () => {
-    const { default: init, probe_avi_details } = await import("zmbc-web-encoder");
+    const { default: init, probe_avi_details } = await import("zmbc-encoder-wasm");
     await init(wasmModule);
 
     const meta = probe_avi_details(aviBytes);
@@ -208,7 +208,7 @@ describe("zmbc-web-encoder wasm API", () => {
   });
 
   it("probe_avi_details reports audio metadata for AVI with PCM audio", async () => {
-    const { default: init, probe_avi_details } = await import("zmbc-web-encoder");
+    const { default: init, probe_avi_details } = await import("zmbc-encoder-wasm");
     await init(wasmModule);
 
     const avi = buildAviWithAudio();
@@ -225,7 +225,7 @@ describe("zmbc-web-encoder wasm API", () => {
   });
 
   it("probe_avi_details throws on garbage input", async () => {
-    const { default: init, probe_avi_details } = await import("zmbc-web-encoder");
+    const { default: init, probe_avi_details } = await import("zmbc-encoder-wasm");
     await init(wasmModule);
 
     expect(() => probe_avi_details(new Uint8Array(0))).toThrow();
@@ -233,7 +233,7 @@ describe("zmbc-web-encoder wasm API", () => {
   });
 
   it("encode_avi produces a valid .zmbc with correct header", async () => {
-    const { default: init, encode_avi } = await import("zmbc-web-encoder");
+    const { default: init, encode_avi } = await import("zmbc-encoder-wasm");
     await init(wasmModule);
 
     const zmbc = encode_avi(aviBytes, 1, 19, 1);
@@ -246,14 +246,14 @@ describe("zmbc-web-encoder wasm API", () => {
   });
 
   it("encode_avi rejects non-ZMBV AVI input", async () => {
-    const { default: init, encode_avi } = await import("zmbc-web-encoder");
+    const { default: init, encode_avi } = await import("zmbc-encoder-wasm");
     await init(wasmModule);
 
     expect(() => encode_avi(new Uint8Array(100), 1, 19, 1)).toThrow();
   });
 
   it("encode_avi_with_progress fires the progress callback", async () => {
-    const { default: init, encode_avi_with_progress } = await import("zmbc-web-encoder");
+    const { default: init, encode_avi_with_progress } = await import("zmbc-encoder-wasm");
     await init(wasmModule);
 
     const progressFn = vi.fn();
@@ -279,7 +279,7 @@ describe("zmbc-web-encoder wasm API", () => {
   });
 
   it("encode_avi_with_progress fires for each GOP with multiple GOPs", async () => {
-    const { default: init, encode_avi_with_progress } = await import("zmbc-web-encoder");
+    const { default: init, encode_avi_with_progress } = await import("zmbc-encoder-wasm");
     await init(wasmModule);
 
     const multiAvi = buildMultiFrameAvi(3);
@@ -308,7 +308,7 @@ describe("zmbc-web-encoder wasm API", () => {
   });
 
   it("encode_avi_with_progress fires early and monotonically for many-frame AVIs (no probe phase)", async () => {
-    const { default: init, encode_avi_with_progress } = await import("zmbc-web-encoder");
+    const { default: init, encode_avi_with_progress } = await import("zmbc-encoder-wasm");
     await init(wasmModule);
 
     // 320 frames, GOP size 64 → 5 GOPs. removed the content-zoom
@@ -352,7 +352,7 @@ describe("zmbc-web-encoder wasm API", () => {
   });
 
   it("encode_avi correctly handles misleading biBitCount=32 header with RGB565 stream", async () => {
-    const { default: init, encode_avi } = await import("zmbc-web-encoder");
+    const { default: init, encode_avi } = await import("zmbc-encoder-wasm");
     await init(wasmModule);
 
     const avi = buildRgb565Bitcount32Avi();
@@ -374,7 +374,7 @@ describe("zmbc-web-encoder wasm API", () => {
   // covers the fix end-to-end through the wasm module.
 
   it("probe_avi_details skips DOSBox zero-length video chunks", async () => {
-    const { default: init, probe_avi_details } = await import("zmbc-web-encoder");
+    const { default: init, probe_avi_details } = await import("zmbc-encoder-wasm");
     await init(wasmModule);
 
     const avi = buildAviWithEmptyChunks();
@@ -388,7 +388,7 @@ describe("zmbc-web-encoder wasm API", () => {
   });
 
   it("encode_avi skips DOSBox zero-length video chunks", async () => {
-    const { default: init, encode_avi } = await import("zmbc-web-encoder");
+    const { default: init, encode_avi } = await import("zmbc-encoder-wasm");
     await init(wasmModule);
 
     const avi = buildAviWithEmptyChunks();
@@ -404,7 +404,7 @@ describe("zmbc-web-encoder wasm API", () => {
   });
 
   it("probe_avi_details reports 0 frames for all-empty AVI", async () => {
-    const { default: init, probe_avi_details } = await import("zmbc-web-encoder");
+    const { default: init, probe_avi_details } = await import("zmbc-encoder-wasm");
     await init(wasmModule);
 
     // Degenerate edge case: every video chunk is zero-length.
@@ -416,7 +416,7 @@ describe("zmbc-web-encoder wasm API", () => {
   });
 
   it("encode_avi rejects all-empty AVI with a clean error", async () => {
-    const { default: init, encode_avi } = await import("zmbc-web-encoder");
+    const { default: init, encode_avi } = await import("zmbc-encoder-wasm");
     await init(wasmModule);
 
     // No real frames after skipping the empty chunks → the encoder must

@@ -71,25 +71,26 @@ let stateful: any = null;
 
 // ── Opus via WebCodecs ──────────────────────────────────────────────────
 //
-// The wasm build's pure-Rust Opus decoder runs at ~0.76x real-time (a
-// 255-packet GOP costs ~6.7s to decode 5.1s of audio), which no amount of
-// scheduling can hide. When the browser exposes `AudioDecoder` we ask the
-// wasm decoder to hand over raw packets instead and decode them natively
-// here; otherwise `passthrough` stays false and nothing changes.
+// WebCodecs `AudioDecoder` is the ONLY Opus path: the wasm build's pure-Rust
+// decoder ran below real-time (~0.76×, a 255-packet GOP costs ~6.7s to decode
+// 5.1s of audio), so the wasm decoder always hands over raw packets and we
+// decode them natively here. On a browser without `AudioDecoder` support the
+// probe below stays negative and Opus GOPs play SILENT — there is no fallback
+// anymore.
 let opusDecoder: WebCodecsOpusDecoder | null = null;
 let passthrough = false;
 
 let probed = false;
 
 /**
- * Probe once, then apply to a freshly constructed decoder instance.
+ * Probe once, then create the WebCodecs decoder.
  *
  * `probed` is separate from `passthrough` because a *negative* result must
  * stick: `resetState` builds a new decoder on every seek, and re-probing there
  * would put an await on the seek path forever on browsers that will never
  * support it.
  */
-async function enablePassthrough(dec: any): Promise<void> {
+async function enablePassthrough(): Promise<void> {
   if (!probed) {
     probed = true;
     if (await webCodecsOpusSupported()) {
@@ -101,16 +102,15 @@ async function enablePassthrough(dec: any): Promise<void> {
       }
     }
   }
-  if (passthrough) dec.set_opus_passthrough(true);
 }
 
 /**
- * Read the decoder's audio, decoding raw Opus through `AudioDecoder` when the
- * wasm side passed packets through. Returns bytes in the same planar-f32 shape
- * the wasm decoder produces, so the message contract is unchanged.
+ * Read the decoder's audio, decoding raw Opus through `AudioDecoder`. Returns
+ * bytes in the same planar-f32 shape the wasm decoder produced, so the
+ * message contract is unchanged.
  *
  * A WebCodecs failure degrades this GOP to silence rather than failing the
- * block — the same policy the wasm path applies to a bad Opus table, and for
+ * block — the same policy the wasm path applied to a bad Opus table, and for
  * the same reason: the pixels decoded fine.
  */
 async function readAudio(dec: any): Promise<{
@@ -121,13 +121,21 @@ async function readAudio(dec: any): Promise<{
 }> {
   const raw: Uint8Array = dec.last_audio;
   const bytes = raw?.length > 0 ? raw.slice(0) : null;
-  if (!bytes || !dec.last_audio_raw_opus || !opusDecoder) {
+  if (!bytes) return { bytes: null, pcm: false, sampleRate: 0, channels: 0 };
+  if (!dec.last_audio_raw_opus) {
+    // Compressed FLAC blob — the player decodes it via decodeAudioData.
     return {
       bytes,
-      pcm: dec.last_audio_pcm,
+      pcm: false,
       sampleRate: dec.last_audio_sample_rate,
       channels: dec.last_audio_channels,
     };
+  }
+  if (!opusDecoder) {
+    // Raw Opus packets but no WebCodecs `AudioDecoder` — there is no
+    // fallback anymore, so this GOP plays SILENT rather than shipping
+    // undecoded packets as if they were PCM.
+    return { bytes: null, pcm: false, sampleRate: 0, channels: 0 };
   }
   const channels: number = dec.last_audio_channels;
   const sampleRate: number = dec.last_audio_sample_rate;
@@ -187,12 +195,12 @@ async function handleMessage(e: MessageEvent): Promise<void> {
       case "loadFromArrayBuffer": {
         const buf = new Uint8Array(data.buffer);
         stateful = new wasm.ZmbcWasmDecoder(buf);
-        await enablePassthrough(stateful);
+        await enablePassthrough();
         const footerIndex: FooterIndexEntry[] = stateful.footer_index ?? [];
         self.postMessage({
           id,
           type: "loaded",
-          audioBackend: passthrough ? "webcodecs" : "wasm",
+          audioBackend: passthrough ? "webcodecs" : "unavailable",
           header: stateful.header,
           bpp: stateful.bpp,
           frameCount: stateful.frame_count,
@@ -207,14 +215,14 @@ async function handleMessage(e: MessageEvent): Promise<void> {
         const hb = new Uint8Array(data.headerBytes);
         const entries = data.indexEntries as FooterIndexEntry[];
         stateful = wasm.ZmbcWasmDecoder.newStreaming(hb, entries);
-        await enablePassthrough(stateful);
-        // Report which audio backend won the probe: on a browser without
-        // WebCodecs the wasm fallback decodes Opus below real-time, and the
-        // F1 overlay is where a user would look to find that out.
+        await enablePassthrough();
+        // Report the audio backend for the F1 overlay: WebCodecs is the only
+        // Opus path, so a browser without it gets silent Opus and the overlay
+        // is where a user would look to find that out.
         self.postMessage({
           id,
           type: "streamingLoaded",
-          audioBackend: passthrough ? "webcodecs" : "wasm",
+          audioBackend: passthrough ? "webcodecs" : "unavailable",
         });
         break;
       }
@@ -256,22 +264,31 @@ async function handleMessage(e: MessageEvent): Promise<void> {
         const blockBytes = new Uint8Array(data.blockBytes);
         const res = stateful.decode_gop_audio_only(blockBytes, data.gopStartFrame);
         let pcm: Uint8Array | null = res ? res.pcm : null;
-        if (res?.rawOpus && opusDecoder && pcm) {
-          try {
-            const planar = await opusDecoder.decodeGop({
-              payload: pcm,
-              packetLens: res.packetLens,
-              preSkip: res.preSkip,
-              spanSamples: res.spanSamples,
-              channels: res.channels,
-              sampleRate: res.sampleRate,
-            });
-            pcm = new Uint8Array(planar.buffer, planar.byteOffset, planar.byteLength);
-          } catch (err) {
-            // Prefetch is an optimisation; a failure here must not break the
-            // walk. The boundary will decode this GOP's audio itself.
-            console.warn("[zm-worker] WebCodecs Opus prefetch failed —", err);
+        if (res?.rawOpus) {
+          // Raw Opus packets: only decodable through WebCodecs, which is the
+          // only Opus path. Without it the prefetch can't produce PCM, and
+          // handing the raw packets to the timeline as if they were PCM would
+          // be worse than no prefetch — skip the GOP (boundary plays it
+          // silent).
+          if (!opusDecoder) {
             pcm = null;
+          } else if (pcm) {
+            try {
+              const planar = await opusDecoder.decodeGop({
+                payload: pcm,
+                packetLens: res.packetLens,
+                preSkip: res.preSkip,
+                spanSamples: res.spanSamples,
+                channels: res.channels,
+                sampleRate: res.sampleRate,
+              });
+              pcm = new Uint8Array(planar.buffer, planar.byteOffset, planar.byteLength);
+            } catch (err) {
+              // Prefetch is an optimisation; a failure here must not break the
+              // walk. The boundary will decode this GOP's audio itself.
+              console.warn("[zm-worker] WebCodecs Opus prefetch failed —", err);
+              pcm = null;
+            }
           }
         }
         const copy = pcm && pcm.length > 0 ? pcm.slice(0) : null;
@@ -371,7 +388,7 @@ async function handleMessage(e: MessageEvent): Promise<void> {
         const hb = new Uint8Array(data.headerBytes);
         const entries = data.indexEntries as FooterIndexEntry[];
         stateful = wasm.ZmbcWasmDecoder.newStreaming(hb, entries);
-        await enablePassthrough(stateful);
+        await enablePassthrough();
         self.postMessage({ id, type: "stateReset" });
         break;
       }

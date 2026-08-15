@@ -35,17 +35,18 @@ frontend/zmbc-web-player-shared/pnpm-lock.yaml
 backend/zmbc-encode-farm/data-test/
 # backend/zmbc-encode-farm test data (created by config.test.yaml)
 /zmbc-encoder/TEST_BLOCK_FIX_SNIPPET.txt
+# ── Editor backups ─────────────────────────────────────────────────────────
+*.bak
+
 # ── Frontend build artifacts ───────────────────────────────────────────────
 frontend/zmbc-web-platform/dev.log
 frontend/zmbc-web-platform/dev_server.log
 frontend/zmbc-web-platform/dist/
-frontend/zmbc-web-platform/package-lock.json
 frontend/zmbc-web-platform/pkg/
 frontend/zmbc-web-platform/pkg-dev/
 frontend/zmbc-web-platform/pkg-encoder/
 frontend/zmbc-web-platform/pkg-encoder-dev/
 frontend/zmbc-web-platform/test-results/
-frontend/zmbc-web-player-shared/package-lock.json
 
 # ── Python virtual environments ────────────────────────────────────────────
 .venv/

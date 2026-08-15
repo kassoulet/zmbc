@@ -2,6 +2,7 @@
 name = "zmbc-core"
 version = "0.1.0"
 license = "MIT OR Apache-2.0"
+repository = "https://github.com/kassoulet/zmbc"
 edition = "2021"
 description = "Shared core library for the ZMBC Video Platform — format types, header parsing, and frame iteration"
 rust-version = "1.97.0"

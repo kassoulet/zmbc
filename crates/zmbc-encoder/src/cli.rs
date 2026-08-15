@@ -316,9 +316,9 @@ pub(crate) enum Commands {
         meta: Vec<String>,
     },
 
-    /// Display header info for a.zmbc file.
+    /// Display header info for a .zmbc file.
     Info {
-        /// Path to the.zmbc file.
+        /// Path to the .zmbc file.
         #[arg(short, long)]
         input: String,
 

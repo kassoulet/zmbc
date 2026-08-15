@@ -18,7 +18,7 @@ import { escapeHtml } from "zmbc-web-player-shared/dom";
 import { formatSize, setupDropZone } from "zmbc-web-player-shared/dom-helpers";
 import { navigate } from "./router";
 import { getCurrentUser } from "./auth";
-import { resolveLinkUrl, resolveMediaUrl, uploadEndpoint } from "./media-base";
+import { resolveLinkUrl, resolveMediaUrl, uploadEndpoint, uploadToken } from "./media-base";
 import {
   compressionMode,
   describeTranscodeSettings,
@@ -27,7 +27,7 @@ import {
   type TranscodeSettings,
 } from "./transcode-config";
 import { pixelFormatLabel, audioLabel } from "zmbc-web-player-shared/format-helpers";
-import encoderInit, { probe_avi_details, type AviMetadata } from "zmbc-web-encoder";
+import encoderInit, { probe_avi_details, type AviMetadata } from "zmbc-encoder-wasm";
 import { PouetSearch, type PouetCandidate, type RankStatus } from "zmbc-web-player-shared/pouet";
 import {
   parseGopStats,
@@ -225,8 +225,6 @@ export async function renderUpload(container: HTMLElement): Promise<void> {
   // Download result buttons
   document.getElementById("upload-download-btn")?.addEventListener("click", downloadZmbc);
   document.getElementById("upload-download-meta-btn")?.addEventListener("click", downloadZmbcWithMeta);
-  document.getElementById("upload-reveal-meta-btn")?.addEventListener("click", revealMetaEditor);
-  // start-over-btn is wired to resetToIdle below (after resetToIdle is defined)
 
   // Compression toggle
   const compToggle = document.getElementById("upload-comp-toggle")!;
@@ -293,9 +291,6 @@ export async function renderUpload(container: HTMLElement): Promise<void> {
 
   document.getElementById("upload-change-btn")!.addEventListener("click", resetToIdle);
   document.getElementById("upload-change-btn-2")?.addEventListener("click", resetToIdle);
-
-  // Start-over from transcode result — reuse resetToIdle (defined above)
-  document.getElementById("upload-start-over-btn")?.addEventListener("click", resetToIdle);
 
   // Open actions
   document.getElementById("upload-open-watch")!.addEventListener("click", () => {
@@ -1401,6 +1396,14 @@ async function startUpload(): Promise<void> {
 
 // ── S3 Upload (Presigned POST) ────────────────────────────────────────
 
+/** `Authorization: Bearer` header for the presign relay, when a token is
+ *  configured (the relay's write endpoints are token-gated; see
+ *  backend/zmbc-s3-presign). Empty object = no auth (local dev). */
+function presignAuthHeaders(): Record<string, string> {
+  const token = uploadToken();
+  return token ? { Authorization: `Bearer ${token}` } : {};
+}
+
 async function uploadToS3(): Promise<void> {
   const uploadUrl = uploadEndpoint();
   if (!uploadUrl) {
@@ -1430,7 +1433,7 @@ async function uploadToS3(): Promise<void> {
     console.log("[upload] Requesting presigned POST token…");
     const resp = await fetch(uploadUrl, {
       method: "POST",
-      headers: { "Content-Type": "application/json" },
+      headers: { "Content-Type": "application/json", ...presignAuthHeaders() },
       body: JSON.stringify({
         filename: sanitizeFilename(fileName),
         fileSize,
@@ -1490,6 +1493,8 @@ async function uploadToS3(): Promise<void> {
   await new Promise<void>((resolve, reject) => {
     const xhr = new XMLHttpRequest();
     xhr.open("POST", presignedUrl, true);
+    const token = uploadToken();
+    if (token) xhr.setRequestHeader("Authorization", `Bearer ${token}`);
 
     let lastLoggedPct = -1;
     let avifRampTimer: ReturnType<typeof setInterval> | null = null;
@@ -1874,7 +1879,7 @@ async function uploadMetaSidecar(): Promise<void> {
   // 1. Fetch presigned POST details
   const resp = await fetch(uploadUrl, {
     method: "POST",
-    headers: { "Content-Type": "application/json" },
+    headers: { "Content-Type": "application/json", ...presignAuthHeaders() },
     body: JSON.stringify({
       filename: metaFilename,
       fileSize: blob.size,
@@ -1905,6 +1910,8 @@ async function uploadMetaSidecar(): Promise<void> {
   await new Promise<void>((resolve, reject) => {
     const xhr = new XMLHttpRequest();
     xhr.open("POST", presignedUrl, true);
+    const token = uploadToken();
+    if (token) xhr.setRequestHeader("Authorization", `Bearer ${token}`);
     xhr.onload = () => {
       if (xhr.status >= 200 && xhr.status < 300) resolve();
       else reject(new Error(`Meta upload failed (HTTP ${xhr.status})`));
@@ -2056,15 +2063,6 @@ function downloadZmbcWithMeta(): void {
 }
 
 /** Reveal the metadata editor below the download result. */
-function revealMetaEditor(): void {
-  showMetaSection();
-  const metaSection = document.getElementById("upload-meta-section");
-  if (metaSection) {
-    metaSection.scrollIntoView({ behavior: "smooth" });
-    document.getElementById("meta-title")?.focus();
-  }
-}
-
 // ── Save As (Download) ────────────────────────────────────────────────
 
 function saveAs(): void {

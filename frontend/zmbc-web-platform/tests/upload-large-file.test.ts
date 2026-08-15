@@ -17,7 +17,7 @@
 
 import { describe, it, expect, vi, afterEach, beforeEach } from "vitest";
 
-vi.mock("zmbc-web-encoder", () => ({
+vi.mock("zmbc-encoder-wasm", () => ({
   default: vi.fn(async () => {}),
   probe_avi_details: vi.fn(() => null),
 }));

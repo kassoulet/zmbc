@@ -1074,9 +1074,11 @@ mod tests {
         // A non-Opus §6.35 block must NOT trigger the table read — the
         // payload bytes after the 15-byte block belong to video/audio.
         let (video, k) = build_synthetic_gop_video();
-        let mut audio = GopAudioStream::default();
-        audio.gop_audio_compressed = 4;
-        audio.gop_audio_payload = vec![0xAA; 4];
+        let audio = GopAudioStream {
+            gop_audio_compressed: 4,
+            gop_audio_payload: vec![0xAA; 4],
+            ..GopAudioStream::default()
+        };
         let block = GopBlock::with_audio(k, video, audio, 8, 8, 0xFF)
             .with_time_audio(Some(sample_time_audio())); // codec Flac (1)
 

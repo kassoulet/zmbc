@@ -555,23 +555,23 @@ describe("Audio decode backend", () => {
   const opus = (over = {}) =>
     makeData({ header: { ...makeData().header, audio_codec: 2 }, ...over });
 
-  it("flags the wasm fallback, which decodes below real-time", () => {
-    // This is the difference between smooth playback and a multi-second
-    // stall at every GOP boundary (PERF.md §6), so it must be visible.
-    const html = buildDetailsOverlayHTML(opus({ audioBackend: "wasm" }));
+  it("flags a missing AudioDecoder, which means silent Opus", () => {
+    // WebCodecs is the only Opus path (the pure-Rust wasm decoder was
+    // removed — PERF.md §6), so its absence must be visible.
+    const html = buildDetailsOverlayHTML(opus({ audioBackend: "unavailable" }));
     expect(html).toContain("Audio decode");
-    expect(html).toContain("below real-time");
+    expect(html).toContain("no AudioDecoder");
   });
 
   it("reports WebCodecs as healthy", () => {
     const html = buildDetailsOverlayHTML(opus({ audioBackend: "webcodecs" }));
     expect(html).toContain("WebCodecs");
-    expect(html).not.toContain("below real-time");
+    expect(html).not.toContain("no AudioDecoder");
   });
 
   it("says nothing about a backend for non-Opus files", () => {
     const html = buildDetailsOverlayHTML(
-      makeData({ header: { ...makeData().header, audio_codec: 1 }, audioBackend: "wasm" }),
+      makeData({ header: { ...makeData().header, audio_codec: 1 }, audioBackend: "unavailable" }),
     );
     expect(html).not.toContain("Audio decode");
   });

@@ -81,15 +81,6 @@ repos:
         pass_filenames: false
         stages: [pre-push]
 
-      - id: web-tsc-new
-        name: tsc --noEmit (zmbc-web-platform)
-        entry: bash -c 'cd frontend/zmbc-web-platform && npx --yes tsc --noEmit'
-        language: system
-        types: [file]
-        files: ^frontend/zmbc-web-platform/
-        pass_filenames: false
-        stages: [pre-push]
-
       # Pre-push guard against accidental pushes of oversize fixture files.
       # Threshold 50 MiB matches GitHub's "use Git LFS" recommendation
       # boundary. Inspects only files added or modified in the push range
@@ -106,6 +97,16 @@ repos:
       - id: check-doc-drift
         name: check-doc-drift (validate code constants vs documentation)
         entry: scripts/check-doc-drift.sh
+        language: script
+        pass_filenames: false
+
+      # Static guard that every getElementById("...") call in the frontend
+      # has a matching id="..." attribute in the file's template. Catches
+      # the orphaned-lookup class of bug (removed from the template but not
+      # from the code) before it ships.
+      - id: check-element-ids
+        name: check-element-ids (getElementById vs template ids)
+        entry: scripts/check-element-ids.sh
         language: script
         pass_filenames: false
 

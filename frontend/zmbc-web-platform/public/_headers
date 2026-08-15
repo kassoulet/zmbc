@@ -24,7 +24,8 @@
 # .zmbc payloads are write-once, and the player fetches them as many small
 # HTTP Range requests — without an explicit lifetime every seek back into an
 # already-played GOP is a fresh origin round-trip. Covers any .zmbc shipped in
-# the build output (e.g. public/fixtures/).
+# the build output (e.g. public/data/demo.zmbc). Test fixtures are pruned from
+# the deploy artifact (see .github/workflows/deploy-web-platform.yml).
 #
 # NOTE: media for a real deployment is served from the media bucket/CDN, NOT by
 # this host, so this rule does not reach it. Set the equivalent there — as S3

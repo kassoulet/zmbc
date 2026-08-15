@@ -2,6 +2,7 @@
 name = "zmbv-decoder"
 version = "0.1.0"
 license = "MIT OR Apache-2.0"
+repository = "https://github.com/kassoulet/zmbc"
 edition = "2021"
 description = "Self-contained ZMBV bitstream decoder (keyframes + delta/motion frames)"
 rust-version = "1.97.0"

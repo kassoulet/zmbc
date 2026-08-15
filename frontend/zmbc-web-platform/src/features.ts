@@ -24,9 +24,10 @@
  *   ZMBC_LANDING          — opt-IN landing mode: the default `#/` route
  *                          renders the ZMBC presentation page (hero +
  *                          embedded web player + in-browser encoder)
- *                          instead of the browse gallery. Used by the
- *                          GitHub Pages site (`.github/workflows/pages.yml`).
- *                          No gallery or playlist is shown in this mode.
+ *                          instead of the browse gallery. Opt-in at build
+ *                          time via the `ZMBC_LANDING` env var (see
+ *                          `vite.config.ts`). No gallery or playlist is
+ *                          shown in this mode.
  *
  * ## How configuration reaches the browser
  *

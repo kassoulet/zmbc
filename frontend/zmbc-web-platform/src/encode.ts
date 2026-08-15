@@ -9,7 +9,7 @@ import { formatSize, setupDropZone } from "zmbc-web-player-shared/dom-helpers";
 import init, {
   probe_avi_details,
   type AviMetadata,
-} from "zmbc-web-encoder";
+} from "zmbc-encoder-wasm";
 import { navigate } from "./router";
 import {
   compressionMode,

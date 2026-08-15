@@ -325,15 +325,15 @@ size: a 33 KiB block and a 185 KiB block both cost ~6.7 s, because both carry
 The cause was the pure-Rust `vendor/opus-decoder`, at ~26 ms per 20 ms packet —
 **0.76× real-time**. Below real-time is a structural fact, not a scheduling
 problem: decode-ahead cannot hide work that outlasts the playback it hides
-behind. A native measurement
-(`cargo test --release -p zmbc-decoder-wasm --test opus_decode_bench --
---ignored --nocapture`) puts the same crate at 2.9× real-time against libopus's
+behind. A native measurement (the `opus_decode_bench.rs` probe, since removed
+with the crate in ) put the same crate at 2.9× real-time against libopus's
 ~200×, so wasm costs ~4× on top of a crate that was already ~70× slow.
 
-Opus now goes to the browser's WebCodecs `AudioDecoder`
-(`set_opus_passthrough`), with the wasm decoder as the fallback. **Do not
-"optimise" this back into wasm**, and note that `--no-opt` in §4 is unrelated:
-it is a deliberate V8 workaround and was never the audio bottleneck.
+Opus now goes exclusively to the browser's WebCodecs `AudioDecoder`: the
+pure-Rust wasm decode path was **removed**, so the wasm decoder only
+hands raw packets over — a browser without `AudioDecoder` gets silent Opus.
+**Do not "optimise" this back into wasm**, and note that `--no-opt` in §4 is
+unrelated: it is a deliberate V8 workaround and was never the audio bottleneck.
 
 ---
 

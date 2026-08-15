@@ -17,7 +17,24 @@ feature-depth = 1
 [advisories]
 # Ignored advisories — add advisory IDs here when a patch isn't available.
 # Format: "RUSTSEC-0000-0000" or { id = "RUSTSEC-0000-0000", reason = "..." }
-ignore = []
+ignore = [
+    # audiopus_sys (via the `opus` crate) is unmaintained; no safe upgrade
+    # exists. Used to ENCODE Opus audio in the desktop player and encoder;
+    # decode is native in the browser (WebCodecs) and libopus in the player.
+    { id = "RUSTSEC-2026-0150", reason = "opus/audiopus_sys unmaintained with no successor; encode-only use, pinned by the `opus` crate" },
+    # paste is a tiny, stable proc-macro (used by rav1e -> ravif) whose
+    # maintainer stepped away. Maintenance notice only, no vulnerability and
+    # no safe upgrade.
+    { id = "RUSTSEC-2024-0436", reason = "unmaintained notice only; trivial proc-macro, no patched release exists" },
+    # ttf-parser (font parsing, desktop player via ab_glyph/winit) is
+    # unmaintained upstream; no safe upgrade is available.
+    { id = "RUSTSEC-2026-0192", reason = "unmaintained with no safe upgrade; font parsing in the desktop player only" },
+    # quick-xml <0.41 DoS advisories. Pinned at 0.39 by wayland-scanner
+    # (winit 0.30), which only parses trusted wayland protocol XML at build
+    # time; upgrade blocked until winit is bumped.
+    { id = "RUSTSEC-2026-0194", reason = "build-time wayland protocol parsing only; upgrade blocked by winit 0.30 -> wayland-scanner pin" },
+    { id = "RUSTSEC-2026-0195", reason = "build-time wayland protocol parsing only; upgrade blocked by winit 0.30 -> wayland-scanner pin" },
+]
 
 [licenses]
 # Workspace is dual-licensed MIT / Apache-2.0. The allow list covers all
@@ -37,6 +54,8 @@ allow = [
     "BSD-2-Clause",
     "OFL-1.1",
     "Ubuntu-font-1.0",
+    # libfuzzer-sys (fuzz targets only, excluded from the release cycle)
+    "NCSA",
 ]
 # Minimum confidence for auto-detecting licenses from license text
 confidence-threshold = 0.8

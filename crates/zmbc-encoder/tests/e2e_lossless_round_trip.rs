@@ -1437,9 +1437,7 @@ fn native_zmbv_avi_never_spawns_ffmpeg_or_ffprobe() {
         let shim = shim_dir.join(tool);
         std::fs::write(
             &shim,
-            format!(
-                "#!/bin/sh\nprintf '%s %s\\n' \"$0\" \"$*\" >> \"$ZMBC_E2E_SPAWN_LOG\"\nexit 1\n"
-            ),
+            "#!/bin/sh\nprintf '%s %s\\n' \"$0\" \"$*\" >> \"$ZMBC_E2E_SPAWN_LOG\"\nexit 1\n",
         )
         .expect("write shim");
         let mut perms = std::fs::metadata(&shim)

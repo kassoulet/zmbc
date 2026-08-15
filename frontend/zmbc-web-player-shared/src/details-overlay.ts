@@ -127,9 +127,11 @@ export interface DetailsOverlayData {
   /** Frame currently on screen, for the position readout. Optional so
    *  non-player callers can omit it. */
   currentFrame?: number;
-  /** Which decoder handles Opus. `wasm` runs below real-time (PERF.md §6),
-   *  so it is called out rather than shown as a neutral fact. */
-  audioBackend?: "webcodecs" | "wasm";
+  /** Which decoder handles Opus. WebCodecs is the only path (the pure-Rust
+   *  wasm decoder was removed — it ran below real-time, PERF.md §6);
+   *  `unavailable` means this browser lacks `AudioDecoder`, so Opus is
+   *  silent. */
+  audioBackend?: "webcodecs" | "unavailable";
   /** Boundary health from `gopTraceStats()`. */
   gopStats?: GopTraceStats;
   /** Total compressed size of the file, when known. */
@@ -190,15 +192,15 @@ export function buildDetailsOverlayHTML(data: DetailsOverlayData): string {
   const durationSec = fps > 0 ? data.frameCount / fps : 0;
   const posSec = fps > 0 && data.currentFrame !== undefined ? data.currentFrame / fps : null;
 
-  // The audio backend is the difference between smooth playback and a
-  // multi-second stall at every GOP boundary, so the slow one is flagged.
+  // WebCodecs is the only Opus path; its absence means silent audio, which
+  // must be visible rather than a mystery.
   const audioBackendRow =
     h.audio_codec === 2 && data.audioBackend
       ? row(
           "Audio decode",
           data.audioBackend === "webcodecs"
             ? ok("WebCodecs (native)")
-            : bad("wasm — below real-time"),
+            : bad("unavailable — no AudioDecoder"),
         )
       : "";
 

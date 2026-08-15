@@ -2,6 +2,7 @@
 name = "zmbc-encoder"
 version = "0.1.0"
 license = "MIT OR Apache-2.0"
+repository = "https://github.com/kassoulet/zmbc"
 edition = "2021"
 description = "CLI transcoder for creating .zmbc files from source captures"
 rust-version = "1.97.0"

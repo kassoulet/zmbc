@@ -8,7 +8,7 @@
 > **⚠️ Pre-1.0.** The wire format is still evolving in place. No backward-compatibility shims.
 > Pin to a commit if you need stability.
 
-**A complete toolkit for encoding, serving, and playing `.zmbc` video files — lossless, streamable, and 5× smaller than raw DOSBox/Amiga captures.** This repo provides everything you need to build your own `.zmbc` archive and viewing site: the container format, the codec, the encoder CLI, a desktop player, and a browser-based streaming web app.
+**A complete toolkit for encoding, serving, and playing `.zmbc` video files — lossless, streamable, and ~6× smaller than raw DOSBox/Amiga captures.** This repo provides everything you need to build your own `.zmbc` archive and viewing site: the container format, the codec, the encoder CLI, a desktop player, and a browser-based streaming web app.
 
 **Downstream deployment:** [**lowres**](https://lowres.stream) — a demoscene capture gallery — is the primary deployment of this platform. Fork the repo, swap the branding and S3 buckets, and you have your own site.
 
@@ -19,7 +19,7 @@
 Take any DOSBox capture (ZMBV-in-AVI with uncompressed PCM audio) —
 
 ```bash
-zmbc-encoder pack --from-video capture.avi -o archive.zmbc
+zmbc-encoder encode --from-video capture.avi -o archive.zmbc
 ```
 
 — and get a single `.zmbc` file that is:
@@ -65,7 +65,7 @@ Full rationale in [`docs/FORMAT.md`](docs/FORMAT.md).
 
 ```bash
 # 1. Encode (zstd compression, default)
-zmbc-encoder pack --from-video demo.avi -o demo.zmbc
+zmbc-encoder encode --from-video demo.avi -o demo.zmbc
 
 # 2. Play it
 zmbc-player demo.zmbc
@@ -98,7 +98,7 @@ Frame Count: 1234
 ### Encoder (`zmbc-encoder`)
 
 ```
-zmbc-encoder pack --from-video video.avi -o output.zmbc [FLAGS]
+zmbc-encoder encode --from-video video.avi -o output.zmbc [FLAGS]
 ```
 
 | Flag | Effect |
@@ -166,7 +166,7 @@ All files are lossless — bit-identical to source. Full breakdown: [`docs/COMPR
 | `zmbc-core` | `crates/zmbc-core` | Container + codec library (also compiles to wasm32) |
 | `zmbc-avi` | `crates/zmbc-avi` | In-process AVI demuxer + content zoom detection (native & WASM encoders) |
 | `zmbv-decoder` | `crates/zmbv-decoder` | Self-contained ZMBV bitstream decoder (DOSBox captures) |
-| `zmbc-encoder` | `crates/zmbc-encoder` | CLI transcoder: `pack` / `info` / `verify` |
+| `zmbc-encoder` | `crates/zmbc-encoder` | CLI transcoder: `encode` / `info` / `verify` |
 | `zmbc-player` | `crates/zmbc-player` | Desktop viewer (`egui`/`eframe`) |
 | `zmbc-inspect` | `crates/zmbc-inspect` | Multiformat analyzer for `.zmbc` |
 | `zmbc-decoder-wasm` | `crates/zmbc-decoder-wasm` | `wasm-bindgen` browser decoder |
@@ -186,7 +186,7 @@ All files are lossless — bit-identical to source. Full breakdown: [`docs/COMPR
 |---|---|
 | `scripts/zmbc-encode.sh` | Batch-encode with GOP/Opus variants in parallel |
 | `scripts/zmbc-concat.sh` | Concatenate multi-file captures into one `.zmbc` |
-| `scripts/local/up.sh` | Launch local dev infra (RustFS S3 + farm + web player) |
+| `backend/deploy/dev/up.sh` | Launch local dev infra (RustFS S3 + farm + web player) |
 
 [`scripts/local/`](scripts/local/) contains development scripts: local infra, compression benchmarks, historical benchmark tracking, and GOP data generation.
 

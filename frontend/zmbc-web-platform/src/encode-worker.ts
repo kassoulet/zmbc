@@ -7,7 +7,7 @@
  *   Worker → Main:  { type: "result", zmbcBytes }       — success
  *   Worker → Main:  { type: "error", message }           — failure
  *
- * The worker dynamically imports the `zmbc-web-encoder` wasm module and
+ * The worker dynamically imports the `zmbc-encoder-wasm` wasm module and
  * initialises it once on the first `encode` message.
  */
 
@@ -32,7 +32,7 @@ self.onmessage = async (e: MessageEvent) => {
     });
 
     // Single dynamic import — the module namespace contains everything.
-    const mod = await import("zmbc-web-encoder");
+    const mod = await import("zmbc-encoder-wasm");
     console.log("[encode-worker] WASM module loaded");
 
     if (!wasmReady) {

@@ -85,7 +85,7 @@ the top of `CHANGELOG.md`).
 | `0.3.0` | Better CRT shaders | 🔄 Planned |
 | `0.4.0` | Desktop player with ffmpeg (general player, ) | 🗓️ Future |
 | `0.5.0` | Parallel web encoder (§C.7) | 🗓️ Future |
-| `1.0.0` | Stable wire format, first public release | 🗓️ TBD |
+| `1.0.0` | Stable wire format (back-compat guarantee begins) | 🗓️ TBD |
 
 ---
 

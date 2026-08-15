@@ -41,15 +41,16 @@ Manual setup details:
 ### Building the WASM decoder
 
 ```bash
-wasm-pack build zmbc-decoder-wasm
+wasm-pack build crates/zmbc-decoder-wasm
 ```
 
 Builds the `zmbc-decoder-wasm` crate as a `.wasm` binary consumed by the Vite +
-TypeScript web players in `zmbc-web-platform/` and `zmbc-web-player-shared/`.
+TypeScript web players in `frontend/zmbc-web-platform/` and
+`frontend/zmbc-web-player-shared/`.
 
 ### Pre-commit hooks
 
-The repo uses [`prek`](https://github.com/kassoulet/prek) for local pre-commit
+The repo uses [`prek`](https://github.com/j178/prek) for local pre-commit
 checks (clippy + fmt). Install and activate:
 
 ```bash
@@ -63,6 +64,7 @@ This installs a `.git/hooks/pre-commit` that mirrors the CI gates:
 3. `bash -n` on shell scripts
 4. `scripts/check-doc-drift.sh`
 5. `scripts/check-mermaid.sh`
+6. `scripts/check-element-ids.sh`
 
 ## Before you push
 

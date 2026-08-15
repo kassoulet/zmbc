@@ -93,7 +93,7 @@ fn build_multi_resolution_zmbc() -> Vec<u8> {
     let mut zidx_content =
         Vec::with_capacity(ZIDX_AT_START_COUNT_SIZE + 2 * INDEX_ENTRY_SIZE_AT_START);
     zidx_content.extend_from_slice(&2u32.to_le_bytes());
-    for (chunk_size, block) in gop_chunk_sizes.iter().zip(gop_bytes.iter()) {
+    for (chunk_size, _block) in gop_chunk_sizes.iter().zip(gop_bytes.iter()) {
         zidx_content.extend_from_slice(&chunk_size.to_le_bytes());
         zidx_content.push(3u8); // 3 frames per GOP.
     }

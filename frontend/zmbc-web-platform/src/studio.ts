@@ -22,7 +22,7 @@ import { Decoder, HeaderInfo } from "zmbc-web-player-shared/decoder";
 import { pixelFormatLabel, audioLabel, compressionLabel } from "zmbc-web-player-shared/format-helpers";
 import { navigate } from "./router";
 import { autoLoginStudioEditor, configuredStudioEditor, isMockAuthEnabled, requireAuth } from "./auth";
-import { uploadEndpoint } from "./media-base";
+import { uploadEndpoint, uploadToken } from "./media-base";
 import { PouetSearch, type PouetCandidate } from "zmbc-web-player-shared/pouet";
 import {
   loadServerThumbgrid,
@@ -1094,9 +1094,13 @@ async function saveMeta(): Promise<void> {
     let presignedUrl: string;
     let presignedFields: Record<string, string> = {};
 
+    const token = uploadToken();
     const resp = await fetch(uploadUrl, {
       method: "POST",
-      headers: { "Content-Type": "application/json" },
+      headers: {
+        "Content-Type": "application/json",
+        ...(token ? { Authorization: `Bearer ${token}` } : {}),
+      },
       body: JSON.stringify({
         filename: metaFilename,
         fileSize: blob.size,
@@ -1129,6 +1133,7 @@ async function saveMeta(): Promise<void> {
     await new Promise<void>((resolve, reject) => {
       const xhr = new XMLHttpRequest();
       xhr.open("POST", presignedUrl, true);
+      if (token) xhr.setRequestHeader("Authorization", `Bearer ${token}`);
       xhr.onload = () => {
         if (xhr.status >= 200 && xhr.status < 300) resolve();
         else reject(new Error(`Upload failed (HTTP ${xhr.status})`));

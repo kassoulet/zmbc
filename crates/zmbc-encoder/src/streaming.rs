@@ -168,6 +168,7 @@ fn reserved_zidx_entries(probes: &[crate::ffmpeg::VideoProbe], interval_frames: 
         .max(1)
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn run_encode_from_video(
     video_paths: &[String],
     external_audio: Option<&str>,
@@ -681,7 +682,7 @@ pub(crate) fn run_encode_from_video(
     if time_audio_forced {
         eprintln!("[zmbc-encoder] Opus audio: forcing per-GOP time-audio block (raw packet table)");
     }
-    let mut header = zmbc_encoder::header_factory::build_header(
+    let header = zmbc_encoder::header_factory::build_header(
         header_width,
         header_height,
         target_pf,
@@ -1739,7 +1740,7 @@ fn seal_gop_zoom(
     // Only accept a zoom whose base dims are the DOS candidate (and a
     // known DOS resolution) — a 4× vote on flat 640×400 content would
     // otherwise rescale to 160×100, a size no capture uses.
-    if n < 2 || src_w % n != 0 || src_h % n != 0 {
+    if n < 2 || !src_w.is_multiple_of(n) || !src_h.is_multiple_of(n) {
         return (default_w, default_h, frames);
     }
     let (bw, bh) = (src_w / n, src_h / n);

@@ -2,6 +2,7 @@
 name = "zmbc-worker-sheet"
 version = "0.1.0"
 license = "MIT OR Apache-2.0"
+repository = "https://github.com/kassoulet/zmbc"
 edition = "2021"
 description = "Server-side per-GOP thumbnail sheet encoder for the Cloudflare Worker — keyframe early-stop extraction, 64-cell sheet sharding, WebP q75 with PNG8 fallback. Builds for native (tests) and wasm32-unknown-unknown (Worker)."
 rust-version = "1.97.0"

@@ -56,7 +56,7 @@ pub fn zidx_gop_base_from_buffer(buffer: &[u8]) -> Option<u64> {
     if buffer.len() < base + CHUNK_HEADER_SIZE {
         return None;
     }
-    if &buffer[base..base + 4] != FOOTER_MAGIC {
+    if buffer[base..base + 4] != FOOTER_MAGIC {
         return None;
     }
     let length = u32::from_le_bytes(buffer[base + 4..base + 8].try_into().ok()?);

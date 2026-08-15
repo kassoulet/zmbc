@@ -12,7 +12,7 @@
  * the `hidden` property of the inner elements directly, not computed
  * visibility.
  *
- * The `zmbc-web-encoder` WASM module is mocked so `renderEncode()`'s
+ * The `zmbc-encoder-wasm` WASM module is mocked so `renderEncode()`'s
  * `await init()` resolves without loading real WASM.
  *
  * @vitest-environment jsdom
@@ -23,7 +23,7 @@ import { describe, it, expect, vi, afterEach } from "vitest";
 // Mock the encoder WASM module: `renderEncode` awaits `init()` at the top of
 // the render path; resolving instantly keeps this test focused on the DOM
 // wiring. `probe_avi_details` is only used by the file-drop flow, never here.
-vi.mock("zmbc-web-encoder", () => ({
+vi.mock("zmbc-encoder-wasm", () => ({
   default: vi.fn(async () => {}),
   probe_avi_details: vi.fn(() => null),
 }));

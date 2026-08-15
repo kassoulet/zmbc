@@ -398,9 +398,9 @@ impl HeaderFlags {
         (self.0 & FLAG_AUDIO_PAYLOAD_RAW) != 0
     }
 
-    /// §E.7 at-start ZIDX is the only layout — there is no index-location
-    /// flag. Readers peek the chunk fourcc at [`FIRST_GOP_OFFSET`] to
-    /// detect index presence.
+    // §E.7 at-start ZIDX is the only layout — there is no index-location
+    // flag. Readers peek the chunk fourcc at [`FIRST_GOP_OFFSET`] to
+    // detect index presence.
 
     /// Set or clear the §R.9 raw-audio-payload flag.
     pub fn with_audio_payload_raw(self, on: bool) -> Self {

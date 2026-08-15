@@ -223,7 +223,6 @@ fn run_info_footer_details<W: Write>(
 ) -> Result<(), String> {
     let file = File::open(path).map_err(|e| format!("cannot open '{path}': {e}"))?;
     let seekable = SeekableZmbcReader::new(file).map_err(|e| format!("invalid .zmbc: {e}"))?;
-    let header = seekable.header();
 
     emit!(w, "=== SEEK INDEX ===");
     emit!(w, "Path:                {path}");

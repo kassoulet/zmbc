@@ -139,7 +139,7 @@ fn build_synthetic_zmbc(all_frames: &[Vec<u8>]) -> Vec<u8> {
     let mut zidx_content =
         Vec::with_capacity(ZIDX_AT_START_COUNT_SIZE + GOP_COUNT * INDEX_ENTRY_SIZE_AT_START);
     zidx_content.extend_from_slice(&(GOP_COUNT as u32).to_le_bytes());
-    for (chunk_size, block) in gop_chunk_sizes.iter().zip(gop_bytes.iter()) {
+    for (chunk_size, _block) in gop_chunk_sizes.iter().zip(gop_bytes.iter()) {
         zidx_content.extend_from_slice(&chunk_size.to_le_bytes());
         // 3 frames per GOP (K), well under the 255 cap.
         zidx_content.push(K.min(u8::MAX as u16) as u8);

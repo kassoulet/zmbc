@@ -184,7 +184,53 @@ for doc in "${DOCS[@]}"; do
     assert_lacks "KF_DEFAULT" "$doc" "600 frames"
 done
 
-# ===== Summary =================================================================
+# ===== Forbidden tokens ======================================================
+# CLI-surface drift: `zmbc-encoder` has no `pack` subcommand (renamed to
+# `encode`, 2026-08-02 — the CLI itself hard-rejects `pack`, fenced by the
+# e2e test `e2e_encode_rename_pack_is_rejected_and_help_lists_encode`). These
+# callers and current-state docs must never reference `zmbc-encoder pack` or
+# a bare `pack --from-video`, or the first command a visitor runs fails.
+# ROADMAP's dated changelog rows are historical records of the pre-rename
+# surface and are exempt.
+
+FORBIDDEN_FILES=(
+  README.md
+  crates/zmbc-encoder/README.md
+  backend/zmbc-encode-farm/README.md
+  backend/zmbc-encode-farm/app.py
+  backend/zmbc-encode-farm/avi-to-zmbc.sh
+  docs/CLI.md
+  docs/TESTS.md
+)
+
+for file in "${FORBIDDEN_FILES[@]}"; do
+    [[ -f "$file" ]] || { echo "WARN: $file not in repo, skipping forbidden-token check" >&2; continue; }
+    if grep -nE 'zmbc-encoder pack|pack --from-video' "$file"; then
+        while IFS= read -r line; do
+            [[ -z "$line" ]] && continue
+            FAIL_COUNT=$((FAIL_COUNT+1))
+            FAILED+=("forbidden-token,$file:$line")
+            printf "  FAIL  %-22s %-22s FORBIDDEN %q\n" "CLI surface" "$file" "$line" >&2
+        done < <(grep -nE 'zmbc-encoder pack|pack --from-video' "$file")
+    else
+        PASS_COUNT=$((PASS_COUNT+1))
+        printf "  PASS  %-22s %-22s lacks %q\n" "CLI surface" "$file" "zmbc-encoder pack"
+    fi
+done
+
+# ROADMAP exempts dated changelog rows (historical records of the pre-rename
+# surface), but flags any current-state mention of the removed subcommand.
+if grep -nE 'zmbc-encoder pack|pack --from-video' docs/ROADMAP.md | grep -vE '^[0-9]+:\| 2026-' >/dev/null; then
+    while IFS= read -r line; do
+        [[ -z "$line" ]] && continue
+        FAIL_COUNT=$((FAIL_COUNT+1))
+        FAILED+=("forbidden-token,docs/ROADMAP.md:$line")
+        printf "  FAIL  %-22s %-22s FORBIDDEN %q\n" "CLI surface" "docs/ROADMAP.md" "$line" >&2
+    done < <(grep -nE 'zmbc-encoder pack|pack --from-video' docs/ROADMAP.md | grep -vE '^[0-9]+:\| 2026-' || true)
+else
+    PASS_COUNT=$((PASS_COUNT+1))
+    printf "  PASS  %-22s %-22s lacks %q\n" "CLI surface" "docs/ROADMAP.md" "zmbc-encoder pack"
+fi
 
 echo ""
 echo "==== SUMMARY ===="

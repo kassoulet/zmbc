@@ -219,7 +219,7 @@ mod tests {
         // be rejected as a bogus index.
         let mut bytes = build_chunked_fixture(1, 4);
         let zidx_content_start = 44 + 12; // chunk header of the ZIDX
-        let zidx_content_len = ZIDX_AT_START_COUNT_SIZE + 1 * INDEX_ENTRY_SIZE_AT_START;
+        let zidx_content_len = ZIDX_AT_START_COUNT_SIZE + INDEX_ENTRY_SIZE_AT_START;
         bytes[zidx_content_start + 6] ^= 0xFF;
         let err = validate_zmbc(&bytes).unwrap_err();
         assert!(

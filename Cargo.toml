@@ -20,14 +20,6 @@ exclude = [
 ]
 resolver = "2"
 
-# Vendored copy of the pure-Rust `opus-decoder` crate with a one-line
-# overflow fix (extract_collapse_mask clamps blocks to 8, matching
-# libopus's `Nbytes = IMIN(b, 8)`). The upstream crate panic-overflows
-# in debug builds (and produces a wrong collapse mask in release) on
-# transient-heavy packets with b > 8 blocks.
-[patch.crates-io]
-opus-decoder = { path = "vendor/opus-decoder" }
-
 # rav1e (the AV1 encoder behind ravif) is ~70× slower when built without
 # optimization: `zmbc-inspect thumbgrid` / report AVIF snapshots took ~35s
 # in dev builds vs ~1s in release for a single GOP grid. Keep the heavy

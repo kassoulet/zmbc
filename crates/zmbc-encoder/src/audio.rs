@@ -190,7 +190,7 @@ pub(crate) fn flac_slices_from_pcm(
     channels: u8,
 ) -> Result<Vec<Vec<u8>>, String> {
     let bytes_per_pair = (channels as usize) * 2;
-    if pcm_bytes.len() % bytes_per_pair != 0 {
+    if !pcm_bytes.len().is_multiple_of(bytes_per_pair) {
         return Err(format!(
             "pcm size {} not multiple of {} (16-bit × {channels} channels)",
             pcm_bytes.len(),
@@ -220,7 +220,7 @@ pub(crate) fn flac_slices_from_pcm(
         while lo < total_frames {
             let hi = (lo + chunk_size).min(total_frames);
             let chunk_offsets = &offsets[lo..hi];
-            let chunk_pcm: &[u8] = &pcm_bytes;
+            let chunk_pcm: &[u8] = pcm_bytes;
             handles.push((
                 lo,
                 scope.spawn(move || -> Result<Vec<Vec<u8>>, String> {
@@ -274,7 +274,7 @@ pub(crate) fn pcm_slices_from_pcm(
     channels: u8,
 ) -> Result<Vec<Vec<u8>>, String> {
     let bytes_per_pair = (channels as usize) * 2;
-    if pcm_bytes.len() % bytes_per_pair != 0 {
+    if !pcm_bytes.len().is_multiple_of(bytes_per_pair) {
         return Err(format!(
             "pcm size {} not multiple of {} (16-bit × {channels} channels)",
             pcm_bytes.len(),

@@ -112,8 +112,8 @@ function versionsPlugin(): Plugin {
       // WASM binary sizes
       const decWasmSize = fileSizeKB(path.join(__dirname, "pkg", "zmbc_decoder_wasm_bg.wasm"));
       const decJsSize = fileSizeKB(path.join(__dirname, "pkg", "zmbc_decoder_wasm.js"));
-      const encWasmSize = fileSizeKB(path.join(__dirname, "pkg-encoder", "zmbc_web_encoder_bg.wasm"));
-      const encJsSize = fileSizeKB(path.join(__dirname, "pkg-encoder", "zmbc_web_encoder.js"));
+      const encWasmSize = fileSizeKB(path.join(__dirname, "pkg-encoder", "zmbc_encoder_wasm_bg.wasm"));
+      const encJsSize = fileSizeKB(path.join(__dirname, "pkg-encoder", "zmbc_encoder_wasm.js"));
 
       // Build component rows — only the WASM components shipped in the
       // bundle (the decoder and encoder). The desktop player, CLI encoder and
@@ -166,6 +166,7 @@ function devWindowInjection(): Plugin {
   const assigns: string[] = [];
   for (const key of [
     "ZMBC_S3_UPLOAD_URL",
+    "ZMBC_S3_UPLOAD_TOKEN",
     "ZMBC_MEDIA_BASE_URL",
     "ZMBC_CDN_BASE_URL",
   ] as const) {
@@ -215,6 +216,8 @@ export default defineConfig({
       JSON.stringify(process.env.ZMBC_S3_UPLOAD_URL || ""),
     __ZMBC_S3_UPLOAD_BUCKET__:
       JSON.stringify(process.env.ZMBC_S3_UPLOAD_BUCKET || ""),
+    __ZMBC_S3_UPLOAD_TOKEN__:
+      JSON.stringify(process.env.ZMBC_S3_UPLOAD_TOKEN || ""),
     __ZMBC_CDN_BASE_URL__:
       JSON.stringify(process.env.ZMBC_CDN_BASE_URL || ""),
     __ZMBC_MEDIA_BASE_URL__:
@@ -257,7 +260,7 @@ export default defineConfig({
     target: "es2022",
   },
   optimizeDeps: {
-    exclude: ["zmbc-decoder-wasm", "zmbc-web-encoder", "zmbc-web-player-shared"],
+    exclude: ["zmbc-decoder-wasm", "zmbc-encoder-wasm", "zmbc-web-player-shared"],
   },
   server: {
     proxy: {
@@ -302,10 +305,10 @@ export default defineConfig({
         "pkg",
         "zmbc_decoder_wasm.js",
       ),
-      "zmbc-web-encoder": path.resolve(
+      "zmbc-encoder-wasm": path.resolve(
         __dirname,
         "pkg-encoder",
-        "zmbc_web_encoder.js",
+        "zmbc_encoder_wasm.js",
       ),
       "zmbc-web-player-shared": path.resolve(
         __dirname,

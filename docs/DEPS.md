@@ -8,7 +8,7 @@ its dependency footprint (see [ARCHITECTURE.md §1](ARCHITECTURE.md#1-what-were-
 
 ## A. Rust crate dependencies (runtime)
 
-Every crate in the workspace depends on [`zmbc-core`](../zmbc-core/); its
+Every crate in the workspace depends on [`zmbc-core`](../crates/zmbc-core/); its
 dependencies are transitive to all consumers unless otherwise noted.
 
 ### zmbc-core
@@ -87,13 +87,13 @@ decoder on DOSBox captures.
 | [`wasm-bindgen`](https://crates.io/crates/wasm-bindgen) | 0.2 | JS ↔ Rust bindings. Exposes `ZmbcWasmDecoder` as a JavaScript class. |
 | [`js-sys`](https://crates.io/crates/js-sys) | 0.3 | Low-level JS interop for typed array buffers. |
 | [`console_error_panic_hook`](https://crates.io/crates/console_error_panic_hook) | 0.1 | Routes Rust panics to `console.error` with a readable message instead of a wasm abort trap. |
-| [`opus-decoder`](https://crates.io/crates/opus-decoder) | 0.1.1 (**vendored**) | Pure-Rust Opus packet decode for the raw §6.35 packet path (legacy fallback — the browser WebCodecs `AudioDecoder` is the primary path, see §J). **Vendored** at `vendor/opus-decoder` via `[patch.crates-io]` (see the root `Cargo.toml`) with a one-line CELT collapse-mask clamp (`blocks ≤ 8`, matching libopus `IMIN(b, 8)`); upstream overflow-panics in debug builds on transient-heavy packets. See `vendor/opus-decoder/README.patch.md`. |
+| ~~`opus-decoder`~~ | ~~0.1.1~~ | ~~Pure-Rust Opus packet decode for the raw §6.35 packet path~~ — **removed (2026-08-15, )**. It ran at 0.76× real-time in wasm (PERF §6), so the browser WebCodecs `AudioDecoder` is now the only Opus path (§J); the wasm decoder hands raw packets over and never decodes them itself. |
 
 ### zmbc-encoder-wasm (wasm, workspace-EXCLUDED)
 
 Browser AVI (ZMBV) → `.zmbc` encoder. Not a workspace member — built via
 `wasm-pack build crates/zmbc-encoder-wasm --target web` into
-`frontend/zmbc-web-platform/pkg-encoder` (npm package name `zmbc-web-encoder`).
+`frontend/zmbc-web-platform/pkg-encoder` (npm package name `zmbc-encoder-wasm`).
 
 | Crate | Version | Purpose |
 |---|---|---|
@@ -215,7 +215,7 @@ These are internal workspace packages (not third-party):
 | Package | Location | Type |
 |---|---|---|
 | `zmbc-decoder-wasm` | `zmbc-web-platform/pkg` | Compiled wasm + JS bindings (decoder) |
-| `zmbc-web-encoder` | `zmbc-web-platform/pkg-encoder` | Compiled wasm + JS bindings (AVI→ZMBC encoder) |
+| `zmbc-encoder-wasm` | `zmbc-web-platform/pkg-encoder` | Compiled wasm + JS bindings (AVI→ZMBC encoder) |
 | `zmbc-web-player-shared` | `zmbc-web-player-shared/` | Shared TypeScript modules (decoder, renderer, shaders, audio, theme, dom) |
 
 ### Dev / build tools
@@ -322,7 +322,7 @@ site.
 | **`Web Worker`** (`new Worker()`, `postMessage()`, `onmessage`) | `watch.ts`, `simple-player.ts`, `browse.ts`, `encode.ts`, `upload.ts`, `decode-worker.ts`, `encode-worker.ts` | Off-main-thread WASM decode (watch, browse thumbnails) and AVI→ZMBC encode (encode, upload). The main thread sends raw block bytes via `postMessage()` and receives decoded RGBA frames back — the animation loop never blocks on WASM. |
 | **`requestAnimationFrame()`** | `watch.ts`, `simple-player.ts`, `browse.ts` | Browser-composited animation loop for playback. Each frame reads the next decoded frame from the queue and uploads it to WebGL. Falls back gracefully when the tab is backgrounded (browser throttles to ~1 fps). |
 | **`AudioContext`** / Web Audio API (`decodeAudioData()`, `AudioBufferSourceNode`, `GainNode`, `createBufferSource()`, `AudioBuffer`) | `audio.ts` (shared), `audio-player.test.ts` | Decodes per-GOP **FLAC** bytes into PCM `AudioBuffers`, manages GOP-boundary crossfade via `GainNode` gain ramps, and drives physical audio output. Created lazily on first `play()` call; state-managed through `resume()`/`close()`. |
-| **WebCodecs `AudioDecoder`** | `opus-webcodecs.ts`, `audio.ts` | Decodes raw §6.35 **Opus** GOP packets via the browser's native Opus decoder (since 2026-08-09; replaces the below-real-time pure-Rust wasm path for Opus files). Hands packet payloads to `AudioDecoder` and collects decoded `AudioData` into GOP-aligned PCM buffers. Fails back to the wasm `opus-decoder` path when unavailable. |
+| **WebCodecs `AudioDecoder`** | `opus-webcodecs.ts`, `audio.ts` | Decodes raw §6.35 **Opus** GOP packets via the browser's native Opus decoder (since 2026-08-09; the pure-Rust wasm path was removed 2026-08-15, ). Hands packet payloads to `AudioDecoder` and collects decoded `AudioData` into GOP-aligned PCM buffers. The **only** Opus path — a browser without `AudioDecoder` gets silent Opus. |
 | **`WebGL2RenderingContext`** (`canvas.getContext("webgl2")`, `texImage2D()`, shader compilation) | `renderer.ts`, `shaders.ts` | GPU-accelerated nearest-neighbour texture upload and optional CRT-post-processing fragment shaders. `canvas.getContext("webgl2")` is called once in the constructor; failure throws early and prevents playback. |
 | **`URL.createObjectURL()`** | `studio.ts`, `browse.ts`, `encode.ts`, `simple-player.ts`, `upload.ts`, `storage.ts` | Creates downloadable blob URLs for encoded `.zmbc` files, `.meta.json` sidecars, and IndexedDB-stored videos. Each `createObjectURL()` call is paired with a `revokeObjectURL()` on cleanup or download. |
 | **`localStorage`** | `theme.ts`, `user-preferences.ts` | Persists the user's light/dark theme and player-scaling preference across sessions. Accessed via `localStorage.getItem()`/`setItem()` with a try/catch guard for private-browsing modes where writes throw. |
@@ -344,9 +344,9 @@ site.
 - Audio decode is delegated to the browser wherever possible: **FLAC**
  GOPs route through `AudioContext.decodeAudioData()` (the browser's
  built-in FLAC decoder) and **Opus** GOPs through the WebCodecs
- `AudioDecoder` — the pure-Rust wasm `opus-decoder` remains only as the
- fallback path (it measured 0.76× real-time vs the browser's native
- decoder; see ROADMAP/PERF).
+ `AudioDecoder` — the **only** Opus path since removed the
+ pure-Rust wasm `opus-decoder` (it measured 0.76× real-time vs the
+ browser's native decoder; see ROADMAP/PERF).
 - `WebGL2RenderingContext` is **always** the rendering target. There is no
  2D canvas fallback; on systems without WebGL2 the player throws early.
 

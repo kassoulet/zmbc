@@ -16,7 +16,6 @@ use flacenc::error::Verify;
 use flacenc::source::MemSource;
 
 use zmbc_core::{
-    footer::IndexEntry,
     header::{AudioCodec, Framerate, HeaderFlags, ZmbcHeader},
     CompressionType, GopAudioStream, GopBlock, GopVideoStream, PixelFormat, ZmbzEncoder,
     INDEX_ENTRY_SIZE_AT_START, ZIDX_AT_START_COUNT_SIZE,
@@ -147,7 +146,6 @@ pub fn build_synthetic_zmbc(
 
     // Build GOP blocks with real FLAC audio.
     let mut gop_blocks: Vec<GopBlock> = Vec::with_capacity(gop_count);
-    let mut gop_block_sizes: Vec<u32> = Vec::with_capacity(gop_count);
     for gop_idx in 0..gop_count {
         let start = gop_idx * frames_per_gop as usize;
         let end = start + frames_per_gop as usize;
@@ -180,8 +178,7 @@ pub fn build_synthetic_zmbc(
     for block in &gop_blocks {
         let mut block_bytes = Vec::new();
         block.write(&mut block_bytes).unwrap();
-        gop_block_sizes
-            .push((zmbc_core::chunk::CHUNK_HEADER_SIZE as u32 + block_bytes.len() as u32) as u32);
+        gop_block_sizes.push(zmbc_core::chunk::CHUNK_HEADER_SIZE as u32 + block_bytes.len() as u32);
         gop_bytes.push(block_bytes);
     }
 

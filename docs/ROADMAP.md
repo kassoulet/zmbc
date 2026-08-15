@@ -30,11 +30,9 @@ strip event is recorded inline in the §A tier Status: header below.
 
 **Infra split (2026-08-01).** Infra/platform work — (remaining prod
 delivery), , , , , , , , , ,
-, §B.2, §C.4 — **moved** to
-[`../../lowres-platform/ROADMAP.md`](../../lowres-platform/ROADMAP.md) and
-[`../../lowres-platform/KANBAN.md`](../../lowres-platform/KANBAN.md)
-(milestones 0.1.0 / 0.2.0 / 0.3.0). § IDs kept verbatim; stubs remain here
-for archaeology. This file now tracks **codec/tooling + web-player/studio/
+, §B.2, §C.4 — **moved** to a private companion repo
+(`lowres-platform`; milestones 0.1.0 / 0.2.0 / 0.3.0). § IDs kept verbatim;
+stubs remain here for archaeology. This file now tracks **codec/tooling + web-player/studio/
 upload-portal frontend** work only. The `Recently Landed` audit trail below
 is unchanged (historical record).
 
@@ -173,7 +171,7 @@ post-1.0. shipped 2026-07-31; closed
 2026-08-06; shipped 2026-08-09; shipped 2026-08-11.
 **Infra split (2026-08-01):** , , , , ,
 , , , , , moved to
-[`../../lowres-platform/ROADMAP.md`](../../lowres-platform/ROADMAP.md) —
+the private infra repo (lowres-platform) —
 see stubs below. –`[x]` closed entries were stripped from
 this tier body on 2026-07-25; their closure narratives remain in the
 `[current]:` audit-trail entries above as canonical archaeology
@@ -256,27 +254,27 @@ Decoder side stays for files.
 
 ### Studio upload portal + S3 CDN — **moved to infra (2026-08-01)**
 
-**Status:** [→] moved — infra work, tracked in [`../../lowres-platform/ROADMAP.md`](../../lowres-platform/ROADMAP.md) and [`../../lowres-platform/KANBAN.md`](../../lowres-platform/KANBAN.md).
+**Status:** [→] moved — infra work, tracked in the private infra repo (lowres-platform, ).
 
 
 ### SceneID authentication — pouët.net SSO for studio + upload — **moved to infra (2026-08-01)**
 
-**Status:** [→] moved — infra work, tracked in [`../../lowres-platform/ROADMAP.md`](../../lowres-platform/ROADMAP.md) and [`../../lowres-platform/KANBAN.md`](../../lowres-platform/KANBAN.md).
+**Status:** [→] moved — infra work, tracked in the private infra repo (lowres-platform, ).
 
 
 ### Catalog update after upload — Cloudflare D1 write-through — **moved to infra (2026-08-01)**
 
-**Status:** [→] moved — infra work, tracked in [`../../lowres-platform/ROADMAP.md`](../../lowres-platform/ROADMAP.md) and [`../../lowres-platform/KANBAN.md`](../../lowres-platform/KANBAN.md).
+**Status:** [→] moved — infra work, tracked in the private infra repo (lowres-platform, ).
 
 
 ### D1-powered social & analytics features — **moved to infra (2026-08-01)**
 
-**Status:** [→] moved — infra work, tracked in [`../../lowres-platform/ROADMAP.md`](../../lowres-platform/ROADMAP.md) and [`../../lowres-platform/KANBAN.md`](../../lowres-platform/KANBAN.md).
+**Status:** [→] moved — infra work, tracked in the private infra repo (lowres-platform, ).
 
 
 ### Upload security — presigned URL hardening + JWT gate — **moved to infra (2026-08-01)**
 
-**Status:** [→] moved — infra work, tracked in [`../../lowres-platform/ROADMAP.md`](../../lowres-platform/ROADMAP.md) and [`../../lowres-platform/KANBAN.md`](../../lowres-platform/KANBAN.md).
+**Status:** [→] moved — infra work, tracked in the private infra repo (lowres-platform, ).
 
 
 ### Per-GOP pixel format — auto-detect PAL8 when colors ≤ 256, or encode & pick smaller
@@ -438,7 +436,7 @@ get one `.zmbc` file back.
      boundary. Produces a properly-constructed single `.zmbc` output.
    - Option A is simpler to implement but fragile (header rebuild on JS
      side). Option B is more robust and mirrors how the CLI encoder's
-     `pack --from-video a b …` already works.
+     `encode --from-video a b …` already works.
 
 3. **Progress tracking:**
    - Show per-file progress ("Transcoding file 2/4…") plus overall progress
@@ -467,7 +465,7 @@ get one `.zmbc` file back.
      peak memory — each file is decoded+encoded sequentially.
 
 **Related prior art:**
-- CLI encoder multi-input concat: `pack --from-video a b …` + `--loose-concat`
+- CLI encoder multi-input concat: `encode --from-video a b …` + `--loose-concat`
   / `--multi-res` (§6.32, commit `4134ed2`)
 - WASM encoder streaming GOP pipeline — the per-GOP memory model
   naturally supports multi-input
@@ -501,7 +499,7 @@ the WASM encoder nor the web upload flow writes or reads it.
 **Design:**
 
 1. **Write META chunk at transcode/import time (all three paths):**
-   - **CLI encoder (`pack`):** accept `--meta key=value` flags (repeatable)
+   - **CLI encoder (`encode`):** accept `--meta key=value` flags (repeatable)
      or a `--meta-json file.json`; emit the `"META"` chunk after the
      `ZMBC` header chunk, before the first `GOP\0` chunk (same position the
      `tags set` subcommand already uses).
@@ -569,7 +567,7 @@ WASM), ~4-6h for farm stamping, ~4-6h for upload read-prefill + tests.
 
 ### Scheduled Pouët popularity refresh — monthly job to update stored ratings — **moved to infra (2026-08-01)**
 
-**Status:** [→] moved — infra work, tracked in [`../../lowres-platform/ROADMAP.md`](../../lowres-platform/ROADMAP.md) and [`../../lowres-platform/KANBAN.md`](../../lowres-platform/KANBAN.md).
+**Status:** [→] moved — infra work, tracked in the private infra repo (lowres-platform, ).
 
 
 ### GOP slider thumbnails — one AVIF grid per file for easy thumbnail picking
@@ -677,24 +675,23 @@ path, ~6-8h for the studio grid slider UX, ~4-6h for tests.
 ### Server-side thumbnail generation + fast .zmbc validation (upload moderation) — **moved to infra (2026-08-01)**
 
 **Status:** [→] moved — CLI + Worker path shipped 2026-07-31; only the
-remaining deployment moved. Infra work tracked in
-[`../../lowres-platform/ROADMAP.md`](../../lowres-platform/ROADMAP.md)
-and [`../../lowres-platform/KANBAN.md`](../../lowres-platform/KANBAN.md).
+remaining deployment moved. Infra work tracked in the private infra repo
+(lowres-platform, ).
 
 
 ### Moderation email notifications — notify moderators on every upload — **moved to infra (2026-08-01)**
 
-**Status:** [→] moved — infra work, tracked in [`../../lowres-platform/ROADMAP.md`](../../lowres-platform/ROADMAP.md) and [`../../lowres-platform/KANBAN.md`](../../lowres-platform/KANBAN.md).
+**Status:** [→] moved — infra work, tracked in the private infra repo (lowres-platform, ).
 
 
 ### Server-side upload check also updates the catalog — **moved to infra (2026-08-01)**
 
-**Status:** [→] moved — infra work, tracked in [`../../lowres-platform/ROADMAP.md`](../../lowres-platform/ROADMAP.md) and [`../../lowres-platform/KANBAN.md`](../../lowres-platform/KANBAN.md).
+**Status:** [→] moved — infra work, tracked in the private infra repo (lowres-platform, ).
 
 
 ### CSAM screening via perceptual hashing (PDQ) + duplicate-upload detection — **moved to infra (2026-08-01)**
 
-**Status:** [→] moved — infra work, tracked in [`../../lowres-platform/ROADMAP.md`](../../lowres-platform/ROADMAP.md) and [`../../lowres-platform/KANBAN.md`](../../lowres-platform/KANBAN.md).
+**Status:** [→] moved — infra work, tracked in the private infra repo (lowres-platform, ).
 
 
 ### Static-host deployment — configurable media base URL
@@ -855,7 +852,7 @@ budget (24 MB of *compressed* bytes) and is not the concern here.
 
 ### Prod deploy defaults `OBJECT_KEY_PREFIX` to empty, colliding with the SPA location — **moved to infra (2026-08-01)**
 
-**Status:** [→] moved — infra work, tracked in [`../../lowres-platform/ROADMAP.md`](../../lowres-platform/ROADMAP.md) and [`../../lowres-platform/KANBAN.md`](../../lowres-platform/KANBAN.md).
+**Status:** [→] moved — infra work, tracked in the private infra repo (lowres-platform, ).
 
 
 ### Strip redundant Ogg/Opus headers per GOP — reduce per-GOP audio overhead
@@ -1036,33 +1033,28 @@ rule), `zmbc-core/src/resample.rs`, `zmbc-web-player-shared/src/resample.ts`,
 
 ### Remove the pure-Rust Opus decoder — below real-time in wasm
 
-**Status:** [ ] open — Priority: Medium
+**Status:** [x] shipped — Priority: Medium (2026-08-15)
 
-**Goal:** delete the pure-Rust `opus-decoder` fallback from the wasm
-decoder. The vendored crate cannot decode in real time, so the browser's
-WebCodecs `AudioDecoder` must be the only Opus path.
+**Done (2026-08-15):**
+- Vendored `opus-decoder` 0.1.1 removed — `vendor/opus-decoder/`, the
+  `[patch.crates-io]` entry in the root `Cargo.toml`, and the dep in
+  `crates/zmbc-decoder-wasm/Cargo.toml` are gone (the `opus` crate stays as
+  a test-only encoder).
+- The wasm Opus decode path in `crates/zmbc-decoder-wasm/src/decoder.rs` is
+  removed (`decode_opus_gop_checked` / `decode_opus_gop_pcm`, the
+  `OpusDecoder` init, and their unit tests — the fit-acceptance tests were
+  kept, rewritten against `fit_opus_gop`) and `opus_decode_bench.rs` was
+  deleted.
+- The passthrough contract was resolved as **default-on**: the wasm decoder
+  always hands raw §6.35 packets to JS (`RawOpusInfo` sidecar) and
+  `set_opus_passthrough` is gone; a browser without WebCodecs
+  `AudioDecoder` gets silent Opus (the existing degrade-to-silence policy).
 
 **Why:** `docs/PERF.md` §6 (2026-08-09) measured `vendor/opus-decoder` at
-~26 ms per 20 ms packet — **0.76× real-time**. Below real-time is a
-structural fact, not a scheduling problem: decode-ahead cannot hide work
-that outlasts the playback it hides behind, so every Opus GOP boundary
-stalled 4–7 s until WebCodecs took over (a native probe puts the same
-crate at 2.9× real-time vs libopus's ~200×). Opus playback already routes
-through `set_opus_passthrough` (WebCodecs `AudioDecoder` in
-`zmbc-web-player-shared/src/opus-webcodecs.ts`); the wasm decoder is now
-only a fallback that PERF §6 explicitly says **not** to optimise.
-
-**What to remove:**
-- Vendored `opus-decoder` 0.1.1: `vendor/opus-decoder/`, the
-  `[patch.crates-io]` entry in the root `Cargo.toml`, and the dep in
-  `crates/zmbc-decoder-wasm/Cargo.toml` (the `opus` crate stays as a
-  test-only encoder).
-- The wasm Opus decode path in `crates/zmbc-decoder-wasm/src/decoder.rs`
-  (`decode_raw_opus_pcm`, the `OpusDecoder` init, its unit tests incl.
-  the no-panic transient test) and the `opus_decode_bench.rs` timing probe.
-- The wasm-fallback half of the passthrough contract: once the fallback is
-  gone, `set_opus_passthrough(false)` has nothing to decode with — decide
-  between erroring on Opus files or flipping the default to passthrough.
+~26 ms per 20 ms packet — **0.76× real-time**, structurally unable to hide
+behind decode-ahead (every Opus GOP boundary stalled 4–7 s until WebCodecs
+took over; a native probe puts the same crate at 2.9× real-time vs
+libopus's ~200×).
 
 **What stays:** the desktop player's libopus bindings (`opus` crate,
 `zmbc-player/src/audio.rs` — native C decoder, ~200× real-time) and the
@@ -1365,7 +1357,7 @@ schema cost; if not, both items drop together.
 
 ### §C.4 S3 media key prefix + duplicate-name handling — `{pouet}/{platform}/{type}/{group}/{title}` | `{user}/{title}` — **moved to infra (2026-08-01)**
 
-**Status:** [→] moved — infra work, tracked in [`../../lowres-platform/ROADMAP.md`](../../lowres-platform/ROADMAP.md) (§C.4) and [`../../lowres-platform/KANBAN.md`](../../lowres-platform/KANBAN.md).
+**Status:** [→] moved — infra work, tracked in the private infra repo (lowres-platform, §C.4).
 
 
 ### §C.3 Browse card thumbnail animation on hover [closed]
@@ -1562,7 +1554,7 @@ Only the human-eye + capture-card visual check remains outstanding.
 
 ### §B.2 S3-compatible object storage — media bucket — **moved to infra (2026-08-01)**
 
-**Status:** [→] moved — infra work, tracked in [`../../lowres-platform/ROADMAP.md`](../../lowres-platform/ROADMAP.md) (§B.2) and [`../../lowres-platform/KANBAN.md`](../../lowres-platform/KANBAN.md).
+**Status:** [→] moved — infra work, tracked in the private infra repo (lowres-platform, §B.2).
 
 
 ## Format Constants Reference
@@ -1584,9 +1576,8 @@ per-GOP time/audio is active), **16-byte** trailer, max fixture size
 | [`docs/DEPS.md`](./DEPS.md) | External dependency reference. | Runtime + dev + CI tools. |
 | [`knowledge.md`](../knowledge.md) | Agent-context mirror of this file | Same §A/§B/§C scheme + per-commit archaeology. |
 | [`docs/KANBAN.md`](./KANBAN.md) | Kanban board for §A/§B/§C items + frontend view-teardown conventions. | §A open items board; "Frontend conventions — view teardown" (every view registers `__<view>Cleanup` / `destroy()`, detaches window/document listeners, frees wasm-bindgen objects). |
-| [`../../lowres-platform/ROADMAP.md`](../../lowres-platform/ROADMAP.md) | **Infra/platform roadmap** (milestones 0.1.0/0.2.0/0.3.0): S3, SSO, moderation, Worker/D1, operator Docker. | -24/29/31-34/37, §B.2, §C.4 (moved here 2026-08-01). |
-| [`../../lowres-platform/KANBAN.md`](../../lowres-platform/KANBAN.md) | **Infra kanban** mirror of the above. | Same moved items, board view. |
+| *(private)* `lowres-platform` | **Infra/platform roadmap + kanban** (milestones 0.1.0/0.2.0/0.3.0): S3, SSO, moderation, Worker/D1, operator Docker. | Private companion repo — not part of this tree. |
 
 ## S3 Configuration Reference — **moved to infra (2026-08-01)**
 
-See [`../../lowres-platform/ROADMAP.md`](../../lowres-platform/ROADMAP.md) (Environment / config reference).
+See the private infra repo (lowres-platform) — Environment / config reference.

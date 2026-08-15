@@ -11,8 +11,9 @@ or backport commitments.
 We take security concerns seriously. If you discover a vulnerability,
 please report it privately **before** filing a public issue:
 
-- **Email**: Open a [GitHub Security Advisory](https://github.com/kassoulet/zmbc/security/advisories/new)
-  (preferred) or contact the maintainers directly via the email listed on
+- **GitHub Security Advisory**: Open a
+  [private advisory](https://github.com/kassoulet/zmbc/security/advisories/new)
+  (preferred), or contact the maintainers directly via the email listed on
   the repository's GitHub profile.
 
 Do **not** report security vulnerabilities via public GitHub issues.
@@ -40,12 +41,20 @@ The following are **in scope**:
 - Remote code execution vectors in the decoder or encoder
 - Audio or video payloads that cause excessive resource consumption (CPU,
   memory) beyond documented bounds
+- The Python backends under `backend/`:
+  - `zmbc-s3-presign` — the presigned-upload relay. Authentication /
+    authorization bypass (the bearer-token gate on write routes), SSRF or
+    path-traversal via crafted object keys, and payload handling
+    (oversized uploads, malformed multipart forms)
+  - `zmbc-encode-farm` — the batch-encode service. Unauthenticated admin
+    routes, command injection via unquoted filenames, and resource
+    exhaustion via unbounded job submission
 
 The following are **out of scope**:
 - The `ffmpeg` binary that the encoder shells out to (report those to the
   FFmpeg project)
 - The Rust toolchain or third-party crate vulnerabilities (Cargo audit is
   run in CI for those)
-- Denial of service via the web player's network fetch path (the player
-  downloads full `.zmbc` files today; range-request streaming is a
-  future enhancement)
+- DoS against a deployment's object storage or network egress (rate
+  limiting and CDN protection are deployment concerns; the player fetches
+  media via range requests, one GOP at a time)

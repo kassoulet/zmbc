@@ -129,8 +129,7 @@ fn build_in_process_zmbc(num_gops: usize, frames_per_gop: usize) -> (Vec<u8>, Ve
         block
             .write(&mut block_bytes)
             .expect("GopBlock::write must succeed");
-        gop_sizes
-            .push((zmbc_core::chunk::CHUNK_HEADER_SIZE as u32 + block_bytes.len() as u32) as u32);
+        gop_sizes.push(zmbc_core::chunk::CHUNK_HEADER_SIZE as u32 + block_bytes.len() as u32);
         gop_bytes.push(block_bytes);
     }
 

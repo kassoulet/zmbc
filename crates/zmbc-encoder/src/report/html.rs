@@ -808,37 +808,34 @@ pub(crate) fn render_per_gop_chart_svg(
     // b: embed the thumbgrid layout (incl. base64 AVIF data URL) as
     // JSON for the hover JS, plus the tooltip DOM it drives. Base64 and
     // JSON never contain `</script`, so the script block is safe.
-    match thumbgrid {
-        Some(tg) => {
-            let cells: Vec<serde_json::Value> = tg
-                .cells
-                .iter()
-                .map(|c| {
-                    serde_json::json!({
-                        "gop_index": c.gop_index,
-                        "col": c.col,
-                        "row": c.row,
-                    })
+    if let Some(tg) = thumbgrid {
+        let cells: Vec<serde_json::Value> = tg
+            .cells
+            .iter()
+            .map(|c| {
+                serde_json::json!({
+                    "gop_index": c.gop_index,
+                    "col": c.col,
+                    "row": c.row,
                 })
-                .collect();
-            let layout = serde_json::json!({
-                "dataUrl": tg.data_url,
-                "cols": tg.cols,
-                "rows": tg.rows,
-                "cellW": tg.cell_w,
-                "cellH": tg.cell_h,
-                "cells": cells,
-            });
-            out.push_str(&format!(
-                "<script type=\"application/json\" class=\"gop-thumbgrid-json\">{}</script>\n",
-                layout
-            ));
-            out.push_str(
-                "<div class=\"gop-thumb-tooltip\"><div class=\"gop-thumb-cell\"></div>\n  \
+            })
+            .collect();
+        let layout = serde_json::json!({
+            "dataUrl": tg.data_url,
+            "cols": tg.cols,
+            "rows": tg.rows,
+            "cellW": tg.cell_w,
+            "cellH": tg.cell_h,
+            "cells": cells,
+        });
+        out.push_str(&format!(
+            "<script type=\"application/json\" class=\"gop-thumbgrid-json\">{}</script>\n",
+            layout
+        ));
+        out.push_str(
+            "<div class=\"gop-thumb-tooltip\"><div class=\"gop-thumb-cell\"></div>\n  \
                  <div class=\"gop-thumb-label\"></div></div>\n",
-            );
-        }
-        None => {}
+        );
     }
     out.push_str("</div>\n");
 

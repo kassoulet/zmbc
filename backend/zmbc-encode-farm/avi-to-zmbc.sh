@@ -9,7 +9,7 @@
 # release binary directory to $PATH.
 #
 # This script:
-#   1. Runs zmbc-encoder pack --from-video to produce a .zmbc file
+#   1. Runs zmbc-encoder encode --from-video to produce a .zmbc file
 #   2. Places the output in $ZMBC_FARM_DATA_DIR/outputs/lowres-stream/
 #   3. Exits 0 on success, nonzero on failure
 #
@@ -140,7 +140,7 @@ fi
 
 # ── Run the encoder ───────────────────────────────────────────────────────
 echo "avi-to-zmbc: $input → $output" >&2
-zmbc-encoder pack \
+zmbc-encoder encode \
     --from-video "$input" \
     --output "$output" \
     --audio-codec opus --opus-bitrate 128 \

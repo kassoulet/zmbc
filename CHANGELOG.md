@@ -354,6 +354,20 @@ at the same version.
 
 ### Removed
 
+- **The pure-Rust `opus-decoder` fallback in the web player (2026-08-15,
+  ROADMAP ).** The vendored `opus-decoder` 0.1.1 (plus its
+  `[patch.crates-io]` entry and the `vendor/opus-decoder/` tree) is gone:
+  it decoded at 0.76× real-time in wasm (PERF §6), so the browser's
+  WebCodecs `AudioDecoder` is now the **only** Opus path. The wasm decoder
+  always hands raw §6.35 packets to JS (`RawOpusInfo` sidecar); a browser
+  without `AudioDecoder` gets silent Opus rather than a slow in-wasm
+  decode, matching the existing degrade-to-silence policy. Removed with it:
+  the in-wasm decode path (`decode_opus_gop_pcm`/`decode_opus_gop_checked`,
+  the `OpusDecoder` init, and their unit tests) and the
+  `opus_decode_bench.rs` timing probe; `set_opus_passthrough` is gone since
+  passthrough is unconditional. Kept: the desktop player's libopus bindings
+  (`opus` crate) and the shared packet-table logic in `zmbc-core::opus`.
+
 - **"Subpixel Grid AA" scaling mode (2026-08-09).** Its R/B channels were
   shifted by ⅓ of a *source* texel (`third = s / 3.0`), making the colour
   fringe ⅔ of a source pixel — so it **grew with zoom: 3 px at 4×, 5 px at 8×,

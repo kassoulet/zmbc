@@ -6,13 +6,13 @@ CLI transcoder for creating `.zmbc` files from video sources via `ffmpeg` + in-p
 
 ```bash
 # Encode a video to .zmbc (zstd, recommended)
-zmbc-encoder pack --from-video input.avi -o demo.zmbc
+zmbc-encoder encode --from-video input.avi -o demo.zmbc
 
 # Encode with zlib compression
-zmbc-encoder pack --from-video input.avi -o demo.zmbc --mode zlib
+zmbc-encoder encode --from-video input.avi -o demo.zmbc --mode zlib
 
 # Opus audio instead of FLAC
-zmbc-encoder pack --from-video input.avi -o demo.zmbc --audio-codec opus --opus-bitrate 160
+zmbc-encoder encode --from-video input.avi -o demo.zmbc --audio-codec opus --opus-bitrate 160
 
 # Inspect header + frame count
 zmbc-encoder info -i demo.zmbc
