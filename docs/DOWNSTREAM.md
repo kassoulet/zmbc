@@ -43,25 +43,24 @@ cd ../..
 
 ### 1.1 Local Dev Quick Start
 
-The fastest way to see the platform running is the local dev script,
-which launches RustFS (S3-compatible storage), the encode farm, and the
-web player in one command:
+The fastest way to see the platform running is the local stack script,
+which launches RustFS (S3-compatible storage), the encode farm, the
+presign relay, and the web player in one command:
 
 ```bash
-cd backend/deploy/dev
 ./up.sh
 ```
 
 This starts:
 - **RustFS** on `localhost:9000` (S3 API) and `localhost:9001` (console)
 - **Encode farm** on `localhost:8000` (pipeline dashboard)
+- **Presign relay** on `localhost:8001` (S3 upload endpoint)
 - **Web player** on `localhost:5173` (Vite dev server with hot reload)
 
-The script creates `media.lowres.stream` and `upload.lowres.stream` buckets
+The script creates `lowres-media-dev` and `upload.lowres.stream` buckets
 automatically, sets dummy credentials, and wires everything together.
 
-See [`backend/deploy/dev/README.md`](../backend/deploy/dev/README.md) for detailed
-options and `./down.sh` to tear everything down.
+Press `Ctrl+C` to stop everything; see the `up.sh` header for env options.
 
 ## 2. Environment Variables
 
@@ -224,7 +223,7 @@ These need manual editing — they're not covered by `VITE_SITE_TITLE`:
 | `VERSIONING.md`, `CHANGELOG.md` | Doc titles | `— lowres.stream` |
 | `docs/TESTS.md`, `docs/DEPS.md` | Doc titles | `— lowres.stream` |
 | `rustfmt.toml`, `deny.toml` | Config comments | `lowres.stream workspace` |
-| `backend/deploy/dev/up.sh` | Bucket defaults | `MEDIA_BUCKET`, `UPLOAD_BUCKET` |
+| `up.sh` (repo root) | Bucket defaults | `MEDIA_BUCKET`, `UPLOAD_BUCKET` |
 
 ### 3.2 Module Docstrings (Cosmetic)
 
@@ -358,14 +357,14 @@ cross-origin.
 
 ### 4.6 Local Dev S3 (RustFS)
 
-For local development, `backend/deploy/dev/up.sh` starts a RustFS S3-compatible
+For local development, `up.sh` at the repo root starts a RustFS S3-compatible
 server with the correct bucket layout automatically:
 
 ```bash
-cd backend/deploy/dev && ./up.sh
+./up.sh
 ```
 
-This creates `media.lowres.stream` and `upload.lowres.stream` buckets on
+This creates `lowres-media-dev` and `upload.lowres.stream` buckets on
 `localhost:9000` with dummy credentials. Override the bucket names via
 `MEDIA_BUCKET` and `UPLOAD_BUCKET` env vars to match your brand.
 

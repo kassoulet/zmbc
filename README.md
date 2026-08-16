@@ -186,9 +186,9 @@ All files are lossless — bit-identical to source. Full breakdown: [`docs/COMPR
 |---|---|
 | `scripts/zmbc-encode.sh` | Batch-encode with GOP/Opus variants in parallel |
 | `scripts/zmbc-concat.sh` | Concatenate multi-file captures into one `.zmbc` |
-| `backend/deploy/dev/up.sh` | Launch local dev infra (RustFS S3 + farm + web player) |
+| [`up.sh`](up.sh) | Launch the local stack for testing (RustFS S3 + farm + presign relay + web player) |
 
-[`scripts/local/`](scripts/local/) contains development scripts: local infra, compression benchmarks, historical benchmark tracking, and GOP data generation.
+[`scripts/local/`](scripts/local/) contains development scripts: compression benchmarks, historical benchmark tracking, and GOP data generation.
 
 ---
 

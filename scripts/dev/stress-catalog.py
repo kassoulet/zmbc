@@ -3,7 +3,7 @@
 stress-catalog.py — catalog stress-test generator for the local dev app.
 
 Simulates a catalog of thousands of entries in the LOCAL dev object store
-(RustFS, see backend/deploy/dev/up.sh) by multiplying the existing manifest:
+(RustFS, see up.sh at the repo root) by multiplying the existing manifest:
 
   * every real catalog entry is duplicated N× (total = N × original count);
   * each duplicate gets its own id, title and **own thumbgrid AVIF** (the
@@ -317,7 +317,7 @@ def parse_args(argv):
                    help="with --restore: also delete the stress objects under the stress prefix")
     p.add_argument("--endpoint", default="http://localhost:9000", help="S3 endpoint (default local RustFS)")
     p.add_argument("--bucket", default="lowres-media-dev",
-                   help="media bucket (default matches backend/deploy/dev/up.sh)")
+                   help="media bucket (default matches up.sh)")
     p.add_argument("--prefix", default=DEFAULT_PREFIX,
                    help="object-key prefix for the catalog (default lowres-stream/)")
     p.add_argument("--access-key", default="rustfsadmin")
@@ -350,7 +350,7 @@ def main(argv=None):
         manifest, raw = fetch_manifest(client, args)
     except Exception as exc:  # noqa: BLE001 — friendly failure for a missing stack
         sys.exit(f"cannot read {manifest_key(args)} from {args.endpoint}: {exc}\n"
-                 "is the local stack up? (bash backend/deploy/dev/up.sh, or at least RustFS)")
+                 "is the local stack up? (bash up.sh, or at least RustFS)")
 
     backup = work_dir / "manifest.original.json"
     if backup.exists():

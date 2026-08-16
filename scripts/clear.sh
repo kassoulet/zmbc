@@ -59,7 +59,7 @@ for arg in "$@"; do
     esac
 done
 
-# ── Colors / logging (same style as backend/deploy/dev/down.sh) ─────────────
+# ── Colors / logging (same style as up.sh) ─────────────────────────────────
 RED=$'\033[0;31m'
 GREEN=$'\033[0;32m'
 YELLOW=$'\033[1;33m'

@@ -114,6 +114,6 @@ PRESIGN_API_TOKEN=my-secret python app.py
 PRESIGN_API_TOKEN=my-secret uvicorn app:app --host 0.0.0.0 --port 8001
 ```
 
-The local dev stack (`backend/deploy/dev/up.sh`) starts this service on port
-8001, pointed at the local RustFS instance on port 9000, and sets a fixed
+The local stack (`up.sh` at the repo root) starts this service on port 8001,
+pointed at the local RustFS instance on port 9000, and sets a fixed
 `PRESIGN_API_TOKEN=dev-presign-token` (override via env).

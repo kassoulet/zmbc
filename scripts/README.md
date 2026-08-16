@@ -30,7 +30,7 @@ JS heap / DOM nodes / renderer RSS per scale — the numbers that motivated
 paging for the browse grid (see docs/MEMORY.md "Catalog Scale Stress Test").
 
 ```bash
-# Requires the local stack: backend/deploy/dev/up.sh (or at least RustFS
+# Requires the local stack: up.sh at the repo root (or at least RustFS
 # on :9000 + the Vite dev server on :5173, started with MEDIA_BUCKET set).
 
 python3 scripts/dev/stress-catalog.py --multiplier 1000 --measure   # 1000× + measure
