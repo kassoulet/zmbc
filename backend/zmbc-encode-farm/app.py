@@ -1,6 +1,7 @@
 import asyncio
 import base64
 import json as json_lib
+import logging
 import os
 import re
 import shlex
@@ -25,6 +26,14 @@ from fastapi import FastAPI, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse
 from fastapi.staticfiles import StaticFiles
+
+# Structured logging: same shape as the presign relay and catalog services,
+# so a shared log pipeline (journald/vector/loki) can ingest every backend
+# component with one parser. All farm messages go through `log` — the
+# historical bare `print()` calls were converted to keep timestamps and
+# levels attached (PRC-02-010: farm health must be observable).
+logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(message)s")
+log = logging.getLogger("zmbc-encode-farm")
 
 
 # ── Stable video ids (title slug + short hash) ─────────────────────────────
@@ -1003,11 +1012,14 @@ async def _stamp_zmbc_meta_chunk(zmbc_path: str, pouet_meta: dict) -> None:
             env=env,
         )
         if proc.returncode == 0:
-            print(f"[farm] stamped META chunk on {os.path.basename(zmbc_path)}: {len(const_fields)} field(s)")
+            log.info("stamped META chunk on %s: %d field(s)",
+                     os.path.basename(zmbc_path), len(const_fields))
         else:
-            print(f"[farm] tags set failed for {os.path.basename(zmbc_path)} (exit {proc.returncode}): {proc.stderr.strip()[:200]}")
+            log.warning("tags set failed for %s (exit %d): %s",
+                        os.path.basename(zmbc_path), proc.returncode,
+                        proc.stderr.strip()[:200])
     except (subprocess.TimeoutExpired, FileNotFoundError, OSError) as exc:
-        print(f"[farm] tags set skipped for {os.path.basename(zmbc_path)}: {exc}")
+        log.warning("tags set skipped for %s: %s", os.path.basename(zmbc_path), exc)
 
 
 def _aggregate_gop_sizes(records: list) -> tuple[list[int], list[int], list[int]]:
@@ -1129,7 +1141,7 @@ def _collect_gop_report_data(zmbc_path: str) -> dict:
                 "cells": [],
             }
         else:
-            print(f"[farm] thumbgrid skipped for {out.name} (exit {proc.returncode})")
+            log.warning("thumbgrid skipped for %s (exit %d)", out.name, proc.returncode)
 
         # ── Per-GOP sizes from the frame-size JSON report ──────────
         tmp_report = None
@@ -1166,7 +1178,7 @@ def _collect_gop_report_data(zmbc_path: str) -> dict:
                 except OSError:
                     pass
     except Exception as exc:
-        print(f"[farm] per-GOP report data skipped for {Path(zmbc_path).name}: {exc}")
+        log.warning("per-GOP report data skipped for %s: %s", Path(zmbc_path).name, exc)
     return result
 
 
@@ -1224,7 +1236,7 @@ async def gop_backfill_loop(state: AppState, config: dict) -> None:
             state.gop_backfill_inflight.discard(str(out))
         if gop_data:
             target.zmbc_meta.update(gop_data)
-            print(f"[farm] backfilled per-GOP report data for {out.name}")
+            log.info("backfilled per-GOP report data for %s", out.name)
         await asyncio.sleep(1)
 
 
@@ -1379,7 +1391,8 @@ async def scanner_loop(state: AppState, config: dict) -> None:
         state.write_report_json(config["data_dir"])
 
         if found_new:
-            print(f"[scanner] discovered {found_new} new item(s), {len(state.jobs)} total jobs")
+            log.info("scanner discovered %d new item(s), %d total jobs",
+                     found_new, len(state.jobs))
 
         await asyncio.sleep(config["scan_interval"])
 
@@ -1886,7 +1899,7 @@ async def metadata_worker_loop(
             state.log_event(
                 filename, "metadata", "failed", error=str(exc)[:200]
             )
-            print(f"[metadata] {filename}: ERROR: {exc}")
+            log.error("metadata %s: ERROR: %s", filename, exc)
 
         info.current_job = None
         info.started_at = None
@@ -2103,7 +2116,8 @@ async def concat_worker_loop(
                     )
                     await proc.wait()
                     if thumb_path.is_file():
-                        print(f"[concat] thumbnail extracted → {thumb_path} ({thumb_path.stat().st_size} bytes)")
+                        log.info("thumbnail extracted → %s (%d bytes)",
+                                 thumb_path, thumb_path.stat().st_size)
                 except (OSError, FileNotFoundError):
                     pass
 
@@ -2151,6 +2165,25 @@ def create_app(state: AppState, config: dict) -> FastAPI:
         allow_methods=["*"],
         allow_headers=["*"],
     )
+
+    # ── Health / liveness ─────────────────────────────────────────────
+    # PRC-02-010: the farm must be observable like the presign relay
+    # (GET /health). Liveness is `status: ok`; the payload also carries
+    # a cheap job/worker summary so a monitor can distinguish "up but
+    # idle" from "stalled" (queued jobs with no active workers).
+    @app.get("/health")
+    async def health():
+        summary = state.get_summary()
+        active_workers = sum(
+            1 for w in state.workers.values() if w.current_job is not None
+        )
+        return {
+            "status": "ok",
+            "service": "zmbc-encode-farm",
+            "jobs": summary,
+            "active_workers": active_workers,
+            "total_workers": len(state.workers),
+        }
 
     # ── Static file serving for encoded outputs ───────────────────────
     data_dir_path = Path(config["data_dir"])

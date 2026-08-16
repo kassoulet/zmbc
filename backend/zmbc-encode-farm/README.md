@@ -122,6 +122,7 @@ Full spec in [`specs.md`](specs.md).
 
 | Page | Route | Description |
 |------|-------|-------------|
+| Health | `/health` | Liveness probe (like the presign relay): `{status, service, jobs, active_workers, total_workers}` — a monitor can detect "up but stalled" (queued jobs, no active workers) |
 | Dashboard | `/` | Summary cards, pipeline progress, per-task table, workers, concat groups, activity log |
 | Settings | `/settings` | Zstd level, pipeline toggles, worker counts, encoding options, restart |
 | Metadata | `/metadata` | Pouët candidate review and confirmation |
