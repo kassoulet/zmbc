@@ -95,8 +95,8 @@ const STREAM_BATCH_MAX: u32 = 8;
 
 /// Exact audio sample count for a GOP at its absolute timeline position.
 /// Thin alias over the shared implementation — see `zmbc_core::opus`.
-/// Only used by the opus tests below.
-#[cfg(test)]
+/// Only used by the (native-only) opus tests below.
+#[cfg(all(test, not(target_arch = "wasm32")))]
 fn gop_audio_sample_count(
     gop_start_frame: u32,
     frame_count: u16,
@@ -1682,7 +1682,10 @@ impl ZmbcWasmDecoder {
     }
 }
 
-#[cfg(test)]
+// Native-only: these tests use the `opus` crate (native libopus, via
+// audiopus_sys), which cannot build for wasm32-unknown-unknown — and
+// plain #[test]s never run under wasm-bindgen-test anyway.
+#[cfg(all(test, not(target_arch = "wasm32")))]
 mod opus_tests {
     use super::{
         fit_opus_gop, gop_audio_sample_count, resolve_opus_gop_params, OpusGopParams,
@@ -2307,8 +2310,8 @@ mod stream_tests {
     /// just cached GOP 1's last frame (`epoch` used for both `cache_seq`
     /// and `cached_seq` so they start equal — a live hit).
     fn decoder_with_primed_memo(epoch: u32) -> super::ZmbcWasmDecoder {
+        use zmbc_core::header_factory::build_header;
         use zmbc_core::{chunk::write_chunk, AudioCodec, CompressionType, Framerate, PixelFormat};
-        use zmbc_encoder::header_factory::build_header;
 
         let header = build_header(
             super::stream_tests_fixture::W,

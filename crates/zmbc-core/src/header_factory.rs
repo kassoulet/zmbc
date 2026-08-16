@@ -1,4 +1,4 @@
-//! Canonical [`ZmbcHeader`] factory for the zmbc-encoder crate.
+//! Canonical [`ZmbcHeader`] factory, shared across the workspace.
 //!
 //! Replaces 9+ near-identical `ZmbcHeader { ... }` struct literals that
 //! had drifted across the codebase (production paths, WASM test fixtures,
@@ -19,13 +19,15 @@
 //! 3. `display_aspect_ratio` is [`auto_detect_par`]`(width, height)`
 //!    (PAR_4_3 for the two classic DOS resolutions, else PAR_SQUARE).
 //!
-//! Lives in the library target (`lib.rs`) so zmbc-encoder's own
-//! production paths AND cross-crate integration tests in
-//! `zmbc-decoder-wasm` / `zmbc-core` can route through the same factory
-//! (see those crates' `[dev-dependencies] zmbc-encoder = { workspace
-//! = true }` declarations).
+//! Lives in `zmbc-core` so it stays wasm-safe (it depends only on core
+//! types) and every consumer — `zmbc-encoder` production paths,
+//! `zmbc-decoder-wasm` test fixtures — routes through the same factory
+//! via `zmbc_core::header_factory::build_header`. Previously it lived
+//! in `zmbc-encoder`, which pulled native libopus (`audiopus_sys`) into
+//! the wasm32 test build of `zmbc-decoder-wasm` and broke
+//! `wasm-pack test --node`. (REFACTOR.md Task #3 closeout, 2026-07-20.)
 
-use zmbc_core::{
+use crate::{
     AudioCodec, CompressionType, Framerate, HeaderFlags, PixelFormat, ZmbcHeader, PAR_4_3,
     PAR_SQUARE,
 };
@@ -36,16 +38,8 @@ use zmbc_core::{
 /// constant and add a `?bits_per_sample` writer validation step on
 /// the encoder side.
 ///
-/// This is the **canonical** declaration — `crate::audio` consumes
-/// it via `pub(crate) use`. Keeping the source here (instead of in
-/// `audio.rs`) lets the lib-target compile the factory module
-/// without transitively pulling `crate::audio` → `crate::ffmpeg` →
-/// `crate::temp` into the lib-target module graph; previously the
-/// `pub use crate::audio::...` re-export required every transitive
-/// bin-private helper to migrate into its own module before
-/// `cargo build -p zmbc-encoder --lib` would succeed.
-/// (REFACTOR.md Task #3 — header construction deduplication
-/// closeout, 2026-07-20.)
+/// Used by [`build_header`] when the file carries audio. (`zmbc-encoder`
+/// keeps its own private copy in `audio.rs` for the bin-target paths.)
 pub const AUDIO_BITS_PER_SAMPLE: u8 = 16;
 
 /// Build a [`ZmbcHeader`] from the common encoding-scoped parameters.

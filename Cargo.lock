@@ -5554,7 +5554,6 @@ dependencies = [
  "wasm-bindgen",
  "wasm-bindgen-test",
  "zmbc-core",
- "zmbc-encoder",
 ]
 
 [[package]]

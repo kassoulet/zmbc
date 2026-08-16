@@ -53,7 +53,7 @@ use std::collections::HashSet;
 use zmbc_core::{AudioCodec, CompressionType, GopAudioStream, GopBlock, GopTimeAudio, PixelFormat};
 
 use crate::audio::{splice_gop_atomic_audio, OpusGopTiming, AUDIO_BITS_PER_SAMPLE};
-use zmbc_encoder::header_factory::audio_codec_has_audio;
+use zmbc_core::header_factory::audio_codec_has_audio;
 
 /// Extract 8-bit RGB components from a pixel key (derived from native
 /// format bytes via [`count_unique_colours`]).

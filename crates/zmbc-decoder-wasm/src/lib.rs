@@ -91,17 +91,16 @@ mod tests {
     // submodule; it is intentionally unused in native test builds.
     #[allow(unused_imports)]
     use super::*;
-    use zmbc_encoder::header_factory::build_header;
+    // `build_header` lives in zmbc-core (wasm-safe); it moved out of
+    // zmbc-encoder, whose native libopus dependency cannot build for
+    // wasm32-unknown-unknown.
+    use zmbc_core::header_factory::build_header;
 
     // ── Chunked-format test fixtures ─────────────────
 
-    /// Chunked-format fixture: 3 RGB565 frames (4×1), encoded as a single
+    /// Chunked-format fixture: 3 RGB565 frames (8×8), encoded as a single
     /// GOP, wrapped in ZMBC + GOP\0 + ZIDX chunks. Corresponds to the old
     /// `build_test_zmbc_with_footer` in coverage.
-    ///
-    /// NOTE: the 4×1 ultra-small frame triggers a decompression-bomb cap
-    /// in the reader. This fixture is safe for header/footer-index tests
-    /// that never decode frames; frame-decoding tests use the 8×8 variant.
     #[allow(dead_code)]
     pub(super) fn build_test_zmbc_with_footer_chunked() -> (Vec<u8>, Vec<u64>) {
         use zmbc_core::{
@@ -109,8 +108,8 @@ mod tests {
             PixelFormat, ZmbzEncoder,
         };
 
-        let w: u16 = 4;
-        let h: u16 = 1;
+        let w: u16 = 8;
+        let h: u16 = 8;
 
         let mut raw_frames: Vec<Vec<u8>> = Vec::new();
         for f in 0..3u8 {
@@ -238,9 +237,8 @@ mod tests {
         (buf, vec![gop_offset])
     }
 
-    /// Chunked-format fixture: 2 RGB565 frames (4×1), single GOP, no
+    /// Chunked-format fixture: 2 RGB565 frames (8×8), single GOP, no
     /// index (ZIDX chunk omitted). Exercises the streaming/no-index path.
-    /// Same 4×1 cap caveat as `build_test_zmbc_with_footer_chunked`.
     #[allow(dead_code)]
     pub(super) fn build_test_zmbc_chunked() -> Vec<u8> {
         use zmbc_core::{
@@ -248,8 +246,8 @@ mod tests {
             PixelFormat, ZmbzEncoder,
         };
 
-        let w: u16 = 4;
-        let h: u16 = 1;
+        let w: u16 = 8;
+        let h: u16 = 8;
 
         let mut raw_frames: Vec<Vec<u8>> = Vec::new();
         for f in 0..2u8 {
@@ -558,6 +556,7 @@ mod wasm_tests {
         build_test_zmbc_multi_gop_with_footer_chunked, build_test_zmbc_with_footer_chunked,
     };
     use super::*;
+    use js_sys::Uint8Array;
     use wasm_bindgen_test::wasm_bindgen_test;
 
     fn frames_differ(a: &js_sys::Uint8Array, b: &js_sys::Uint8Array) -> bool {
@@ -577,7 +576,7 @@ mod wasm_tests {
     #[wasm_bindgen_test]
     fn init_parses_header() {
         let (data, _offsets) = build_test_zmbc_gop_with_footer_chunked();
-        let info = init(&data).unwrap();
+        let info = ZmbcWasmDecoder::new(&data).unwrap().header();
         assert_eq!(info.width, 8);
         assert_eq!(info.height, 8);
         assert_eq!(info.pixel_format, 0x10);
@@ -585,14 +584,16 @@ mod wasm_tests {
         assert_eq!(info.framerate_den, 100);
         assert_eq!(info.compression, 0x00);
         assert_eq!(info.audio_codec, 0x00);
-        assert_eq!(info.flags, 1);
+        // §E.7: the fixture carries an at-start ZIDX but `build_header` no
+        // longer sets FOOTER_PRESENT — ZIDX presence is not a header flag.
+        assert_eq!(info.flags, 0);
         assert_eq!(info.frame_count, 3);
     }
 
     #[wasm_bindgen_test]
     fn parse_footer_index_returns_entries() {
         let (data, _offsets) = build_test_zmbc_with_footer_chunked();
-        let result = parse_footer_index(&data);
+        let result = ZmbcWasmDecoder::new(&data).unwrap().footer_index();
         assert!(!result.is_null());
         let arr = js_sys::Array::from(&result);
         assert_eq!(arr.length(), 1, "chunked: single GOP = single index entry");
@@ -606,7 +607,7 @@ mod wasm_tests {
         // 4×1 no-footer fixture — parse_footer_index never decodes frames,
         // so the decompression-bomb cap issue is not triggered.
         let data = build_test_zmbc_chunked();
-        let result = parse_footer_index(&data);
+        let result = ZmbcWasmDecoder::new(&data).unwrap().footer_index();
         assert!(result.is_null());
     }
 
@@ -615,21 +616,27 @@ mod wasm_tests {
     #[wasm_bindgen_test]
     fn decode_first_frame() {
         let (data, _offsets) = build_test_zmbc_gop_with_footer_chunked();
-        let pixels = decode_frame(&data, 0, 16).unwrap();
+        let pixels = ZmbcWasmDecoder::new(&data)
+            .unwrap()
+            .decode_frame(0)
+            .unwrap();
         assert_eq!(pixels.length(), 8 * 8 * 4);
     }
 
     #[wasm_bindgen_test]
     fn decode_second_frame() {
         let (data, _offsets) = build_test_zmbc_gop_with_footer_chunked();
-        let pixels = decode_frame(&data, 1, 16).unwrap();
+        let pixels = ZmbcWasmDecoder::new(&data)
+            .unwrap()
+            .decode_frame(1)
+            .unwrap();
         assert_eq!(pixels.length(), 8 * 8 * 4);
     }
 
     #[wasm_bindgen_test]
     fn frame_index_out_of_range() {
         let (data, _offsets) = build_test_zmbc_gop_with_footer_chunked();
-        let result = decode_frame(&data, 99, 16);
+        let result = ZmbcWasmDecoder::new(&data).unwrap().decode_frame(99);
         assert!(result.is_err());
     }
 
@@ -735,12 +742,13 @@ mod wasm_tests {
 
     #[wasm_bindgen_test]
     fn gop_atomic_decoder_gop_decode_frame_block_size() {
-        let (data, _offsets) = build_test_zmbc_gop_with_footer_chunked();
+        let (data, offsets) = build_test_zmbc_gop_with_footer_chunked();
         let mut dec = ZmbcWasmDecoder::new(&data).unwrap();
+        // The fixture writes ZMBC + ZIDX chunks before the GOP, so the GOP
+        // chunk is at the returned offset — not at FIRST_GOP_OFFSET (44),
+        // which is only correct for a file with no index chunk.
         let result = dec
-            .decode_frame_block(
-                &data[zmbc_core::FIRST_GOP_OFFSET as usize + zmbc_core::chunk::CHUNK_HEADER_SIZE..],
-            )
+            .decode_frame_block(&data[offsets[0] as usize..])
             .unwrap();
         let view = js_sys::Uint8Array::new(&result.buffer());
 
@@ -771,12 +779,10 @@ mod wasm_tests {
 
     #[wasm_bindgen_test]
     fn gop_atomic_decoder_gop_decode_frame_block_returns_distinct_pixels() {
-        let (data, _offsets) = build_test_zmbc_gop_with_footer_chunked();
+        let (data, offsets) = build_test_zmbc_gop_with_footer_chunked();
         let mut dec = ZmbcWasmDecoder::new(&data).unwrap();
         let result = dec
-            .decode_frame_block(
-                &data[zmbc_core::FIRST_GOP_OFFSET as usize + zmbc_core::chunk::CHUNK_HEADER_SIZE..],
-            )
+            .decode_frame_block(&data[offsets[0] as usize..])
             .unwrap();
         let view = js_sys::Uint8Array::new(&result.buffer());
 
@@ -813,15 +819,13 @@ mod wasm_tests {
 
     #[wasm_bindgen_test]
     fn gop_atomic_decoder_decode_frame_zero_after_decode_frame_block_is_identity() {
-        let (data, _offsets) = build_test_zmbc_gop_with_footer_chunked();
+        let (data, offsets) = build_test_zmbc_gop_with_footer_chunked();
         let mut dec = ZmbcWasmDecoder::new(&data).unwrap();
         let frame0_direct = dec.decode_frame(0).unwrap();
 
         let mut dec2 = ZmbcWasmDecoder::new(&data).unwrap();
         let _block_result = dec2
-            .decode_frame_block(
-                &data[zmbc_core::FIRST_GOP_OFFSET as usize + zmbc_core::chunk::CHUNK_HEADER_SIZE..],
-            )
+            .decode_frame_block(&data[offsets[0] as usize..])
             .unwrap();
 
         let frame0_via_block = dec2.decode_frame(0).unwrap();
@@ -857,7 +861,12 @@ mod wasm_tests {
 
     fn build_and_fetch_pixels(data: &[u8], frame: u32) -> Uint8Array {
         let mut dec = ZmbcWasmDecoder::new(data).unwrap();
-        dec.decode_frame(frame).unwrap()
+        // Copy out of the decoder: `decode_frame` returns a zero-copy
+        // `Uint8Array::view` into wasm memory that is only valid while the
+        // decoder lives. This helper drops the decoder at return, so the
+        // views would alias recycled memory and the differ-assertions below
+        // would compare garbage.
+        Uint8Array::new(&dec.decode_frame(frame).unwrap())
     }
 
     #[wasm_bindgen_test]

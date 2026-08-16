@@ -9,24 +9,11 @@
 //! more `pub mod` declarations as needed.
 
 pub mod estimate;
-// Canonical `ZmbcHeader` factory — replaces the 9+ duplicated struct
-// literals that previously sat at each construction site (production
-// paths, WASM test fixtures, wire-conformance tests). See the
-// `build_header` doc comment + REFACTOR.md §Task #3 for the audio-
-// conditional logic + per-GOP flag semantics.
-//
-// This is the **complete** lib-target surface — `header_factory`
-// is intentionally self-contained (no `crate::audio` references;
-// `AUDIO_BITS_PER_SAMPLE` is declared here as the canonical
-// single-source-of-truth constant, see header_factory.rs). Mirroring
-// any of main.rs's other `mod` declarations here would force
-// `crate::detect_zoom`, `crate::clip_to_block_aligned`,
-// `crate::validate_concat_inputs`, etc. (all `pub(crate) fn`s that
-// live ONLY in main.rs) to also migrate to their respective
-// modules — a much bigger refactor than this Task warrants.
-//
-// Cross-crate `pub` consumers reach the factory as
-// `zmbc_encoder::header_factory::build_header(...)`. Production
-// bin-target callers use `crate::build_header(...)` via the
-// `pub(crate) use` re-export at the top of `main.rs`.
-pub mod header_factory;
+// The canonical `ZmbcHeader` factory lives in `zmbc-core`
+// (`zmbc_core::header_factory::build_header`) so it stays wasm-safe;
+// it moved here from `zmbc-encoder` because the encoder's native
+// libopus dependency (audiopus_sys) cannot cross-compile to
+// wasm32-unknown-unknown, which broke the `zmbc-decoder-wasm` test
+// build. The encoder binary keeps its own `pub(crate)` copies in
+// main.rs for the bin-target paths. See the `build_header` doc
+// comment + REFACTOR.md §Task #3 for the audio-conditional logic.

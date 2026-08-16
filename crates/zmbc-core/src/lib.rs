@@ -25,6 +25,7 @@ pub mod error;
 pub mod footer;
 pub mod gop_block;
 pub mod header;
+pub mod header_factory;
 pub mod metadata;
 pub mod opus;
 pub mod reader;
@@ -55,6 +56,9 @@ pub use header::{
     AudioCodec, CompressionType, Framerate, HeaderFlags, PixelFormat, ZmbcHeader, FIRST_GOP_OFFSET,
     FLAG_AUDIO_PAYLOAD_RAW, FLAG_HAS_PER_GOP_VARIANTS, FLAG_PER_GOP_AUDIO, FLAG_PER_GOP_FRAMERATE,
     FLAG_PER_GOP_PIXEL_FORMAT, HEADER_SIZE, MAGIC, MAX_DIMENSION, PAR_4_3, PAR_SQUARE, VERSION,
+};
+pub use header_factory::{
+    audio_codec_has_audio, auto_detect_par, build_header, AUDIO_BITS_PER_SAMPLE,
 };
 pub use metadata::{
     read_metadata, write_metadata, Metadata, TAG_AUTHOR, TAG_DATE, TAG_DESCRIPTION, TAG_TAGS,

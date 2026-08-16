@@ -43,7 +43,7 @@ fn parse_meta_pairs(raw: &[String]) -> Result<Vec<(String, String)>, String> {
 
 /// Build a [`ZmbcHeader`] from the common encoding-scoped parameters.
 /// This is the binary-crate wrapper; cross-crate consumers
-/// use `zmbc_encoder::header_factory::build_header` directly.
+/// use `zmbc_core::header_factory::build_header` directly.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn build_header(
     width: u16,

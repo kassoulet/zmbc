@@ -19,18 +19,11 @@ console_error_panic_hook = "0.1"
 [dev-dependencies]
 flate2 = "1"
 wasm-bindgen-test = "0.3"
-# Pure-Rust Opus ENCODER, used only by tests to synthesise raw §6.35
-# packet payloads (pre_skip + per-frame lengths) for the decoder tests.
+
+# The `opus` crate wraps native libopus (audiopus_sys), which cannot
+# cross-compile to wasm32-unknown-unknown — its build script would fail
+# in `wasm-pack test --node`. It is used only by the native `opus_tests`
+# module (cfg-gated in decoder.rs) to synthesise raw §6.35 packet
+# payloads, so it is scoped to non-wasm targets only.
+[target.'cfg(not(target_arch = "wasm32"))'.dev-dependencies]
 opus = "0.3"
-# zmbc-encoder is the canonical home of the `build_header` factory in
-# `src/header_factory.rs` (REFACTOR.md Task #3 closeout, 2026-07-20).
-# The wasm decoder test fixtures in this crate route through the
-# factory instead of hand-building `ZmbcHeader { ... }` literals to
-# stay in lockstep with the encoder's audio-conditional logic +
-# `display_aspect_ratio` auto-detect (PAR_4_3 for the two classic
-# DOS resolutions, else PAR_SQUARE). The `zmbc-core` conformance
-# tests in `zmbc-core/tests/` deliberately do NOT depend on
-# `zmbc-encoder` so the field layout + wire bytes can be audited
-# independently — see the comment block at the top of
-# `zmbc-core/tests/conformance_vectors.rs` for the rationale.
-zmbc-encoder = { path = "../zmbc-encoder" }

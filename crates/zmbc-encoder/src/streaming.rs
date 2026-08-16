@@ -682,7 +682,7 @@ pub(crate) fn run_encode_from_video(
     if time_audio_forced {
         eprintln!("[zmbc-encoder] Opus audio: forcing per-GOP time-audio block (raw packet table)");
     }
-    let header = zmbc_encoder::header_factory::build_header(
+    let header = zmbc_core::header_factory::build_header(
         header_width,
         header_height,
         target_pf,
