@@ -15,6 +15,22 @@ at the same version.
 
 ## [0.2.0] — Unreleased
 
+### Changed
+
+- **The local-stack launcher moved to `scripts/dev/up.sh`, next to
+  `setup.sh` (2026-08-16).** `up.sh` and `.env.example` moved off the repo
+  root into `scripts/dev/`, pairing the "run the stack" script with the
+  "build everything" one. The env template is now
+  `scripts/dev/.env.example` → copied to `scripts/dev/.env` (gitignored);
+  `ENV_FILE` still overrides the location. **Fixed en route:** the script
+  computed `PROJECT_ROOT` as `$(dirname "$0")/../../..` — a leftover from
+  when it lived at `backend/deploy/dev/up.sh` — so from the repo root it
+  resolved three levels *above* the checkout and every `cd
+  "$PROJECT_ROOT/…"` plus the `.env` lookup targeted the wrong tree. It now
+  derives `SCRIPT_DIR` from its own location, hops `../..` to the root, and
+  **asserts `Cargo.toml` is there**, failing with an explicit "this script
+  moved" message instead of silently operating outside the repository.
+
 ### Added
 
 - **Browse grid pages the catalog — only a window of cards is rendered, and

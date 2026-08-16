@@ -92,7 +92,7 @@ file. This mirrors what the encode farm does at encode time.
 error and never fails the sidecar upload — the sidecar stays the
 authoritative source for display).
 - Set `STAMP_META=0` to disable stamping; `ZMBC_ENCODER_BIN` points at the
-  `zmbc-encoder` binary (dev `up.sh` builds/resolves it automatically).
+  `zmbc-encoder` binary (dev `scripts/dev/up.sh` builds/resolves it automatically).
 
 ### Manifest metadata merge (sidecar → catalog entry)
 
@@ -114,6 +114,6 @@ PRESIGN_API_TOKEN=my-secret python app.py
 PRESIGN_API_TOKEN=my-secret uvicorn app:app --host 0.0.0.0 --port 8001
 ```
 
-The local stack (`up.sh` at the repo root) starts this service on port 8001,
+The local stack (`scripts/dev/up.sh`) starts this service on port 8001,
 pointed at the local RustFS instance on port 9000, and sets a fixed
 `PRESIGN_API_TOKEN=dev-presign-token` (override via env).

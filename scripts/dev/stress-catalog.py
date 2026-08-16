@@ -3,7 +3,7 @@
 stress-catalog.py — catalog stress-test generator for the local dev app.
 
 Simulates a catalog of thousands of entries in the LOCAL dev object store
-(RustFS, see up.sh at the repo root) by multiplying the existing manifest:
+(RustFS, see scripts/dev/up.sh) by multiplying the existing manifest:
 
   * every real catalog entry is duplicated N× (total = N × original count);
   * each duplicate gets its own id, title and **own thumbgrid AVIF** (the
@@ -20,7 +20,7 @@ paging. `--measure` drives the headless browser via
 memory per scale.
 
 Requires:
-  - The local dev stack running: RustFS on :9000 (bucket defaults to up.sh's
+  - The local dev stack running: RustFS on :9000 (bucket defaults to scripts/dev/up.sh's
     `lowres-media-dev`) and the Vite dev server on :5173 (started with
     `MEDIA_BUCKET=lowres-media-dev` so the proxy hits that bucket).
   - The repo venv (`backend/.venv`, has boto3). The script re-execs itself
@@ -350,7 +350,7 @@ def main(argv=None):
         manifest, raw = fetch_manifest(client, args)
     except Exception as exc:  # noqa: BLE001 — friendly failure for a missing stack
         sys.exit(f"cannot read {manifest_key(args)} from {args.endpoint}: {exc}\n"
-                 "is the local stack up? (bash up.sh, or at least RustFS)")
+                 "is the local stack up? (bash scripts/dev/up.sh, or at least RustFS)")
 
     backup = work_dir / "manifest.original.json"
     if backup.exists():

@@ -67,9 +67,9 @@ backend/zmbc-encode-farm/data/report.json
 backend/zmbc-encode-farm/config.local.yaml
 
 # ── Local stack environment (per-machine secrets/overrides) ────────────────
-# Template: .env.example at the repo root — copied to .env and sourced by
-# up.sh.
-/.env
+# Template: scripts/dev/.env.example — copied to scripts/dev/.env and sourced
+# by scripts/dev/up.sh.
+scripts/dev/.env
 
 # Pre-release review doc (working copy stays local; the review is done)
 OPUS.md

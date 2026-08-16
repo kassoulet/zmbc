@@ -63,7 +63,7 @@ REGION = os.environ.get("S3_REGION", "us-east-1")
 ENDPOINT_URL = os.environ.get("S3_ENDPOINT_URL", None)
 # Placeholder defaults: this code stays platform-generic — real bucket
 # names are deployment-specific and must come from env vars / deploy
-# scripts (see up.sh at the repo root). An unset variable fails loudly
+# scripts (see scripts/dev/up.sh). An unset variable fails loudly
 # with a bogus-looking bucket rather than silently adopting upstream's.
 UPLOAD_BUCKET = os.environ.get("UPLOAD_BUCKET", "upload.example.invalid")
 OBJECT_KEY_PREFIX = os.environ.get("OBJECT_KEY_PREFIX", "media/")

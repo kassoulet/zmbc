@@ -24,11 +24,12 @@
 # app and the dev server serves the previous build with no warning.
 #
 # Usage:
-#   bash up.sh
+#   bash scripts/dev/up.sh          # from the repo root (cwd does not matter)
 #
 # Env:
 #   ENV_FILE         Path to a .env with per-machine overrides
-#                    (default: $SCRIPT_DIR/.env, gitignored)
+#                    (default: scripts/dev/.env, gitignored — copy
+#                     scripts/dev/.env.example next to this script)
 #   SKIP_WASM_BUILD=1   Skip the wasm rebuild (~3s when nothing changed).
 #                       Only for a restart you know needs no Rust change.
 #
@@ -36,8 +37,19 @@
 # ============================================================================
 set -euo pipefail
 
-SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/../../.." && pwd)"
-PROJECT_ROOT="$SCRIPT_DIR"
+# SCRIPT_DIR is this file's own directory; PROJECT_ROOT is the repo root two
+# levels up (scripts/dev → scripts → root). The assertion below is deliberate:
+# a bare relative hop silently resolves *outside* the checkout when the script
+# moves, and every `cd "$PROJECT_ROOT/…"` below then targets the wrong tree.
+# Fail loudly instead — if this script is relocated, update the `../..` and the
+# check catches the mistake on the first run.
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+PROJECT_ROOT="$(cd "$SCRIPT_DIR/../.." && pwd)"
+if [ ! -f "$PROJECT_ROOT/Cargo.toml" ]; then
+    echo "up.sh: PROJECT_ROOT=$PROJECT_ROOT is not the repo root (no Cargo.toml)." >&2
+    echo "up.sh: this script moved — fix the '../..' hop next to SCRIPT_DIR." >&2
+    exit 1
+fi
 cd "$PROJECT_ROOT"
 
 # ── .env support ────────────────────────────────────────────────────────────

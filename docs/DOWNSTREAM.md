@@ -48,7 +48,7 @@ which launches RustFS (S3-compatible storage), the encode farm, the
 presign relay, and the web player in one command:
 
 ```bash
-./up.sh
+bash scripts/dev/up.sh
 ```
 
 This starts:
@@ -60,7 +60,7 @@ This starts:
 The script creates `lowres-media-dev` and `upload.lowres.stream` buckets
 automatically, sets dummy credentials, and wires everything together.
 
-Press `Ctrl+C` to stop everything; see the `up.sh` header for env options.
+Press `Ctrl+C` to stop everything; see the `scripts/dev/up.sh` header for env options.
 
 ## 2. Environment Variables
 
@@ -223,7 +223,7 @@ These need manual editing — they're not covered by `VITE_SITE_TITLE`:
 | `VERSIONING.md`, `CHANGELOG.md` | Doc titles | `— lowres.stream` |
 | `docs/TESTS.md`, `docs/DEPS.md` | Doc titles | `— lowres.stream` |
 | `rustfmt.toml`, `deny.toml` | Config comments | `lowres.stream workspace` |
-| `up.sh` (repo root) | Bucket defaults | `MEDIA_BUCKET`, `UPLOAD_BUCKET` |
+| `scripts/dev/up.sh` | Bucket defaults | `MEDIA_BUCKET`, `UPLOAD_BUCKET` |
 
 ### 3.2 Module Docstrings (Cosmetic)
 
@@ -357,11 +357,11 @@ cross-origin.
 
 ### 4.6 Local Dev S3 (RustFS)
 
-For local development, `up.sh` at the repo root starts a RustFS S3-compatible
+For local development, `scripts/dev/up.sh` starts a RustFS S3-compatible
 server with the correct bucket layout automatically:
 
 ```bash
-./up.sh
+bash scripts/dev/up.sh
 ```
 
 This creates `lowres-media-dev` and `upload.lowres.stream` buckets on
