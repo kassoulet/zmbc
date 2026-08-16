@@ -12,6 +12,19 @@ const __dirname = fileURLToPath(new URL(".", import.meta.url));
 export default defineConfig({
   testDir: "./tests",
   testMatch: "**/*.spec.ts",
+  // The three measurement specs (audio-boundary-glitch,
+  // backward-scrub-latency, decoded-residency) load real captures from the
+  // gitignored lowres-platform catalog media dir (see e2e-helpers.ts
+  // `mediaFixturePath`) — a sibling private repo that is NOT present on a
+  // fresh public zmbc checkout. They still run locally where that dir
+  // exists; CI skips them and runs the 9 self-contained specs instead.
+  testIgnore: process.env.CI
+    ? [
+        "**/audio-boundary-glitch.spec.ts",
+        "**/backward-scrub-latency.spec.ts",
+        "**/decoded-residency.spec.ts",
+      ]
+    : [],
   // The measurement specs (decoded-residency, backward-scrub-latency,
   // audio-boundary-glitch) time browser decode/fetch latencies that are
   // sensitive to machine load — running them in parallel workers polluted

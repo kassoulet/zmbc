@@ -291,3 +291,18 @@ jobs:
       - name: Test all pixel formats through WASM encoder
         working-directory: .
         run: node frontend/zmbc-web-platform/test-all-formats.mjs
+
+      - name: Install Playwright browsers
+        # PRC-02-001: critical-journey browser tests must run in CI, not
+        # only locally. The 9 self-contained specs (route-intercepted
+        # fixtures, no live backends) are what CI runs — the 3 measurement
+        # specs are excluded via `testIgnore` in playwright.config.ts
+        # because they load captures from the gitignored lowres-platform
+        # media dir, which a public checkout does not have.
+        run: npx playwright install --with-deps chromium
+
+      - name: Run Playwright browser E2E tests
+        # The Vite dev server is started by Playwright's `webServer` block
+        # (probe: /src/main.ts). `reuseExistingServer: !CI` forces a fresh
+        # server on the runner.
+        run: npx playwright test
