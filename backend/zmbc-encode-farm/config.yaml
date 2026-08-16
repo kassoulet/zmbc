@@ -11,8 +11,8 @@ extract_thumbnails: true
 thumb_interval: 1
 concat_audio_codec: opus
 concat_opus_bitrate: 160
-mkv_command: /path/to/checkout {input}
-zmbc_command: /path/to/checkout {input}
-data_dir: /path/to/checkout
-incoming_dir: /path/to/checkout
+mkv_command: ./avi-to-mkv.sh {input}
+zmbc_command: ./avi-to-zmbc.sh {input}
+data_dir: ./data
+incoming_dir: ./incoming
 concat_workers: 1
