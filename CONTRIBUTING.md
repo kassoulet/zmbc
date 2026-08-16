@@ -24,6 +24,19 @@ bash scripts/dev/setup.sh
 Pass `--check` for a dry-run, or `--rust` / `--wasm` / `--python` / `--web`
 to build individual scopes.  `--release` switches to optimized profiles.
 
+**Run the local stack:** [`up.sh`](up.sh) at the repo root brings up
+everything you need to test the platform locally — RustFS (S3-compatible
+object store on `:9000`), the encode farm (`:8000`), the presign upload
+relay (`:8001`), and the Vite web dev server (`:5173`):
+
+```bash
+bash up.sh
+```
+
+It installs Python deps into `backend/.venv` and rebuilds the wasm artifacts
+automatically; press `Ctrl+C` to stop everything. Per-machine overrides go
+in a gitignored `.env` (see [`.env.example`](.env.example)).
+
 ---
 
 Manual setup details:
