@@ -270,7 +270,7 @@ These tools are installed and used only in CI ([`.github/workflows/ci.yml`](../.
 | Tool / Crate | Version | Purpose |
 |---|---|---|
 | [`cargo-audit`](https://crates.io/crates/cargo-audit) | latest (installed via `cargo install`) | Vulnerability scan of the dependency tree against RustSec Advisory Database. |
-| [`cargo-deny`](https://crates.io/crates/cargo-deny) | 0.18.1 (pinned) | License compliance + duplicate dependency + advisory check. Configured in [`deny.toml`](../deny.toml). |
+| [`cargo-deny`](https://crates.io/crates/cargo-deny) | 0.20.2 (pinned; floor 0.18.6 for CVSS 4.0 support) | License compliance + duplicate dependency + advisory check. Configured in [`deny.toml`](../deny.toml). |
 | [`prek`](https://pypi.org/project/prek/) | 0.4.1 (pinned) | Pre-commit hook runner (config validation in CI; hook execution locally). |
 | `clippy` | Shipped with Rust toolchain | Linting gate (`cargo clippy --workspace --all-targets -- -D warnings`). |
 | `rustfmt` | Shipped with Rust toolchain | Formatting gate (`cargo fmt --all -- --check`). |
