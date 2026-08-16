@@ -55,8 +55,8 @@ const INPUT_DIR = hasFlag("--input-dir")
   : null;
 
 // ── WASM setup ──────────────────────────────────────────────────────────
-const wasmPath = path.join(WASM_DIR, "zmbc_web_encoder_bg.wasm");
-const jsPath   = path.join(WASM_DIR, "zmbc_web_encoder.js");
+const wasmPath = path.join(WASM_DIR, "zmbc_encoder_wasm_bg.wasm");
+const jsPath   = path.join(WASM_DIR, "zmbc_encoder_wasm.js");
 
 if (!fs.existsSync(wasmPath)) {
   console.error(`WASM binary not found: ${wasmPath}`);
@@ -298,12 +298,17 @@ function testEncode(label, aviBytes, expectedPf) {
   const magic = new TextDecoder().decode(zmbc.slice(0, 4));
   check(`${label}: ZMBC magic`, magic === "ZMBC", magic);
 
-  const outputPf = dv.getUint8(10);
+  // The output is a chunked ZMBC file: 12-byte chunk header (name + length +
+  // CRC-32C) followed by the 32-byte header content (36-byte flat header
+  // minus the 4-byte MAGIC). So the flat header's PixelFormat byte (0x0A)
+  // lives at file offset 12 + (0x0A - 4) = 18, and FrameCount (0x1B) at
+  // 12 + (0x1B - 4) = 35.
+  const outputPf = dv.getUint8(18);
   check(`${label}: pixel format = ${pfName(expectedPf)}`, outputPf === expectedPf,
     `got ${pfName(outputPf)} (0x${outputPf.toString(16)}), expected 0x${expectedPf.toString(16)}`);
 
-  check(`${label}: frame count 1+`, dv.getUint32(27, true) >= 1,
-    `frames=${dv.getUint32(27, true)}`);
+  check(`${label}: frame count 1+`, dv.getUint32(35, true) >= 1,
+    `frames=${dv.getUint32(35, true)}`);
 
   meta.free();
 }

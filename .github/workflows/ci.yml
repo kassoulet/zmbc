@@ -248,6 +248,26 @@ jobs:
         with:
           node-version: 22
 
+      - name: Install Rust toolchain (reads rust-toolchain.toml)
+        uses: dtolnay/rust-toolchain@master
+
+      - name: Install wasm-pack and wasm32 target for WASM builds
+        run: |
+          curl -sSfL https://rustwasm.github.io/wasm-pack/installer/init.sh \
+            | sh -s -- -f -v 0.13.1
+          rustup target add wasm32-unknown-unknown
+
+      - name: Build the WASM decoder and encoder
+        # MUST run before `npm ci`. package.json declares two `file:`
+        # dependencies on these wasm-pack outputs (zmbc-decoder-wasm ->
+        # ./pkg, zmbc-encoder-wasm -> ./pkg-encoder). Both dirs are
+        # gitignored build artifacts, so on a fresh clone they do not
+        # exist; npm ci then creates broken symlinks and tsc/vite cannot
+        # resolve the modules (TS2307 on zmbc-encoder-wasm).
+        run: |
+          npm run build:wasm
+          npm run build:wasm-encoder
+
       - name: Install dependencies
         run: npm ci
 
@@ -256,19 +276,6 @@ jobs:
 
       - name: Build the Vite app
         run: npm run build
-
-      - name: Install Rust toolchain (reads rust-toolchain.toml)
-        uses: dtolnay/rust-toolchain@master
-
-      - name: Install wasm-pack and wasm32 target for WASM encoder test
-        run: |
-          curl -sSfL https://rustwasm.github.io/wasm-pack/installer/init.sh \
-            | sh -s -- -f -v 0.13.1
-          rustup target add wasm32-unknown-unknown
-
-      - name: Build WASM encoder
-        working-directory: frontend/zmbc-web-platform
-        run: npm run build:wasm-encoder
 
       - name: Test all pixel formats through WASM encoder
         working-directory: .
