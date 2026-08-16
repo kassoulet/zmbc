@@ -2142,10 +2142,12 @@ def create_app(state: AppState, config: dict) -> FastAPI:
     app = FastAPI(title="ZMBC Farm Dashboard")
 
     # CORS: allow the web player (any origin) to fetch manifest + .zmbc files.
+    # No credentials: `allow_origins=["*"]` + `allow_credentials=True` is a
+    # combination browsers reject outright (and the dashboard is bound to
+    # 127.0.0.1 anyway — see the README trust boundary).
     app.add_middleware(
         CORSMiddleware,
         allow_origins=["*"],
-        allow_credentials=True,
         allow_methods=["*"],
         allow_headers=["*"],
     )

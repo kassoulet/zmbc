@@ -66,7 +66,7 @@ ENDPOINT_URL = os.environ.get("S3_ENDPOINT_URL", None)
 # scripts (see up.sh at the repo root). An unset variable fails loudly
 # with a bogus-looking bucket rather than silently adopting upstream's.
 UPLOAD_BUCKET = os.environ.get("UPLOAD_BUCKET", "upload.example.invalid")
-OBJECT_KEY_PREFIX = os.environ.get("OBJECT_KEY_PREFIX", "media.example.invalid/")
+OBJECT_KEY_PREFIX = os.environ.get("OBJECT_KEY_PREFIX", "media/")
 PORT = int(os.environ.get("PORT", "8001"))
 
 # ── Auth / hardening ─────────────────────────────────────────────────────────

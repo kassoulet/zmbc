@@ -36,6 +36,7 @@ import {
   pixelFormatLabel as gopPixelLabel,
 } from "zmbc-web-player-shared/gop-stats";
 import { metaEntriesFromPayload, withMetaChunk } from "zmbc-web-player-shared/meta-stamp";
+import { dbg } from "./debug";
 
 /**
  * How much of a `.zmbc` to read for inspection.
@@ -805,7 +806,7 @@ async function handleAviFile(file: File): Promise<void> {
     updateAviSettings(true);
     updateUI();
 
-    console.log("[upload] AVI parsed, waiting for user to click Transcode:", {
+    dbg("[upload] AVI parsed, waiting for user to click Transcode:", {
       file: file.name,
       size: `${(file.size / 1024 / 1024).toFixed(1)} MB`,
       resolution: `${meta.width}×${meta.height}`,
@@ -1142,7 +1143,7 @@ async function doTranscode(): Promise<void> {
   const meta = state.aviMeta;
   const startTime = performance.now();
   const t = () => ((performance.now() - startTime) / 1000).toFixed(1);
-  console.log(`[upload] [0.0s] Starting AVI transcode`, {
+  dbg(`[upload] [0.0s] Starting AVI transcode`, {
     file: state.file?.name,
     size: state.file ? `${(state.file.size / 1024 / 1024).toFixed(1)} MB` : "?",
     resolution: `${meta.width}×${meta.height}`,
@@ -1183,7 +1184,7 @@ async function doTranscode(): Promise<void> {
   const seconds = meta.frame_count / fps;
   progressDetail.textContent = `${meta.frame_count.toLocaleString()} frames · ${seconds.toFixed(1)}s · ${meta.width}×${meta.height}`;
 
-  console.log(`[upload] [${t()}s] Creating Web Worker…`);
+  dbg(`[upload] [${t()}s] Creating Web Worker…`);
   const worker = new Worker(
     new URL("./encode-worker.ts", import.meta.url),
     { type: "module" },
@@ -1199,7 +1200,7 @@ async function doTranscode(): Promise<void> {
       case "progress":
         if (!_progressStartLogged) {
           _progressStartLogged = true;
-          console.log(`[upload] [${t()}s] First progress message received from worker: ${Math.round(msg.progress * 100)}%`);
+          dbg(`[upload] [${t()}s] First progress message received from worker: ${Math.round(msg.progress * 100)}%`);
         }
         progressFill.classList.remove("progress-indeterminate");
         // The encoder fires an immediate pre-work tick (cb(0.01) → 1%) before
@@ -1215,13 +1216,13 @@ async function doTranscode(): Promise<void> {
         // Log at milestones (every 10% plus first/last)
         if (pct >= _lastLoggedPct + 10 || pct === 0 || pct === 100) {
           _lastLoggedPct = pct - (pct % 10);
-          console.log(`[upload] [${t()}s] Transcode progress: ${pct}%`);
+          dbg(`[upload] [${t()}s] Transcode progress: ${pct}%`);
         }
         break;
 
       case "result":
         const resultKb = msg.zmbcBytes ? (msg.zmbcBytes.length / 1024).toFixed(0) : "?";
-        console.log(`[upload] [${t()}s] Transcode result received — ${(msg.zmbcBytes?.length || 0).toLocaleString()} bytes (${resultKb} KB)`);
+        dbg(`[upload] [${t()}s] Transcode result received — ${(msg.zmbcBytes?.length || 0).toLocaleString()} bytes (${resultKb} KB)`);
         finishAviTranscode(msg.zmbcBytes as Uint8Array);
         break;
 
@@ -1252,7 +1253,7 @@ async function doTranscode(): Promise<void> {
     failAviTranscode(`Could not read ${state.file?.name ?? "the file"}: ${e?.message ?? e}`);
     return;
   }
-  console.log(`[upload] [${t()}s] Posting message to worker (aviBytes=${aviBytes.length.toLocaleString()} bytes, compressionMode=${state.compressionMode}, zstdLevel=${state.zstdLevel}, gopSize=${state.gopSize})`);
+  dbg(`[upload] [${t()}s] Posting message to worker (aviBytes=${aviBytes.length.toLocaleString()} bytes, compressionMode=${state.compressionMode}, zstdLevel=${state.zstdLevel}, gopSize=${state.gopSize})`);
 
   // Transfer the buffer instead of letting postMessage structured-clone it: a
   // clone doubles a multi-hundred-MB AVI on the heap for no reason, since the
@@ -1269,7 +1270,7 @@ async function doTranscode(): Promise<void> {
     { transfer: [aviBytes.buffer as ArrayBuffer] },
   );
 
-  console.log(`[upload] [${t()}s] Worker posted — waiting for response…`);
+  dbg(`[upload] [${t()}s] Worker posted — waiting for response…`);
 }
 
 function finishAviTranscode(zmbcBytes: Uint8Array): void {
@@ -1279,7 +1280,7 @@ function finishAviTranscode(zmbcBytes: Uint8Array): void {
   state.encodedZmbcBytes = zmbcBytes;
 
   const kbSize = (zmbcBytes.length / 1024).toFixed(0);
-  console.log(`[upload] Transcode complete: ${kbSize} KB`);
+  dbg(`[upload] Transcode complete: ${kbSize} KB`);
 
   // Check if user navigated away
   const container = document.querySelector(".upload-page");
@@ -1421,7 +1422,7 @@ async function uploadToS3(): Promise<void> {
   const fileName = state.file!.name;
   const fileSize = body.size;
   const fileSizeMB = (fileSize / 1024 / 1024).toFixed(1);
-  console.log(`[upload] S3 upload: "${fileName}" (${fileSizeMB} MB) to ${uploadUrl}`);
+  dbg(`[upload] S3 upload: "${fileName}" (${fileSizeMB} MB) to ${uploadUrl}`);
 
   updateProgress(0.05, "Requesting upload token…");
 
@@ -1430,7 +1431,7 @@ async function uploadToS3(): Promise<void> {
   let presignedFields: Record<string, string> = {};
 
   try {
-    console.log("[upload] Requesting presigned POST token…");
+    dbg("[upload] Requesting presigned POST token…");
     const resp = await fetch(uploadUrl, {
       method: "POST",
       headers: { "Content-Type": "application/json", ...presignAuthHeaders() },
@@ -1451,7 +1452,7 @@ async function uploadToS3(): Promise<void> {
     const data = await resp.json();
     presignedUrl = data.url || data.presigned_url || uploadUrl;
     presignedFields = data.fields || {};
-    console.log("[upload] Presigned token received");
+    dbg("[upload] Presigned token received");
   } catch (e: any) {
     if (e.name === "TimeoutError") {
       console.error("[upload] Presigned request timed out");
@@ -1462,7 +1463,7 @@ async function uploadToS3(): Promise<void> {
   }
 
   updateProgress(0.05, "Uploading .zmbc…");
-  console.log("[upload] Starting XHR upload…");
+  dbg("[upload] Starting XHR upload…");
 
   // 2. Upload via XMLHttpRequest for progress tracking
   //
@@ -1513,7 +1514,7 @@ async function uploadToS3(): Promise<void> {
         const milestone = Math.round(pct * 100);
         if (milestone >= lastLoggedPct + 12) {
           lastLoggedPct = milestone - (milestone % 12);
-          console.log(`[upload] Upload progress: ${lastLoggedPct}% (${(e.loaded / 1024 / 1024).toFixed(1)} MB / ${(e.total / 1024 / 1024).toFixed(1)} MB)`);
+          dbg(`[upload] Upload progress: ${lastLoggedPct}% (${(e.loaded / 1024 / 1024).toFixed(1)} MB / ${(e.total / 1024 / 1024).toFixed(1)} MB)`);
         }
       }
     };
@@ -1554,7 +1555,7 @@ async function uploadToS3(): Promise<void> {
         // Response received ⇒ the relay finished validation + S3 + thumbgrid
         // + manifest — snap the AVIF band to its end (90%) and hand over to
         // the metadata step.
-        console.log("[upload] XHR upload complete (thumbgrid generated server-side)");
+        dbg("[upload] XHR upload complete (thumbgrid generated server-side)");
         updateProgress(0.9, "Upload complete — uploading metadata…");
         resolve();
       } else {
@@ -1595,13 +1596,13 @@ async function uploadToS3(): Promise<void> {
   // (single source of truth — backend sanitizes the filename for S3)
   const objectKey = presignedFields["key"] || `lowres-stream/${sanitizeFilename(state.file!.name)}`;
   state.mediaUrl = resolveLinkUrl(`/${objectKey}`);
-  console.log("[upload] Media URL:", state.mediaUrl);
+  dbg("[upload] Media URL:", state.mediaUrl);
 
   // Upload .meta.json after the .zmbc succeeds — the 90–100% band.
   updateProgress(0.92, "Uploading metadata…");
   try {
     await uploadMetaSidecar();
-    console.log("[upload] .meta.json uploaded");
+    dbg("[upload] .meta.json uploaded");
   } catch (metaErr: any) {
     console.warn("[upload] .meta.json upload failed (non-fatal):", metaErr.message);
   }
@@ -2006,7 +2007,7 @@ function showTranscodeResult(
     statusEl.className = "upload-status ready";
   }
 
-  console.log(`[upload] Download result shown: ${zmbcFileName} (${(zmbcBytes.length / 1024).toFixed(0)} KB)`);
+  dbg(`[upload] Download result shown: ${zmbcFileName} (${(zmbcBytes.length / 1024).toFixed(0)} KB)`);
 }
 
 /** Download just the .zmbc file. */
@@ -2022,7 +2023,7 @@ function downloadZmbc(): void {
   a.click();
   document.body.removeChild(a);
   URL.revokeObjectURL(url);
-  console.log(`[upload] Downloaded: ${fileName}`);
+  dbg(`[upload] Downloaded: ${fileName}`);
   showNotification(`💾 Downloaded ${fileName}`);
 }
 
@@ -2057,7 +2058,7 @@ function downloadZmbcWithMeta(): void {
   setTimeout(() => {
     document.body.removeChild(a);
     URL.revokeObjectURL(metaUrl);
-    console.log(`[upload] Downloads triggered: .zmbc + ${metaFileName}`);
+    dbg(`[upload] Downloads triggered: .zmbc + ${metaFileName}`);
     showNotification(`📦 Downloads started: ${state.file?.name || "video.zmbc"} + ${metaFileName}`);
   }, 500);
 }

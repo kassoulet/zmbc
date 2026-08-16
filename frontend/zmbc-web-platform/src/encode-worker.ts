@@ -11,6 +11,8 @@
  * initialises it once on the first `encode` message.
  */
 
+import { dbg } from "./debug";
+
 let wasmReady = false;
 let encodeStartTime = 0;
 let gopCount = 0;
@@ -24,7 +26,7 @@ self.onmessage = async (e: MessageEvent) => {
   (self as any).__encoding = true;
 
   try {
-    console.log("[encode-worker] Encode request received", {
+    dbg("[encode-worker] Encode request received", {
       aviBytes: `${((data.aviBytes?.length || 0) / 1024 / 1024).toFixed(1)} MB`,
       compressionMode: data.compressionMode === 1 ? "zstd" : "zlib",
       zstdLevel: data.zstdLevel,
@@ -33,12 +35,12 @@ self.onmessage = async (e: MessageEvent) => {
 
     // Single dynamic import — the module namespace contains everything.
     const mod = await import("zmbc-encoder-wasm");
-    console.log("[encode-worker] WASM module loaded");
+    dbg("[encode-worker] WASM module loaded");
 
     if (!wasmReady) {
       await mod.default();
       wasmReady = true;
-      console.log("[encode-worker] WASM initialized");
+      dbg("[encode-worker] WASM initialized");
     }
 
     encodeStartTime = performance.now();
@@ -47,7 +49,7 @@ self.onmessage = async (e: MessageEvent) => {
     // Use the progress-enabled encode function. The JS callback runs
     // synchronously within the wasm call, so we forward each progress
     // tick to the main thread via postMessage.
-    console.log("[encode-worker] Starting encode…");
+    dbg("[encode-worker] Starting encode…");
 
     const result = mod.encode_avi_with_progress(
       data.aviBytes,
@@ -58,7 +60,7 @@ self.onmessage = async (e: MessageEvent) => {
       (progress: number) => {
         gopCount++;
         const elapsed = ((performance.now() - encodeStartTime) / 1000).toFixed(1);
-        console.log(
+        dbg(
           `[encode-worker] GOP ${gopCount} done — ${Math.round(progress * 100)}% overall (${elapsed}s elapsed)`,
         );
         self.postMessage({ type: "progress", progress });
@@ -67,7 +69,7 @@ self.onmessage = async (e: MessageEvent) => {
 
     const totalTime = ((performance.now() - encodeStartTime) / 1000).toFixed(1);
     const resultSize = `${(result.length / 1024).toFixed(0)} KB`;
-    console.log(
+    dbg(
       `[encode-worker] Encode complete: ${resultSize} in ${totalTime}s (${gopCount} GOPs)`,
     );
 

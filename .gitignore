@@ -70,3 +70,6 @@ backend/zmbc-encode-farm/config.local.yaml
 # Template: .env.example at the repo root — copied to .env and sourced by
 # up.sh.
 /.env
+
+# Pre-release review doc (working copy stays local; the review is done)
+OPUS.md
