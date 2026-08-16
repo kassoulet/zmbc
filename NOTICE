@@ -1,14 +1,6 @@
 NOTICE
 ======
 
-Third-party content not covered by this repository's licence
-------------------------------------------------------------
-
-The video fixtures under `crates/zmbc-encoder/test-fixtures/` are captures of
-demoscene productions by third parties. They are distributed with this
-repository **only** as test data and are **not** covered by the MIT/Apache-2.0
-terms in `LICENSE-MIT` / `LICENSE-APACHE`. See
-`crates/zmbc-encoder/test-fixtures/CREDITS.md` for attribution.
-
-Any other third-party content redistributed in this repository is noted in the
-same file.
+The video fixtures under `crates/zmbc-encoder/test-fixtures/` are encodes made
+for this project's test suites. They are **not** covered by the MIT/Apache-2.0
+terms in `LICENSE-MIT` / `LICENSE-APACHE`.
