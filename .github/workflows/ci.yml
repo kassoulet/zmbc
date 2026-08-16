@@ -253,10 +253,16 @@ jobs:
         with:
           node-version: 22
 
-      - name: Install Rust toolchain (reads rust-toolchain.toml)
+      - name: Install Rust toolchain (1.97.0 + wasm32, per rust-toolchain.toml)
+        # dtolnay/rust-toolchain requires the `toolchain` input — it does
+        # NOT read rust-toolchain.toml. Keep in sync with that file. The
+        # wasm32 target is needed by the wasm-pack builds below.
         uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: 1.97.0
+          targets: wasm32-unknown-unknown
 
-      - name: Install wasm-pack and wasm32 target for WASM builds
+      - name: Install wasm-pack for WASM builds
         run: |
           curl -sSfL https://rustwasm.github.io/wasm-pack/installer/init.sh \
             | sh -s -- -f -v 0.13.1
