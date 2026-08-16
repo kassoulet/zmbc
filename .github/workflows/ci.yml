@@ -171,7 +171,12 @@ jobs:
         # them. zmbc-worker carries the upload-validation and D1
         # catalog path — the security-relevant server side — so it must
         # not rot silently. Build + lint both against wasm32.
+        #
+        # The wasm32 target is NOT part of the toolchain install above,
+        # so it must be added here before the first wasm32 clippy run
+        # (otherwise rustc fails with E0463 "can't find crate for core").
         run: |
+          rustup target add wasm32-unknown-unknown
           cargo clippy --target wasm32-unknown-unknown \
             --manifest-path crates/zmbc-encoder-wasm/Cargo.toml \
             --all-targets -- -D warnings
