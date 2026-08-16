@@ -1129,10 +1129,9 @@ impl ZmbcWasmDecoder {
     /// `skip_audio` is set when the JS player's audio-only prefetch
     /// (`decode_gop_audio_only`, OPUS.md F6) already delivered this GOP's
     /// PCM to its timeline. The inline `resolve_block_audio` is then pure
-    /// duplicate work on the boundary's critical path — in the non-passthrough
-    /// fallback it is a whole-GOP pure-Rust Opus decode (~6.7 s for 5.1 s of
-    /// audio), and even in passthrough mode the browser-side `AudioDecoder`
-    /// pass it feeds is the 27-120 ms stall that makes every boundary hitch.
+    /// duplicate work on the boundary's critical path: the browser-side
+    /// `AudioDecoder` pass it feeds is the 27-120 ms stall that makes every
+    /// boundary hitch.
     #[wasm_bindgen]
     pub fn open_gop_stream(
         &mut self,

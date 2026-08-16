@@ -561,15 +561,24 @@ Unit tests in `zmbc-decoder-wasm/src/decoder.rs` + `src/lib.rs` (behind
 - `decode_frame` error on missing block data
 - `metadata_json` getter
 - Streaming decoder sequential step without buffer
-- **Raw Opus decode (`opus_tests` module, 11 tests):** bit-exact
-  round-trip of a sine GOP through `decode_raw_opus_pcm` vs an
-  independent accumulate → drop `pre_skip` → carve reference; alignment
-  assertion that frame 0's tail (samples 648..800) carries real sine
-  (no padding hole); `pre_skip` discarded once, not per packet; trailing
-  short (video-only) packet carves as silence without panicking; the
-  vendored `opus-decoder` never panics on impulses + realistic content;
-  per-frame sample counts sum to the GOP total; truncated payload and
-  table/length mismatches error cleanly
+- **Opus packet-table arithmetic (11 tests).** This crate does not decode
+  Opus — raw packets go to the browser's WebCodecs `AudioDecoder` — so the
+  tests cover the sizing and validation *around* the handoff, which is where
+  the bugs have actually lived:
+  - `fixed_packets_beat_per_frame_packets_on_size`,
+    `per_frame_sample_counts_sum_to_gop_total`,
+    `fractional_rate_gop_sample_count_uses_absolute_start_frame` — R.8 span
+    math at the GOP's absolute start frame
+  - `opus_gop_params_use_the_header_framerate_not_the_per_gop_one`,
+    `opus_gop_params_reject_a_framerate_that_disagrees_with_the_header` —
+    the §6.35 per-GOP block must not silently override the header
+  - `fit_opus_gop_absorbs_an_off_by_one_table_to_the_r8_span`,
+    `fit_opus_gop_rejects_a_grossly_wrong_sample_count`,
+    `fit_opus_gop_requires_the_packet_table` — tolerate rounding, reject
+    contradiction
+  - `streaming_a_parsed_block_matches_the_whole_gop_path`,
+    `open_gop_stream_invalidates_the_a10_frame_memo_cache`,
+    `open_gop_stream_invalidates_the_memo_even_when_audio_resolution_fails`
 
 **Run:**
 ```bash

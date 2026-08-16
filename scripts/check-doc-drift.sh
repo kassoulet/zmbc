@@ -232,6 +232,27 @@ else
     printf "  PASS  %-22s %-22s lacks %q\n" "CLI surface" "docs/ROADMAP.md" "zmbc-encoder pack"
 fi
 
+# knowledge.md mixes current-state guidance (Quickstart + Conventions) with a
+# long historical section. Only the current-state part is checked: a stale
+# `pack --from-video` survived in Conventions precisely because this file was
+# not covered here. The audit trail below "## Recently-landed" records the
+# pre-rename surface and is exempt, like ROADMAP's dated rows.
+KNOWLEDGE_CUTOFF=$(grep -n '^## Recently-landed' knowledge.md | head -1 | cut -d: -f1)
+KNOWLEDGE_CUTOFF=${KNOWLEDGE_CUTOFF:-$(wc -l < knowledge.md)}
+if head -n "$KNOWLEDGE_CUTOFF" knowledge.md \
+   | grep -nE 'zmbc-encoder pack|pack --from-video' >/dev/null; then
+    while IFS= read -r line; do
+        [[ -z "$line" ]] && continue
+        FAIL_COUNT=$((FAIL_COUNT+1))
+        FAILED+=("forbidden-token,knowledge.md:$line")
+        printf "  FAIL  %-22s %-22s FORBIDDEN %q\n" "CLI surface" "knowledge.md" "$line" >&2
+    done < <(head -n "$KNOWLEDGE_CUTOFF" knowledge.md \
+             | grep -nE 'zmbc-encoder pack|pack --from-video' || true)
+else
+    PASS_COUNT=$((PASS_COUNT+1))
+    printf "  PASS  %-22s %-22s lacks %q\n" "CLI surface" "knowledge.md" "zmbc-encoder pack"
+fi
+
 echo ""
 echo "==== SUMMARY ===="
 echo "PASS: $PASS_COUNT"

@@ -71,5 +71,7 @@ backend/zmbc-encode-farm/config.local.yaml
 # by scripts/dev/up.sh.
 scripts/dev/.env
 
-# Pre-release review doc (working copy stays local; the review is done)
-OPUS.md
+# Pre-release review doc — working copy stays local. Named RELEASE-REVIEW
+# rather than OPUS.md so it does not collide with the (uncommitted) OPUS.md
+# Opus design doc that the source cross-references.
+RELEASE-REVIEW.md

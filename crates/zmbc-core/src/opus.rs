@@ -1,9 +1,11 @@
 //! Shared §6.35 Opus packet-table handling.
 //!
 //! The two shipping decoders cannot share their *decode call*: `zmbc-decoder-wasm`
-//! uses the pure-Rust `opus-decoder` crate (libopus is C, so it cannot go in a
-//! wasm build) and `zmbc-player` uses libopus via `opus`. `zmbc-core` must stay
-//! wasm-safe, so it hosts neither.
+//! does not decode Opus at all — it hands raw packets to the browser's WebCodecs
+//! `AudioDecoder` (libopus is C, so it cannot go in a wasm build, and the
+//! pure-Rust `opus-decoder` fallback was dropped in 2026-08 after measuring
+//! 0.76× real-time). `zmbc-player` uses libopus via `opus`. `zmbc-core` must
+//! stay wasm-safe, so it hosts neither.
 //!
 //! What it does host is everything *around* the decode — the table validation
 //! and the trim arithmetic. That is where this format's bugs have actually
