@@ -1,5 +1,8 @@
 # Release Checklist — v0.2.0
 
+> **Mechanical cut steps only.** For the evidence-driven readiness gate, see
+> [`RELEASE-0.2.0-READINESS.md`](./RELEASE-0.2.0-READINESS.md).
+>
 > Status: **draft** — execute when 0.2.0 is ready to cut.
 > Follows the process in [`VERSIONING.md`](../VERSIONING.md) §5. The `[0.2.0] — Unreleased`
 > section at the top of [`CHANGELOG.md`](../CHANGELOG.md) is the milestone's home
