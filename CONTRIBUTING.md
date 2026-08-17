@@ -126,8 +126,14 @@ pick the next available ID.
 3. **Pre-commit checks must pass** — run `cargo fmt --all` and
    `cargo clippy --workspace --all-targets -- -D warnings` before opening.
 4. **One approving review** from a maintainer is required.
-5. **Squash-merge** into `main` — the commit message should reference the
+5. **Squash-merge** into `develop` — the commit message should reference the
    relevant § ID and close the tracking issue.
+
+> **Branching model:** `develop` is the integration branch — every pull
+> request targets it. `main` is production-only: it is updated only by
+> merging `develop` into it, and pushing to `main` fires the production
+> deploy (`.github/workflows/deploy-web-platform.yml`). Never commit to
+> `main` directly.
 
 ## Licensing
 

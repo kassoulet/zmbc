@@ -96,11 +96,16 @@ the top of `CHANGELOG.md`).
    [`docs/RELEASE-0.2.0.md`](./docs/RELEASE-0.2.0.md)).
 2. **Update `CHANGELOG.md`** — move `[Unreleased]` entries to a dated release
    section.
-3. **Tag** — `git tag vX.Y.Z && git push --tags`.
-4. **Publish** — optional: `cargo publish -p zmbc-core`, etc. in dependency order.
-5. **Branch** — for hotfixes, create `vX.Y.x` branch from the tag.
+3. **Merge `develop` → `main`** — open a PR and squash-merge it. `main` is
+   production-only and never committed to directly; pushing to `main` fires
+   the production deploy (`.github/workflows/deploy-web-platform.yml`).
+4. **Tag** — on `main`: `git tag vX.Y.Z && git push origin main --tags`.
+5. **Publish** — optional: `cargo publish -p zmbc-core`, etc. in dependency order.
+6. **Branch** — for hotfixes, create `vX.Y.x` branch from the tag.
 
-Pre-1.0: releases are cut from `main` on an ad-hoc basis. No LTS branches.
+Branching model (pre-1.0): development happens on `develop`; `main` is the
+production branch and the only branch deployed. Releases are cut from `main`
+via a `develop` → `main` merge, on an ad-hoc basis. No LTS branches.
 
 ---
 

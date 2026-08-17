@@ -59,7 +59,7 @@ impl TestRepo {
     }
 
     fn init(dir: &Path) {
-        git(dir, &["init", "-b", "main"]);
+        git(dir, &["init", "-b", "develop"]);
         git(dir, &["config", "user.email", "test@example.com"]);
         git(dir, &["config", "user.name", "Test"]);
     }
@@ -111,7 +111,7 @@ fn git(dir: &Path, args: &[&str]) -> String {
 }
 
 /// Stand up a bare repo under `<work>/remote.git` and wire it up as
-/// `origin`. After this the test repo has a real `origin/main` once a
+/// `origin`. After this the test repo has a real `origin/develop` once a
 /// commit is pushed.
 fn stub_remote(repo: &TestRepo) {
     let remote_dir = repo.path.join("remote.git");
@@ -139,7 +139,7 @@ fn run_hook(repo: &TestRepo, local_sha: &str, remote_sha: &str) -> (i32, String,
         .spawn()
         .expect("spawn large-fixture-guard.sh (does it have +x?)");
 
-    let stdin_str = format!("refs/heads/main {local_sha} refs/heads/main {remote_sha}\n");
+    let stdin_str = format!("refs/heads/develop {local_sha} refs/heads/develop {remote_sha}\n");
     child
         .stdin
         .take()
@@ -166,12 +166,12 @@ fn rejects_adding_a_file_over_50_mib() {
     let repo = TestRepo::new("reject_over");
     stub_remote(&repo);
 
-    // Baseline commit — pushes succeed, set up origin/main as the
+    // Baseline commit — pushes succeed, set up origin/develop as the
     // fallback baseline for the next push's diff range.
     fs::write(repo.path.join("README.md"), b"hello\n").unwrap();
     repo.run(&["add", "README.md"]);
     repo.run(&["commit", "-m", "baseline"]);
-    repo.run(&["push", "-u", "origin", "main"]);
+    repo.run(&["push", "-u", "origin", "develop"]);
 
     // 51 MiB commit — has not been pushed yet, so remote_sha is zero.
     repo.write_dummy("oversize.mkv", 51 * MIB);
@@ -204,7 +204,7 @@ fn passes_files_under_50_mib() {
     fs::write(repo.path.join("README.md"), b"hello\n").unwrap();
     repo.run(&["add", "README.md"]);
     repo.run(&["commit", "-m", "baseline"]);
-    repo.run(&["push", "-u", "origin", "main"]);
+    repo.run(&["push", "-u", "origin", "develop"]);
 
     repo.write_dummy("small.mkv", MIB); // 1 MiB
     repo.run(&["add", "small.mkv"]);
@@ -228,7 +228,7 @@ fn pure_deletion_passes() {
     let repo = TestRepo::new("ignore_delete");
     stub_remote(&repo);
 
-    // First commit contains an oversize file. We push it to origin/main,
+    // First commit contains an oversize file. We push it to origin/develop,
     // then commit its deletion and push the deletion. The hook should pass
     // because the only change in the push range is a deletion -- which
     // `--diff-filter=d` (lowercase) excludes.
@@ -240,13 +240,13 @@ fn pure_deletion_passes() {
         "-m",
         "baseline (oversize file; deleted in next commit)",
     ]);
-    repo.run(&["push", "-u", "origin", "main"]);
+    repo.run(&["push", "-u", "origin", "develop"]);
 
     fs::remove_file(repo.path.join("oversize.mkv")).unwrap();
     repo.run(&["add", "-A"]);
     repo.run(&["commit", "-m", "delete oversize"]);
     let local_sha = repo.run(&["rev-parse", "HEAD"]);
-    let remote_sha = repo.run(&["rev-parse", "origin/main"]);
+    let remote_sha = repo.run(&["rev-parse", "origin/develop"]);
 
     let (exit, _stdout, stderr) = run_hook(&repo, &local_sha, &remote_sha);
     assert_eq!(exit, 0, "pure deletion push must pass: {stderr}");
@@ -269,7 +269,7 @@ fn oversize_add_rejected_when_paired_with_a_deletion() {
     repo.write_dummy("old_oversize.mkv", 60 * MIB);
     repo.run(&["add", "."]);
     repo.run(&["commit", "-m", "baseline (old oversize present)"]);
-    repo.run(&["push", "-u", "origin", "main"]);
+    repo.run(&["push", "-u", "origin", "develop"]);
 
     // One commit: delete old, add new. Both must be in scope.
     fs::remove_file(repo.path.join("old_oversize.mkv")).unwrap();
@@ -277,7 +277,7 @@ fn oversize_add_rejected_when_paired_with_a_deletion() {
     repo.run(&["add", "-A"]);
     repo.run(&["commit", "-m", "swap old oversize for new oversize"]);
     let local_sha = repo.run(&["rev-parse", "HEAD"]);
-    let remote_sha = repo.run(&["rev-parse", "origin/main"]);
+    let remote_sha = repo.run(&["rev-parse", "origin/develop"]);
 
     let (exit, _stdout, stderr) = run_hook(&repo, &local_sha, &remote_sha);
     assert_eq!(
@@ -302,23 +302,23 @@ fn empty_diff_passes_cleanly() {
     fs::write(repo.path.join("README.md"), b"hello\n").unwrap();
     repo.run(&["add", "README.md"]);
     repo.run(&["commit", "-m", "only commit"]);
-    repo.run(&["push", "-u", "origin", "main"]);
+    repo.run(&["push", "-u", "origin", "develop"]);
 
     let local_sha = repo.run(&["rev-parse", "HEAD"]);
-    let remote_sha = repo.run(&["rev-parse", "origin/main"]);
+    let remote_sha = repo.run(&["rev-parse", "origin/develop"]);
     let (exit, _stdout, stderr) = run_hook(&repo, &local_sha, &remote_sha);
     assert_eq!(exit, 0, "hook must pass when no diff is pushed: {stderr}");
 }
 
 #[test]
-fn new_branch_falls_back_to_origin_main_when_present() {
+fn new_branch_falls_back_to_origin_develop_when_present() {
     let repo = TestRepo::new("new_branch");
     stub_remote(&repo);
 
     fs::write(repo.path.join("README.md"), b"hello\n").unwrap();
     repo.run(&["add", "README.md"]);
     repo.run(&["commit", "-m", "initial"]);
-    repo.run(&["push", "-u", "origin", "main"]);
+    repo.run(&["push", "-u", "origin", "develop"]);
 
     // Branch off and add a single small file — should be a quick pass.
     repo.run(&["checkout", "-b", "feature"]);
@@ -331,7 +331,7 @@ fn new_branch_falls_back_to_origin_main_when_present() {
     let (exit, _stdout, stderr) = run_hook(&repo, &local_sha, &remote_sha);
     assert_eq!(
         exit, 0,
-        "new-branch diff against origin/main must pass for small add: {stderr}"
+        "new-branch diff against origin/develop must pass for small add: {stderr}"
     );
 }
 
@@ -352,12 +352,12 @@ fn rename_of_oversize_file_is_rejected() {
     repo.write_dummy("a.mkv", 60 * MIB);
     repo.run(&["add", "."]);
     repo.run(&["commit", "-m", "baseline with oversize"]);
-    repo.run(&["push", "-u", "origin", "main"]);
+    repo.run(&["push", "-u", "origin", "develop"]);
 
     repo.run(&["mv", "a.mkv", "b.mkv"]);
     repo.run(&["commit", "-m", "rename oversize to b.mkv"]);
     let local_sha = repo.run(&["rev-parse", "HEAD"]);
-    let remote_sha = repo.run(&["rev-parse", "origin/main"]);
+    let remote_sha = repo.run(&["rev-parse", "origin/develop"]);
 
     let (exit, _stdout, stderr) = run_hook(&repo, &local_sha, &remote_sha);
     assert_eq!(
@@ -382,13 +382,13 @@ fn exactly_at_threshold_passes() {
     fs::write(repo.path.join("README.md"), b"baseline\n").unwrap();
     repo.run(&["add", "README.md"]);
     repo.run(&["commit", "-m", "baseline"]);
-    repo.run(&["push", "-u", "origin", "main"]);
+    repo.run(&["push", "-u", "origin", "develop"]);
 
     repo.write_dummy("boundary.mkv", 50 * MIB); // exactly 50 MiB
     repo.run(&["add", "boundary.mkv"]);
     repo.run(&["commit", "-m", "add boundary file"]);
     let local_sha = repo.run(&["rev-parse", "HEAD"]);
-    let remote_sha = repo.run(&["rev-parse", "origin/main"]);
+    let remote_sha = repo.run(&["rev-parse", "origin/develop"]);
 
     let (exit, _stdout, stderr) = run_hook(&repo, &local_sha, &remote_sha);
     assert_eq!(
@@ -405,13 +405,13 @@ fn one_byte_over_threshold_rejected() {
     fs::write(repo.path.join("README.md"), b"baseline\n").unwrap();
     repo.run(&["add", "README.md"]);
     repo.run(&["commit", "-m", "baseline"]);
-    repo.run(&["push", "-u", "origin", "main"]);
+    repo.run(&["push", "-u", "origin", "develop"]);
 
     repo.write_dummy("oversize_one_byte.bin", 50 * MIB + 1);
     repo.run(&["add", "oversize_one_byte.bin"]);
     repo.run(&["commit", "-m", "add oversize plus one byte"]);
     let local_sha = repo.run(&["rev-parse", "HEAD"]);
-    let remote_sha = repo.run(&["rev-parse", "origin/main"]);
+    let remote_sha = repo.run(&["rev-parse", "origin/develop"]);
 
     let (exit, _stdout, stderr) = run_hook(&repo, &local_sha, &remote_sha);
     assert_eq!(exit, 1, "50 MiB + 1 byte must be rejected: {stderr}");

@@ -2,9 +2,9 @@
 
 ## Supported Versions
 
-This project is in early development (pre-1.0). The latest commit on the
-`main` branch is the only supported version. There are no LTS releases
-or backport commitments.
+This project is in early development (pre-1.0). The latest release — the
+tip of the `main` (production) branch — is the only supported version.
+There are no LTS releases or backport commitments.
 
 ## Reporting a Vulnerability
 

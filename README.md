@@ -1,6 +1,6 @@
 # ZMBC Video Platform — Archive, serve, and play pixel-perfect captures
 
-[![CI](https://github.com/kassoulet/zmbc/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/kassoulet/zmbc/actions)
+[![CI](https://github.com/kassoulet/zmbc/actions/workflows/ci.yml/badge.svg?branch=develop)](https://github.com/kassoulet/zmbc/actions)
 [![Rust](https://img.shields.io/badge/MSRV-1.97.0-dea584?logo=rust&logoColor=white)](rust-toolchain.toml)
 [![License](https://img.shields.io/badge/license-MIT%2FApache--2.0-blue)](LICENSE-MIT)
 [![Built with DeepSeek](https://vibecoded.fyi/badges/terminal/llms/deepseek.svg)](https://vibecoded.fyi/)

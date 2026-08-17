@@ -22,7 +22,7 @@ items listed there.
 - [ ] wasm32 check: `cargo check -p zmbc-decoder-wasm -p zmbc-encoder-wasm --target wasm32-unknown-unknown` (and `zmbc-worker*` if touched)
 - [ ] `cargo deny check` (license + advisory, mirrors CI)
 - [ ] `bash scripts/check-doc-drift.sh` + `bash scripts/check-mermaid.sh`
-- [ ] `.github/workflows/ci.yml` green on `main` (fmt/build/test/clippy/deny)
+- [ ] `.github/workflows/ci.yml` green on `develop` (fmt/build/test/clippy/deny)
 - [ ] Working tree clean
 
 ## 1. Bump crate versions → 0.2.0
@@ -51,7 +51,7 @@ Workspace lockstep: bump **all 10** crates (VERSIONING.md §3 — list updated
 
 ## 2. Date the CHANGELOG section
 
-- [ ] `## [0.2.0] — Unreleased` → `## [0.2.0] — 2026-08-07` (release day)
+- [ ] `## [0.2.0] — Unreleased` → `## [0.2.0] — YYYY-MM-DD` (release day)
 - [ ] Split the accumulated entries into the standard categories if needed
       (`Added` / `Changed` / `Deprecated` / `Removed` / `Fixed` / `Security`
       — the skeleton already exists)
@@ -75,9 +75,13 @@ Workspace lockstep: bump **all 10** crates (VERSIONING.md §3 — list updated
       changelog` (pre-commit hooks must pass: fmt, doc-drift, mermaid)
 - [ ] Re-run `cargo test --workspace` once more on the bumped tree
 
-## 5. Tag + push
+## 5. Merge `develop` → `main`, then tag + push
 
-- [ ] `git tag v0.2.0 && git push origin main --tags`
+- [ ] Open a PR `develop` → `main` and squash-merge it — `main` is the
+      production branch (the deploy workflow fires on push to `main`) and
+      is never committed to directly; all the release edits above land on
+      `develop`.
+- [ ] On `main`: `git tag v0.2.0 && git push origin main --tags`
 - [ ] Verify tag: `git show v0.2.0 --stat | head -20`
 - [ ] GitHub release notes from the dated CHANGELOG section (optional but
       recommended)

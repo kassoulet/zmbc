@@ -199,7 +199,7 @@ inside `.avi` captures. Re-encoding into the new container was never
 supported — the stateful-zlib bitstream cannot be placed inside the
 stateless-per-frame ZMBC container.
 
-For reference, the removed modules live in the `main` branch's git
+For reference, the removed modules live in the repository's git
 history; the pre-rename commit `f623abb~10` in `zmbv-inspect` was
 the last revision that carried a working decoder.
 
