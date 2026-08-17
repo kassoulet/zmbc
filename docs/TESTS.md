@@ -207,13 +207,13 @@ Located in `zmbc-core/tests/`. Each file is a separate test binary.
 - Requires `ffmpeg` + `ffprobe` on PATH; skips cleanly if missing
 
 #### `info_footer_details_wireup.rs`
-**What it tests:** `SeekableZmbcReader` footer-invariant contract — the reader caches the whole-stream CRC at construction time.
+**What it tests:** `SeekableZmbcReader` at-start ZIDX index invariants — replaced the whole-stream CRC with per-chunk CRCs, so this covers the structural checks that remain (entry count, per-GOP size round-trips, partition invariant, GOP offset prefix-sums).
 
 | Test | What it covers |
 |------|---------------|
-| `footer_index_structural_invariants_for_uniform_gops` | Cached CRC = trailer CRC, Σ GOP sizes = frame region, per-GOP byte-exact sizes |
+| `footer_index_structural_invariants_for_uniform_gops` | Σ GOP sizes = frame region (partition invariant), per-GOP byte-exact sizes, uniform-GOP entry count |
 | `footer_index_gop_offset_matches_prefix_sum` | `gop_offset(idx)` = HEADER_SIZE + cumulative previous block sizes |
-| `computed_stream_crc_is_deterministic_across_reopens` | Two opens of same bytes → same cached CRC; matches independent recompute |
+| `computed_stream_crc_is_deterministic_across_reopens` | Two independent opens → same header + index entries (legacy name — the stream CRC it referenced was removed in ) |
 
 **Data:** Synthetic 16×16 RGB565, 5 GOPs × 4 frames, assembled in-process with CRC-32C tracking. No external files.
 
@@ -393,7 +393,7 @@ codec-aware `audio_ok` fix.
 
 | Test | What it covers |
 |------|---------------|
-| `verify_all_reference_fixtures` | `#[ignore]` — spawns `zmbc-encoder verify` on each `.zmbc` file; asserts: whole-stream CRC, per-GOP CRC, video decode of every frame, FLAC pipeline. Panics if any file fails. |
+| `verify_all_reference_fixtures` | `#[ignore]` — spawns `zmbc-encoder verify` on each `.zmbc` file; asserts: per-chunk CRC, video decode of every frame, FLAC pipeline. Panics if any file fails. |
 
 Run:
 ```bash

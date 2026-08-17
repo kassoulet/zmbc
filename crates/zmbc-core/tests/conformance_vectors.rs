@@ -220,7 +220,7 @@ fn build_pal8_palette() -> [u8; 768] {
 // ── In-process .zmbc builder ─────────────────────────────────────────────
 
 /// Build a complete `.zmbc` byte buffer for the given vector format and
-/// frame data. Includes header, GOP blocks, footer index, and trailer.
+/// frame data. Includes the ZMBC header chunk, at-start ZIDX index, and GOP chunks.
 ///
 /// `all_frames` is the full sequence of raw pixel frames (one per vector frame).
 /// They are grouped into GOPs of `fmt.frames_per_gop` each.

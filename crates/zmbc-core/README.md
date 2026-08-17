@@ -4,10 +4,10 @@ Shared library for the ZMBC pipeline — container format types, header parsing,
 
 ## What's inside
 
-- **Container** — 36-byte self-describing header (`ZmbcHeader`), GOP blocks (`GopBlock`), footer seek index (`IndexEntry`, `Trailer`)
+- **Container** — 36-byte self-describing header (`ZmbcHeader`), GOP blocks (`GopBlock`), at-start seek index (`ZIDX` chunk with 5-byte `IndexEntry` rows)
 - **Codec** — Stateless `ZmbzDecoder` / `ZmbzEncoder` for keyframe + motion-vector / XOR-delta / raw-block encoding (bpp 8/15/16/24/32)
-- **Readers** — `ZmbcReader` (sequential) and `SeekableZmbcReader` (footer-index random access)
-- **Integrity** — CRC-32C per GOP + whole-stream CRC-32C in the footer trailer
+- **Readers** — `ZmbcReader` (sequential) and `SeekableZmbcReader` (at-start index random access)
+- **Integrity** — CRC-32C per chunk (header, ZIDX index, every GOP block, META)
 - **Audio math** — `cumulative_samples()` for lockstep per-frame PCM boundaries from exact rational framerate
 
 Compiles for `wasm32-unknown-unknown` (zstd with `features = ["wasm"]`).

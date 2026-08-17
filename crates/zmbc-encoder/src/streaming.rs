@@ -1367,8 +1367,8 @@ pub(crate) fn run_encode_from_video(
     // reconciler's `if actual == declared` short-circuit would then skip
     // the back-patch (returning `Ok(0)`) and the on-disk header stays at
     // 0. Force the counter here so the reconciler sees the true count
-    // and writes it. The stream CRC domain is unchanged — that CRC is
-    // hashed byte-by-byte from the underlying writes, not derived from
+    // and writes it. This counter isn't part of any CRC — per-chunk CRCs
+    // are hashed byte-by-byte from the underlying writes, not derived from
     // this counter.
     footer.recorded_frame_count = total_frames as u32;
     let actual_count = reconcile_written_frame_count(

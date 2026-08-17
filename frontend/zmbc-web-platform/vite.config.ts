@@ -224,7 +224,7 @@ export default defineConfig({
       JSON.stringify(process.env.ZMBC_MEDIA_BASE_URL || ""),
     // Default/forced transcode settings, read through src/transcode-config.ts.
     // Each is an optional JSON string, e.g.
-    //   ZMBC_TRANSCODE_DEFAULTS='{"compression":"zstd","zstdLevel":19,"gopSize":256}'
+    //   ZMBC_TRANSCODE_DEFAULTS='{"compression":"zstd","zstdLevel":19,"gopSize":255}'
     //   ZMBC_TRANSCODE_FORCED='{"compression":"zstd","zstdLevel":19}'
     // When any forced setting is present the transcode settings UI is hidden.
     __ZMBC_TRANSCODE_DEFAULTS__:

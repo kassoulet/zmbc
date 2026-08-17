@@ -16,7 +16,7 @@ const result = await encode_avi_with_progress(
   aviBytes,
   1,        // compression: 0 = zlib, 1 = zstd
   19,       // zstd level
-  256,      // GOP size
+  255,      // GOP size
   ({ gop, total_gops, pct }) => console.log(`GOP ${gop}/${total_gops} (${pct}%)`)
 );
 

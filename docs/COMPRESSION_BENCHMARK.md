@@ -4,6 +4,10 @@ Real-world results from 18 demoscene and DOS captures encoded at
 `--keyframe-interval 256` in both modes. All files are lossless — bit-identical
 to the source.
 
+> **Interval note:** these runs predate §E.7, which capped GOPs at 255 frames
+> and made 255 the encoder default (values above 255 are now clamped to it) —
+> re-running today yields ~255-frame GOPs with effectively identical ratios.
+
 See [`README.md`](../README.md) for the condensed takeaways.
 
 > **Note on ZMBV vs. ZMBZ:** the prior `ZMBV` codec (DOSBox) used

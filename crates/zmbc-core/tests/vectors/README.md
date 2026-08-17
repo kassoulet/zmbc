@@ -29,8 +29,7 @@ The vectors are produced **entirely in-process** by the Rust generator in
 `zmbc-core/tests/conformance_vectors.rs` (the `generate_conformance_vectors`
 test, `#[ignore]`-gated). No ffmpeg, no external tooling, no encoder
 subprocess — the generator calls `ZmbzEncoder::encode_keyframe` /
-`encode_delta` directly, serialises `GopBlock`s, writes a footer index
-and trailer, and outputs deterministic byte-identical `.zmbc` files.
+`encode_delta` directly, serialises `GopBlock`s, writes the at-start ZIDX index, and outputs deterministic byte-identical `.zmbc` files.
 
 The expected RGBA for each frame is computed via `zmbc_core::raw_to_rgba`
 on the source pixel data that was fed to the encoder — so the comparison
@@ -55,8 +54,8 @@ cargo test -p zmbc-core --test conformance_vectors \
 ## What the validation checks
 
 1. **Header correctness** — magic, version, width, height, pixel format,
-   compression, framerate, frame count, footer flag.
-2. **Whole-stream CRC-32C** — matches the trailer's stored value.
+   compression, framerate, frame count, GOP count.
+2. **Per-chunk CRC-32C** — validated by `SeekableZmbcReader` on open (header, ZIDX, every GOP block).
 3. **Frame 0 RGBA** — decoded via `SeekableZmbcReader::next_frame` +
    `ZmbzDecoder::decode_gop_atomic`, compared
    byte-for-byte against the committed `.rgba` golden.

@@ -93,7 +93,7 @@ cp backend/deploy/staging/.env.example .env
 | `ZMBC_CDN_BASE_URL` | Base for watch/studio links generated after an upload. Defaults to `ZMBC_MEDIA_BASE_URL`; set it only if links should point somewhere else. |
 | `ZMBC_S3_UPLOAD_URL` | Presigned POST endpoint for the upload portal |
 | `ZMBC_S3_UPLOAD_BUCKET` | Bucket name shown in the upload UI (cosmetic) |
-| `ZMBC_TRANSCODE_DEFAULTS` | Optional JSON blob of default transcode settings, e.g. `{"compression":"zstd","zstdLevel":19,"gopSize":256}`. Pre-fills the `#/encode` and upload-portal transcode options; unset fields keep the built-in defaults. |
+| `ZMBC_TRANSCODE_DEFAULTS` | Optional JSON blob of default transcode settings, e.g. `{"compression":"zstd","zstdLevel":19,"gopSize":255}`. Pre-fills the `#/encode` and upload-portal transcode options; unset fields keep the built-in defaults. |
 | `ZMBC_TRANSCODE_FORCED` | Optional JSON blob of forced transcode settings (same shape). When ANY forced field is set, the transcode settings UI is hidden and the forced values are always used. |
 | `ZMBC_DISABLE_CRT` | Opt-OUT feature flag. Set to a truthy value (`1`/`true`/`yes`/`on`) to hide the CRT-effect selector in both players. Rendering is always nearest-neighbour; no CRT shader runs. Unset = CRT selector shown. |
 | `ZMBC_DISABLE_UPLOAD` | Opt-OUT feature flag. Set to a truthy value to disable the upload portal: the `#/upload` route renders a "not available" notice, and the Upload nav link + empty-state CTA are hidden. Unset = upload portal enabled. |
@@ -125,7 +125,7 @@ environments:
   window.ZMBC_S3_UPLOAD_URL = "https://api.my-site.example/presign";
   window.ZMBC_S3_UPLOAD_BUCKET = "upload.my-site.example";
   window.ZMBC_S3_UPLOAD_TOKEN = "my-presign-token"; // must match the relay's PRESIGN_API_TOKEN
-  window.ZMBC_TRANSCODE_DEFAULTS = { "compression": "zstd", "zstdLevel": 19, "gopSize": 256 };
+  window.ZMBC_TRANSCODE_DEFAULTS = { "compression": "zstd", "zstdLevel": 19, "gopSize": 255 };
   window.ZMBC_TRANSCODE_FORCED = { "compression": "zstd" }; // hides the transcode settings UI
   // Read-only deployment: hide the upload portal and studio editor.
   window.ZMBC_DISABLE_UPLOAD = "1";

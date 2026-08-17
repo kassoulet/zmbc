@@ -30,7 +30,7 @@ impl Default for EncodeOptions {
             compression: CompressionType::Zlib,
             zstd_level: 19,
             zlib_level: 6,
-            gop_size: 256,
+            gop_size: 255,
             metadata: Vec::new(),
         }
     }
@@ -67,7 +67,7 @@ fn check_gop_count_invariant(
 /// Uses a streaming GOP pipeline: only one GOP's worth of decoded frames
 /// is held in WASM heap at any time, instead of decoding all frames before
 /// re-encoding. This reduces peak memory from `N × frame_bytes` to
-/// `K × frame_bytes + overhead` where K = GOP size (default 256).
+/// `K × frame_bytes + overhead` where K = GOP size (default 255).
 ///
 /// `progress_callback` is called after each GOP with a fraction 0.0–1.0.
 pub fn encode_avi(

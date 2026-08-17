@@ -310,9 +310,9 @@ Per-crate one-liner, in build-dependency order:
 | Crate | Outputs | Purpose |
 |---|---|---|
 | `zmbc-core` | (library) | The only crate both web and native binaries depend on. Owns the `.zmbc` container header / frame / footer / index types, the ZmbzDecoder + ZmbzEncoder (new planar+zstd codec), and a `SeekableZmbcReader` for index-based random access. The `zstd` dep gets the `wasm` feature on so this crate compiles unmodified for `wasm32-unknown-unknown`. |
-| `zmbc-encoder` | native CLI binary | `pack` (source video → `.zmbc`) + `info` (header + frame count + seek-index dump + integrity check). Shells out to `ffmpeg` / `ffprobe` for source demux / probe / decode; does the new-codec re-encode + per-GOP FLAC/Opus encoding in-process (no external audio binaries required). Opus compresses to between a third and half of FLAC's file size at transparent-quality encoding (128 kbps). |
+| `zmbc-encoder` | native CLI binary | `encode` (source video → `.zmbc`), `info` (header + frame count + seek-index dump), `verify` (integrity check), and `tags` (metadata). Shells out to `ffmpeg` / `ffprobe` for source demux / probe / decode; does the new-codec re-encode + per-GOP FLAC/Opus encoding in-process (no external audio binaries required). Opus compresses to between a third and half of FLAC's file size at transparent-quality encoding (128 kbps). |
 | `zmbc-player` | native `egui` / `eframe` binary | Desktop viewer. 1:1 nearest-neighbor texture blitter, hot-keys M / O / B / T / P, ±10 page-step, `ZMBC_PLAYER_SCREENSHOT=1` headless backdoor. Drives `SeekableZmbcReader` for fast seek; cpal for PCM output; claxon for FLAC decode; `opus` crate for Opus decode. |
-| `zmbc-decoder-wasm` | `.wasm` (via `wasm-pack`) | `wasm-bindgen` bindings exposing a stateful `ZmbcWasmDecoder` (keeps `ZmbzDecoder` warm across calls). Consumers (the Vite + TypeScript web shell in `frontend/zmbc-web-platform/`) range-request the trailer + index + per-frame blocks and feed them to the decoder. |
+| `zmbc-decoder-wasm` | `.wasm` (via `wasm-pack`) | `wasm-bindgen` bindings exposing a stateful `ZmbcWasmDecoder` (keeps `ZmbzDecoder` warm across calls). Consumers (the Vite + TypeScript web shell in `frontend/zmbc-web-platform/`) range-request the header + §E.7 at-start index + GOP blocks and feed them to the decoder. |
 | `zmbc-encoder-wasm` | `.wasm` (via `wasm-pack`, wasm32 only) | Encoder crate: AVI (ZMBV)→.zmbc conversion in the browser. Exposes `probe_avi()`, `probe_avi_details()`, `encode_avi()`, and `encode_avi_with_progress()`. Lives outside the workspace (`Cargo.toml` has it in `exclude`); build via `wasm-pack build zmbc-encoder-wasm`. |
 | `zmbc-inspect` | native CLI binary | Multiformat analyzer for `.zmbc` files. Supports `zmbc` subcommand → `SeekableZmbcReader` + `ZmbzDecoder` + snapshot HTML. The legacy `avi` and `compare` subcommands (with `zmbv::Decoder` and `AviReader`) were removed in the cleanup. |
 
@@ -645,7 +645,7 @@ The formula below has been implemented as a reusable library function:
 [`crates/zmbc-encoder/src/estimate.rs`](../crates/zmbc-encoder/src/estimate.rs) exposes
 `pub fn estimate_peak_memory(…) -> MemoryReport` with an `ESTIMATOR_VERSION`
 constant (currently `1`) that can be bumped when the formula changes. The
-`pack --report` output includes an "Estimated peak decode memory" subsection
+`encode --report` output includes an "Estimated peak decode memory" subsection
 rendering the full 8-component breakdown via `MemoryReport::rows()`.
 For per-GOP statistics (when `HeaderFlags` bits 3/4 are set), the estimator
 uses piecewise-max-over-GOPs so the worst-case GOP drives the peak.
@@ -1040,7 +1040,7 @@ definition a bug, not a style issue.
   > trades lossless audio for a 50–70% reduction in the audio payload:
   > at 128 kbps (transparent quality for most capture content), Opus
   > compresses to between a third and half of FLAC's file size. See
-  > the per-GOP breakdown in `pack --report` for real measurements per
+  > the per-GOP breakdown in `encode --report` for real measurements per
   > capture.
 
 ### 8.4 Codec-stack invariants

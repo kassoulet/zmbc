@@ -51,7 +51,7 @@ function makeMockRemote(opts?: { gopCount?: number; gopBlockSize?: number; frame
   const gopCount = opts?.gopCount ?? GOP_COUNT;
   const gopBlockSize = opts?.gopBlockSize ?? GOP_BLOCK_SIZE;
   const entries = makeMockIndexEntries(gopCount, gopBlockSize, opts?.framesPerGop);
-  const fileSize = entries[entries.length - 1].offset + gopBlockSize + 64; // + trailer overhead
+  const fileSize = entries[entries.length - 1].offset + gopBlockSize + 64; // + header/index overhead
 
   const mockRemote = {
     url: "mock://test.zmbc",

@@ -9,9 +9,9 @@
 //! - `run_info_basic` — prints the 36-byte header summary (magic,
 //!   version, resolution, pixel format, framerate, compression, audio,
 //!   flags, frame count).
-//! - `run_info_footer_details` — prints the parsed footer index, the
-//!   trailer's stream CRC-32C, and a recomputed CRC-32C walk for
-//!   cross-validation.
+//! - `run_info_footer_details` — prints the parsed at-start index (ZIDX
+//!   chunk offset, entry count, file size, per-GOP sizes) plus the
+//!   keyframe indices and GOP offsets.
 //! - `pick_gop_entries` — selects a subset of GOP index entries for
 //!   display based on `-n`/`--select` flags.
 //! - `gop_offset` — computes the cumulative byte offset of a GOP entry.

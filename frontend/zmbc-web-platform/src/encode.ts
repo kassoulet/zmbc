@@ -25,7 +25,7 @@ import {
 const CODE_DEFAULTS: TranscodeSettings = {
   compression: "zstd",
   zstdLevel: 19,
-  gopSize: 256,
+  gopSize: 255,
 };
 
 /** Effective settings for this page: forced > configured defaults > code defaults. */
@@ -48,7 +48,7 @@ interface EncodeState {
   metadata: AviMetadata | null;
   compressionMode: number;   // 0 = zlib, 1 = zstd
   zstdLevel: number;         // 1–22, default 19
-  gopSize: number;           // 0 = auto (256)
+  gopSize: number;           // 0 = auto (255)
   wasmReady: boolean;
   encoding: boolean;
   result: Uint8Array | null;
@@ -63,7 +63,7 @@ let state: EncodeState = {
   metadata: null,
   compressionMode: 1,
   zstdLevel: 19,
-  gopSize: 256,
+  gopSize: 255,
   wasmReady: false,
   encoding: false,
   result: null,
@@ -289,10 +289,10 @@ const TEMPLATE = `
           <div class="setting-row">
             <label class="setting-label" for="gop-size">GOP size</label>
             <div class="input-group">
-              <input type="number" id="gop-size" class="setting-input" min="0" max="4096" value="256" />
+              <input type="number" id="gop-size" class="setting-input" min="0" max="4096" value="255" />
               <span class="input-suffix">frames</span>
             </div>
-            <p class="setting-note">0 = auto (256). Larger = better compression, less seek granularity.</p>
+            <p class="setting-note">0 = auto (255). Larger = better compression, less seek granularity.</p>
           </div>
         </div>
       </div>

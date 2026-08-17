@@ -118,9 +118,9 @@ describe("estimatePeakMemory", () => {
 
   it("stays well under the warning threshold for a typical DOSBox capture", async () => {
     const { estimatePeakMemory } = await import("../src/encode");
-    // 5 MB AVI, 320x200, default 256-frame GOP: input + output + one GOP of
+    // 5 MB AVI, 320x200, 255-frame GOP: input + output + one GOP of
     // decoded frames ≈ 12 MB + 65 MB.
-    const est = estimatePeakMemory(5_000_000, 320, 200, 256);
+    const est = estimatePeakMemory(5_000_000, 320, 200, 255);
     expect(est).toBeLessThan(100 * 1024 * 1024);
   });
 

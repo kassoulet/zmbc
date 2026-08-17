@@ -104,7 +104,7 @@ interface UploadState {
 const TRANSCODE_CODE_DEFAULTS: TranscodeSettings = {
   compression: "zstd",
   zstdLevel: 1,
-  gopSize: 256,
+  gopSize: 255,
 };
 
 /** Effective transcode settings: forced > configured defaults > code defaults. */
@@ -129,7 +129,7 @@ const DEFAULT_STATE: UploadState = {
   worker: null,
   compressionMode: 1,
   zstdLevel: 1,
-  gopSize: 256,
+  gopSize: 255,
   encoderWasmReady: false,
   pouet: new PouetSearch(applyUploadPouet),
   appliedPouetId: null,
@@ -384,7 +384,7 @@ const TEMPLATE = `
         <div class="setting-row">
           <label class="setting-label" for="upload-gop-size">GOP size</label>
           <div class="input-group">
-            <input type="number" id="upload-gop-size" class="setting-input" min="1" max="4096" value="256" />
+            <input type="number" id="upload-gop-size" class="setting-input" min="1" max="4096" value="255" />
             <span class="input-suffix">frames</span>
           </div>
         </div>

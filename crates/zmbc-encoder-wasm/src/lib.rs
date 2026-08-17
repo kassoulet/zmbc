@@ -32,7 +32,7 @@ impl CompressionMode {
 /// - `avi_bytes`: The raw bytes of the input AVI file.
 /// - `compression_mode`: 0 = Zlib, 1 = Zstd.
 /// - `zstd_level`: Zstd compression level (1–22). Ignored for Zlib. 0 = default (19).
-/// - `gop_size`: Number of frames per GOP. 0 = default (256).
+/// - `gop_size`: Number of frames per GOP. 0 = default (255).
 /// - `metadata_json`: Optional JSON string of metadata key-value pairs
 ///   to write into the .zmbc META chunk. Example:
 ///   `{"title":"My Demo","author":"Alice"}`. Pass `null` or omit for no metadata.
@@ -124,7 +124,7 @@ fn encode_avi_impl(
         _ => Vec::new(),
     };
 
-    let gop_size = if gop_size == 0 { 256 } else { gop_size };
+    let gop_size = if gop_size == 0 { 255 } else { gop_size };
     let options = encoder::EncodeOptions {
         compression,
         zstd_level,

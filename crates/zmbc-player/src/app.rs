@@ -182,9 +182,9 @@ impl PlayerApp {
         cc: &eframe::CreationContext<'_>,
     ) -> Result<Self, String> {
         // Walk the file to preload frames using the seekable reader so
-        // we also get the footer index for fast retreat. The reader
-        // verifies CRC-32C on every block and the whole-stream CRC on
-        // construction; ChecksumMismatch is a hard open error.
+        // we also get the at-start index for fast retreat. The reader
+        // verifies the per-chunk CRC-32C on every chunk at construction;
+        // ChecksumMismatch is a hard open error.
         let file =
             File::open(Path::new(&path)).map_err(|e| format!("cannot open '{path}': {e}"))?;
         let mut reader =
