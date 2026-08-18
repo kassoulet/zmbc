@@ -1025,7 +1025,7 @@ dependencies = [
 
 [[package]]
 name = "zmbc-core"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "byteorder",
  "crc32c",
@@ -1035,7 +1035,7 @@ dependencies = [
 
 [[package]]
 name = "zmbc-worker"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -1046,7 +1046,7 @@ dependencies = [
 
 [[package]]
 name = "zmbc-worker-sheet"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "gamut-core",
  "gamut-webp",

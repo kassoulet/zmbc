@@ -74,14 +74,14 @@ workspace release cycle.
 
 ## 4. Pre-1.0 Milestone Track
 
-Current version: **`0.1.0`** — initial implementation. Next milestone:
-**`0.2.0`** (in progress — its home is the `[0.2.0] — Unreleased` section at
+Current version: **`0.2.0`** — released 2026-08-18. Next milestone:
+**`0.3.0`** (better CRT shaders — its home is the `[Unreleased]` section at
 the top of `CHANGELOG.md`).
 
 | Version | Milestone | Status |
 |---------|-----------|--------|
 | `0.1.0` | GOP-atomic `.zmbc` format, encoder, desktop player, web player, inspection CLI | ✅ Shipped |
-| `0.2.0` | `--mode zlib\|zstd` CLI redesign, encode-farm metadata integration, web encoder streaming GOP pipeline, native ZMBV AVI decode (no ffmpeg), META-chunk tag stamping, repo reorg | 🔄 In progress (next release) |
+| `0.2.0` | `--mode zlib\|zstd` CLI redesign, encode-farm metadata integration, web encoder streaming GOP pipeline, native ZMBV AVI decode (no ffmpeg), META-chunk tag stamping, repo reorg | ✅ Shipped |
 | `0.3.0` | Better CRT shaders | 🔄 Planned |
 | `0.4.0` | Desktop player with ffmpeg (general player, ) | 🗓️ Future |
 | `0.5.0` | Parallel web encoder (§C.7) | 🗓️ Future |

@@ -523,7 +523,7 @@ dependencies = [
 
 [[package]]
 name = "zmbc-avi"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "byteorder",
  "zmbc-core",
@@ -531,7 +531,7 @@ dependencies = [
 
 [[package]]
 name = "zmbc-core"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "byteorder",
  "crc32c",
@@ -541,7 +541,7 @@ dependencies = [
 
 [[package]]
 name = "zmbc-encoder-wasm"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "byteorder",
  "flacenc",
@@ -557,7 +557,7 @@ dependencies = [
 
 [[package]]
 name = "zmbv-decoder"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "flate2",
  "zmbc-core",
