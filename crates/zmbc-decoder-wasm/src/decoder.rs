@@ -777,6 +777,10 @@ impl ZmbcWasmDecoder {
         .map_err(|e| JsValue::from_str(&format!("read GOP block: {e}")))?
         .ok_or_else(|| JsValue::from_str("empty GOP block"))?;
         let zmbc_core::ContainerBlock::Gop(g) = block;
+        // §3.2: the GOP's own dims must not exceed the header's — every
+        // decode path below sizes its framebuffer from them.
+        g.validate_against_header(&self.header)
+            .map_err(|e| JsValue::from_str(&format!("read GOP block: {e}")))?;
 
         if g.audio.gop_audio_payload.is_empty() {
             return Ok(JsValue::NULL);
@@ -982,6 +986,11 @@ impl ZmbcWasmDecoder {
         )
         .map_err(|e| e.to_string())?
         .ok_or_else(|| "decodeFrameBlock: empty payload".to_string())?;
+        {
+            let zmbc_core::ContainerBlock::Gop(ref g) = block;
+            g.validate_against_header(&self.header)
+                .map_err(|e| e.to_string())?;
+        }
 
         let (frame_count, audio_payload, pixels) = match block {
             zmbc_core::ContainerBlock::Gop(g) => {
@@ -1167,6 +1176,8 @@ impl ZmbcWasmDecoder {
         .map_err(|e| e.to_string())?
         .ok_or_else(|| "openGopStream: empty payload".to_string())?;
         let zmbc_core::ContainerBlock::Gop(g) = block;
+        g.validate_against_header(&self.header)
+            .map_err(|e| e.to_string())?;
 
         let gop_bpp = match g.gop_pixel_format {
             Some(fmt) => PixelFormat::try_from(fmt)
@@ -1626,6 +1637,11 @@ impl ZmbcWasmDecoder {
             )
             .map_err(|e| e.to_string())?
             .ok_or_else(|| format!("walk: EOF at frame {current_frame}/{target}"))?;
+            {
+                let zmbc_core::ContainerBlock::Gop(ref g) = block;
+                g.validate_against_header(&self.header)
+                    .map_err(|e| e.to_string())?;
+            }
             let advance = match &block {
                 zmbc_core::ContainerBlock::Gop(g) => g.frame_count as u32,
             };
@@ -2310,17 +2326,31 @@ mod stream_tests {
     /// just cached GOP 1's last frame (`epoch` used for both `cache_seq`
     /// and `cached_seq` so they start equal — a live hit).
     fn decoder_with_primed_memo(epoch: u32) -> super::ZmbcWasmDecoder {
-        use zmbc_core::header_factory::build_header;
-        use zmbc_core::{chunk::write_chunk, AudioCodec, CompressionType, Framerate, PixelFormat};
+        decoder_with_primed_memo_codec(epoch, zmbc_core::AudioCodec::None)
+    }
 
-        let header = build_header(
+    ///
+    /// `audio_codec` picks the header's declared codec. It matters because a
+    /// reader now rejects a GOP carrying audio while the header says
+    /// `AudioCodec::None` (FORMAT.md's audio-none invariant), so a fixture
+    /// that needs to fail *inside* `resolve_block_audio` must declare a real
+    /// codec — otherwise the block is rejected earlier, on the invariant.
+    fn decoder_with_primed_memo_codec(
+        epoch: u32,
+        audio_codec: zmbc_core::AudioCodec,
+    ) -> super::ZmbcWasmDecoder {
+        use zmbc_core::header_factory::build_header;
+        use zmbc_core::{chunk::write_chunk, CompressionType, Framerate, PixelFormat};
+
+        let has_audio = audio_codec != zmbc_core::AudioCodec::None;
+        let mut header = build_header(
             super::stream_tests_fixture::W,
             super::stream_tests_fixture::H,
             PixelFormat::Xrgb8888,
             CompressionType::Zlib,
-            AudioCodec::None,
-            0,
-            0,
+            audio_codec,
+            if has_audio { 2 } else { 0 },
+            if has_audio { 48_000 } else { 0 },
             Framerate { num: 60, den: 1 },
             22,
             false,
@@ -2329,6 +2359,12 @@ mod stream_tests {
             false,
             false,
         );
+        // `build_header` sets FLAG_AUDIO_PAYLOAD_RAW whenever there is audio,
+        // which makes the payload a pass-through. Clear it (the legacy shape)
+        // so the audio path actually runs zlib and a bad payload can fail.
+        if has_audio {
+            header.flags = header.flags.with_audio_payload_raw(false);
+        }
         let mut header_bytes = Vec::new();
         header.write(&mut header_bytes).expect("write header");
         let mut file_buf = Vec::new();
@@ -2382,7 +2418,7 @@ mod stream_tests {
     /// `self.decoder = ...` line.
     #[test]
     fn open_gop_stream_invalidates_the_memo_even_when_audio_resolution_fails() {
-        let mut dec = decoder_with_primed_memo(3);
+        let mut dec = decoder_with_primed_memo_codec(3, zmbc_core::AudioCodec::Flac);
 
         let bad_block = super::stream_tests_fixture::block_with_unparseable_audio();
         let result = dec.open_gop_stream_impl(&bad_block, 21, false);
@@ -2410,7 +2446,10 @@ mod stream_tests {
         // the same block that fails with `false` succeeds with `true`. (The
         // audio sidecar stays stale from the previous GOP, but the JS worker
         // reports the block's own start frame when audio is skipped.)
-        let mut dec2 = decoder_with_primed_memo(3);
+        // Same header shape as `dec` above: the block carries audio, so the
+        // header must declare a codec or the audio-none invariant rejects it
+        // before `skip_audio` is even consulted.
+        let mut dec2 = decoder_with_primed_memo_codec(3, zmbc_core::AudioCodec::Flac);
         let ok = dec2.open_gop_stream_impl(&bad_block, 21, true);
         assert!(
             ok.is_ok(),
@@ -2432,25 +2471,25 @@ mod stream_tests {
         // — the 27-120 ms glitch. A real chunked capture is what the e2e
         // spec `audio-boundary-glitch.spec.ts` plays.
         //
-        // The block with unparseable audio discriminates the two outcomes:
+        // The two outcomes are discriminated by the parse alone:
         //   - without the strip: the chunk header parses as a block lead-in
         //     and the size check fails → "frame block size … exceeds";
-        //   - with the strip: the block parses and the audio decompress
-        //     fails instead → "audio decompress: …" (a different error).
+        //   - with the strip: the block parses, and under an
+        //     `AudioCodec::None` header there is nothing to pre-decode, so
+        //     the call returns `Ok(NULL)`.
+        //
+        // The block is audio-free on purpose. This used to use
+        // `block_with_unparseable_audio`, whose audio payload is meaningless
+        // here (an `AudioCodec::None` header returns `Ok(NULL)` before
+        // looking at it) but which a reader now rejects up front, since a
+        // GOP carrying audio under `AudioCodec::None` violates the
+        // audio-none invariant.
         {
             use zmbc_core::chunk::write_chunk;
-            let raw = super::stream_tests_fixture::block_with_unparseable_audio();
+            let (raw, _, _, _, _) = super::stream_tests_fixture::block();
             let mut chunked = Vec::new();
             write_chunk(&mut chunked, b"GOP\0", &raw).expect("wrap in GOP chunk");
 
-            // Same decoder family as the sibling tests above — the header
-            // flags match the fixture block (see `block_with_unparseable_audio`
-            // and the existing `open_gop_stream_invalidates_the_memo…` tests).
-            // The primed header declares `AudioCodec::None`, so a successful
-            // parse returns `Ok(NULL)` ("nothing cheap to pre-decode") —
-            // which is exactly the discriminator: pre-fix, the chunk header
-            // was read as a block lead-in and the call failed with
-            // "frame block size … exceeds max allowed payload" instead.
             let dec = decoder_with_primed_memo(3);
             let res = dec.decode_gop_audio_only(&chunked, 21);
             assert!(

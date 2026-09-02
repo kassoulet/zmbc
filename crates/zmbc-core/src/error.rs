@@ -97,6 +97,35 @@ pub enum ZmbzError {
         keyframe_decompressed: u32,
         gop_video_uncompressed: u32,
     },
+    /// The GOP lead-in's `gop_width` / `gop_height` are out of range.
+    ///
+    /// §3.2 parser safety: these two fields come straight off the wire and
+    /// are what every decode path sizes its framebuffer allocations from
+    /// (`ZmbzDecoder::new_with_pixel_format`). `MAX_DIMENSION` is enforced on
+    /// the *header* dims in `ZmbcHeader::read`, but nothing capped the
+    /// per-GOP ones, so a crafted lead-in could drive a multi-gigabyte
+    /// allocation (or, on wasm32, overflow the `usize` sizing arithmetic).
+    /// Rejected at the parse boundary, before any allocation is sized.
+    ///
+    /// `max_width` / `max_height` carry the bound that was violated — the
+    /// owning header's dims where the caller supplied them, otherwise
+    /// [`crate::header::MAX_DIMENSION`].
+    GopDimensionsOutOfRange {
+        gop_width: u16,
+        gop_height: u16,
+        max_width: u16,
+        max_height: u16,
+    },
+    /// A GOP declares audio while the header's `AudioCodec` is `None`.
+    ///
+    /// FORMAT.md states the invariant as a reader rule: with
+    /// `AudioCodec = None`, every GOP MUST carry `gop_audio_compressed = 0`
+    /// and `gop_audio_uncompressed = 0`, and `gop_audio_payload` is absent.
+    /// It was previously checked only by the `zmbc-encoder verify` CLI.
+    GopAudioPresentWithCodecNone {
+        gop_audio_compressed: u32,
+        gop_audio_uncompressed: u32,
+    },
     /// The §6.35 Opus packet table's `packet_count` disagrees with the
     /// count implied by `gop_audio_samples`. Packets are a fixed 20 ms
     /// each, so the count is fully determined by the sample count —
@@ -246,6 +275,22 @@ impl std::fmt::Display for ZmbzError {
             } => write!(
                 f,
                 "GOP inner byte range invalid: keyframe_decompressed={keyframe_decompressed} > gop_video_uncompressed={gop_video_uncompressed}"
+            ),
+            Self::GopDimensionsOutOfRange {
+                gop_width,
+                gop_height,
+                max_width,
+                max_height,
+            } => write!(
+                f,
+                "GOP dimensions out of range: {gop_width}\u{00d7}{gop_height} (each must be \u{2265} 1 and \u{2264} {max_width}\u{00d7}{max_height})"
+            ),
+            Self::GopAudioPresentWithCodecNone {
+                gop_audio_compressed,
+                gop_audio_uncompressed,
+            } => write!(
+                f,
+                "GOP declares audio (compressed={gop_audio_compressed} B, uncompressed={gop_audio_uncompressed} B) but the header's AudioCodec is None"
             ),
             Self::GopOpusPacketCountMismatch {
                 gop_audio_samples,

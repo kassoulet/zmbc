@@ -196,7 +196,7 @@ fn rewrite_with_metadata(data: &[u8], new_meta: Option<&Metadata>) -> Result<Vec
 
     // §E.7: append the new META chunk after the GOPs.
     if let Some(meta) = new_meta {
-        let meta_content = write_metadata(meta);
+        let meta_content = write_metadata(meta).map_err(|e| format!("write META: {e}"))?;
         if !meta_content.is_empty() {
             write_chunk(&mut out, b"META", &meta_content)
                 .map_err(|e| format!("write META: {e}"))?;
@@ -249,7 +249,7 @@ mod tests {
     #[test]
     fn show_parses_title_and_author() {
         let meta = Metadata::from_pairs(&[("title", "Test Demo"), ("author", "Test Group")]);
-        let meta_bytes = write_metadata(&meta);
+        let meta_bytes = write_metadata(&meta).unwrap();
         let data = make_test_zmbc(&meta_bytes);
         let parsed = find_and_parse_metadata(&data).unwrap().unwrap();
         assert_eq!(parsed.get("title"), Some("Test Demo"));
@@ -259,7 +259,7 @@ mod tests {
     #[test]
     fn show_parses_pouet_id_and_tags() {
         let meta = Metadata::from_pairs(&[("pouet_id", "62"), ("tags", "demo,dos")]);
-        let meta_bytes = write_metadata(&meta);
+        let meta_bytes = write_metadata(&meta).unwrap();
         let data = make_test_zmbc(&meta_bytes);
         let parsed = find_and_parse_metadata(&data).unwrap().unwrap();
         assert_eq!(parsed.get("pouet_id"), Some("62"));
@@ -277,7 +277,7 @@ mod tests {
 
     #[test]
     fn rewrite_replaces_existing_metadata() {
-        let old_meta = write_metadata(&Metadata::single("title", "Old Title"));
+        let old_meta = write_metadata(&Metadata::single("title", "Old Title")).unwrap();
         let original = make_test_zmbc(&old_meta);
         let new_meta = Metadata::single("title", "New Title");
         let rewritten = rewrite_with_metadata(&original, Some(&new_meta)).unwrap();
@@ -287,7 +287,7 @@ mod tests {
 
     #[test]
     fn rewrite_removes_metadata_when_none() {
-        let old_meta = write_metadata(&Metadata::single("title", "Gone"));
+        let old_meta = write_metadata(&Metadata::single("title", "Gone")).unwrap();
         let original = make_test_zmbc(&old_meta);
         let rewritten = rewrite_with_metadata(&original, None).unwrap();
         let parsed = find_and_parse_metadata(&rewritten).unwrap();
@@ -307,7 +307,7 @@ mod tests {
     #[test]
     fn tags_show_writer_output() {
         let meta = Metadata::from_pairs(&[("title", "Hello"), ("author", "World")]);
-        let meta_bytes = write_metadata(&meta);
+        let meta_bytes = write_metadata(&meta).unwrap();
         let data = make_test_zmbc(&meta_bytes);
 
         // Write the test data to a temp file, then read it with run_tags_show_with_writer.

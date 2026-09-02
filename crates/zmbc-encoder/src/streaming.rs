@@ -777,7 +777,9 @@ pub(crate) fn run_encode_from_video(
     }
     let meta_content: Option<Vec<u8>> = if !effective_meta.is_empty() {
         let meta = zmbc_core::Metadata::from_pairs(&effective_meta);
-        let content = zmbc_core::write_metadata(&meta);
+        // a delimiter-violating tag is a hard error rather than a
+        // silently corrupt META chunk (see `write_metadata`).
+        let content = zmbc_core::write_metadata(&meta).map_err(|e| format!("write META: {e}"))?;
         if content.is_empty() {
             None
         } else {

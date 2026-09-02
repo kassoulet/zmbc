@@ -297,7 +297,11 @@ pub fn encode_avi(
     // readers can find it past the GOP stream end computed from the index.
     let meta_content: Option<Vec<u8>> = if !options.metadata.is_empty() {
         let meta = zmbc_core::Metadata::from_pairs(&options.metadata);
-        let content = zmbc_core::write_metadata(&meta);
+        // `options.metadata` is arbitrary JS strings from the
+        // studio/upload UI. A NUL (or an '=' in a key) would produce a META
+        // chunk `read_metadata` refuses to parse, so reject it here with a
+        // message the caller can surface instead of writing a broken file.
+        let content = zmbc_core::write_metadata(&meta).map_err(|e| format!("write META: {e}"))?;
         if content.is_empty() {
             None
         } else {

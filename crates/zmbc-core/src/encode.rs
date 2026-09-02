@@ -2,22 +2,31 @@
 //! ZMBV delta-frame encoder — produces wire-format byte streams
 //! that round-trip byte-for-byte against [`crate::decode::ZmbzDecoder`].
 //!
-//! ## Algorithm (FFmpeg-style full-grid search)
+//! ## Algorithm (exact-match full-grid search)
 //!
-//! For each `bw × bh` block (top-to-bottom, left-to-right), the encoder
-//! scans the search window `[-8, +8] × [-8, +8]` for the best motion
-//! vector (lowest SAD = `sum |curr[i] - prev[i]|` over the candidate
-//! block). It then picks an emission rule per block:
+//! For each `bw × bh` block, in row-major order (left to right across a row
+//! of blocks, then top to bottom), the encoder scans the search window
+//! `[-8, +8] × [-8, +8]` ([`SEARCH_WINDOW_RADIUS`]) for a displacement whose
+//! source block in the previous frame is **byte-identical** to the
+//! destination block. It then picks an emission rule per block:
 //!
-//! - **Skip** (`0x00`) when no source pixel differs AND the offset is zero.
-//! - **Motion vector** (`0x01`) when the best MV is non-zero AND the
-//! winning SAD is ≤ `MV_THRESHOLD_RATIO × bw*bh`. The threshold keeps
-//! MV wins compact: it must beat at least half the block bytes.
-//! - **Per-pixel XOR records** (`0x02`) when fewer than `XOR_RAW_RATIO`
-//! of the block's pixels differ — the per-record overhead is
-//! `(2 + bppb)` bytes, so this trades well for sparse changes.
-//! - **Raw block** (`0x03`) when more than `XOR_RAW_RATIO` of the
-//! block's pixels differ (block diffs don't compress meaningfully).
+//! - **Skip** (`0x00`) when the zero offset already matches exactly.
+//! - **Motion vector** (`0x01`) for the first non-zero displacement that
+//! matches **exactly**. The match must be byte-for-byte: a motion vector
+//! with a residual would write wrong pixels into `prev_frame` and compound
+//! across the GOP, and `.zmbc` guarantees bit-identical output. An
+//! SAD-scored "best candidate" rule — which an earlier revision of this
+//! comment and of `docs/FORMAT.md` described — produces files that decode
+//! cleanly and pass `zmbc-encoder verify` while being silently lossy.
+//! [`ZmbzEncoder::best_motion`] returns `use_mv: false` when nothing
+//! matches exactly, and there is no SAD threshold.
+//! - **Per-pixel XOR records** (`0x02`) when the record list encodes smaller
+//! than the raw block — each record costs `(2 + bppb)` bytes, so this trades
+//! well for sparse changes.
+//! - **Raw block** (`0x03`) once `xor_record_bytes ≥ block_bytes / 2`
+//! ([`XOR_RAW_RATIO_NUMERATOR`] / [`XOR_RAW_RATIO_DENOMINATOR`]) — the
+//! per-record overhead dominates past that point. Note the comparison is on
+//! *encoded bytes*, not on a count of differing pixels.
 //!
 //! ## Wire format produced
 //!
@@ -50,15 +59,21 @@ use crate::header::{CompressionType, PixelFormat};
 /// on screencast-style content.
 pub const SEARCH_WINDOW_RADIUS: i16 = 8;
 
-/// Ratio of block pixels that must be unchanged to emit a Skip opcode.
-pub const SKIP_REQUIRED_ZERO_SAD: bool = true;
+// `SKIP_REQUIRED_ZERO_SAD`, `MV_THRESHOLD_RATIO_NUMERATOR` and
+// `MV_THRESHOLD_RATIO_DENOMINATOR` used to live here. They encoded an
+// SAD-threshold rule for accepting a motion vector that this encoder has
+// never implemented — `best_motion` requires an exact match, because an
+// inexact MV would make the codec lossy. Nothing in the workspace read them,
+// but they were `pub`, so a downstream encoder could have built the lossy
+// rule from them in good faith. Removed rather than corrected: there is no
+// threshold to expose.
 
-/// Ratio `bw × bh / 2`: SAD must beat this for MV to win over XOR records.
-pub const MV_THRESHOLD_RATIO_NUMERATOR: u32 = 1;
-pub const MV_THRESHOLD_RATIO_DENOMINATOR: u32 = 2;
-
-/// When `differing_pixels / block_pixels >= XOR_RAW_RATIO`, fall back
-/// to the raw block opcode — per-record overhead dominates.
+/// When the XOR record list would encode to at least `XOR_RAW_RATIO` of the
+/// block's raw byte size, fall back to the raw block opcode — the
+/// `(2 + bppb)`-byte per-record overhead dominates past that point.
+///
+/// Note this is a comparison of *encoded bytes*, not of a count of differing
+/// pixels.
 pub const XOR_RAW_RATIO_NUMERATOR: u32 = 1;
 pub const XOR_RAW_RATIO_DENOMINATOR: u32 = 2;
 

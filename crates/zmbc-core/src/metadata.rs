@@ -128,10 +128,36 @@ impl Metadata {
 /// Returns the raw bytes suitable for writing as the `"META"` chunk content.
 /// An empty `Metadata` produces an empty `Vec<u8>` (the chunk will be omitted
 /// by the encoder).
-pub fn write_metadata(meta: &Metadata) -> Vec<u8> {
+pub fn write_metadata(meta: &Metadata) -> Result<Vec<u8>, ZmbzError> {
     let mut buf = Vec::new();
 
     for (key, value) in &meta.entries {
+        // FORMAT.md: "`=` and `\0` are reserved delimiters and MUST NOT
+        // appear inside names or values. There is no escape mechanism."
+        // Enforced here rather than left to the caller: a `\0` anywhere
+        // splits the entry on the wire and leaves a fragment with no `=`,
+        // which `read_metadata` rejects — so an unvalidated write produces
+        // a META chunk this crate's own reader refuses to parse. An `=` in
+        // a key shifts the split point and silently renames the key.
+        // `=` inside a *value* is fine: `split_once` takes the first one.
+        if key.contains('\0') || value.contains('\0') {
+            return Err(ZmbzError::MetadataBadChunk {
+                tag: *b"NULB",
+                reason: format!(
+                    "metadata entry '{key}' contains a NUL byte in its name or value \
+                     (NUL is the reserved entry separator; there is no escape mechanism)"
+                ),
+            });
+        }
+        if key.contains('=') {
+            return Err(ZmbzError::MetadataBadChunk {
+                tag: *b"KEQU",
+                reason: format!(
+                    "metadata name '{key}' contains '=' (reserved as the name/value \
+                     separator; there is no escape mechanism)"
+                ),
+            });
+        }
         if !buf.is_empty() {
             buf.push(0); // null separator
         }
@@ -140,7 +166,7 @@ pub fn write_metadata(meta: &Metadata) -> Vec<u8> {
         buf.extend_from_slice(value.as_bytes());
     }
 
-    buf
+    Ok(buf)
 }
 
 // ── Reader ────────────────────────────────────────────────────────────────
@@ -193,10 +219,50 @@ pub fn read_metadata(content: &[u8]) -> Result<Metadata, ZmbzError> {
 mod tests {
     use super::*;
 
+    /// FORMAT.md: "`=` and `\0` are reserved delimiters and MUST NOT appear
+    /// inside names or values. There is no escape mechanism." `write_metadata`
+    /// enforced nothing, so a `\0` in a value split the entry on the wire and
+    /// left a fragment with no `=` — which `read_metadata` rejects outright.
+    /// The writer could produce a META chunk its own reader refused to parse.
+    /// The exposure is the wasm encoder, which passes arbitrary JS strings
+    /// from the studio/upload UI straight through.
+    #[test]
+    fn write_metadata_rejects_a_null_byte_in_a_value() {
+        let meta = Metadata::single("title", "Second Reality\u{0}extra");
+        let err =
+            write_metadata(&meta).expect_err("a NUL in a value must be rejected, not written");
+        assert!(
+            matches!(err, ZmbzError::MetadataBadChunk { .. }),
+            "expected MetadataBadChunk, got {err:?}"
+        );
+    }
+
+    /// A key carrying `=` shifts the split point: `write` emits `a=b=c`, which
+    /// `read` parses back as key `a`, value `b=c`. Silent key corruption.
+    #[test]
+    fn write_metadata_rejects_an_equals_sign_in_a_key() {
+        let meta = Metadata::single("ti=tle", "Second Reality");
+        let err = write_metadata(&meta).expect_err("an '=' in a key must be rejected, not written");
+        assert!(
+            matches!(err, ZmbzError::MetadataBadChunk { .. }),
+            "expected MetadataBadChunk, got {err:?}"
+        );
+    }
+
+    /// `=` inside a *value* is legal — `split_once` takes the first one, so it
+    /// round-trips. Only keys are constrained.
+    #[test]
+    fn write_metadata_allows_an_equals_sign_in_a_value() {
+        let meta = Metadata::single("cmdline", "dosbox -conf a=b");
+        let bytes = write_metadata(&meta).expect("'=' in a value is legal");
+        let back = read_metadata(&bytes).unwrap();
+        assert_eq!(back.get("cmdline"), Some("dosbox -conf a=b"));
+    }
+
     #[test]
     fn round_trip_single_entry() {
         let meta = Metadata::single("title", "Test Capture");
-        let bytes = write_metadata(&meta);
+        let bytes = write_metadata(&meta).unwrap();
         assert!(!bytes.is_empty());
         let parsed = read_metadata(&bytes).unwrap();
         assert_eq!(parsed, meta);
@@ -205,7 +271,7 @@ mod tests {
     #[test]
     fn round_trip_empty() {
         let meta = Metadata::default();
-        let bytes = write_metadata(&meta);
+        let bytes = write_metadata(&meta).unwrap();
         assert!(bytes.is_empty());
         let parsed = read_metadata(&bytes).unwrap();
         assert_eq!(parsed, Metadata::default());
@@ -227,7 +293,7 @@ mod tests {
             ("pouet_id", "62"),
             ("thumbnail_frame", "42"),
         ]);
-        let bytes = write_metadata(&meta);
+        let bytes = write_metadata(&meta).unwrap();
         let parsed = read_metadata(&bytes).unwrap();
         assert_eq!(parsed, meta);
     }
@@ -235,7 +301,7 @@ mod tests {
     #[test]
     fn round_trip_numeric_values_as_strings() {
         let meta = Metadata::from_pairs(&[("pouet_id", "62"), ("thumbnail_frame", "0")]);
-        let bytes = write_metadata(&meta);
+        let bytes = write_metadata(&meta).unwrap();
         assert_eq!(
             std::str::from_utf8(&bytes).unwrap(),
             "pouet_id=62\0thumbnail_frame=0"
@@ -247,7 +313,7 @@ mod tests {
     #[test]
     fn round_trip_tags() {
         let meta = Metadata::single("tags", "demoscene,dos,1993");
-        let bytes = write_metadata(&meta);
+        let bytes = write_metadata(&meta).unwrap();
         let s = std::str::from_utf8(&bytes).unwrap();
         assert_eq!(s, "tags=demoscene,dos,1993");
         let parsed = read_metadata(&bytes).unwrap();
@@ -257,7 +323,7 @@ mod tests {
     #[test]
     fn round_trip_empty_tags() {
         let meta = Metadata::single("tags", "");
-        let bytes = write_metadata(&meta);
+        let bytes = write_metadata(&meta).unwrap();
         let s = std::str::from_utf8(&bytes).unwrap();
         assert_eq!(s, "tags=");
         let parsed = read_metadata(&bytes).unwrap();
@@ -345,7 +411,7 @@ mod tests {
     #[test]
     fn write_metadata_no_trailing_null() {
         let meta = Metadata::single("title", "Hello");
-        let bytes = write_metadata(&meta);
+        let bytes = write_metadata(&meta).unwrap();
         // Last byte should NOT be a null — the content has no trailing terminator.
         assert_ne!(bytes.last(), Some(&0));
     }
