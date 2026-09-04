@@ -11,6 +11,9 @@ const __dirname = fileURLToPath(new URL(".", import.meta.url));
  */
 export default defineConfig({
   testDir: "./tests",
+  // Re-unites each recorded video with the audio `audio-tap.ts` captured, so
+  // the artifacts can be reviewed by ear. Best-effort; see mux-audio.ts.
+  globalTeardown: "./tests/mux-audio.ts",
   testMatch: "**/*.spec.ts",
   // The three measurement specs (audio-boundary-glitch,
   // backward-scrub-latency, decoded-residency) load real captures from the

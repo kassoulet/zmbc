@@ -27,10 +27,11 @@
  * shared CI runner, so a tight threshold here would be flaky, and a flaky gate
  * gets disabled. Only a catastrophic ceiling fails the build.
  */
-import { test, expect, type Page } from "@playwright/test";
+import { test, expect, type Page, type TestInfo } from "@playwright/test";
 import { readFileSync } from "fs";
 import { resolve } from "path";
 import { fileURLToPath } from "url";
+import { installAudioTap, readAudioTap, saveAudioCapture } from "./audio-tap";
 
 const __dirname = fileURLToPath(new URL(".", import.meta.url));
 
@@ -39,6 +40,18 @@ const FIXTURE_BODY = readFileSync(OPUS_FIXTURE);
 
 /** A boundary this slow means something is badly wrong, not merely slower. */
 const CATASTROPHIC_P95_MS = 500;
+
+/**
+ * Longest silent stretch tolerated *within* audible playback. The fixture is a
+ * continuous 440 Hz tone, so any real gap is a dropout. Generous enough to
+ * absorb scheduler jitter on a loaded CI runner.
+ */
+const MAX_AUDIO_GAP_MS = 500;
+
+// Record video for this spec only. The suite as a whole does not record (it
+// would slow every spec and bloat artifacts); here the recording is the point,
+// and mux-audio.ts gives it a soundtrack afterwards.
+test.use({ video: "on" });
 
 /** CPU slowdown multipliers: a rate of N runs the renderer N times slower. */
 const CPU_THROTTLE_RATES = [2, 4, 8] as const;
@@ -97,12 +110,19 @@ function parseSummary(line: string): GopSummary {
 }
 
 /** Play the Opus fixture through and return its GOP-trace summary. */
-async function playAndSummarise(page: Page, label: string): Promise<GopSummary> {
+async function playAndSummarise(
+  page: Page,
+  label: string,
+  testInfo: TestInfo,
+): Promise<GopSummary> {
   const gopLines: string[] = [];
   page.on("console", (msg) => {
     const t = msg.text();
     if (t.includes("[zm-gop]")) gopLines.push(t);
   });
+
+  // Must precede goto: the tap wraps AudioNode.connect before app code runs.
+  await installAudioTap(page);
 
   await serveFixture(page);
   await page.goto("/#/watch?url=/fixtures/tiny_opus_8gops.zmbc");
@@ -117,6 +137,25 @@ async function playAndSummarise(page: Page, label: string): Promise<GopSummary> 
 
   await page.evaluate(() => window.__zmbcGopTrace?.());
   await page.waitForTimeout(250);
+
+  // What actually came out of the speakers, as opposed to what the decoder
+  // believed it produced.
+  const audio = await readAudioTap(page);
+  saveAudioCapture(audio, testInfo);
+  console.log(
+    `[${label}] audio tapped=${audio.tapped} peakRMS=${audio.peak.toFixed(5)} ` +
+      `longestGap=${audio.longestGapMs}ms samples=${audio.samples}`,
+  );
+  expect(audio.tapped, `${label}: never saw a connection to the audio destination`).toBe(true);
+  expect(
+    audio.peak,
+    `${label}: NOTHING was rendered to the audio output — the decoder may report ` +
+      `healthy GOPs while no sound reaches the speakers`,
+  ).toBeGreaterThan(0);
+  expect(
+    audio.longestGapMs,
+    `${label}: audio dropped out mid-playback for ${audio.longestGapMs}ms`,
+  ).toBeLessThanOrEqual(MAX_AUDIO_GAP_MS);
 
   const summaryLine = gopLines.find((l) => l.includes("SUMMARY"));
   expect(summaryLine, `${label}: no [zm-gop] SUMMARY line was emitted`).toBeTruthy();
@@ -148,14 +187,14 @@ function assertHealthy(s: GopSummary, label: string): void {
 test("plays an Opus fixture with audio in this browser @matrix", async ({
   page,
   browserName,
-}) => {
-  const s = await playAndSummarise(page, `${browserName}-baseline`);
+}, testInfo) => {
+  const s = await playAndSummarise(page, `${browserName}-baseline`, testInfo);
   assertHealthy(s, browserName);
 });
 
 // Chromium only: CDP CPU throttling. Routed by tag in playwright.config.ts.
 for (const rate of CPU_THROTTLE_RATES) {
-  test(`plays under ${rate}x CPU reduction @throttled`, async ({ page, browserName }) => {
+  test(`plays under ${rate}x CPU reduction @throttled`, async ({ page, browserName }, testInfo) => {
     test.skip(browserName !== "chromium", "CDP CPU throttling is Chromium-only");
 
     // Throttle BEFORE navigating so decoder warm-up and the first GOP fetches
@@ -163,7 +202,7 @@ for (const rate of CPU_THROTTLE_RATES) {
     const client = await page.context().newCDPSession(page);
     await client.send("Emulation.setCPUThrottlingRate", { rate });
 
-    const s = await playAndSummarise(page, `chromium-cpu-${rate}x`);
+    const s = await playAndSummarise(page, `chromium-cpu-${rate}x`, testInfo);
     assertHealthy(s, `chromium @ ${rate}x CPU reduction`);
   });
 }
