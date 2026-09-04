@@ -408,11 +408,24 @@ start_farm() {
 
     cd "$PROJECT_ROOT/$FARM_DIR"
 
+    # $FARM_CONFIG defaults to a REPO-ROOT-relative path, but we have just cd'd
+    # into $FARM_DIR — so it must be made absolute before anything opens it.
+    # Getting this wrong is silent: load_config() falls back to DEFAULT_CONFIG,
+    # and the farm runs on defaults while config.yaml is never read.
+    local farm_config_abs
+    case "$FARM_CONFIG" in
+        /*) farm_config_abs="$FARM_CONFIG" ;;
+        *)  farm_config_abs="$PROJECT_ROOT/$FARM_CONFIG" ;;
+    esac
+    if [ ! -f "$farm_config_abs" ]; then
+        warn "  Farm config not found at $farm_config_abs — the farm will run on built-in defaults."
+    fi
+
     # Read farm config for data_dir (use venv python3 so pyyaml is available)
     local farm_data_dir
     farm_data_dir=$("$VENV_DIR/bin/python3" -c "
 import yaml
-with open('$FARM_CONFIG') as f:
+with open('$farm_config_abs') as f:
     cfg = yaml.safe_load(f) or {}
 print(cfg.get('data_dir', './data'))
 " 2>/dev/null || echo "./data")
@@ -427,7 +440,7 @@ print(cfg.get('data_dir', './data'))
     export S3_SECRET_KEY="${RUSTFS_SECRET_KEY}"
     export S3_REGION="${S3_REGION:-us-east-1}"
 
-    ZMBC_FARM_CONFIG="$FARM_CONFIG" \
+    ZMBC_FARM_CONFIG="$farm_config_abs" \
     ZMBC_FARM_MULTI_RES="true" \
     ZMBC_FARM_FORCE_INTEGER_ZOOM="true" \
     ZMBC_FARM_ZSTD_LEVEL="1" \
