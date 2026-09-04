@@ -35,6 +35,9 @@ from fastapi.staticfiles import StaticFiles
 logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(message)s")
 log = logging.getLogger("zmbc-encode-farm")
 
+#: Last config-loading warning, or None. Exposed for tests.
+_last_config_warning: Optional[str] = None
+
 
 # ── Stable video ids (title slug + short hash) ─────────────────────────────
 # Every catalog entry gets a stable `id` — `"<title-slug>-<4-hex>"` — used
@@ -86,10 +89,23 @@ DEFAULT_CONFIG = {
 
 
 def load_config(path: Optional[str] = None) -> dict:
+    # "Explicit" means the caller passed a path or set ZMBC_FARM_CONFIG. A bare
+    # fallback to ./config.yaml is the normal default and stays quiet.
+    explicit = path is not None or "ZMBC_FARM_CONFIG" in os.environ
     if path is None:
         path = os.environ.get("ZMBC_FARM_CONFIG", "config.yaml")
     result = dict(DEFAULT_CONFIG)
     result["_config_path"] = str(Path(path).resolve())
+    if explicit and not os.path.exists(path):
+        # Falling back to DEFAULT_CONFIG without a word is what let a broken
+        # ZMBC_FARM_CONFIG path in up.sh go unnoticed: the farm ran on defaults
+        # while the operator edited a config.yaml that was never read.
+        global _last_config_warning
+        _last_config_warning = (
+            f"config file {path!r} does not exist (resolved to "
+            f"{result['_config_path']!r}) — falling back to built-in defaults"
+        )
+        log.warning(_last_config_warning)
     if os.path.exists(path):
         with open(path) as f:
             cfg = yaml.safe_load(f) or {}
@@ -1663,10 +1679,20 @@ def _search_pouet_api(name: str, max_results: int = 10) -> list[tuple[dict, floa
         return []
 
     results = data.get("results") or []
+    # The live endpoint returns `results` as an OBJECT KEYED BY PROD ID
+    # ({"49954": {...}}), not an array — iterating it directly yields the string
+    # keys. Other/older endpoints return an array. Accept both shapes, and skip
+    # anything that is not a prod object rather than raising: this API's
+    # response contract is evidently not pinned.
+    items = list(results.values()) if isinstance(results, dict) else results
     scored: list[tuple[float, dict]] = []
 
-    for item in results:
+    for item in items:
+        if not isinstance(item, dict):
+            continue
         prod = item.get("prod", item)
+        if not isinstance(prod, dict):
+            continue
         prod_name = prod.get("name", "")
         score = _name_similarity(name, prod_name)
         if score >= 0.3:
@@ -1815,7 +1841,9 @@ def _fetch_pouet_candidates(stem: str, prod_name: str) -> list[dict]:
             all_candidates.append((meta, score))
 
     # Search primary name via HTTP API
-    for meta, score in _search_pouet_api(prod_name):
+    # NB: _search_pouet_api yields (score, meta) — unpacking it as (meta, score)
+    # hands _add a float and raises on the next .get().
+    for score, meta in _search_pouet_api(prod_name):
         _add(meta, score)
 
     # Search fallback names for more candidates.
@@ -1825,7 +1853,7 @@ def _fetch_pouet_candidates(stem: str, prod_name: str) -> list[dict]:
         if fb == prod_name:
             continue
         time.sleep(0.1)
-        for meta, score in _search_pouet_api(fb):
+        for score, meta in _search_pouet_api(fb):
             _add(meta, score + 0.05)
 
     # Sort by score descending, then type priority
