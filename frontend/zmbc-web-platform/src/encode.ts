@@ -14,6 +14,7 @@ import { navigate } from "./router";
 import {
   compressionMode,
   describeTranscodeSettings,
+  audioCodecMode,
   hasForcedTranscodeSettings,
   resolveTranscodeSettings,
   type TranscodeSettings,
@@ -26,6 +27,9 @@ const CODE_DEFAULTS: TranscodeSettings = {
   compression: "zstd",
   zstdLevel: 19,
   gopSize: 255,
+  audioCodec: "flac",
+  flacLevel: 5,
+  opusBitrate: 128,
 };
 
 /** Effective settings for this page: forced > configured defaults > code defaults. */
@@ -49,6 +53,9 @@ interface EncodeState {
   compressionMode: number;   // 0 = zlib, 1 = zstd
   zstdLevel: number;         // 1–22, default 19
   gopSize: number;           // 0 = auto (255)
+  audioCodec: TranscodeSettings["audioCodec"];
+  flacLevel: number;
+  opusBitrate: number;
   wasmReady: boolean;
   encoding: boolean;
   result: Uint8Array | null;
@@ -64,6 +71,9 @@ let state: EncodeState = {
   compressionMode: 1,
   zstdLevel: 19,
   gopSize: 255,
+  audioCodec: "flac",
+  flacLevel: 5,
+  opusBitrate: 128,
   wasmReady: false,
   encoding: false,
   result: null,
@@ -94,6 +104,19 @@ function syncSettingsControls(container: HTMLElement): void {
 
   const gopInput = container.querySelector("#gop-size") as HTMLInputElement | null;
   if (gopInput) gopInput.value = String(state.gopSize);
+  const audioToggle = container.querySelector("#audio-toggle");
+  audioToggle?.querySelectorAll(".toggle-btn").forEach((btn) => {
+    (btn as HTMLElement).classList.toggle("active", (btn as HTMLElement).dataset.value === state.audioCodec);
+  });
+  const flacSlider = container.querySelector("#flac-level") as HTMLInputElement | null;
+  const flacVal = container.querySelector("#flac-level-val");
+  if (flacSlider) flacSlider.value = String(state.flacLevel);
+  if (flacVal) flacVal.textContent = String(state.flacLevel);
+  const opusSlider = container.querySelector("#opus-bitrate") as HTMLInputElement | null;
+  const opusVal = container.querySelector("#opus-bitrate-val");
+  if (opusSlider) opusSlider.value = String(state.opusBitrate);
+  if (opusVal) opusVal.textContent = `${state.opusBitrate} kbps`;
+  updateAudioQualityUI(container);
 }
 
 // ── Memory estimation ───────────────────────────────────────────────────
@@ -151,6 +174,9 @@ export async function renderEncode(container: HTMLElement): Promise<void> {
     compressionMode: compressionMode(settings.compression),
     zstdLevel: settings.zstdLevel,
     gopSize: settings.gopSize,
+    audioCodec: settings.audioCodec,
+    flacLevel: settings.flacLevel,
+    opusBitrate: settings.opusBitrate,
     wasmReady: false,
     encoding: false,
     result: null,
@@ -287,6 +313,28 @@ const TEMPLATE = `
         </div>
         <div class="settings-section-body">
           <div class="setting-row">
+            <label class="setting-label">Audio codec</label>
+            <div class="toggle-group" id="audio-toggle">
+              <button class="toggle-btn active" data-value="flac">FLAC</button>
+              <button class="toggle-btn" data-value="opus">Opus</button>
+            </div>
+          </div>
+          <div class="setting-row" id="flac-level-row">
+            <label class="setting-label" for="flac-level">FLAC quality</label>
+            <div class="range-group">
+              <input type="range" id="flac-level" class="setting-range" min="0" max="8" value="5" />
+              <span class="range-value" id="flac-level-val">5</span>
+            </div>
+            <p class="setting-note">Lossless at every level; higher uses more CPU for smaller files.</p>
+          </div>
+          <div class="setting-row" id="opus-bitrate-row" hidden>
+            <label class="setting-label" for="opus-bitrate">Opus bitrate</label>
+            <div class="range-group">
+              <input type="range" id="opus-bitrate" class="setting-range" min="32" max="256" step="8" value="128" />
+              <span class="range-value" id="opus-bitrate-val">128 kbps</span>
+            </div>
+          </div>
+          <div class="setting-row">
             <label class="setting-label" for="gop-size">GOP size</label>
             <div class="input-group">
               <input type="number" id="gop-size" class="setting-input" min="0" max="4096" value="255" />
@@ -390,6 +438,27 @@ function bindEvents(container: HTMLElement): void {
   zstdSlider.addEventListener("input", () => {
     state.zstdLevel = parseInt(zstdSlider.value, 10);
     zstdVal.textContent = state.zstdLevel.toString();
+  });
+
+  // ── Audio codec + quality ─────────────────────────────────────────
+  const audioToggle = document.getElementById("audio-toggle")!;
+  audioToggle.querySelectorAll(".toggle-btn").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      audioToggle.querySelectorAll(".toggle-btn").forEach((b) => b.classList.remove("active"));
+      (btn as HTMLElement).classList.add("active");
+      state.audioCodec = (btn as HTMLElement).dataset.value === "opus" ? "opus" : "flac";
+      updateAudioQualityUI(container);
+    });
+  });
+  const flacSlider = document.getElementById("flac-level") as HTMLInputElement;
+  flacSlider.addEventListener("input", () => {
+    state.flacLevel = parseInt(flacSlider.value, 10);
+    document.getElementById("flac-level-val")!.textContent = String(state.flacLevel);
+  });
+  const opusSlider = document.getElementById("opus-bitrate") as HTMLInputElement;
+  opusSlider.addEventListener("input", () => {
+    state.opusBitrate = parseInt(opusSlider.value, 10);
+    document.getElementById("opus-bitrate-val")!.textContent = `${state.opusBitrate} kbps`;
   });
 
   // ── GOP size ───────────────────────────────────────────────────────
@@ -636,6 +705,14 @@ function updateUI(): void {
   zstdRow.style.display = state.compressionMode === 1 ? "flex" : "none";
 }
 
+function updateAudioQualityUI(root: ParentNode): void {
+  const flacRow = root.querySelector("#flac-level-row") as HTMLElement | null;
+  const opusRow = root.querySelector("#opus-bitrate-row") as HTMLElement | null;
+  const isOpus = state.audioCodec === "opus";
+  if (flacRow) flacRow.hidden = isOpus;
+  if (opusRow) opusRow.hidden = !isOpus;
+}
+
 // ── Encoding (Web Worker) ──────────────────────────────────────────────
 
 function startEncoding(): void {
@@ -711,6 +788,9 @@ function startEncoding(): void {
     compressionMode: state.compressionMode,
     zstdLevel: state.zstdLevel,
     gopSize: state.gopSize,
+    audioCodec: audioCodecMode(state.audioCodec),
+    flacLevel: state.flacLevel,
+    opusBitrate: state.opusBitrate,
   });
 }
 

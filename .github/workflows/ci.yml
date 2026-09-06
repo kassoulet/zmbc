@@ -332,3 +332,15 @@ jobs:
         env:
           PW_WEBKIT: "1"
         run: npx playwright test
+
+      - name: Native-verify the web-encoded Opus capture
+        # The opus-transcode e2e (chromium project) saves its browser-encoded
+        # .zmbc to test-results/opus-web.zmbc. Verify it with the native Rust
+        # tooling so the two-phase web pipeline (WebCodecs AudioEncoder →
+        # wasm muxer) is held to the same spec-conformance bar as the encode
+        # farm path: §6.35 packet tables, per-GOP CRC-32C, header fields.
+        working-directory: .
+        run: |
+          cargo build --release -p zmbc-inspect
+          target/release/zmbc-inspect validate \
+            frontend/zmbc-web-platform/test-results/opus-web.zmbc

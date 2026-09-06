@@ -3,7 +3,14 @@
  * responsive during long encodes on large AVI files.
  *
  * Protocol (postMessage):
- *   Main → Worker:  { type: "encode", aviBytes, compressionMode, zstdLevel, gopSize }
+ *   Main → Worker:  { type: "encode", aviBytes, compressionMode, zstdLevel,
+ *                     gopSize, audioCodec? }            — FLAC path (default)
+ *   Main → Worker:  { type: "encode", …, audioCodec: 1 } — two-phase Opus:
+ *                     phase 1 pre-encodes the audio with WebCodecs
+ *                     `AudioEncoder` (libopus can't compile to wasm32) and
+ *                     phase 2 muxes the raw §6.35 packet tables with
+ *                     `encode_avi_with_audio_codec`.
+ *   Worker → Main:  { type: "progress", progress, phase?: "audio" | "mux" }
  *   Worker → Main:  { type: "result", zmbcBytes }       — success
  *   Worker → Main:  { type: "error", message }           — failure
  *
@@ -12,13 +19,31 @@
  */
 
 import { dbg } from "./debug";
+import { preencodeAviOpus } from "./opus-encode";
 
 let wasmReady = false;
 let encodeStartTime = 0;
 let gopCount = 0;
 
+interface EncodeMessage {
+  type: "encode";
+  aviBytes?: Uint8Array;
+  compressionMode?: number;
+  zstdLevel?: number;
+  gopSize?: number;
+  /** 0 = FLAC (wasm-encoded, default), 1 = Opus (two-phase, see above). */
+  audioCodec?: number;
+  /** Audio stream facts from `probe_avi_details` — required for Opus. */
+  audioChannels?: number;
+  audioSampleRate?: number;
+  /** FLAC compression effort (0–8), ignored for Opus. */
+  flacLevel?: number;
+  /** Opus target bitrate in kbps (32–256). */
+  opusBitrate?: number;
+}
+
 self.onmessage = async (e: MessageEvent) => {
-  const data = e.data;
+  const data = e.data as EncodeMessage;
   if (!data || data.type !== "encode") return;
 
   // De-duplicate: ignore messages after the first active encode.
@@ -26,12 +51,41 @@ self.onmessage = async (e: MessageEvent) => {
   (self as any).__encoding = true;
 
   try {
+    const audioCodec = data.audioCodec === 1 ? 1 : 0;
     dbg("[encode-worker] Encode request received", {
       aviBytes: `${((data.aviBytes?.length || 0) / 1024 / 1024).toFixed(1)} MB`,
       compressionMode: data.compressionMode === 1 ? "zstd" : "zlib",
       zstdLevel: data.zstdLevel,
       gopSize: data.gopSize,
+      audioCodec: audioCodec === 1 ? "opus" : "flac",
+      flacLevel: data.flacLevel ?? 5,
+      opusBitrate: data.opusBitrate ?? 128,
     });
+
+    // ── Phase 1 (Opus only): browser-side audio pre-encode ─────────────
+    // No wasm needed for this phase; run it before the module import so a
+    // codec-1 request still makes progress if the wasm fetch is slow.
+    let opusAudioJson: string | null = null;
+    if (audioCodec === 1) {
+      const aviBytes = data.aviBytes;
+      if (!aviBytes) throw new Error("encode request missing aviBytes");
+      dbg("[encode-worker] Opus phase 1: pre-encoding audio with AudioEncoder…");
+      const pre = await preencodeAviOpus({
+        aviBytes,
+        gopSize: data.gopSize ?? 255,
+        audioChannels: data.audioChannels ?? 2,
+        audioSampleRate: data.audioSampleRate ?? 44100,
+        opusBitrateKbps: data.opusBitrate ?? 128,
+        onProgress: (fraction) => {
+          self.postMessage({ type: "progress", progress: fraction * 0.5, phase: "audio" });
+        },
+      });
+      void pre;
+      opusAudioJson = pre.json;
+      dbg(
+        `[encode-worker] Opus phase 1 done: ${pre.gopCount} GOP table(s), preSkip ${pre.preSkip}`,
+      );
+    }
 
     // Single dynamic import — the module namespace contains everything.
     const mod = await import("zmbc-encoder-wasm");
@@ -51,20 +105,30 @@ self.onmessage = async (e: MessageEvent) => {
     // tick to the main thread via postMessage.
     dbg("[encode-worker] Starting encode…");
 
-    const result = mod.encode_avi_with_progress(
-      data.aviBytes,
-      data.compressionMode,
-      data.zstdLevel,
-      data.gopSize,
-      // Per-GOP progress callback — forwards fraction (0.0–1.0) to the UI
-      (progress: number) => {
-        gopCount++;
-        const elapsed = ((performance.now() - encodeStartTime) / 1000).toFixed(1);
-        dbg(
-          `[encode-worker] GOP ${gopCount} done — ${Math.round(progress * 100)}% overall (${elapsed}s elapsed)`,
-        );
-        self.postMessage({ type: "progress", progress });
-      },
+    const reportMuxProgress = (progress: number) => {
+      gopCount++;
+      const elapsed = ((performance.now() - encodeStartTime) / 1000).toFixed(1);
+      dbg(
+        `[encode-worker] GOP ${gopCount} done — ${Math.round(progress * 100)}% overall (${elapsed}s elapsed)`,
+      );
+      // Opus: mux is phase 2 → map onto the upper half of the bar.
+      const mapped = audioCodec === 1 ? 0.5 + progress * 0.5 : progress;
+      self.postMessage({ type: "progress", progress: mapped, phase: "mux" });
+    };
+
+    // The quality-aware entry point handles both codecs: FLAC uses the
+    // selected lossless compression effort, while Opus consumes the
+    // browser-pre-encoded packet tables above.
+    const result: Uint8Array = mod.encode_avi_with_audio_codec_quality(
+      data.aviBytes!,
+      data.compressionMode ?? 1,
+      data.zstdLevel ?? 19,
+      data.gopSize ?? 255,
+      reportMuxProgress,
+      null,
+      audioCodec,
+      opusAudioJson,
+      data.flacLevel ?? 5,
     );
 
     const totalTime = ((performance.now() - encodeStartTime) / 1000).toFixed(1);

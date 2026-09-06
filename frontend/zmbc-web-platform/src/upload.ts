@@ -20,12 +20,14 @@ import { navigate } from "./router";
 import { getCurrentUser } from "./auth";
 import { resolveLinkUrl, resolveMediaUrl, uploadEndpoint, uploadToken } from "./media-base";
 import {
+  audioCodecMode,
   compressionMode,
   describeTranscodeSettings,
   hasForcedTranscodeSettings,
   resolveTranscodeSettings,
   type TranscodeSettings,
 } from "./transcode-config";
+import { webCodecsOpusEncodeSupported } from "./opus-encode";
 import { pixelFormatLabel, audioLabel } from "zmbc-web-player-shared/format-helpers";
 import encoderInit, { probe_avi_details, type AviMetadata } from "zmbc-encoder-wasm";
 import { PouetSearch, type PouetCandidate, type RankStatus } from "zmbc-web-player-shared/pouet";
@@ -81,9 +83,14 @@ interface UploadState {
   encodeProgress: number;
   encodedZmbcBytes: Uint8Array | null;
   worker: Worker | null;
+  /** Compression mode: 0 = zlib, 1 = zstd. */
   compressionMode: number;
   zstdLevel: number;
   gopSize: number;
+  /** Audio codec for the transcode output. */
+  audioCodec: TranscodeSettings["audioCodec"];
+  flacLevel: number;
+  opusBitrate: number;
   encoderWasmReady: boolean;
   // ── Pouët state ──
   pouet: PouetSearch;
@@ -105,6 +112,9 @@ const TRANSCODE_CODE_DEFAULTS: TranscodeSettings = {
   compression: "zstd",
   zstdLevel: 1,
   gopSize: 255,
+  audioCodec: "flac",
+  flacLevel: 5,
+  opusBitrate: 128,
 };
 
 /** Effective transcode settings: forced > configured defaults > code defaults. */
@@ -130,6 +140,9 @@ const DEFAULT_STATE: UploadState = {
   compressionMode: 1,
   zstdLevel: 1,
   gopSize: 255,
+  audioCodec: "flac" as TranscodeSettings["audioCodec"],
+  flacLevel: 5,
+  opusBitrate: 128,
   encoderWasmReady: false,
   pouet: new PouetSearch(applyUploadPouet),
   appliedPouetId: null,
@@ -151,6 +164,9 @@ export async function renderUpload(container: HTMLElement): Promise<void> {
   state.compressionMode = compressionMode(transcodeSettings.compression);
   state.zstdLevel = transcodeSettings.zstdLevel;
   state.gopSize = transcodeSettings.gopSize;
+  state.audioCodec = transcodeSettings.audioCodec;
+  state.flacLevel = transcodeSettings.flacLevel;
+  state.opusBitrate = transcodeSettings.opusBitrate;
   container.innerHTML = TEMPLATE;
 
   syncTranscodeControls(container);
@@ -237,6 +253,45 @@ export async function renderUpload(container: HTMLElement): Promise<void> {
       updateCompressionUI();
     });
   });
+
+  // Audio codec toggle (FLAC / Opus). Opus requires the browser's
+  // AudioEncoder; a browser without it degrades the switch to FLAC only.
+  const audioToggle = document.getElementById("upload-audio-toggle");
+  if (audioToggle) {
+    const opusBtn = audioToggle.querySelector<HTMLButtonElement>('[data-value="opus"]');
+    void webCodecsOpusEncodeSupported().then((supported) => {
+      if (!opusBtn) return;
+      opusBtn.disabled = !supported;
+      opusBtn.title = supported
+        ? "Smaller files — decoded natively by every Chromium browser"
+        : "Unavailable: this browser has no WebCodecs AudioEncoder";
+      if (!supported && state.audioCodec === "opus") {
+        state.audioCodec = "flac";
+        const root = audioToggle.closest<HTMLElement>(".upload-page") ?? document.body;
+        syncTranscodeControls(root);
+      }
+    });
+    audioToggle.querySelectorAll(".toggle-btn").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        if ((btn as HTMLButtonElement).disabled) return;
+        audioToggle.querySelectorAll(".toggle-btn").forEach((b) => b.classList.remove("active"));
+        (btn as HTMLElement).classList.add("active");
+        state.audioCodec = (btn as HTMLElement).dataset.value === "opus" ? "opus" : "flac";
+        updateAudioQualityUI(document);
+      });
+    });
+    const flacSlider = document.getElementById("upload-flac-level") as HTMLInputElement;
+    flacSlider.addEventListener("input", () => {
+      state.flacLevel = parseInt(flacSlider.value, 10);
+      document.getElementById("upload-flac-level-val")!.textContent = String(state.flacLevel);
+    });
+    const opusSlider = document.getElementById("upload-opus-bitrate") as HTMLInputElement;
+    opusSlider.addEventListener("input", () => {
+      state.opusBitrate = parseInt(opusSlider.value, 10);
+      document.getElementById("upload-opus-bitrate-val")!.textContent = `${state.opusBitrate} kbps`;
+    });
+    updateAudioQualityUI(audioToggle);
+  }
 
   // Zstd level slider
   const zstdSlider = document.getElementById("upload-zstd-level") as HTMLInputElement;
@@ -379,6 +434,28 @@ const TEMPLATE = `
           <div class="range-group">
             <input type="range" id="upload-zstd-level" class="setting-range" min="1" max="22" value="1" />
             <span class="range-value" id="upload-zstd-level-val">1</span>
+          </div>
+        </div>
+        <div class="setting-row" id="upload-audio-row">
+          <label class="setting-label">Audio codec</label>
+          <div class="toggle-group" id="upload-audio-toggle">
+            <button class="toggle-btn active" data-value="flac">FLAC</button>
+            <button class="toggle-btn" data-value="opus">Opus</button>
+          </div>
+        </div>
+        <div class="setting-row" id="upload-flac-level-row">
+          <label class="setting-label" for="upload-flac-level">FLAC quality</label>
+          <div class="range-group">
+            <input type="range" id="upload-flac-level" class="setting-range" min="0" max="8" value="5" />
+            <span class="range-value" id="upload-flac-level-val">5</span>
+          </div>
+          <p class="setting-note">Lossless at every level; higher uses more CPU for smaller files.</p>
+        </div>
+        <div class="setting-row" id="upload-opus-bitrate-row" hidden>
+          <label class="setting-label" for="upload-opus-bitrate">Opus bitrate</label>
+          <div class="range-group">
+            <input type="range" id="upload-opus-bitrate" class="setting-range" min="32" max="256" step="8" value="128" />
+            <span class="range-value" id="upload-opus-bitrate-val">128 kbps</span>
           </div>
         </div>
         <div class="setting-row">
@@ -900,6 +977,12 @@ function syncTranscodeControls(container: HTMLElement): void {
     (btn as HTMLElement).classList.toggle("active", val === state.compressionMode);
   });
 
+  const audioToggle = container.querySelector("#upload-audio-toggle");
+  audioToggle?.querySelectorAll(".toggle-btn").forEach((btn) => {
+    const val = (btn as HTMLElement).dataset.value === "opus" ? "opus" : "flac";
+    (btn as HTMLElement).classList.toggle("active", val === state.audioCodec);
+  });
+
   const zstdSlider = container.querySelector("#upload-zstd-level") as HTMLInputElement | null;
   const zstdVal = container.querySelector("#upload-zstd-level-val");
   if (zstdSlider) {
@@ -911,6 +994,23 @@ function syncTranscodeControls(container: HTMLElement): void {
 
   const gopInput = container.querySelector("#upload-gop-size") as HTMLInputElement | null;
   if (gopInput) gopInput.value = String(state.gopSize);
+  const flacSlider = container.querySelector("#upload-flac-level") as HTMLInputElement | null;
+  const flacVal = container.querySelector("#upload-flac-level-val");
+  if (flacSlider) flacSlider.value = String(state.flacLevel);
+  if (flacVal) flacVal.textContent = String(state.flacLevel);
+  const opusSlider = container.querySelector("#upload-opus-bitrate") as HTMLInputElement | null;
+  const opusVal = container.querySelector("#upload-opus-bitrate-val");
+  if (opusSlider) opusSlider.value = String(state.opusBitrate);
+  if (opusVal) opusVal.textContent = `${state.opusBitrate} kbps`;
+  updateAudioQualityUI(container);
+}
+
+function updateAudioQualityUI(root: ParentNode): void {
+  const flacRow = root.querySelector("#upload-flac-level-row") as HTMLElement | null;
+  const opusRow = root.querySelector("#upload-opus-bitrate-row") as HTMLElement | null;
+  const isOpus = state.audioCodec === "opus";
+  if (flacRow) flacRow.hidden = isOpus;
+  if (opusRow) opusRow.hidden = !isOpus;
 }
 
 function updateCompressionUI(): void {
@@ -1152,6 +1252,7 @@ async function doTranscode(): Promise<void> {
     compression: state.compressionMode === 1 ? "zstd" : "zlib",
     zstdLevel: state.zstdLevel,
     gopSize: state.gopSize,
+    audioCodec: state.audioCodec,
   });
 
   state.encoding = true;
@@ -1266,6 +1367,11 @@ async function doTranscode(): Promise<void> {
       compressionMode: state.compressionMode,
       zstdLevel: state.zstdLevel,
       gopSize: state.gopSize,
+      audioCodec: audioCodecMode(state.audioCodec),
+      audioChannels: meta.audio_channels,
+      audioSampleRate: meta.audio_sample_rate,
+      flacLevel: state.flacLevel,
+      opusBitrate: state.opusBitrate,
     },
     { transfer: [aviBytes.buffer as ArrayBuffer] },
   );

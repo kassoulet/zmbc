@@ -12,7 +12,10 @@
  *   {
  *     "compression": "zlib" | "zstd",
  *     "zstdLevel": 1..22,
- *     "gopSize": 0..4096       // 0 = auto
+ *     "gopSize": 0..4096,      // 0 = auto
+ *     "audioCodec": "flac" | "opus",
+ *     "flacLevel": 0..8,      // lossless compression effort
+ *     "opusBitrate": 32..256  // kbps
  *   }
  *
  * The two groups resolve per-field in this order:
@@ -41,6 +44,14 @@ export interface TranscodeSettings {
   compression: "zlib" | "zstd";
   zstdLevel: number; // 1–22
   gopSize: number;   // 0 = auto
+  /** Audio codec for the .zmbc: `flac` (lossless, wasm-encoded, default)
+   *  or `opus` (smaller; pre-encoded by the browser's AudioEncoder and
+   *  muxed as raw §6.35 packets). */
+  audioCodec: "flac" | "opus";
+  /** FLAC compression effort. FLAC remains lossless at every level. */
+  flacLevel: number; // 0–8
+  /** Opus target bitrate in kbps. */
+  opusBitrate: number; // 32–256
 }
 
 declare global {
@@ -89,6 +100,15 @@ function parseConfig(raw: unknown): Partial<TranscodeSettings> {
   if (typeof obj.gopSize === "number" && Number.isFinite(obj.gopSize)) {
     out.gopSize = Math.max(0, Math.round(obj.gopSize));
   }
+  if (obj.audioCodec === "flac" || obj.audioCodec === "opus") {
+    out.audioCodec = obj.audioCodec;
+  }
+  if (typeof obj.flacLevel === "number" && Number.isFinite(obj.flacLevel)) {
+    out.flacLevel = Math.min(8, Math.max(0, Math.round(obj.flacLevel)));
+  }
+  if (typeof obj.opusBitrate === "number" && Number.isFinite(obj.opusBitrate)) {
+    out.opusBitrate = Math.min(256, Math.max(32, Math.round(obj.opusBitrate)));
+  }
   return out;
 }
 
@@ -135,6 +155,9 @@ export function resolveTranscodeSettings(
     compression: forced.compression ?? defaults.compression ?? codeDefaults.compression,
     zstdLevel: forced.zstdLevel ?? defaults.zstdLevel ?? codeDefaults.zstdLevel,
     gopSize: forced.gopSize ?? defaults.gopSize ?? codeDefaults.gopSize,
+    audioCodec: forced.audioCodec ?? defaults.audioCodec ?? codeDefaults.audioCodec,
+    flacLevel: forced.flacLevel ?? defaults.flacLevel ?? codeDefaults.flacLevel,
+    opusBitrate: forced.opusBitrate ?? defaults.opusBitrate ?? codeDefaults.opusBitrate,
   };
 }
 
@@ -143,9 +166,17 @@ export function compressionMode(compression: "zlib" | "zstd"): number {
   return compression === "zstd" ? 1 : 0;
 }
 
+/** Map the string audio codec to the wasm encoder's numeric mode (0=FLAC, 1=Opus). */
+export function audioCodecMode(audioCodec: "flac" | "opus"): number {
+  return audioCodec === "opus" ? 1 : 0;
+}
+
 /** Human-readable summary for the "settings locked by the operator" note. */
 export function describeTranscodeSettings(settings: TranscodeSettings): string {
   const codec = settings.compression === "zstd" ? "Zstd" : "Zlib";
   const gop = settings.gopSize === 0 ? "auto" : String(settings.gopSize);
-  return `${codec} · level ${settings.zstdLevel} · ${gop} frames`;
+  const audio = settings.audioCodec === "opus"
+    ? `Opus ${settings.opusBitrate} kbps`
+    : `FLAC level ${settings.flacLevel}`;
+  return `${codec} · level ${settings.zstdLevel} · ${gop} frames · ${audio}`;
 }

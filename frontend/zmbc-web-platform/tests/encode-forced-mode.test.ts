@@ -86,7 +86,7 @@ describe("renderEncode — forced transcode settings wiring", () => {
     const note = noteEl(container);
     expect(note.hidden).toBe(false);
     expect(note.textContent).toBe(
-      "Settings locked by the operator: Zstd · level 19 · 256 frames",
+      "Settings locked by the operator: Zstd · level 19 · 256 frames · FLAC level 5",
     );
   });
 
@@ -114,7 +114,7 @@ describe("renderEncode — forced transcode settings wiring", () => {
     const container = await renderEncodeIntoDocument();
 
     expect(noteEl(container).textContent).toBe(
-      "Settings locked by the operator: Zlib · level 3 · 64 frames",
+      "Settings locked by the operator: Zlib · level 3 · 64 frames · FLAC level 5",
     );
   });
 

@@ -8,10 +8,15 @@ use zmbc_avi::avi::{self, AviReader};
 use zmbc_avi::zoom::{detect_zoom, gop_integer_zoom_factor, is_dos_resolution};
 use zmbc_core::chunk::write_chunk;
 use zmbc_core::{
-    compute_pcm_frame_offsets, AudioCodec, CompressionType, Framerate, GopAudioStream, GopBlock,
-    GopVideoStream, HeaderFlags, PixelFormat, ZmbzEncoder,
+    compute_pcm_frame_offsets, cumulative_samples, AudioCodec, CompressionType, Framerate,
+    GopAudioStream, GopBlock, GopOpusPackets, GopTimeAudio, GopVideoStream, HeaderFlags,
+    PixelFormat, ZmbzEncoder,
 };
 use zmbv_decoder::Decoder;
+
+/// Canonical Opus sample rate (§6.35). Sources at any other rate are
+/// resampled to this before packetisation, matching the native encoder.
+pub(crate) const OPUS_SAMPLE_RATE: u32 = 48000;
 
 /// Options for the AVI → .zmbc conversion.
 pub struct EncodeOptions {
@@ -19,6 +24,12 @@ pub struct EncodeOptions {
     pub zstd_level: i32,
     pub zlib_level: i32,
     pub gop_size: u32,
+    /// Audio codec for the output file: `Flac` (default, encoded in wasm by
+    /// `flacenc`) or `Opus` (raw §6.35 packets pre-encoded by the browser's
+    /// `AudioEncoder` and supplied via [`OpusGopsInput`]).
+    pub audio_codec: AudioCodec,
+    /// FLAC compression effort (0–8). FLAC remains lossless at every level.
+    pub flac_level: u8,
     /// metadata entries to write into the META chunk.
     /// Each entry is a `(key, value)` pair stored as `key=value\0` in the chunk.
     pub metadata: Vec<(String, String)>,
@@ -31,8 +42,167 @@ impl Default for EncodeOptions {
             zstd_level: 19,
             zlib_level: 6,
             gop_size: 255,
+            audio_codec: AudioCodec::Flac,
+            flac_level: 5,
             metadata: Vec::new(),
         }
+    }
+}
+
+/// One GOP's worth of raw Opus packets, as pre-encoded by the browser's
+/// WebCodecs `AudioEncoder` (libopus cannot compile to wasm32, so the
+/// packetisation happens in JS and only the finished packets cross the
+/// boundary).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct OpusGop {
+    /// Samples per channel this GOP's audio covers **at 48 kHz** — the R.8
+    /// timeline span of its video frames. Must equal the packet table's
+    /// `gop_audio_samples`.
+    pub samples: u32,
+    /// Concatenated raw Opus packets (no Ogg container, no OpusHead).
+    pub packets: Vec<u8>,
+    /// Per-packet byte lengths — the §6.35 `GopOpusPackets::packet_lens`.
+    pub packet_lens: Vec<u16>,
+}
+
+/// Per-GOP Opus packets for a whole file, supplied by the JS caller when
+/// `EncodeOptions::audio_codec` is [`AudioCodec::Opus`].
+///
+/// The packet tables must be pre-sized with
+/// [`GopOpusPackets::packets_for_span`]: libopus delays its output by
+/// `pre_skip`, so a GOP needs `ceil((samples + pre_skip) / 960)` packets for
+/// its own tail to leave the encoder. `GopOpusPackets::accepts_packet_count`
+/// also accepts the legacy `ceil(samples / 960)` count so old callers keep
+/// working, at the cost of a click at GOP boundaries.
+#[derive(Clone, Debug, Default)]
+pub struct OpusGopsInput {
+    /// Opus encoder delay (pre-skip) in samples at 48 kHz, from the
+    /// `AudioEncoder` config's `decoderConfig.description` OpusHead
+    /// (byte offset 12, u16 LE). Decoders discard this many samples once
+    /// from the head of each GOP's accumulated packet stream.
+    pub pre_skip: u16,
+    /// Source audio sample rate (the AVI's WAVEFORMATEX rate, before
+    /// resampling — callers must pre-resample in JS when the source differs
+    /// from 48 kHz, because libopus encodes at 48 kHz only).
+    pub source_sample_rate: u32,
+    /// Source channel count (1 or 2).
+    pub channels: u8,
+    /// One entry per GOP, in order.
+    pub gops: Vec<OpusGop>,
+}
+
+impl OpusGopsInput {
+    /// Structural validation against an expected GOP frame layout.
+    ///
+    /// Checks what can be known before any video frame is decoded: the
+    /// channel count, the source rate, per-GOP packet-table well-formedness
+    /// (count vs `samples + pre_skip`, non-zero packets) and that the per-GOP
+    /// sample spans exactly tile the file's R.8 timeline. Video-frame-count
+    /// agreement (`gops.len()` vs `ceil(total_frames / gop_size)`) is checked
+    /// at encode time against the pass-1 count, since zero-length frame
+    /// chunks change it.
+    pub fn validate(
+        &self,
+        total_frames: u32,
+        gop_size: u32,
+        framerate: Framerate,
+    ) -> Result<(), String> {
+        if self.channels != 1 && self.channels != 2 {
+            return Err(format!(
+                "OpusAudioInput: unsupported channel count {} (only 1 or 2)",
+                self.channels
+            ));
+        }
+        if self.source_sample_rate == 0 {
+            return Err("OpusAudioInput: source_sample_rate must be non-zero".into());
+        }
+        if self.gops.is_empty() {
+            return Err(
+                "OpusAudioInput: no GOPs supplied — the AVI carries audio, so at least \
+                 one GOP of packets is required"
+                    .into(),
+            );
+        }
+        let gop_size = gop_size.max(1) as usize;
+        let mut frame = 0usize;
+        for (i, gop) in self.gops.iter().enumerate() {
+            if gop.samples == 0 {
+                return Err(format!("OpusAudioInput: GOP {i} has samples = 0"));
+            }
+            if gop.packet_lens.is_empty() {
+                return Err(format!("OpusAudioInput: GOP {i} has an empty packet table"));
+            }
+            if gop.packets.is_empty() {
+                return Err(format!(
+                    "OpusAudioInput: GOP {i} has an empty packet payload"
+                ));
+            }
+            let total: usize = gop.packet_lens.iter().map(|&l| l as usize).sum();
+            if total != gop.packets.len() {
+                return Err(format!(
+                    "OpusAudioInput: GOP {i} packet lens sum to {total} bytes but the \
+                     payload carries {}",
+                    gop.packets.len()
+                ));
+            }
+            if gop.packet_lens.contains(&0) {
+                return Err(format!(
+                    "OpusAudioInput: GOP {i} packet table contains a zero-length packet"
+                ));
+            }
+            if !GopOpusPackets::accepts_packet_count(
+                gop.packet_lens.len(),
+                gop.samples as usize,
+                self.pre_skip,
+            ) {
+                return Err(format!(
+                    "OpusAudioInput: GOP {i} has {} packets for {} samples \
+                     (pre_skip {}); expected {} — size tables with \
+                     GopOpusPackets::packets_for_span(samples, pre_skip)",
+                    gop.packet_lens.len(),
+                    gop.samples,
+                    self.pre_skip,
+                    GopOpusPackets::packets_for_span(gop.samples as usize, self.pre_skip)
+                ));
+            }
+            // The GOP's timeline span must match ceil(frames/gop_size) tiling.
+            let frames_in_gop =
+                ((frame + gop_size).min(total_frames as usize)).saturating_sub(frame);
+            let expected = cumulative_samples(frame + frames_in_gop, framerate, OPUS_SAMPLE_RATE)
+                .saturating_sub(cumulative_samples(frame, framerate, OPUS_SAMPLE_RATE));
+            if gop.samples as usize != expected {
+                return Err(format!(
+                    "OpusAudioInput: GOP {i} declares {s} samples but frames \
+                     [{f}, {e}) span {expected} at 48 kHz",
+                    s = gop.samples,
+                    f = frame,
+                    e = frame + frames_in_gop,
+                ));
+            }
+            frame += frames_in_gop;
+        }
+        Ok(())
+    }
+
+    /// The [`GopAudioStream`] + [`GopOpusPackets`] table for GOP `idx`.
+    /// §R.9: the concatenated packets are stored raw — no zlib/zstd wrapper.
+    pub fn gop_audio_stream(&self, idx: usize) -> Option<(GopAudioStream, GopOpusPackets)> {
+        let gop = self.gops.get(idx)?;
+        if gop.samples == 0 || gop.packets.is_empty() {
+            return None;
+        }
+        Some((
+            GopAudioStream {
+                gop_audio_compressed: gop.packets.len() as u32,
+                gop_audio_uncompressed: gop.samples * 2 * u32::from(self.channels),
+                gop_audio_payload: gop.packets.clone(),
+            },
+            GopOpusPackets {
+                pre_skip: self.pre_skip,
+                gop_audio_samples: gop.samples,
+                packet_lens: gop.packet_lens.clone(),
+            },
+        ))
     }
 }
 
@@ -70,9 +240,26 @@ fn check_gop_count_invariant(
 /// `K × frame_bytes + overhead` where K = GOP size (default 255).
 ///
 /// `progress_callback` is called after each GOP with a fraction 0.0–1.0.
+#[allow(dead_code)] // wasm-bindgen callers live in lib.rs; kept for in-crate tests
 pub fn encode_avi(
     avi_bytes: &[u8],
     options: &EncodeOptions,
+    progress_callback: Option<&mut dyn FnMut(f64)>,
+) -> Result<Vec<u8>, String> {
+    encode_avi_with_opus(avi_bytes, options, None, progress_callback)
+}
+
+/// Convert a complete AVI file buffer to .zmbc, with externally pre-encoded
+/// Opus packets.
+///
+/// When `options.audio_codec` is [`AudioCodec::Opus`], `opus_input` carries
+/// one packet table per GOP, pre-encoded by the browser's WebCodecs
+/// `AudioEncoder` (see [`OpusGopsInput`]). The FLAC path (`audio_codec` =
+/// [`AudioCodec::Flac`]) ignores it and encodes audio in wasm as before.
+pub fn encode_avi_with_opus(
+    avi_bytes: &[u8],
+    options: &EncodeOptions,
+    opus_input: Option<&OpusGopsInput>,
     mut progress_callback: Option<&mut dyn FnMut(f64)>,
 ) -> Result<Vec<u8>, String> {
     // Initial tick so the bar leaves 0% immediately, before the first pass.
@@ -182,10 +369,50 @@ pub fn encode_avi(
     // ── 5. Audio processing (if present) ────────────────────────────────
     // Use the audio chunks collected in the first pass (small, ~5 MB for
     // typical captures — negligible compared to video frame buffers).
-    let audio_codec = match (&audio_info, audio_chunks.is_empty()) {
-        (Some(_), false) => AudioCodec::Flac,
-        _ => AudioCodec::None,
+    //
+    // The requested output codec comes from `options.audio_codec`: `Flac`
+    // (default) is encoded in wasm by `flacenc`; `Opus` consumes the
+    // browser-pre-encoded §6.35 packets from `opus_input`. When the AVI has
+    // no audio stream at all, any requested codec is moot — the file encodes
+    // with `AudioCodec::None`.
+    let (has_audio, opus_input) = match (&audio_info, audio_chunks.is_empty()) {
+        (Some(_), false) => (true, opus_input),
+        _ => {
+            if options.audio_codec == AudioCodec::Opus && opus_input.is_some() {
+                return Err(
+                    "audio_codec = Opus was requested but the AVI carries no audio stream".into(),
+                );
+            }
+            (false, None)
+        }
     };
+    let audio_codec = match (options.audio_codec, has_audio) {
+        (AudioCodec::Opus, true) => AudioCodec::Opus,
+        (_, true) => AudioCodec::Flac,
+        (_, false) => AudioCodec::None,
+    };
+    if audio_codec == AudioCodec::Opus {
+        let inp = opus_input.expect("has_audio implies opus_input present for Opus");
+        let expected_gops = (total_frames as usize).div_ceil(options.gop_size.max(1) as usize);
+        if inp.gops.len() != expected_gops {
+            return Err(format!(
+                "OpusAudioInput: {} GOP packet table(s) supplied but the pass-1 count \
+                 is {} GOP(s) for {total_frames} frames @ gop_size {}",
+                inp.gops.len(),
+                expected_gops,
+                options.gop_size,
+            ));
+        }
+        inp.validate(total_frames, options.gop_size, framerate)?;
+        eprintln!(
+            "[encoder-wasm] Opus audio: {} pre-encoded GOP packet table(s), \
+             pre_skip {} @ {} Hz from {} Hz",
+            inp.gops.len(),
+            inp.pre_skip,
+            OPUS_SAMPLE_RATE,
+            inp.source_sample_rate,
+        );
+    }
 
     let gop_audio_params: Option<(u32, u8, u8)> = audio_info
         .as_ref()
@@ -230,36 +457,73 @@ pub fn encode_avi(
     let total_gops = (total_frames as usize).div_ceil(gop_size_usize) as u32;
 
     // Build header now that we know pixel_format and total_frames.
-    let audio_channels = audio_info.as_ref().map(|a| a.channels).unwrap_or(0);
-    let audio_sample_rate = audio_info.as_ref().map(|a| a.sample_rate).unwrap_or(0);
-    let audio_bps = audio_info.as_ref().map(|a| a.bits_per_sample).unwrap_or(0);
+    // §6.35: for Opus the header advertises the canonical 48 kHz timeline
+    // rate (what every GOP's packets decode to), never the source rate.
+    let (audio_channels, audio_sample_rate, audio_bps) = if !has_audio {
+        (0, 0, 0)
+    } else if audio_codec == AudioCodec::Opus {
+        (
+            opus_input.expect("checked above").channels,
+            OPUS_SAMPLE_RATE,
+            16,
+        )
+    } else {
+        (
+            audio_info.as_ref().map(|a| a.channels).unwrap_or(0),
+            audio_info.as_ref().map(|a| a.sample_rate).unwrap_or(0),
+            audio_info.as_ref().map(|a| a.bits_per_sample).unwrap_or(0),
+        )
+    };
 
     // ZIDX index entries carry per-GOP frame counts. §E.7: the ZIDX
     // chunk is reserved right after the header and rewritten in place once
     // all GOPs are written (readers find the GOP stream end from the Σ of
     // entry sizes; META is appended after the GOPs). The header `gop_count`
     // u24 is back-patched after the ZIDX rewrite.
-    // §R.9: FLAC audio payloads are stored raw (no zlib/zstd wrapper), so
-    // set FLAG_AUDIO_PAYLOAD_RAW whenever the file carries audio.
+    // §R.9: FLAC/Opus audio payloads are stored raw (no zlib/zstd wrapper),
+    // so set FLAG_AUDIO_PAYLOAD_RAW whenever the file carries audio.
+    // §6.35: an Opus file ALWAYS carries the per-GOP time-audio block (the
+    // raw packet table lives there), so FLAG_PER_GOP_AUDIO is forced —
+    // same contract as the native encoder (`time_audio_forced`).
     let mut header_flags = HeaderFlags::EMPTY;
     if audio_codec != AudioCodec::None {
         header_flags = header_flags.with_audio_payload_raw(true);
     }
-    let header = zmbc_core::ZmbcHeader {
-        width: src_w,
-        height: src_h,
+    if audio_codec == AudioCodec::Opus {
+        header_flags = header_flags.with_per_gop_audio(true);
+    }
+    // §6.35: the per-GOP time-audio block value, carried verbatim on every
+    // GOP when the flag is emitted (Opus forces it). Mirrors the native
+    // encoder — the wire contract is that the block restates the header's
+    // own params (CFR / single-rate only today).
+    let time_audio: Option<GopTimeAudio> =
+        (audio_codec == AudioCodec::Opus).then(|| GopTimeAudio {
+            gop_framerate_num: framerate.num,
+            gop_framerate_den: framerate.den,
+            gop_audio_codec: u8::from(audio_codec),
+            gop_audio_channels: audio_channels,
+            gop_audio_sample_rate: audio_sample_rate,
+            gop_audio_bits_per_sample: audio_bps,
+        });
+
+    let header = zmbc_core::header_factory::build_header(
+        src_w,
+        src_h,
         pixel_format,
-        compression: options.compression,
+        options.compression,
         audio_codec,
         audio_channels,
         audio_sample_rate,
         framerate,
-        frame_count: total_frames,
-        flags: header_flags,
-        audio_bits_per_sample: audio_bps,
-        display_aspect_ratio: zmbc_core::header::PAR_SQUARE,
-        gop_count: 0, // back-patched after the ZIDX rewrite
-    };
+        total_frames,
+        true, // emit_footer: the at-start ZIDX below is always written
+        audio_codec == AudioCodec::Opus, // per_gop_framerate (travels with the block)
+        audio_codec == AudioCodec::Opus, // per_gop_audio — forces the §6.35 block
+        false, // has_per_gop_variants (back-patched below on downscale)
+        false, // has_per_gop_pixel_format (not exercised by this pipeline)
+    );
+    debug_assert_eq!(header.flags, header_flags);
+    debug_assert_eq!(header.audio_bits_per_sample, audio_bps);
 
     // wrap header content (32 bytes = 36-byte header minus 4-byte MAGIC)
     // in a ZMBC chunk. The MAGIC is now the chunk fourcc at byte 0.
@@ -316,6 +580,18 @@ pub fn encode_avi(
     // set true when any GOP is downscaled → FLAG_HAS_PER_GOP_VARIANTS.
     let mut any_downscaled = false;
     let mut zmbv_decoder = Decoder::new(w, h);
+    // §6.35 Opus: one packet table per sealed GOP, consumed in order. The
+    // table count was validated against the pass-1 GOP count up front, so
+    // the iterator cannot run dry — a miss is an encode bug and fails loudly.
+    let mut opus_tables: std::vec::IntoIter<(GopAudioStream, GopOpusPackets)> = opus_input
+        .map(|inp| {
+            (0..inp.gops.len())
+                .map(|i| inp.gop_audio_stream(i).expect("validated non-empty"))
+                .collect::<Vec<_>>()
+                .into_iter()
+        })
+        .unwrap_or_else(|| Vec::new().into_iter());
+    let mut next_opus_gop = 0usize;
     let mut gop_frames: Vec<Vec<u8>> = Vec::with_capacity(gop_size_usize);
     let mut gop_offsets: Vec<u32> = Vec::new();
     let mut gop_frame_counts: Vec<u16> = Vec::new();
@@ -399,10 +675,27 @@ pub fn encode_avi(
                 .encode_gop_atomic_video(&gop_frames_refs, palette_ref)
                 .map_err(|e| format!("GOP at frame {frame_start}: encode error: {e}"))?;
 
-            // Encode audio for this GOP's frame range
-            let gop_audio_stream = if let Some((sample_rate, channels, _bits)) = gop_audio_params {
+            // Encode audio for this GOP's frame range.
+            //
+            // Opus path: the browser pre-encoded this GOP's §6.35 packets;
+            // take the next table in order. The caller's table count was
+            // validated against the pass-1 GOP count up front, so the
+            // iterator cannot run dry here — a miss is an encode bug.
+            //
+            // FLAC path: concat the GOP's PCM slices and run `flacenc` in
+            // wasm, exactly as before.
+            let (gop_audio_stream, gop_opus_packets) = if audio_codec == AudioCodec::Opus {
+                let (stream, table) = opus_tables.next().ok_or_else(|| {
+                    format!(
+                        "internal error: Opus GOP packet table {next_opus_gop} missing — \
+                             pass-1 GOP count drift"
+                    )
+                })?;
+                next_opus_gop += 1;
+                (stream, Some(table))
+            } else if let Some((sample_rate, channels, _bits)) = gop_audio_params {
                 if pcm_offsets.is_empty() {
-                    GopAudioStream::default()
+                    (GopAudioStream::default(), None)
                 } else {
                     let slices = slice_audio_for_gop(
                         &pcm_data,
@@ -411,13 +704,18 @@ pub fn encode_avi(
                         frame_start,
                         frame_end,
                     )?;
-                    encode_gop_audio(&slices, sample_rate, channels, options)?
+                    (
+                        encode_gop_audio(&slices, sample_rate, channels, options)?,
+                        None,
+                    )
                 }
             } else {
-                GopAudioStream::default()
+                (GopAudioStream::default(), None)
             };
 
-            // Write GOP block to output and track its offset
+            // Write GOP block to output and track its offset.
+            // §6.35: Opus GOPs carry the time-audio block + packet table;
+            // FLAC GOPs carry neither (unchanged from the legacy layout).
             let gop = GopBlock::with_audio(
                 gop_frame_count,
                 gop_video_stream,
@@ -425,7 +723,13 @@ pub fn encode_avi(
                 gop_w,
                 gop_h,
                 zmbc_core::header::PAR_SQUARE,
-            );
+            )
+            .with_time_audio(if audio_codec == AudioCodec::Opus {
+                time_audio
+            } else {
+                None
+            })
+            .with_opus_packets(gop_opus_packets);
             // wrap GOP in a GOP\0 chunk.
             let mut gop_bytes = Vec::new();
             gop.write(&mut gop_bytes)
@@ -493,16 +797,33 @@ pub fn encode_avi(
             .encode_gop_atomic_video(&gop_frames_refs, palette_ref)
             .map_err(|e| format!("trailing GOP at frame {frame_start}: encode error: {e}"))?;
 
-        let gop_audio_stream = if let Some((sample_rate, channels, _bits)) = gop_audio_params {
+        // Same codec split as the main seal site above (Opus = pre-encoded
+        // tables in order; FLAC = wasm flacenc; no audio = default).
+        // Trailing-GOP seal site: this is the last audio table of the file,
+        // so the counter increment is never read — hence the allow.
+        #[allow(unused_assignments)]
+        let (gop_audio_stream, gop_opus_packets) = if audio_codec == AudioCodec::Opus {
+            let (stream, table) = opus_tables.next().ok_or_else(|| {
+                format!(
+                    "internal error: Opus GOP packet table {next_opus_gop} missing — \
+                     pass-1 GOP count drift"
+                )
+            })?;
+            next_opus_gop += 1;
+            (stream, Some(table))
+        } else if let Some((sample_rate, channels, _bits)) = gop_audio_params {
             if pcm_offsets.is_empty() {
-                GopAudioStream::default()
+                (GopAudioStream::default(), None)
             } else {
                 let slices =
                     slice_audio_for_gop(&pcm_data, &pcm_offsets, channels, frame_start, frame_end)?;
-                encode_gop_audio(&slices, sample_rate, channels, options)?
+                (
+                    encode_gop_audio(&slices, sample_rate, channels, options)?,
+                    None,
+                )
             }
         } else {
-            GopAudioStream::default()
+            (GopAudioStream::default(), None)
         };
 
         let gop = GopBlock::with_audio(
@@ -512,7 +833,13 @@ pub fn encode_avi(
             gop_w,
             gop_h,
             zmbc_core::header::PAR_SQUARE,
-        );
+        )
+        .with_time_audio(if audio_codec == AudioCodec::Opus {
+            time_audio
+        } else {
+            None
+        })
+        .with_opus_packets(gop_opus_packets);
         // wrap GOP in a GOP\0 chunk.
         let mut gop_bytes = Vec::new();
         gop.write(&mut gop_bytes)
@@ -740,7 +1067,7 @@ fn encode_gop_audio(
     per_frame_pcm: &[Vec<u8>],
     sample_rate: u32,
     channels: u8,
-    _options: &EncodeOptions,
+    options: &EncodeOptions,
 ) -> Result<GopAudioStream, String> {
     use flacenc::bitsink::ByteSink;
     use flacenc::component::BitRepr;
@@ -786,13 +1113,40 @@ fn encode_gop_audio(
     // uses `std::thread::available_parallelism()` which panics / returns
     // an I/O error on the wasm32-unknown-unknown target because the
     // number of hardware threads is not known in that environment.
+    //
+    // The browser exposes the familiar FLAC 0–8 compression scale. FLAC is
+    // always lossless; higher levels spend more CPU searching larger blocks
+    // and more LPC orders for a smaller stream.
+    let level = options.flac_level.min(8);
+    let block_size = match level {
+        0 => 1024,
+        1..=3 => 2048,
+        4..=6 => 4096,
+        _ => 8192,
+    };
     let mut enc_cfg = Encoder::default();
     enc_cfg.multithread = false;
+    enc_cfg.block_size = block_size;
+    enc_cfg.subframe_coding.use_lpc = level >= 2;
+    enc_cfg.subframe_coding.fixed.max_order = match level {
+        0..=1 => 2,
+        2..=3 => 4,
+        4..=5 => 8,
+        6..=7 => 12,
+        _ => 16,
+    };
+    enc_cfg.subframe_coding.qlpc.lpc_order = match level {
+        0..=1 => 4,
+        2..=3 => 8,
+        4..=5 => 12,
+        6..=7 => 16,
+        _ => 20,
+    };
     let verified = enc_cfg
         .into_verified()
         .map_err(|(_, e)| format!("flacenc config: {e}"))?;
 
-    let flac_stream = flacenc::encode_with_fixed_block_size(&verified, source, 1024)
+    let flac_stream = flacenc::encode_with_fixed_block_size(&verified, source, block_size)
         .map_err(|e| format!("flacenc encode: {e}"))?;
 
     let mut sink = ByteSink::new();
