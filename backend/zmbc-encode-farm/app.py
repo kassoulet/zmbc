@@ -2461,15 +2461,16 @@ def create_app(state: AppState, config: dict) -> FastAPI:
         # Log before removal
         state.log_event(filename, "system", "removed")
 
-        # Also delete the source file so scanner doesn't re-discover it
+        # Also delete the source file so scanner doesn't re-discover it.
+        # Enforce path containment to prevent arbitrary file deletion via path traversal.
         incoming_dir = Path(
             config.get("incoming_dir") or Path(config["data_dir"]) / "incoming"
-        )
-        src = incoming_dir / filename
+        ).resolve()
         try:
-            if src.exists():
+            src = (incoming_dir / filename).resolve()
+            if src.is_relative_to(incoming_dir) and src.is_file():
                 src.unlink()
-        except OSError:
+        except (OSError, ValueError):
             pass  # non-fatal
 
         # Clean up queued flags
