@@ -15,7 +15,7 @@ pub fn render_snapshot(rgba: &[u8], width: u16, height: u16, scale: u32) -> Resu
 }
 
 /// Same as [`render_snapshot`] but encodes as AVIF instead of PNG.
-/// ~50% smaller files at 0.85 quality for palette / flat-colour content.
+/// ~50% smaller files than PNG for palette / flat-colour content.
 #[allow(dead_code)]
 pub fn render_snapshot_avif(
     rgba: &[u8],
@@ -84,7 +84,7 @@ pub fn encode_avif(rgba: &[u8], width: u32, height: u32) -> Result<Vec<u8>, Stri
 
     let img = Img::new(rgba.as_rgba(), width as usize, height as usize);
     let encoded = Encoder::new()
-        .with_quality(85.0)
+        .with_quality(95.0)
         .with_speed(4)
         .encode_rgba(img)
         .map_err(|e| format!("AVIF encode: {e}"))?;

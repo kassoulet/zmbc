@@ -44,7 +44,7 @@ pub fn encode_png_base64(rgba: &[u8], width: u32, height: u32) -> Result<String,
 /// This is the file-writing variant (thumbnail sheets, card images);
 /// [`encode_avif_base64`] wraps it for
 /// `<img src="data:image/avif;base64,...">` embedding. AVIF provides
-/// ~50% smaller files than PNG at 0.85 quality for demoscene captures
+/// ~50% smaller files than PNG for demoscene captures
 /// (solid colours, sharp edges, limited palette).
 ///
 /// Falls back cleanly: returns `Err` if encoding fails so callers can
@@ -65,7 +65,7 @@ pub fn encode_avif_bytes(rgba: &[u8], width: u32, height: u32) -> Result<Vec<u8>
 
     let img = Img::new(rgba.as_rgba(), width as usize, height as usize);
     let encoded = Encoder::new()
-        .with_quality(85.0)
+        .with_quality(95.0)
         .with_speed(4)
         .encode_rgba(img)
         .map_err(|e| format!("AVIF encode: {e}"))?;
@@ -76,8 +76,8 @@ pub fn encode_avif_bytes(rgba: &[u8], width: u32, height: u32) -> Result<Vec<u8>
 /// Encode a flat RGBA buffer through [`ravif`] (AVIF) → base64 → `String`
 /// for `<img src="data:image/avif;base64,...">` embedding.
 ///
-/// AVIF provides ~50% smaller files than PNG at 0.85 quality for
-/// demoscene captures (solid colours, sharp edges, limited palette).
+/// AVIF provides ~50% smaller files than PNG for demoscene captures
+/// (solid colours, sharp edges, limited palette).
 ///
 /// Falls back cleanly: returns `Err` if encoding fails so callers can
 /// fall back to [`encode_png_base64`].

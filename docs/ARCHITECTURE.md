@@ -892,7 +892,7 @@ were removed; for historical AVI comparison, use the archived
 
 ### 6.5 Thumbnail grids — 4:3 cell rendering
 
-Thumbnail contact sheets are generated in three places, all sharing one
+Thumbnail contact sheets are generated in four places, all sharing one
 rendering rule so the studio slider, browse cards, and moderation view
 agree on what a GOP looks like:
 
@@ -904,8 +904,24 @@ agree on what a GOP looks like:
   `<stem>.thumb.avif` card (fixed 4:3 320×240 stretch) are written
   next to the output, and `thumbnail_frame=<N>` is stamped into the file's
   META chunk.
+- **Upload page** (`zmbc-encoder-wasm` `render_zmbc_thumbgrid`, driven
+  by `encode-worker.ts` / `upload.ts`) — the browser-side mirror of
+  `zmbc-inspect thumbgrid`: same keyframe early-stop, bilinear
+  cells and fixed geometry, but decoding only the sampled keyframes.
+  After an AVI transcode the grid renders INSIDE the encode worker
+  before the result is posted; direct `.zmbc` uploads render it in a
+  one-off worker in parallel with the `.zmbc` POST (≤ 1 GiB — larger
+  keep the relay's grid, since the upload page never materialises
+  multi-GB files). Real AVIF via Rust ravif in every browser (canvas
+  AVIF export doesn't exist in Chromium/Firefox). The grid is uploaded
+  as `<stem>-thumbgrid.avif` right after the `.zmbc` (overwriting the
+  relay's grid), so the studio thumbnail picker / watch scrubber /
+  browse cards have thumbnails the moment the post-upload redirect
+  lands — no server-side wait; the transcode result card previews the
+  exact grid uploaded.
 - **Inspection** (`zmbc-inspect thumbgrid`) — the same fixed-geometry
-  AVIF for any existing `.zmbc` (the upload-moderation path).
+  AVIF for any existing `.zmbc` (the upload-moderation path; the
+  presign relay renders it at upload time).
 - **In the player** (`zmbc-web-player-shared` `generateThumbnailGrid`) —
   the scrubber builds its own in-memory grid (50 evenly-spaced frames in a
   5-column sprite) for instant CSS-clip hover previews, avoiding a per-

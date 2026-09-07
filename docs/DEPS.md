@@ -107,6 +107,8 @@ Browser AVI (ZMBV) → `.zmbc` encoder. Not a workspace member — built via
 | `flate2` | 1 | zlib compression for the legacy `--mode zlib` path. |
 | `byteorder` | 1.5 | RIFF chunk reading / little-endian output writing. |
 | `serde_json` | 1 | Thumbgrid layout JSON in the encode report. |
+| [`ravif`](https://crates.io/crates/ravif) | 0.13 | AVIF encoding for the in-browser per-GOP thumbgrid contact sheet (`render_zmbc_thumbgrid`; `default-features = false`). |
+| [`rgb`](https://crates.io/crates/rgb) | 0.8 | Pixel-buffer types fed to `ravif`. |
 
 ### zmbc-inspect
 

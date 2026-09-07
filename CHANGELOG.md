@@ -17,7 +17,36 @@ at the same version.
 
 ### Added
 
+- **Upload page generates the per-GOP AVIF thumbgrid during the encode —
+  AVI transcodes AND direct .zmbc uploads (2026-09-07).** New Rust
+  `render_zmbc_thumbgrid` in `zmbc-encoder-wasm` (ravif, mirroring
+  `zmbc-inspect thumbgrid`): per-GOP keyframe early-stop decode,
+  bilinear 160×120 cells, fixed 8-col × ≤64-cell geometry,
+  stride-sampled keyframes ending on the final GOP's keyframe — decoding
+  only the sampled keyframes, never one per GOP. Transcodes render the
+  grid INSIDE the encode worker before posting the result; direct `.zmbc`
+  uploads render it in a one-off worker in parallel with the `.zmbc`
+  POST (files ≤ 1 GiB — larger keep the relay's grid, and the upload
+  page still never materialises multi-GB files). Real AVIF in every
+  browser, so the earlier canvas-based TS generator
+  (`generateServerGeometryThumbgrid`, a PNG no-op on Chromium/Firefox)
+  was removed with its tests. The grid is uploaded as
+  `<stem>-thumbgrid.avif` right after the `.zmbc` (new
+  `uploadSidecarPresigned` helper, shared with the `.meta.json`
+  sidecar), overwriting the relay's grid — the studio thumbnail picker,
+  watch scrubber and browse cards have thumbnails the moment the
+  post-upload redirect lands, with no server-side wait. The transcode
+  result card shows an on-page preview of the exact grid uploaded.
+
 ### Changed
+
+- **AVIF thumbnail quality raised (2026-09-07).** ravif quality moves
+  85 → 95 in both Rust encoders (`zmbc-inspect` `render.rs`,
+  `zmbc-encoder` `report/png.rs`) and the new wasm encoder
+  (`zmbc-encoder-wasm` thumbgrid); the legacy in-browser canvas
+  generator's `AVIF_QUALITY` (`image-format.ts`) and `GRID_QUALITY`
+  (`thumbnail-grid.ts`) move 0.85 → 0.95 — thumbnails stay
+  artefact-free at 2× DPI while remaining a fraction of the PNG size.
 
 ### Deprecated
 

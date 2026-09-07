@@ -4596,6 +4596,45 @@ html.colour-rainbow {
   font-variant-numeric: tabular-nums;
 }
 
+/* Client-generated thumbgrid preview (rendered during the transcode — the
+   exact contact sheet uploaded as <stem>-thumbgrid.avif). */
+.upload-thumbgrid-preview {
+  margin-bottom: 20px;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  overflow: hidden;
+  background: var(--bg-card);
+}
+
+.upload-thumbgrid-header {
+  display: flex;
+  align-items: baseline;
+  gap: 10px;
+  padding: 10px 14px;
+  border-bottom: 1px solid var(--border);
+  font-size: 13px;
+  color: var(--text);
+}
+
+.upload-thumbgrid-caption {
+  font-size: 12px;
+  color: var(--text-muted);
+  font-variant-numeric: tabular-nums;
+}
+
+.upload-thumbgrid-scroll {
+  overflow: auto;
+  max-height: 320px;
+  padding: 10px;
+}
+
+.upload-thumbgrid-img {
+  display: block;
+  max-width: 100%;
+  height: auto;
+  border-radius: 2px;
+}
+
 .upload-transcode-actions {
   display: flex;
   flex-direction: column;

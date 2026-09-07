@@ -5,6 +5,7 @@
 //! returns the .zmbc bytes ready for download.
 
 mod encoder;
+mod thumbgrid;
 
 use zmbc_avi::avi;
 use zmbc_core::AudioCodec as CoreAudioCodec;
@@ -511,6 +512,24 @@ fn encode_avi_impl(
 
     encoder::encode_avi_with_opus(avi_bytes, &options, opus_input, cb_ref)
         .map_err(|e| JsValue::from_str(&e))
+}
+
+/// Render a per-GOP thumbgrid contact sheet from `.zmbc` bytes, encoded as
+/// AVIF — the browser mirror of `zmbc-inspect thumbgrid`.
+///
+/// Geometry is the fixed server contract: **8 columns × N rows of 160×120
+/// cells, at most 64 cells** — every GOP up to 64, else every Nth keyframe
+/// (stride = ceil(gop_count/64), ending on the final GOP's keyframe) — so
+/// the uploaded `<stem>-thumbgrid.avif` is sized identically by every
+/// consumer (studio picker, watch scrubber, browse cards) with no
+/// `layout.json` sidecar. Only the sampled keyframes are decoded (≤ 64
+/// decodes, never one per GOP), so it is safe to run inside the encode
+/// worker after a transcode or against a directly-uploaded `.zmbc`.
+///
+/// Returns the complete AVIF file bytes.
+#[wasm_bindgen]
+pub fn render_zmbc_thumbgrid(zmbc_bytes: &[u8]) -> Result<Vec<u8>, JsValue> {
+    thumbgrid::render_zmbc_thumbgrid(zmbc_bytes).map_err(|e| JsValue::from_str(&e))
 }
 
 /// Quick check whether the supplied bytes appear to be a valid

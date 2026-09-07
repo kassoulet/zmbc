@@ -12,9 +12,10 @@
 /** Whether the runtime supports `canvas.toDataURL("image/avif")`. */
 let _avifSupported: boolean | null = null;
 
-/** Quality setting for lossy AVIF (0–1). 0.85 offers ~50% size vs PNG
- *  with no visible difference on pixel-art / demoscene content. */
-const AVIF_QUALITY = 0.85;
+/** Quality setting for lossy AVIF (0–1). 0.95 keeps thumbnails
+ *  artefact-free at 2× DPI while staying a fraction of the PNG size
+ *  (matches the server-side AVIF bump to 95, render). */
+const AVIF_QUALITY = 0.95;
 
 /**
  * Detect AVIF canvas export support.

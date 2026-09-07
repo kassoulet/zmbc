@@ -589,6 +589,26 @@ cargo test -p zmbc-decoder-wasm
 
 ---
 
+### zmbc-encoder-wasm (WASM)
+
+Unit tests in `zmbc-encoder-wasm/src/thumbgrid.rs` + `src/lib.rs` (behind
+`#[cfg(test)]`). The thumbgrid module mirrors `zmbc-inspect thumbgrid` as an
+in-memory function and pins the shared geometry contract:
+- `stride_and_cell_count_match_the_cli` — stride/cell-count math ≤ 64 cells
+  (identical to the CLI + web player `MAX_SERVER_THUMBS`)
+- `renders_avif_contact_sheet_for_all_gops` — 2 GOPs → 1280×120 AVIF
+  (ftyp `avif` brand + `ispe` dims parsed)
+- `caps_grid_at_64_cells_sampling_every_second` — 66 GOPs → 33 cells →
+  1280×600 (stride 2, last cell = final GOP's keyframe)
+- `decodes_only_sampled_keyframes` — same grid geometry when decoding only
+  the sampled keyframes (never one per GOP)
+- `rejects_empty_input` / `rejects_garbage_input`
+
+The crate is wasm32-only (excluded from the workspace); run tests on the
+host with `cargo test --manifest-path crates/zmbc-encoder-wasm/Cargo.toml`.
+
+---
+
 ### TypeScript tests
 
 #### `zmbc-web-platform/src/decoder.test.ts`
@@ -600,6 +620,21 @@ cd zmbc-web-platform && npx vitest run
 ```
 
 **Data:** Uses `tests/fixtures/gop_3frames.zmbc` — a small 3-frame test fixture.
+
+#### Upload thumbgrid browser specs (Playwright)
+- `upload-thumbgrid-preview.spec.ts` — drives the real `#/upload` transcode
+  against a synthetic AVI and asserts the result card previews a **real AVIF**
+  contact sheet (blob URL the browser actually decodes; ftyp `avif` brand,
+  never a canvas PNG fallback) with the server-geometry caption.
+- `upload-direct-thumbgrid.spec.ts` — drives the direct `.zmbc` upload path
+  with mocked presign relay + S3 and asserts the client-rendered
+  `<stem>-thumbgrid.avif` rides up alongside the `.zmbc` (plus the
+  `.meta.json` sidecar).
+
+**Run:**
+```bash
+cd zmbc-web-platform && npx playwright test tests/upload-thumbgrid-preview.spec.ts tests/upload-direct-thumbgrid.spec.ts
+```
 
 ### Bash script tests (bats)
 

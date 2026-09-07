@@ -13,7 +13,7 @@
  */
 
 import { TIMEOUT_S3_PRESIGNED } from "zmbc-web-player-shared/timeouts";
-import { Decoder, HeaderInfo } from "zmbc-web-player-shared/decoder";
+import { HeaderInfo } from "zmbc-web-player-shared/decoder";
 import { escapeHtml } from "zmbc-web-player-shared/dom";
 import { formatSize, setupDropZone } from "zmbc-web-player-shared/dom-helpers";
 import { navigate } from "./router";
@@ -82,6 +82,17 @@ interface UploadState {
   encoding: boolean;
   encodeProgress: number;
   encodedZmbcBytes: Uint8Array | null;
+  /** Real-AVIF per-GOP contact sheet (Rust ravif in the encoder wasm — see
+   *  the encode worker), uploaded alongside the .zmbc as
+   *  `<stem>-thumbgrid.avif` so the studio has thumbnails the moment the
+   *  upload lands. Rendered inside the encode worker for transcodes, or in
+   *  a one-off worker in parallel with the .zmbc POST for direct uploads.
+   *  Null when rendering failed or was skipped (the relay's server-side
+   *  grid then stands). */
+  thumbgridAvif: Blob | null;
+  /** Blob URL of `thumbgridAvif` kept alive for the on-page transcode
+   *  preview (revoked on reset / route teardown). */
+  thumbgridPreviewUrl: string | null;
   worker: Worker | null;
   /** Compression mode: 0 = zlib, 1 = zstd. */
   compressionMode: number;
@@ -136,6 +147,8 @@ const DEFAULT_STATE: UploadState = {
   encoding: false,
   encodeProgress: 0,
   encodedZmbcBytes: null,
+  thumbgridAvif: null,
+  thumbgridPreviewUrl: null,
   worker: null,
   compressionMode: 1,
   zstdLevel: 1,
@@ -186,6 +199,9 @@ export async function renderUpload(container: HTMLElement): Promise<void> {
     // Free the AviMetadata wasm wrapper (wasm-bindgen objects aren't GC'd).
     state.aviMeta?.free?.();
     state.aviMeta = null;
+    if (state.thumbgridPreviewUrl) URL.revokeObjectURL(state.thumbgridPreviewUrl);
+    state.thumbgridPreviewUrl = null;
+    state.thumbgridAvif = null;
     if ((container as any).__uploadAbort) {
       (container as any).__uploadAbort.abort();
     }
@@ -327,6 +343,9 @@ export async function renderUpload(container: HTMLElement): Promise<void> {
     state.aviMeta?.free?.();
     state.aviMeta = null;
     state.encodedZmbcBytes = null;
+    if (state.thumbgridPreviewUrl) URL.revokeObjectURL(state.thumbgridPreviewUrl);
+    state.thumbgridPreviewUrl = null;
+    state.thumbgridAvif = null;
     state.encoding = false;
     state.encodeProgress = 0;
     state.result = "idle";
@@ -690,6 +709,21 @@ const TEMPLATE = `
         </div>
       </div>
       <div class="upload-transcode-info" id="upload-transcode-info"></div>
+
+      <!-- Client-generated thumbgrid preview (rendered during the
+           transcode — shows the exact contact sheet uploaded as
+           <stem>-thumbgrid.avif). Hidden until the grid is ready. -->
+      <div class="upload-thumbgrid-preview" id="upload-thumbgrid-preview" hidden>
+        <div class="upload-thumbgrid-header">
+          <span class="fw-semibold">🖼️ Thumbnails ready</span>
+          <span class="upload-thumbgrid-caption" id="upload-thumbgrid-caption"></span>
+        </div>
+        <div class="upload-thumbgrid-scroll">
+          <img id="upload-thumbgrid-img" class="upload-thumbgrid-img"
+               alt="Per-GOP thumbnails generated during the transcode" />
+        </div>
+      </div>
+
       <div class="upload-transcode-actions">
         <button id="upload-download-btn" class="upload-btn upload-btn-primary">
           <span class="upload-btn-icon">💾</span>
@@ -1323,8 +1357,9 @@ async function doTranscode(): Promise<void> {
 
       case "result":
         const resultKb = msg.zmbcBytes ? (msg.zmbcBytes.length / 1024).toFixed(0) : "?";
-        dbg(`[upload] [${t()}s] Transcode result received — ${(msg.zmbcBytes?.length || 0).toLocaleString()} bytes (${resultKb} KB)`);
-        finishAviTranscode(msg.zmbcBytes as Uint8Array);
+        const gridKb = msg.thumbgridBytes ? (msg.thumbgridBytes.length / 1024).toFixed(0) : "?";
+        dbg(`[upload] [${t()}s] Transcode result received — ${(msg.zmbcBytes?.length || 0).toLocaleString()} bytes (${resultKb} KB)${gridKb !== "?" ? `, thumbgrid ${gridKb} KB` : ""}`);
+        finishAviTranscode(msg.zmbcBytes as Uint8Array, msg.thumbgridBytes as Uint8Array | null);
         break;
 
       case "error":
@@ -1379,7 +1414,7 @@ async function doTranscode(): Promise<void> {
   dbg(`[upload] [${t()}s] Worker posted — waiting for response…`);
 }
 
-function finishAviTranscode(zmbcBytes: Uint8Array): void {
+function finishAviTranscode(zmbcBytes: Uint8Array, thumbgridBytes?: Uint8Array | null): void {
   state.worker?.terminate();
   state.worker = null;
   state.encoding = false;
@@ -1412,35 +1447,40 @@ function finishAviTranscode(zmbcBytes: Uint8Array): void {
   state.bytes = zmbcBytes;
   state.file = new File([zmbcBytes as BlobPart], zmbcFileName, { type: "application/octet-stream" });
 
-  // Re-read header from encoded bytes (async, best-effort)
-  (async () => {
-    try {
-      if (abortSignal?.aborted) return;
+  // client thumbgrid: the encode worker rendered the real-AVIF per-GOP
+  // contact sheet (Rust ravif — no canvas-AVIF dependency) before posting
+  // the result, so the upload ships it alongside the .zmbc and the studio
+  // (metadata page) has thumbnails the moment it loads — no server-side
+  // wait. Best-effort: a missing grid leaves the relay's grid canonical.
+  if (thumbgridBytes && thumbgridBytes.length > 0) {
+    state.thumbgridAvif = new Blob([thumbgridBytes as BlobPart], { type: "image/avif" });
+  }
 
-      const decoder = new Decoder();
-      await decoder.initWasm();
-
-      if (abortSignal?.aborted) { (decoder as any).free?.(); return; }
-
-      const header = await decoder.loadFromArrayBuffer(zmbcBytes.buffer as ArrayBuffer);
-
-      if (abortSignal?.aborted) { (decoder as any).free?.(); return; }
-
+  // Re-read the header from the encoded bytes (pure TS, head only — the
+  // whole .zmbc is already resident in `state.bytes`, so this costs
+  // nothing). Best-effort.
+  try {
+    if (!abortSignal?.aborted) {
+      const head = new Uint8Array(
+        zmbcBytes.buffer,
+        zmbcBytes.byteOffset,
+        Math.min(zmbcBytes.length, 44),
+      );
+      const header = parseZmbcHeader(head);
       if (header) {
         state.header = header;
-        state.frameCount = decoder.frameCount;
+        state.frameCount = header.frame_count;
       }
-      (decoder as any).free?.();
-    } catch {
-      // Header read is best-effort
     }
+  } catch {
+    // Header re-read is best-effort
+  }
 
-    if (abortSignal?.aborted) return;
-    if (!document.getElementById("upload-progress-section")) return;
+  if (abortSignal?.aborted) return;
+  if (!document.getElementById("upload-progress-section")) return;
 
-    // Show the download result card
-    showTranscodeResult(zmbcBytes, zmbcFileName, abortSignal);
-  })();
+  // Show the download result card
+  showTranscodeResult(zmbcBytes, zmbcFileName, abortSignal);
 }
 
 function failAviTranscode(message: string): void {
@@ -1517,6 +1557,14 @@ async function uploadToS3(): Promise<void> {
     throw new Error("S3 upload URL not configured (ZMBC_S3_UPLOAD_URL)");
   }
 
+  // Render the client thumbgrid in parallel with the upload for DIRECT
+  // `.zmbc` uploads — the transcode flow already rendered it, so
+  // `state.thumbgridAvif` short-circuits. Best-effort: any failure leaves
+  // the relay's server-side grid as the canonical one.
+  const clientThumbgrid: Promise<Blob | null> = state.thumbgridAvif
+    ? Promise.resolve(state.thumbgridAvif)
+    : renderThumbgridForUpload().catch(() => null);
+
   // Stamp the "META" chunk from the metadata form into the .zmbc body.
   // `withMetaChunk` is lazy Blob composition (head parse + tail scan + Blob
   // slice) — a multi-GB file is never materialised, so the streaming upload
@@ -1574,9 +1622,14 @@ async function uploadToS3(): Promise<void> {
   // 2. Upload via XMLHttpRequest for progress tracking
   //
   // Progress bands (out of 100%):
-  //   .zmbc upload      0–50%  (XHR body upload — real, byte-driven)
-  //   AVIF generation  50–90%  (server-side thumbgrid render, see below)
-  //   metadata upload  90–100% (the .meta.json sidecar)
+  //   .zmbc upload      0–50%   (XHR body upload — real, byte-driven)
+  //   AVIF generation  50–90%   (server-side thumbgrid render inside the
+  //                              .zmbc POST — see below)
+  //   thumbgrid upload 90–92%   (the CLIENT-rendered q95 grid — from the
+  //                              transcode step, or rendered in parallel
+  //                              with the .zmbc POST for direct uploads —
+  //                              overwrites the relay's lower-quality grid)
+  //   metadata upload  92–100%  (the .meta.json sidecar)
   const formData = new FormData();
 
   // Add presigned fields (the server includes the policy, signature, etc.)
@@ -1660,9 +1713,9 @@ async function uploadToS3(): Promise<void> {
       if (xhr.status >= 200 && xhr.status < 300) {
         // Response received ⇒ the relay finished validation + S3 + thumbgrid
         // + manifest — snap the AVIF band to its end (90%) and hand over to
-        // the metadata step.
+        // the thumbgrid/metadata steps.
         dbg("[upload] XHR upload complete (thumbgrid generated server-side)");
-        updateProgress(0.9, "Upload complete — uploading metadata…");
+        updateProgress(0.9, "Upload complete — uploading thumbnails…");
         resolve();
       } else {
         let msg = `Upload failed (HTTP ${xhr.status})`;
@@ -1704,8 +1757,32 @@ async function uploadToS3(): Promise<void> {
   state.mediaUrl = resolveLinkUrl(`/${objectKey}`);
   dbg("[upload] Media URL:", state.mediaUrl);
 
-  // Upload .meta.json after the .zmbc succeeds — the 90–100% band.
-  updateProgress(0.92, "Uploading metadata…");
+  // Upload the client-generated thumbgrid (from the transcode step, or
+  // rendered in parallel above for direct uploads) over the relay's — same
+  // `<stem>-thumbgrid.avif` key the relay writes during the .zmbc POST, so
+  // the higher-quality client grid wins. Best-effort: the server's grid
+  // stands if this fails or no grid was generated (no-AVIF browsers).
+  updateProgress(0.92, "Uploading thumbnails…");
+  const clientGrid = await clientThumbgrid;
+  if (clientGrid) {
+    try {
+      await uploadSidecarPresigned(
+        (state.file?.name || "video.zmbc").replace(/\.zmbc$/i, "-thumbgrid.avif"),
+        clientGrid,
+        "image/avif",
+        "public, max-age=31536000, immutable",
+      );
+      dbg("[upload] Client thumbgrid uploaded");
+    } catch (thumbErr: any) {
+      console.warn("[upload] Thumbgrid upload failed (non-fatal):", thumbErr.message);
+    }
+  } else {
+    dbg("[upload] No client thumbgrid to upload (server grid stands)");
+  }
+
+  // Upload .meta.json after the .zmbc + thumbgrid succeed — the
+  // 92–100% band.
+  updateProgress(0.95, "Uploading metadata…");
   try {
     await uploadMetaSidecar();
     dbg("[upload] .meta.json uploaded");
@@ -1971,34 +2048,35 @@ function buildMetaPayload(): Record<string, unknown> {
   return payload;
 }
 
-/** Upload .meta.json sidecar to S3 alongside the .zmbc file. */
-async function uploadMetaSidecar(): Promise<void> {
+/** Upload a small sidecar blob to S3 via the presign relay (the same
+ *  presigned-POST contract as the .zmbc upload). Throws on failure. */
+async function uploadSidecarPresigned(
+  filename: string,
+  blob: Blob,
+  contentType: string,
+  cacheControl: string,
+): Promise<void> {
   const uploadUrl = uploadEndpoint();
   if (!uploadUrl) {
     throw new Error("S3 upload URL not configured");
   }
-
-  const payload = buildMetaPayload();
-  const json = JSON.stringify(payload, null, 2);
-  const blob = new Blob([json], { type: "application/json" });
-  const metaFilename = (state.file?.name || "video.zmbc").replace(/\.zmbc$/i, ".meta.json");
 
   // 1. Fetch presigned POST details
   const resp = await fetch(uploadUrl, {
     method: "POST",
     headers: { "Content-Type": "application/json", ...presignAuthHeaders() },
     body: JSON.stringify({
-      filename: metaFilename,
+      filename,
       fileSize: blob.size,
-      contentType: "application/json",
-      cacheControl: "public, max-age=86400, stale-while-revalidate=3600",
+      contentType,
+      cacheControl,
     }),
     signal: AbortSignal.timeout(TIMEOUT_S3_PRESIGNED),
   });
 
   if (!resp.ok) {
     const text = await resp.text().catch(() => "");
-    throw new Error(`Presigned POST for .meta.json failed (HTTP ${resp.status}): ${text}`);
+    throw new Error(`Presigned POST for ${filename} failed (HTTP ${resp.status}): ${text}`);
   }
 
   const data = await resp.json();
@@ -2010,9 +2088,9 @@ async function uploadMetaSidecar(): Promise<void> {
   for (const [key, value] of Object.entries(presignedFields)) {
     formData.append(key, value);
   }
-  formData.append("Content-Type", "application/json");
-  formData.append("Cache-Control", "public, max-age=86400, stale-while-revalidate=3600");
-  formData.append("file", blob, metaFilename);
+  formData.append("Content-Type", contentType);
+  formData.append("Cache-Control", cacheControl);
+  formData.append("file", blob, filename);
 
   await new Promise<void>((resolve, reject) => {
     const xhr = new XMLHttpRequest();
@@ -2021,12 +2099,111 @@ async function uploadMetaSidecar(): Promise<void> {
     if (token) xhr.setRequestHeader("Authorization", `Bearer ${token}`);
     xhr.onload = () => {
       if (xhr.status >= 200 && xhr.status < 300) resolve();
-      else reject(new Error(`Meta upload failed (HTTP ${xhr.status})`));
+      else reject(new Error(`${filename} upload failed (HTTP ${xhr.status})`));
     };
-    xhr.onerror = () => reject(new Error("Network error during meta upload"));
-    xhr.ontimeout = () => reject(new Error("Meta upload timed out"));
+    xhr.onerror = () => reject(new Error("Network error during upload"));
+    xhr.ontimeout = () => reject(new Error("Upload timed out"));
     xhr.timeout = 30000;
     xhr.send(formData);
+  });
+}
+
+/** Upload .meta.json sidecar to S3 alongside the .zmbc file. */
+async function uploadMetaSidecar(): Promise<void> {
+  const payload = buildMetaPayload();
+  const json = JSON.stringify(payload, null, 2);
+  const blob = new Blob([json], { type: "application/json" });
+  const metaFilename = (state.file?.name || "video.zmbc").replace(/\.zmbc$/i, ".meta.json");
+  await uploadSidecarPresigned(
+    metaFilename,
+    blob,
+    "application/json",
+    "public, max-age=86400, stale-while-revalidate=3600",
+  );
+}
+
+/** Files above this size skip client-side thumbgrid rendering for DIRECT
+ *  `.zmbc` uploads — the whole file would have to be read into memory (and
+ *  then into wasm) to decode its sampled keyframes, which the upload page
+ *  otherwise deliberately avoids for multi-GB files (it streams the upload
+ *  body and reads only an 8 MiB head). The relay's server-side grid stands
+ *  in that case. Realistic captures are far under this. */
+const DIRECT_THUMBGRID_MAX_BYTES = 1024 * 1024 * 1024; // 1 GiB
+
+/**
+ * Render the per-GOP AVIF thumbgrid for a DIRECT `.zmbc` upload (no
+ * transcode step) in a one-off encode worker — the same Rust
+ * `render_zmbc_thumbgrid` (ravif) the transcode flow uses, so the grid is
+ * real AVIF in every browser (no canvas-AVIF dependency) and never blocks
+ * the main thread. Runs while the .zmbc POST is in flight (see
+ * `uploadToS3`).
+ *
+ * Returns the AVIF blob, or null when the file is too large, generation
+ * fails, or the page is torn down — the relay's server-side grid then
+ * stays canonical.
+ */
+async function renderThumbgridForUpload(): Promise<Blob | null> {
+  const file = state.file;
+  if (!file || file.size > DIRECT_THUMBGRID_MAX_BYTES) return null;
+
+  const abortSignal = (
+    document.querySelector(".upload-page") as any
+  )?.__uploadAbort?.signal as AbortSignal | undefined;
+  if (abortSignal?.aborted) return null;
+
+  let bytes: Uint8Array;
+  try {
+    bytes = new Uint8Array(await file.arrayBuffer());
+  } catch (e: any) {
+    console.warn(
+      "[upload] Direct-upload thumbgrid read failed (non-fatal):",
+      e?.message ?? e,
+    );
+    return null;
+  }
+
+  const worker = new Worker(
+    new URL("./encode-worker.ts", import.meta.url),
+    { type: "module" },
+  );
+
+  return new Promise<Blob | null>((resolve) => {
+    let settled = false;
+    const finish = (blob: Blob | null) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      abortSignal?.removeEventListener("abort", onAbort);
+      worker.terminate();
+      resolve(blob);
+    };
+    const onAbort = () => finish(null);
+    abortSignal?.addEventListener("abort", onAbort, { once: true });
+
+    // 120 s is far beyond the worst realistic grid render (≤ 64 keyframe
+    // decodes + one AVIF encode); anything longer is a hung worker.
+    const timer = setTimeout(() => finish(null), 120_000);
+
+    worker.onmessage = (e) => {
+      const msg = e.data;
+      if (msg.type === "thumbgridResult" && msg.thumbgridBytes) {
+        finish(new Blob([msg.thumbgridBytes as BlobPart], { type: "image/avif" }));
+      } else if (msg.type === "thumbgridError") {
+        console.warn(
+          "[upload] Direct-upload thumbgrid generation failed (non-fatal):",
+          msg.message,
+        );
+        finish(null);
+      }
+    };
+    worker.onerror = () => {
+      console.warn("[upload] Direct-upload thumbgrid worker error (non-fatal)");
+      finish(null);
+    };
+
+    // Transfer the buffer: the main thread has no further use for these
+    // bytes after this point (the upload body streams from the File).
+    worker.postMessage({ type: "thumbgrid", zmbcBytes: bytes }, { transfer: [bytes.buffer] });
   });
 }
 
@@ -2085,6 +2262,28 @@ function showTranscodeResult(
       ? (state.aviMeta.frame_count / (state.aviMeta.fps_num / state.aviMeta.fps_den)).toFixed(1)
       : "?";
     detailEl.textContent = `${zmbcFileName} · ${kbSize} KB · ${seconds}s`;
+  }
+
+  // Show the client-generated thumbgrid preview (rendered inside the
+  // encode worker — the same real-AVIF contact sheet uploaded as
+  // `<stem>-thumbgrid.avif`). The caption mirrors the fixed server
+  // geometry from the header's gop_count (stride = ceil(gop/64)).
+  const gridBlob = state.thumbgridAvif;
+  const preview = document.getElementById("upload-thumbgrid-preview");
+  const previewImg = document.getElementById("upload-thumbgrid-img") as HTMLImageElement | null;
+  const previewCaption = document.getElementById("upload-thumbgrid-caption");
+  if (preview && previewImg && gridBlob) {
+    const gopCount = state.header?.gop_count ?? 0;
+    const stride = gopCount > 64 ? Math.ceil(gopCount / 64) : 1;
+    const thumbCount = gopCount > 0 ? Math.ceil(gopCount / stride) : 0;
+    state.thumbgridPreviewUrl = URL.createObjectURL(gridBlob);
+    previewImg.src = state.thumbgridPreviewUrl;
+    if (previewCaption) {
+      const strideNote = stride > 1 ? ` · every ${stride}th GOP` : "";
+      previewCaption.textContent =
+        `${thumbCount} GOP thumbnail${thumbCount === 1 ? "" : "s"}${strideNote}`;
+    }
+    preview.hidden = false;
   }
 
   // Hide the upload actions (upload-to-lowres / save-as are for .zmbc direct upload)

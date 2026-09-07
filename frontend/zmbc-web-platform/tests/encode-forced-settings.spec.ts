@@ -28,7 +28,8 @@ import { buildMinimalAvi } from "./_avi-fixtures";
 const AVI_BUFFER = Buffer.from(buildMinimalAvi());
 
 /** The forced config used in the locked-note text assertions. */
-const FORCED_TEXT = "Settings locked by the operator: Zstd · level 19 · 256 frames";
+const FORCED_TEXT =
+  "Settings locked by the operator: Zstd · level 19 · 256 frames · FLAC level 5";
 
 test.describe("encode page — forced transcode settings", () => {
   test("hides the transcode options when ZMBC_TRANSCODE_FORCED is set before load", async ({
