@@ -660,6 +660,13 @@ impl ZmbzEncoder {
     /// Emit a delta frame against the most-recently-decoded `prev_frame`.
     ///
     /// Returns the compressed inner-ZMBV byte stream.
+    ///
+    /// Optimized by Bolt:
+    /// 1. Reuses a pre-allocated `diff_pixels` vector and block scratch buffer `blk` across blocks
+    ///    (clearing/reusing per block), completely eliminating per-block heap allocations (`vec![]`)
+    ///    inside the hot grid loop regardless of block dimensions or color depth.
+    /// 2. Eliminates per-pixel division/modulo (`pi % bw`, `pi / bw`) and per-pixel row address math
+    ///    by using nested row/column loops with pre-computed row offsets in the XOR diff search.
     pub fn encode_delta(&mut self, raw_pixels: &[u8]) -> Result<Vec<u8>, ZmbzError> {
         if !self.have_keyframe {
             return Err(ZmbzError::NoKeyframeYet);
@@ -669,6 +676,10 @@ impl ZmbzEncoder {
         let block_pixels = (self.bw as usize) * (self.bh as usize);
         let block_bytes = block_pixels * self.bppb;
         let mut inner: Vec<u8> = Vec::with_capacity(self.width as usize * self.height as usize);
+
+        // Pre-allocated scratch buffers to eliminate per-block heap allocations inside the grid loop.
+        let mut diff_pixels: Vec<(usize, &[u8])> = Vec::with_capacity(block_pixels);
+        let mut blk = vec![0u8; block_bytes];
 
         let mut bx: u16 = 0;
         let mut by: u16 = 0;
@@ -681,26 +692,29 @@ impl ZmbzEncoder {
                 inner.push((best.dx + 128) as u8);
                 inner.push((best.dy + 128) as u8);
             } else {
-                let mut diff_pixels: Vec<(usize, &[u8])> = Vec::new();
-                for pi in 0..block_pixels {
-                    let lx = (pi % self.bw as usize) as u16;
-                    let ly = (pi / self.bw as usize) as u16;
-                    let gx = bx + lx;
+                diff_pixels.clear();
+                let mut pi = 0usize;
+                for ly in 0..self.bh {
                     let gy = by + ly;
-                    // Clip to the framebuffer bottom/right so frames
-                    // smaller than the block size (e.g. 8×1 with 16bpp
-                    // 4×4 blocks) don't panic on partial blocks.
-                    if gx >= self.width || gy >= self.height {
+                    if gy >= self.height {
+                        pi += self.bw as usize;
                         continue;
                     }
-                    let off = (gy as usize * self.width as usize + gx as usize) * self.bppb;
-                    let prev_off = off;
-                    if raw_pixels[off..off + self.bppb]
-                        != self.prev_frame[prev_off..prev_off + self.bppb]
-                    {
-                        diff_pixels.push((pi, &raw_pixels[off..off + self.bppb]));
+                    let row_off = gy as usize * self.width as usize * self.bppb;
+                    for lx in 0..self.bw {
+                        let gx = bx + lx;
+                        if gx < self.width {
+                            let off = row_off + gx as usize * self.bppb;
+                            if raw_pixels[off..off + self.bppb]
+                                != self.prev_frame[off..off + self.bppb]
+                            {
+                                diff_pixels.push((pi, &raw_pixels[off..off + self.bppb]));
+                            }
+                        }
+                        pi += 1;
                     }
                 }
+
                 let xor_record_bytes = diff_pixels.len() * (2 + self.bppb);
                 if xor_record_bytes * XOR_RAW_RATIO_DENOMINATOR as usize
                     >= block_bytes * XOR_RAW_RATIO_NUMERATOR as usize
@@ -709,7 +723,7 @@ impl ZmbzEncoder {
                     // bottom/right so frames smaller than the block size
                     // (e.g. 8×1 with 16bpp 4×4 blocks) don't panic.
                     inner.push(OP_RAW);
-                    let mut raw_block = vec![0u8; block_bytes];
+                    blk.fill(0);
                     // §3.2 / R.6: clip right edge for non-block-aligned widths.
                     let row_bytes =
                         (self.bw as usize).min(self.width as usize - bx as usize) * self.bppb;
@@ -721,10 +735,10 @@ impl ZmbzEncoder {
                         }
                         let src_off =
                             gy * self.width as usize * self.bppb + bx as usize * self.bppb;
-                        raw_block[row * full_row..row * full_row + row_bytes]
+                        blk[row * full_row..row * full_row + row_bytes]
                             .copy_from_slice(&raw_pixels[src_off..src_off + row_bytes]);
                     }
-                    inner.extend_from_slice(&raw_block);
+                    inner.extend_from_slice(&blk);
                 } else {
                     // Per-pixel-tagged XOR records.
                     inner.push(OP_XOR_DELTA);
@@ -737,11 +751,8 @@ impl ZmbzEncoder {
             }
             // Side-effect: update prev_frame for the current block to
             // match the new state — so subsequent deltas walk against
-            // a correct reference. We build the per-block buffer into
-            // a let that outlives the `copy_block_raw` call (binding
-            // `&blk` inside a block expression would drop it before the
-            // callee returns — that's the E0597 we hit earlier).
-            let mut blk = vec![0u8; block_pixels * self.bppb];
+            // a correct reference.
+            blk.fill(0);
             // §3.2 / R.6: clip right edge for non-block-aligned widths.
             let row_bytes = (self.bw as usize).min(self.width as usize - bx as usize) * self.bppb;
             let full_row = (self.bw as usize) * self.bppb;
