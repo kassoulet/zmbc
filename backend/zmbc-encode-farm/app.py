@@ -2150,6 +2150,23 @@ def render_template(name: str, **context: t.Any) -> HTMLResponse:
     return HTMLResponse(content=html)
 
 
+def _safe_redirect_url(referer: str, allowed_paths: tuple[str, ...], default: str = "/") -> str:
+    """Validate referer header to prevent open redirects.
+
+    Rejects URLs with a scheme or network location (e.g. `https://evil.com` or `//evil.com`)
+    and enforces that the path matches one of the expected allowed paths.
+    """
+    if not referer:
+        return default
+    parsed = urlparse(referer)
+    # Reject absolute URLs (scheme present) or protocol-relative URLs (netloc present)
+    if parsed.scheme or parsed.netloc:
+        return default
+    if parsed.path in allowed_paths:
+        return parsed.path
+    return default
+
+
 # ── Routes ───────────────────────────────────────────────────────────────
 
 def create_app(state: AppState, config: dict) -> FastAPI:
@@ -2352,11 +2369,7 @@ def create_app(state: AppState, config: dict) -> FastAPI:
         state.metadata_queued.discard(filename)
         state.log_event(filename, "metadata", "retry")
 
-        redirect_to = (
-            referer
-            if urlparse(referer).path == "/"
-            else "/"
-        )
+        redirect_to = _safe_redirect_url(referer, ("/",), default="/")
         return RedirectResponse(url=redirect_to, status_code=303)
 
     @app.post("/api/metadata/confirm")
@@ -2441,11 +2454,7 @@ def create_app(state: AppState, config: dict) -> FastAPI:
                 break
 
         # Redirect back to referring page (or home)
-        redirect_to = (
-            referer
-            if urlparse(referer).path == "/"
-            else "/"
-        )
+        redirect_to = _safe_redirect_url(referer, ("/",), default="/")
         return RedirectResponse(url=redirect_to, status_code=303)
 
     @app.post("/api/jobs/remove")
@@ -2481,11 +2490,7 @@ def create_app(state: AppState, config: dict) -> FastAPI:
         # Remove from job list
         state.jobs.pop(filename, None)
 
-        redirect_to = (
-            referer
-            if urlparse(referer).path in ("/failed", "/")
-            else "/"
-        )
+        redirect_to = _safe_redirect_url(referer, ("/", "/failed"), default="/")
         return RedirectResponse(url=redirect_to, status_code=303)
 
     @app.get("/api/status")
@@ -2728,11 +2733,7 @@ def create_app(state: AppState, config: dict) -> FastAPI:
         state.log_event("api", "system", "restarted",
             error=f"cancelled {cancelled}, started {new_workers} workers")
 
-        redirect_to = (
-            referer
-            if urlparse(referer).path in ("/settings", "/")
-            else "/settings"
-        )
+        redirect_to = _safe_redirect_url(referer, ("/", "/settings"), default="/settings")
         return RedirectResponse(url=redirect_to, status_code=303)
 
     @app.get("/api/workers")
