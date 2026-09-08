@@ -50,5 +50,30 @@ class TestRemoveJobSecurity(unittest.TestCase):
             self.assertFalse(sample_file.exists(), "File inside incoming_dir should be deleted")
 
 
+class TestOpenRedirectPrevention(unittest.TestCase):
+    def test_safe_redirect_url(self):
+        from app import _safe_redirect_url
+
+        allowed = ("/", "/failed", "/settings")
+
+        # Valid allowed relative paths
+        self.assertEqual(_safe_redirect_url("/", allowed), "/")
+        self.assertEqual(_safe_redirect_url("/failed", allowed), "/failed")
+        self.assertEqual(_safe_redirect_url("/settings", allowed), "/settings")
+
+        # Disallowed relative path falls back to default
+        self.assertEqual(_safe_redirect_url("/unallowed", allowed, default="/"), "/")
+        self.assertEqual(_safe_redirect_url("/unallowed", allowed, default="/settings"), "/settings")
+
+        # Empty / None referer falls back to default
+        self.assertEqual(_safe_redirect_url("", allowed, default="/"), "/")
+
+        # Malicious external domain redirects (absolute or scheme-relative)
+        self.assertEqual(_safe_redirect_url("https://evil.com", allowed), "/")
+        self.assertEqual(_safe_redirect_url("http://evil.com/failed", allowed), "/")
+        self.assertEqual(_safe_redirect_url("//evil.com/failed", allowed), "/")
+        self.assertEqual(_safe_redirect_url("javascript:alert(1)", allowed), "/")
+
+
 if __name__ == "__main__":
     unittest.main()
