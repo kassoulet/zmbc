@@ -1405,21 +1405,15 @@ pub fn raw_to_rgba_into(raw: &[u8], bpp: u8, palette: &[u8; 768], dest: &mut [u8
     );
     match bpp {
         8 => {
-            // Pre-chunk the 768-byte palette into a local statically-sized [[u8; 3]; 256] array
-            // to eliminate dynamic bounds checks and indexing math inside the hot pixel loop.
-            // Measured performance impact: reduces 8bpp raw_to_rgba conversion time by ~26.2%
-            // and increases processing throughput by ~35.5% (from 2.13 GiB/s to 2.93 GiB/s).
-            let mut lut = [[0u8; 3]; 256];
+            // Pre-chunk the 768-byte palette into a local statically-sized [[u8; 4]; 256] array
+            // formatted as [R, G, B, 255] to allow single 32-bit array copies inside the hot loop.
+            let mut lut = [[0u8; 4]; 256];
             for (i, chunk) in palette.chunks_exact(3).take(256).enumerate() {
-                lut[i] = chunk.try_into().unwrap();
+                lut[i] = [chunk[0], chunk[1], chunk[2], 255];
             }
             for (idx, out_chunk) in raw.iter().zip(dest.chunks_exact_mut(4)) {
                 let out_arr: &mut [u8; 4] = out_chunk.try_into().unwrap();
-                let color = lut[*idx as usize];
-                out_arr[0] = color[0];
-                out_arr[1] = color[1];
-                out_arr[2] = color[2];
-                out_arr[3] = 255;
+                *out_arr = lut[*idx as usize];
             }
         }
         15 => {
@@ -1430,10 +1424,12 @@ pub fn raw_to_rgba_into(raw: &[u8], bpp: u8, palette: &[u8; 768], dest: &mut [u8
                 let r = ((p >> 10) & 0x1F) as u8;
                 let g = ((p >> 5) & 0x1F) as u8;
                 let b = (p & 0x1F) as u8;
-                out_arr[0] = (r << 3) | (r >> 2);
-                out_arr[1] = (g << 3) | (g >> 2);
-                out_arr[2] = (b << 3) | (b >> 2);
-                out_arr[3] = 255;
+                *out_arr = [
+                    (r << 3) | (r >> 2),
+                    (g << 3) | (g >> 2),
+                    (b << 3) | (b >> 2),
+                    255,
+                ];
             }
         }
         16 => {
@@ -1444,30 +1440,26 @@ pub fn raw_to_rgba_into(raw: &[u8], bpp: u8, palette: &[u8; 768], dest: &mut [u8
                 let r = ((p >> 11) & 0x1F) as u8;
                 let g = ((p >> 5) & 0x3F) as u8;
                 let b = (p & 0x1F) as u8;
-                out_arr[0] = (r << 3) | (r >> 2);
-                out_arr[1] = (g << 2) | (g >> 4);
-                out_arr[2] = (b << 3) | (b >> 2);
-                out_arr[3] = 255;
+                *out_arr = [
+                    (r << 3) | (r >> 2),
+                    (g << 2) | (g >> 4),
+                    (b << 3) | (b >> 2),
+                    255,
+                ];
             }
         }
         24 => {
             for (chunk, out_chunk) in raw.chunks_exact(3).zip(dest.chunks_exact_mut(4)) {
                 let chunk_arr: &[u8; 3] = chunk.try_into().unwrap();
                 let out_arr: &mut [u8; 4] = out_chunk.try_into().unwrap();
-                out_arr[0] = chunk_arr[2]; // R
-                out_arr[1] = chunk_arr[1]; // G
-                out_arr[2] = chunk_arr[0]; // B
-                out_arr[3] = 255;
+                *out_arr = [chunk_arr[2], chunk_arr[1], chunk_arr[0], 255];
             }
         }
         32 => {
             for (chunk, out_chunk) in raw.chunks_exact(4).zip(dest.chunks_exact_mut(4)) {
                 let chunk_arr: &[u8; 4] = chunk.try_into().unwrap();
                 let out_arr: &mut [u8; 4] = out_chunk.try_into().unwrap();
-                out_arr[0] = chunk_arr[2]; // R
-                out_arr[1] = chunk_arr[1]; // G
-                out_arr[2] = chunk_arr[0]; // B
-                out_arr[3] = 255; // A (discard X)
+                *out_arr = [chunk_arr[2], chunk_arr[1], chunk_arr[0], 255];
             }
         }
         _ => {}
