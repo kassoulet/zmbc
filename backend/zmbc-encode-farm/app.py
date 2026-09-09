@@ -361,7 +361,10 @@ class AppState:
           [zmbc-encoder] auto-rescale: 640x480 → 320x240 (2× zoom, nearest-neighbour)
           [zoom-debug] ambiguous DOS res 640x400
         """
-        p = log_path(data_dir, filename, stage)
+        try:
+            p = log_path(data_dir, filename, stage)
+        except ValueError:
+            return None
         if p.exists():
             try:
                 text = p.read_text()
@@ -814,7 +817,8 @@ def log_path(data_dir: str, filename: str, stage: str) -> Path:
     anyway, but resolve + assert containment so the guard is explicit.
     """
     logs_dir = (Path(data_dir) / "logs").resolve()
-    candidate = (logs_dir / f"{filename}.{stage}.log").resolve()
+    clean_filename = filename.lstrip("/")
+    candidate = (logs_dir / f"{clean_filename}.{stage}.log").resolve()
     if not candidate.is_relative_to(logs_dir):
         raise ValueError(f"log path escapes logs dir: {filename}")
     return candidate
