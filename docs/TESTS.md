@@ -630,10 +630,14 @@ cd zmbc-web-platform && npx vitest run
   with mocked presign relay + S3 and asserts the client-rendered
   `<stem>-thumbgrid.avif` rides up alongside the `.zmbc` (plus the
   `.meta.json` sidecar).
+- `encode-thumbgrid-preview.spec.ts` — drives the real `#/encode` flow
+  against a synthetic AVI and asserts the result card previews the
+  worker-rendered grid (real AVIF decode) and downloads
+  `<stem>-thumbgrid.avif` with genuinely AVIF bytes.
 
 **Run:**
 ```bash
-cd zmbc-web-platform && npx playwright test tests/upload-thumbgrid-preview.spec.ts tests/upload-direct-thumbgrid.spec.ts
+cd zmbc-web-platform && npx playwright test tests/upload-thumbgrid-preview.spec.ts tests/upload-direct-thumbgrid.spec.ts tests/encode-thumbgrid-preview.spec.ts
 ```
 
 ### Bash script tests (bats)

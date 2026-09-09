@@ -43,8 +43,21 @@ test.describe("direct .zmbc upload thumbgrid", () => {
     test.setTimeout(90_000);
 
     // Configure the presign relay before the app boots.
+    //
+    // Define the global as NON-WRITABLE: a Vite dev server started with
+    // ZMBC_S3_UPLOAD_URL set (e.g. `up.sh` injects http://localhost:8001/)
+    // emits its own `window.ZMBC_S3_UPLOAD_URL = …` assignment from a
+    // head-prepended script that runs AFTER this init script — a plain
+    // assignment here would silently lose to it and the page would upload
+    // to the REAL relay instead of the mocks below. The injection script is
+    // sloppy-mode, so its assignment against a non-writable property is a
+    // no-op and this mock always wins.
     await page.addInitScript(() => {
-      (window as any).ZMBC_S3_UPLOAD_URL = "https://relay.example/presign";
+      Object.defineProperty(window as any, "ZMBC_S3_UPLOAD_URL", {
+        value: "https://relay.example/presign",
+        writable: false,
+        configurable: false,
+      });
     });
 
     // Presign relay: hand out a (fake) presigned S3 POST for any filename.

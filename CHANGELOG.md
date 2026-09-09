@@ -17,6 +17,16 @@ at the same version.
 
 ### Added
 
+- **`#/encode` result card previews the per-GOP AVIF thumbgrid and
+  downloads it (2026-09-07).** The encode worker already rendered the
+  grid (Rust `render_zmbc_thumbgrid`) before posting the result; the
+  encode page now keeps it, shows the same real-AVIF preview as the
+  upload page (caption mirrors the server geometry from the AVI probe +
+  GOP size), and adds a "Download thumbgrid .avif" button that saves
+  `<stem>-thumbgrid.avif` — so a download-only encode can carry its
+  thumbnails too. New `encode-thumbgrid-preview` e2e asserts the preview
+  decodes as real AVIF and the downloaded file is AVIF.
+
 - **Upload page generates the per-GOP AVIF thumbgrid during the encode —
   AVI transcodes AND direct .zmbc uploads (2026-09-07).** New Rust
   `render_zmbc_thumbgrid` in `zmbc-encoder-wasm` (ravif, mirroring

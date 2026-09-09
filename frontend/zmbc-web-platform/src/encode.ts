@@ -59,6 +59,14 @@ interface EncodeState {
   wasmReady: boolean;
   encoding: boolean;
   result: Uint8Array | null;
+  /** Real-AVIF per-GOP contact sheet returned by the encode worker (Rust
+   *  ravif — rendered inside the worker before the result is posted, the
+   *  same grid an upload ships as `<stem>-thumbgrid.avif`). Offered for
+   *  download on the result card. */
+  thumbgridAvif: Blob | null;
+  /** Blob URL of `thumbgridAvif` kept alive for the result-card preview
+   *  (revoked on cleanup / re-render). */
+  thumbgridPreviewUrl: string | null;
   fileName: string;
   worker: Worker | null;     // active encode worker
   encodeStartTime: number;
@@ -77,6 +85,8 @@ let state: EncodeState = {
   wasmReady: false,
   encoding: false,
   result: null,
+  thumbgridAvif: null,
+  thumbgridPreviewUrl: null,
   fileName: "",
   worker: null,
   encodeStartTime: 0,
@@ -180,6 +190,8 @@ export async function renderEncode(container: HTMLElement): Promise<void> {
     wasmReady: false,
     encoding: false,
     result: null,
+    thumbgridAvif: null,
+    thumbgridPreviewUrl: null,
     fileName: "",
     worker: null,
     encodeStartTime: 0,
@@ -372,9 +384,28 @@ const TEMPLATE = `
           <span class="result-detail" id="result-detail"></span>
         </div>
       </div>
+
+      <!-- Client-generated per-GOP thumbgrid (rendered inside the encode
+           worker — the same real-AVIF contact sheet an upload would ship
+           as <stem>-thumbgrid.avif). Hidden until the grid is ready. -->
+      <div class="upload-thumbgrid-preview" id="encode-thumbgrid-preview" hidden>
+        <div class="upload-thumbgrid-header">
+          <span class="fw-semibold">🖼️ Thumbnails ready</span>
+          <span class="upload-thumbgrid-caption" id="encode-thumbgrid-caption"></span>
+        </div>
+        <div class="upload-thumbgrid-scroll">
+          <img id="encode-thumbgrid-img" class="upload-thumbgrid-img"
+               alt="Per-GOP thumbnails generated during the encode" />
+        </div>
+      </div>
+
       <button id="download-btn" class="download-btn">
         <span class="download-icon">⬇</span>
         <span class="download-text">Download .zmbc</span>
+      </button>
+      <button id="download-thumbgrid-btn" class="download-btn-secondary" hidden>
+        <span class="download-icon">⬇</span>
+        <span class="download-text">Download thumbgrid .avif</span>
       </button>
 
       <button id="encode-another" class="encode-another-btn">Encode another file</button>
@@ -394,6 +425,9 @@ function bindEvents(container: HTMLElement): void {
   const fileInput = document.getElementById("file-input") as HTMLInputElement;
   const encodeBtn = document.getElementById("encode-btn") as HTMLButtonElement;
   const downloadBtn = document.getElementById("download-btn") as HTMLButtonElement;
+  const downloadThumbgridBtn = document.getElementById(
+    "download-thumbgrid-btn",
+  ) as HTMLButtonElement;
   const encodeAnother = document.getElementById("encode-another") as HTMLButtonElement;
   const backBtn = document.getElementById("encode-back") as HTMLButtonElement;
 
@@ -485,6 +519,23 @@ function bindEvents(container: HTMLElement): void {
     URL.revokeObjectURL(url);
   });
 
+  // ── Download thumbgrid ────────────────────────────────────────────
+  // The per-GOP AVIF contact sheet rendered inside the encode worker —
+  // the same `<stem>-thumbgrid.avif` an upload would ship alongside the
+  // .zmbc, so a download-only encode can carry its thumbnails too.
+  downloadThumbgridBtn.addEventListener("click", () => {
+    if (!state.thumbgridAvif) return;
+    const url = URL.createObjectURL(state.thumbgridAvif);
+    const a = document.createElement("a");
+    const baseName = state.fileName.replace(/\.avi$/i, "");
+    a.href = url;
+    a.download = `${baseName}-thumbgrid.avif`;
+    document.body.appendChild(a);
+    a.click();
+    document.body.removeChild(a);
+    URL.revokeObjectURL(url);
+  });
+
   // ── Encode another ─────────────────────────────────────────────────
   encodeAnother.addEventListener("click", () => {
     state.worker?.terminate();
@@ -512,6 +563,10 @@ function bindEvents(container: HTMLElement): void {
     state.worker = null;
     state.metadata?.free();
     state.metadata = null;
+    // Release the preview blob URL (re-render / route change).
+    if (state.thumbgridPreviewUrl) URL.revokeObjectURL(state.thumbgridPreviewUrl);
+    state.thumbgridPreviewUrl = null;
+    state.thumbgridAvif = null;
   };
 }
 
@@ -764,7 +819,10 @@ function startEncoding(): void {
         break;
 
       case "result":
-        finishEncoding(msg.zmbcBytes as Uint8Array);
+        finishEncoding(
+          msg.zmbcBytes as Uint8Array,
+          msg.thumbgridBytes as Uint8Array | null,
+        );
         cleanupWorker();
         break;
 
@@ -806,8 +864,14 @@ function cleanupWorker(): void {
   if (encodeBtn) encodeBtn.disabled = false;
 }
 
-function finishEncoding(result: Uint8Array): void {
+function finishEncoding(result: Uint8Array, thumbgridBytes?: Uint8Array | null): void {
   state.result = result;
+  // The encode worker rendered the per-GOP AVIF contact sheet (Rust ravif,
+  // the same real-AVIF grid an upload ships as <stem>-thumbgrid.avif)
+  // before posting the result — keep it for the preview + download.
+  if (thumbgridBytes && thumbgridBytes.length > 0) {
+    state.thumbgridAvif = new Blob([thumbgridBytes as BlobPart], { type: "image/avif" });
+  }
   const elapsed = ((performance.now() - state.encodeStartTime) / 1000).toFixed(1);
 
   const progressFill = document.getElementById("progress-fill")!;
@@ -834,6 +898,34 @@ function finishEncoding(result: Uint8Array): void {
     const statusEl = document.getElementById("encode-status")!;
     statusEl.textContent = `Encoded in ${elapsed}s — ${resultSize} (saved ${ratio}%)`;
 
+    // Show the client-generated thumbgrid preview + download. The caption
+    // mirrors the fixed server geometry from the header's gop_count — here
+    // derived from the AVI probe + the GOP size the encode actually used
+    // (stride = ceil(gop/64)), matching the upload page's caption.
+    const gridBlob = state.thumbgridAvif;
+    const preview = document.getElementById("encode-thumbgrid-preview");
+    const previewImg = document.getElementById("encode-thumbgrid-img") as HTMLImageElement | null;
+    const previewCaption = document.getElementById("encode-thumbgrid-caption");
+    const downloadThumbgridBtn = document.getElementById(
+      "download-thumbgrid-btn",
+    ) as HTMLButtonElement | null;
+    if (preview && previewImg && gridBlob) {
+      const gopSize = state.gopSize || 255;
+      const gopCount = Math.ceil(meta.frame_count / gopSize);
+      const stride = gopCount > 64 ? Math.ceil(gopCount / 64) : 1;
+      const thumbCount = Math.ceil(gopCount / stride);
+      state.thumbgridPreviewUrl = URL.createObjectURL(gridBlob);
+      previewImg.src = state.thumbgridPreviewUrl;
+      if (previewCaption) {
+        const strideNote = stride > 1 ? ` · every ${stride}th GOP` : "";
+        previewCaption.textContent =
+          `${thumbCount} GOP thumbnail${thumbCount === 1 ? "" : "s"}${strideNote}`;
+      }
+      preview.hidden = false;
+    }
+    if (downloadThumbgridBtn) {
+      downloadThumbgridBtn.hidden = !gridBlob;
+    }
   }, 400);
 }
 
