@@ -50,6 +50,29 @@ class TestRemoveJobSecurity(unittest.TestCase):
             self.assertFalse(sample_file.exists(), "File inside incoming_dir should be deleted")
 
 
+class TestLogPathSecurity(unittest.TestCase):
+    def test_log_path_prevents_path_traversal(self):
+        from app import log_path
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            data_dir = Path(tmpdir)
+            logs_dir = data_dir / "logs"
+            logs_dir.mkdir()
+
+            # Legitimate filename should resolve inside logs_dir
+            p = log_path(str(data_dir), "sample_job", "mkv")
+            self.assertEqual(p, (logs_dir / "sample_job.mkv.log").resolve())
+
+            # Absolute path override attempt should not escape logs_dir
+            p_abs = log_path(str(data_dir), "/etc/passwd", "mkv")
+            self.assertTrue(p_abs.is_relative_to(logs_dir.resolve()))
+            self.assertEqual(p_abs, (logs_dir / "etc/passwd.mkv.log").resolve())
+
+            # Path traversal attempt with .. should raise ValueError
+            with self.assertRaises(ValueError):
+                log_path(str(data_dir), "../../etc/passwd", "mkv")
+
+
 class TestOpenRedirectPrevention(unittest.TestCase):
     def test_safe_redirect_url(self):
         from app import _safe_redirect_url
