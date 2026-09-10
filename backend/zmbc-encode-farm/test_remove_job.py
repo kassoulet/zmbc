@@ -72,6 +72,23 @@ class TestLogPathSecurity(unittest.TestCase):
             with self.assertRaises(ValueError):
                 log_path(str(data_dir), "../../etc/passwd", "mkv")
 
+    def test_log_path_handled_safely_in_job_detail(self):
+        from app import log_path
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            data_dir = str(tmpdir)
+            filename = "../../etc/passwd"
+            # Simulating api_job_detail handling
+            zoom_info = {}
+            for stage in ("mkv", "zmbc"):
+                try:
+                    p = log_path(data_dir, filename, stage)
+                    if p.exists():
+                        zoom_info[stage] = "found"
+                except ValueError:
+                    continue
+            self.assertEqual(zoom_info, {})
+
 
 class TestOpenRedirectPrevention(unittest.TestCase):
     def test_safe_redirect_url(self):

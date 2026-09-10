@@ -2570,7 +2570,10 @@ def create_app(state: AppState, config: dict) -> FastAPI:
         # Try to parse zoom info from log files
         zoom_info = {}
         for stage in ("mkv", "zmbc"):
-            p = log_path(config["data_dir"], filename, stage)
+            try:
+                p = log_path(config["data_dir"], filename, stage)
+            except ValueError:
+                continue
             if p.exists():
                 text = p.read_text()
                 for line in text.split("\n"):
