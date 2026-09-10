@@ -17,6 +17,18 @@ at the same version.
 
 ### Added
 
+- **`zmbv-to-av1.sh` — lossy ZMBV+PCM `.avi` → AV1+Opus Matroska
+  transcode script (2026-09-10).** For publishing/sharing captures where
+  ~20× smaller matters more than bit-exactness (the `.zmbc` pipeline still
+  wants the lossless `zmbv-repack.sh`): libaom-av1 yuv444p full-range
+  bt709 CRF 20 with `tune-content=screen` (palette prediction + intra
+  block copy for pixel art / text modes), cpu-used 6, keyframe interval
+  derived from the real rational framerate, Opus 128k VBR at 48 kHz.
+  Overrides: `AV1_ENCODER=libsvtav1` (faster, 4:2:0), `AV1_CRF`,
+  `AV1_CPU_USED`, `AV1_PIX_FMT` (incl. `gbrp` RGB passthrough),
+  `AV1_KEYINT_SECONDS`, `OPUS_BITRATE`, `AV1_HALF_RES=1` (nearest-neighbour
+  halving, pixel-perfect for pixel art).
+
 - **`#/encode` result card previews the per-GOP AVIF thumbgrid and
   downloads it (2026-09-07).** The encode worker already rendered the
   grid (Rust `render_zmbc_thumbgrid`) before posting the result; the
@@ -49,6 +61,16 @@ at the same version.
   result card shows an on-page preview of the exact grid uploaded.
 
 ### Changed
+
+- **Upload page's 50–90% progress band now reflects the real work in
+  flight (2026-09-10).** During direct `.zmbc` uploads the client already
+  renders the per-GOP AVIF thumbgrid in parallel with the POST, but the
+  band always faked a "Generating thumbnails (AVIF)…" server-side ramp.
+  It now branches on the client-grid promise at body-sent: pending →
+  "Rendering thumbnails…" ramp; grid ready → rest at 90% "Finishing
+  upload…" (nothing grid-related is left to wait for — the client grid
+  overwrites the relay's right after the POST); no grid → the legacy
+  server-side ramp. The XHR is never delayed by the render.
 
 - **AVIF thumbnail quality raised (2026-09-07).** ravif quality moves
   85 → 95 in both Rust encoders (`zmbc-inspect` `render.rs`,

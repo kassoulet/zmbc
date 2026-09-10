@@ -1560,9 +1560,17 @@ async function uploadToS3(): Promise<void> {
   // Render the client thumbgrid in parallel with the upload for DIRECT
   // `.zmbc` uploads — the transcode flow already rendered it, so
   // `state.thumbgridAvif` short-circuits. Best-effort: any failure leaves
-  // the relay's server-side grid as the canonical one.
+  // the relay's server-side grid as the canonical one. The promise is also
+  // consumed by the progress band below: while it is pending, the 50–90%
+  // band shows the client grid render (which really is running), and once
+  // it settles the band reflects whether the client grid will overwrite
+  // the relay's (no server-side render to wait for) or the relay still has
+  // to render its own.
   const clientThumbgrid: Promise<Blob | null> = state.thumbgridAvif
-    ? Promise.resolve(state.thumbgridAvif)
+    ? (dbg(
+        `[upload] Thumbgrid: already rendered during the transcode (${(state.thumbgridAvif.size / 1024).toFixed(0)} KB AVIF) — uploading it alongside the .zmbc; the relay skips its own render`,
+      ),
+      Promise.resolve(state.thumbgridAvif))
     : renderThumbgridForUpload().catch(() => null);
 
   // Stamp the "META" chunk from the metadata form into the .zmbc body.
@@ -1678,12 +1686,24 @@ async function uploadToS3(): Promise<void> {
       }
     };
 
-    // Once the body is fully sent, the relay validates + uploads the .zmbc
-    // to S3 and renders the thumbgrid AVIF (`zmbc-inspect thumbgrid`)
-    // BEFORE responding — so the 50–90% band is that server-side work, which
-    // the client cannot observe byte-for-byte. Fill it with an ease-out ramp
-    // (typical render time ~15 s) capped at 90% until the response arrives.
-    const startAvifRamp = () => {
+    // Once the body is fully sent, the relay validates the .zmbc, transfers
+    // it to S3 and (when the client is not shipping its own grid) renders
+    // the thumbgrid AVIF BEFORE responding. The client cannot observe that
+    // byte-for-byte, so fill the 50–90% band from signals we DO have:
+    //   - While the client thumbgrid render (started above, in parallel) is
+    //     still pending, that render is the real work in flight — an ease-out
+    //     ramp labelled for it.
+    //   - Once it settles WITH a grid, nothing grid-related is left to wait
+    //     for (the client grid will overwrite the relay's `<stem>-thumbgrid
+    //     .avif` after the POST) — the band rests at 90% with a plain
+    //     "Finishing upload…" label, no fake thumbnail progress.
+    //   - Once it settles WITHOUT a grid (too large / no AVIF support), the
+    //     relay falls back to its own server-side render — ramp again, now
+    //     labelled for the server work (the legacy behaviour).
+    //   - No client render was started at all (transcode path pre-rendered
+    //     or direct-upload already resolved before the XHR): same "finishing"
+    //     rest state as the with-grid case.
+    const startBandRamp = (label: string) => {
       if (settled || avifRampTimer) return;
       const t0 = performance.now();
       const AVIF_BAND_MS = 15_000;
@@ -1699,10 +1719,42 @@ async function uploadToS3(): Promise<void> {
         const f = Math.min(1, (performance.now() - t0) / AVIF_BAND_MS);
         const eased = 1 - Math.pow(1 - f, 2); // ease-out
         const pct = 0.5 + 0.4 * eased; // 50%–90%
-        updateProgress(pct, `Generating thumbnails (AVIF)… ${Math.round(pct * 100)}%`);
+        updateProgress(pct, `${label}… ${Math.round(pct * 100)}%`);
       }, 200);
     };
-    xhr.upload.onload = startAvifRamp;
+    xhr.upload.onload = () => {
+      dbg("[upload] Body fully sent — resolving the 50–90% band from the client thumbgrid state");
+      // Branch on the client-thumbgrid promise WITHOUT making the response
+      // wait for it: renderThumbgridForUpload() resolves within ~120 s and
+      // the XHR must never be held hostage by it.
+      let resolved = false;
+      clientThumbgrid.then((grid) => {
+        if (resolved || settled) return;
+        resolved = true;
+        if (avifRampTimer) {
+          clearInterval(avifRampTimer);
+          avifRampTimer = null;
+        }
+        if (grid) {
+          // Client grid exists → it will overwrite the relay's grid after
+          // the POST. No server-side thumbnail work is left to show.
+          dbg(`[upload] Client thumbgrid ready (${(grid.size / 1024).toFixed(0)} KB) — no server-side AVIF wait; the grid uploads right after the POST`);
+          updateProgress(0.9, "Finishing upload…");
+        } else {
+          // No client grid → the relay renders its own server-side.
+          dbg("[upload] No client thumbgrid — the relay renders the AVIF grid server-side before responding");
+          startBandRamp("Generating thumbnails (AVIF)");
+        }
+      });
+      // Safety: if the promise never settles (should be impossible — every
+      // path resolves), keep the band moving with the server-side label.
+      setTimeout(() => {
+        if (!resolved && !settled) {
+          resolved = true;
+          startBandRamp("Generating thumbnails (AVIF)");
+        }
+      }, 500);
+    };
 
     xhr.onload = () => {
       settled = true;
@@ -1711,10 +1763,10 @@ async function uploadToS3(): Promise<void> {
         avifRampTimer = null;
       }
       if (xhr.status >= 200 && xhr.status < 300) {
-        // Response received ⇒ the relay finished validation + S3 + thumbgrid
-        // + manifest — snap the AVIF band to its end (90%) and hand over to
-        // the thumbgrid/metadata steps.
-        dbg("[upload] XHR upload complete (thumbgrid generated server-side)");
+        // Response received ⇒ the relay finished validation + S3 (+ its own
+        // thumbgrid render when the client had none) — snap the band to its
+        // end (90%) and hand over to the thumbgrid/metadata steps.
+        dbg("[upload] XHR upload complete — relay accepted the .zmbc");
         updateProgress(0.9, "Upload complete — uploading thumbnails…");
         resolve();
       } else {
@@ -1765,6 +1817,9 @@ async function uploadToS3(): Promise<void> {
   updateProgress(0.92, "Uploading thumbnails…");
   const clientGrid = await clientThumbgrid;
   if (clientGrid) {
+    dbg(
+      `[upload] Uploading the client thumbgrid over the relay's (${(clientGrid.size / 1024).toFixed(0)} KB AVIF → <stem>-thumbgrid.avif)`,
+    );
     try {
       await uploadSidecarPresigned(
         (state.file?.name || "video.zmbc").replace(/\.zmbc$/i, "-thumbgrid.avif"),
@@ -2144,7 +2199,12 @@ const DIRECT_THUMBGRID_MAX_BYTES = 1024 * 1024 * 1024; // 1 GiB
  */
 async function renderThumbgridForUpload(): Promise<Blob | null> {
   const file = state.file;
-  if (!file || file.size > DIRECT_THUMBGRID_MAX_BYTES) return null;
+  if (!file || file.size > DIRECT_THUMBGRID_MAX_BYTES) {
+    dbg(
+      `[upload] Thumbgrid: skipping the client render (${file ? `${(file.size / 1024 / 1024).toFixed(0)} MB exceeds the 1 GiB direct-render cap` : "no file"}) — the relay renders the grid server-side`,
+    );
+    return null;
+  }
 
   const abortSignal = (
     document.querySelector(".upload-page") as any
@@ -2165,6 +2225,9 @@ async function renderThumbgridForUpload(): Promise<Blob | null> {
   const worker = new Worker(
     new URL("./encode-worker.ts", import.meta.url),
     { type: "module" },
+  );
+  dbg(
+    `[upload] Thumbgrid: rendering the per-GOP AVIF grid in a one-off worker (${(file.size / 1024 / 1024).toFixed(1)} MB .zmbc) while the upload is in flight`,
   );
 
   return new Promise<Blob | null>((resolve) => {
@@ -2187,6 +2250,9 @@ async function renderThumbgridForUpload(): Promise<Blob | null> {
     worker.onmessage = (e) => {
       const msg = e.data;
       if (msg.type === "thumbgridResult" && msg.thumbgridBytes) {
+        dbg(
+          `[upload] Thumbgrid: client grid rendered — ${(msg.thumbgridBytes.length / 1024).toFixed(0)} KB AVIF`,
+        );
         finish(new Blob([msg.thumbgridBytes as BlobPart], { type: "image/avif" }));
       } else if (msg.type === "thumbgridError") {
         console.warn(
