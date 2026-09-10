@@ -61,9 +61,8 @@
 
 /// Precomputed (weight, source index) taps for one output coordinate.
 struct Taps {
-    offsets: [i32; 2],
+    offsets: [usize; 2],
     weights: [f64; 2],
-    count: usize,
 }
 
 /// Build the tap table for output coordinate `dst` when resampling
@@ -71,14 +70,17 @@ struct Taps {
 /// pixels around the mapped centre with weights `1-frac` / `frac`; they
 /// sum to 1, so constant regions are preserved exactly and clamped edge
 /// taps don't darken the border.
+/// Pre-clamps source offsets to valid ranges [0, src_size - 1] as usize.
 fn build_taps(src_size: u32, dst_size: u32, dst: u32) -> Taps {
     let center = (dst as f64 + 0.5) * src_size as f64 / dst_size as f64 - 0.5;
     let x0 = center.floor() as i32;
     let frac = center - x0 as f64;
+    let max_src = (src_size as i32 - 1).max(0);
+    let s0 = x0.clamp(0, max_src) as usize;
+    let s1 = (x0 + 1).clamp(0, max_src) as usize;
     Taps {
-        offsets: [x0, x0 + 1],
+        offsets: [s0, s1],
         weights: [1.0 - frac, frac],
-        count: 2,
     }
 }
 
@@ -159,6 +161,7 @@ pub fn resample_bilinear(rgba: &[u8], width: u32, height: u32, out_w: u32, out_h
 
     // ── Horizontal pass: rgba (w × h) → tmp (ow × h), f64 RGBA ──────
     // RGB channels are stored in LINEAR light; alpha stays raw (linear).
+    // Pre-clamped offsets in h_taps eliminate per-pixel clamp calls and inner loop overhead.
     let mut tmp = vec![0f64; ow * h * 4];
     let h_taps: Vec<Taps> = (0..ow)
         .map(|d| build_taps(width, out_w, d as u32))
@@ -167,47 +170,50 @@ pub fn resample_bilinear(rgba: &[u8], width: u32, height: u32, out_w: u32, out_h
         let src_row = &rgba[y * w * 4..(y + 1) * w * 4];
         let dst_row = &mut tmp[y * ow * 4..(y + 1) * ow * 4];
         for (x, taps) in h_taps.iter().enumerate() {
-            let mut acc = [0f64; 4];
-            for t in 0..taps.count {
-                let s = taps.offsets[t].clamp(0, w as i32 - 1) as usize;
-                let wt = taps.weights[t];
-                let px = &src_row[s * 4..s * 4 + 4];
-                acc[0] += lin_lut[px[0] as usize] * wt;
-                acc[1] += lin_lut[px[1] as usize] * wt;
-                acc[2] += lin_lut[px[2] as usize] * wt;
-                acc[3] += px[3] as f64 * wt;
-            }
+            let s0 = taps.offsets[0];
+            let s1 = taps.offsets[1];
+            let w0 = taps.weights[0];
+            let w1 = taps.weights[1];
+            let px0 = &src_row[s0 * 4..s0 * 4 + 4];
+            let px1 = &src_row[s1 * 4..s1 * 4 + 4];
+
             let o = x * 4;
-            dst_row[o] = acc[0];
-            dst_row[o + 1] = acc[1];
-            dst_row[o + 2] = acc[2];
-            dst_row[o + 3] = acc[3];
+            dst_row[o] = lin_lut[px0[0] as usize] * w0 + lin_lut[px1[0] as usize] * w1;
+            dst_row[o + 1] = lin_lut[px0[1] as usize] * w0 + lin_lut[px1[1] as usize] * w1;
+            dst_row[o + 2] = lin_lut[px0[2] as usize] * w0 + lin_lut[px1[2] as usize] * w1;
+            dst_row[o + 3] = px0[3] as f64 * w0 + px1[3] as f64 * w1;
         }
     }
 
     // ── Vertical pass: tmp (ow × h) → out (ow × oh), u8 ──────────────
     // RGB channels are encoded back to sRGB; alpha stays linear.
+    // Loop structure is ordered by row y (outer) and column x (inner) to access
+    // memory contiguously (src_row0, src_row1, dst_row) and minimize tap lookups.
     let mut out = vec![0u8; ow * oh * 4];
     let v_taps: Vec<Taps> = (0..oh)
         .map(|d| build_taps(height, out_h, d as u32))
         .collect();
-    for x in 0..ow {
-        for (y, taps) in v_taps.iter().enumerate() {
-            let mut acc = [0f64; 4];
-            for t in 0..taps.count {
-                let s = taps.offsets[t].clamp(0, h as i32 - 1) as usize;
-                let wt = taps.weights[t];
-                let p = (s * ow + x) * 4;
-                acc[0] += tmp[p] * wt;
-                acc[1] += tmp[p + 1] * wt;
-                acc[2] += tmp[p + 2] * wt;
-                acc[3] += tmp[p + 3] * wt;
-            }
-            let o = (y * ow + x) * 4;
-            out[o] = to_u8(linear_to_srgb(acc[0]) * 255.0);
-            out[o + 1] = to_u8(linear_to_srgb(acc[1]) * 255.0);
-            out[o + 2] = to_u8(linear_to_srgb(acc[2]) * 255.0);
-            out[o + 3] = to_u8(acc[3]);
+    for (y, taps) in v_taps.iter().enumerate() {
+        let s0 = taps.offsets[0];
+        let s1 = taps.offsets[1];
+        let w0 = taps.weights[0];
+        let w1 = taps.weights[1];
+
+        let src_row0 = &tmp[s0 * ow * 4..(s0 + 1) * ow * 4];
+        let src_row1 = &tmp[s1 * ow * 4..(s1 + 1) * ow * 4];
+        let dst_row = &mut out[y * ow * 4..(y + 1) * ow * 4];
+
+        for x in 0..ow {
+            let p = x * 4;
+            let r = src_row0[p] * w0 + src_row1[p] * w1;
+            let g = src_row0[p + 1] * w0 + src_row1[p + 1] * w1;
+            let b = src_row0[p + 2] * w0 + src_row1[p + 2] * w1;
+            let a = src_row0[p + 3] * w0 + src_row1[p + 3] * w1;
+
+            dst_row[p] = to_u8(linear_to_srgb(r) * 255.0);
+            dst_row[p + 1] = to_u8(linear_to_srgb(g) * 255.0);
+            dst_row[p + 2] = to_u8(linear_to_srgb(b) * 255.0);
+            dst_row[p + 3] = to_u8(a);
         }
     }
 
@@ -348,5 +354,22 @@ mod tests {
         let buf = (0..320 * 240).flat_map(|_| src).collect::<Vec<_>>();
         let out = resample_bilinear(&buf, 320, 240, 160, 120);
         assert!(out.chunks(4).all(|p| p[3] == 255));
+    }
+
+    #[test]
+    #[ignore]
+    fn benchmark_resample_bilinear() {
+        let w = 640u32;
+        let h = 480u32;
+        let src = vec![128u8; (w * h * 4) as usize];
+        let start = std::time::Instant::now();
+        for _ in 0..100 {
+            let _out = resample_bilinear(&src, w, h, 160, 120);
+        }
+        let duration = start.elapsed();
+        println!(
+            "\n--- resample_bilinear benchmark (100 iterations 640x480 -> 160x120): {:?} ---",
+            duration
+        );
     }
 }
