@@ -86,6 +86,18 @@ at the same version.
 
 ### Fixed
 
+- **Upload page's 50–90% progress band mislabelled a still-running client
+  thumbgrid render (2026-09-10).** The band's client-thumbgrid arbitration
+  attached its `.then` inside `xhr.upload.onload`, so a pending client render
+  was never shown as the work in flight — the 500 ms safety timer started the
+  server-side "Generating thumbnails (AVIF)" ramp over the genuinely-running
+  client render. The band now ramps as "Rendering thumbnails…" immediately at
+  body-sent and arbitrates on settle (grid in hand → rest at 90% "Finishing
+  upload…"; no grid → the legacy server-side ramp); an already-resolved
+  promise clears the ramp in a microtask before its first 200 ms tick, so the
+  wrong label never flashes, and the immediate ramp doubles as the
+  never-freezes guarantee that made the safety timer redundant.
+
 ### Security
 
 ## [0.2.0] — 2026-08-18

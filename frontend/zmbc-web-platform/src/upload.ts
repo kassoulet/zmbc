@@ -1723,37 +1723,36 @@ async function uploadToS3(): Promise<void> {
       }, 200);
     };
     xhr.upload.onload = () => {
-      dbg("[upload] Body fully sent — resolving the 50–90% band from the client thumbgrid state");
-      // Branch on the client-thumbgrid promise WITHOUT making the response
-      // wait for it: renderThumbgridForUpload() resolves within ~120 s and
-      // the XHR must never be held hostage by it.
-      let resolved = false;
+      dbg("[upload] Body fully sent — filling the 50–90% band from the client thumbgrid state");
+      // While the client render (started in parallel above) is still
+      // pending, that render IS the work in flight — ramp under its own
+      // label. The `.then` below arbitrates when it settles: WITH a grid
+      // the band rests at 90% (the client grid will overwrite the relay's
+      // `<stem>-thumbgrid.avif` right after the POST — nothing left to
+      // wait for); WITHOUT one the relay's server-side render takes over
+      // the band with the legacy label. An already-resolved promise (the
+      // transcode path, or a fast direct-upload render) settles in a
+      // microtask right after this handler returns, so the ramp is cleared
+      // before its first 200 ms tick — no visible flash of the wrong
+      // label. The immediate ramp also guarantees the band keeps moving
+      // even if the promise never settles (every path resolves today, but
+      // the band must not freeze if that ever regresses); xhr.onload /
+      // onerror / ontimeout clear it when the response arrives.
+      startBandRamp("Rendering thumbnails");
       clientThumbgrid.then((grid) => {
-        if (resolved || settled) return;
-        resolved = true;
+        if (settled) return;
         if (avifRampTimer) {
           clearInterval(avifRampTimer);
           avifRampTimer = null;
         }
         if (grid) {
-          // Client grid exists → it will overwrite the relay's grid after
-          // the POST. No server-side thumbnail work is left to show.
           dbg(`[upload] Client thumbgrid ready (${(grid.size / 1024).toFixed(0)} KB) — no server-side AVIF wait; the grid uploads right after the POST`);
           updateProgress(0.9, "Finishing upload…");
         } else {
-          // No client grid → the relay renders its own server-side.
           dbg("[upload] No client thumbgrid — the relay renders the AVIF grid server-side before responding");
           startBandRamp("Generating thumbnails (AVIF)");
         }
       });
-      // Safety: if the promise never settles (should be impossible — every
-      // path resolves), keep the band moving with the server-side label.
-      setTimeout(() => {
-        if (!resolved && !settled) {
-          resolved = true;
-          startBandRamp("Generating thumbnails (AVIF)");
-        }
-      }, 500);
     };
 
     xhr.onload = () => {
