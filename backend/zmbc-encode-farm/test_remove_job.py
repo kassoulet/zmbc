@@ -115,5 +115,27 @@ class TestOpenRedirectPrevention(unittest.TestCase):
         self.assertEqual(_safe_redirect_url("javascript:alert(1)", allowed), "/")
 
 
+class TestXSSPrevention(unittest.TestCase):
+    def test_html_response_escapes_xss_payload(self):
+        import html
+        from app import create_app, AppState
+
+        state = AppState()
+        config = {"data_dir": "/tmp", "incoming_dir": "/tmp/incoming"}
+        app = create_app(state, config)
+
+        xss_payload = "<script>alert('xss')</script>"
+        escaped_payload = html.escape(xss_payload)
+
+        # Test video_info route with non-existent file containing XSS payload
+        from fastapi.testclient import TestClient
+        client = TestClient(app)
+
+        response = client.get(f"/video/{xss_payload}")
+        self.assertEqual(response.status_code, 404)
+        self.assertIn(escaped_payload, response.text)
+        self.assertNotIn(xss_payload, response.text)
+
+
 if __name__ == "__main__":
     unittest.main()
