@@ -6,11 +6,10 @@
 //! # What it locks down
 //!
 //! The `verify` subcommand exercises:
-//! 1. Whole-stream CRC-32C vs footer trailer.
-//! 2. Per-GOP CRC-32C for every block.
-//! 3. Video decode of every frame (keyframe + deltas) via
+//! 1. Per-chunk CRC-32C for the header, ZIDX index, and every GOP block.
+//! 2. Video decode of every frame (keyframe + deltas) via
 //!    `ZmbzDecoder::decode_gop_atomic`.
-//! 4. Audio FLAC pipeline for every GOP (`fLaC` magic + STREAMINFO stub).
+//! 3. Audio FLAC pipeline for every GOP (`fLaC` magic + STREAMINFO stub).
 //!
 //! This test bundles all reference fixtures into one assertion so a
 //! regression that silently corrupts any fixture (e.g. a header-size

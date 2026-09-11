@@ -170,7 +170,7 @@ Options:
   -h, --help        Show this help
 
 For each file, runs `zmbc-encoder verify` which checks:
-  - Whole-stream CRC-32C vs the footer trailer
+  - Per-chunk CRC-32C (header, ZIDX index, every GOP block, META)
   - Per-GOP CRC-32C vs (gop_video_payload + gop_audio_payload)
   - Video decode of every frame through the inner codec
   - Audio payload FLAC magic + STREAMINFO stub
@@ -298,7 +298,7 @@ With --zlib, also produce the zlib + FLAC baseline:
   avi-zmbc/<stem>-m0-kf256.zmbc (zlib baseline, FLAC audio, 256-frame GOP) — only with --kfN
 
 `verify` reads each .zmbc, walks every block, and checks:
-  - whole-stream CRC-32C vs the trailer
+  - per-chunk CRC-32C (header, ZIDX index, every GOP block, META)
   - per-GOP CRC-32C vs (gop_video_payload + gop_audio_payload)
   - video decode of every frame (keyframe layout + delta opcodes)
   - audio payload FLAC magic + STREAMINFO stub

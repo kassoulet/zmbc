@@ -5,7 +5,7 @@ Browser-based `.zmbc` player — Vite + TypeScript shell that streams `.zmbc` fi
 ## Features
 
 - **Browse & watch** — `manifest.json`-driven landing page with capture cards; deep-linkable `#/watch?url=...` playback
-- **Streaming** — fetches trailer → footer index → nearest keyframe → forward decode via `Content-Range`. No full download.
+- **Streaming** — fetches header → at-start index → nearest keyframe → forward decode via `Content-Range`. No full download.
 - **Encoder** — in-browser AVI→ZMBC conversion via `encoder-wasm/` (Web Worker, progress bar, drag-drop)
 - **Simple player** — minimal single-file player at `#/player?url=...`
 

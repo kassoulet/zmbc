@@ -23,6 +23,7 @@
  */
 import { audioTimelineSeconds, gopAudioOffset } from "./audio-sync";
 import type { HeaderInfo } from "./decoder";
+import { traceGop } from "./gop-trace";
 
 /** One `scheduleGop` decision, recorded for gap attribution.
  *
@@ -296,6 +297,9 @@ export class AudioPlayer {
       /** Stable GOP identity supplied by Decoder; avoids cache misses when
        *  a WASM getter returns a fresh Uint8Array wrapper. */
       audioKey?: string;
+      /** GOP's first video frame, when the caller knows it — used only for
+       *  the compressed-path trace line. */
+      startFrame?: number;
     },
   ): void {
     const ctx = this.ensureCtx();
@@ -402,13 +406,38 @@ export class AudioPlayer {
       audioBytes.byteOffset,
       audioBytes.byteOffset + audioBytes.byteLength,
     ) as ArrayBuffer;
+    // Compressed (legacy FLAC) path trace: `_notifyAudioReady` only emits
+    // `[zm-gop] audio` lines for direct PCM, so a FLAC file's decode was
+    // previously invisible — and its failures were swallowed here, making
+    // "FLAC playing fine" and "FLAC silently dead" indistinguishable in
+    // the console (the blind spot behind the Firefox audio report of
+    // 2026-09). One line per actually-started decode + a loud failure line.
+    traceGop({
+      kind: "audio",
+      frame: opts?.startFrame,
+      bytes: audioBytes.byteLength,
+      detail: "(compressed → decodeAudioData)",
+    });
     ctx.decodeAudioData(buf)
       .then((ab) => {
         this._cachedBuffer = ab;
         this._cachedKey = key;
         playBuffer(ab);
       })
-      .catch(() => { /* ignore decode errors */ });
+      .catch((err: unknown) => {
+        // Not ignorable any more: a decode failure here is total silence
+        // for the file, and without the log line it looks identical to a
+        // browser that decoded it fine. Truncated/corrupt payloads are the
+        // usual cause (§R.9 raw-FLAC payloads have no container checksum).
+        traceGop({
+          kind: "audio-silent",
+          frame: opts?.startFrame,
+          bytes: audioBytes.byteLength,
+          detail: `decodeAudioData failed: ${String(err)}`,
+        });
+        // eslint-disable-next-line no-console
+        console.warn(`[zm-audio] decodeAudioData failed for compressed GOP audio: ${String(err)}`);
+      });
   }
 
   /**

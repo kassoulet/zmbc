@@ -13,23 +13,94 @@ at the same version.
 
 ---
 
-## [0.2.0] — Unreleased
+## [Unreleased]
+
+### Added
+
+- **`zmbv-to-av1.sh` — lossy ZMBV+PCM `.avi` → AV1+Opus Matroska
+  transcode script (2026-09-10).** For publishing/sharing captures where
+  ~20× smaller matters more than bit-exactness (the `.zmbc` pipeline still
+  wants the lossless `zmbv-repack.sh`): libaom-av1 yuv444p full-range
+  bt709 CRF 20 with `tune-content=screen` (palette prediction + intra
+  block copy for pixel art / text modes), cpu-used 6, keyframe interval
+  derived from the real rational framerate, Opus 128k VBR at 48 kHz.
+  Overrides: `AV1_ENCODER=libsvtav1` (faster, 4:2:0), `AV1_CRF`,
+  `AV1_CPU_USED`, `AV1_PIX_FMT` (incl. `gbrp` RGB passthrough),
+  `AV1_KEYINT_SECONDS`, `OPUS_BITRATE`, `AV1_HALF_RES=1` (nearest-neighbour
+  halving, pixel-perfect for pixel art).
+
+- **`#/encode` result card previews the per-GOP AVIF thumbgrid and
+  downloads it (2026-09-07).** The encode worker already rendered the
+  grid (Rust `render_zmbc_thumbgrid`) before posting the result; the
+  encode page now keeps it, shows the same real-AVIF preview as the
+  upload page (caption mirrors the server geometry from the AVI probe +
+  GOP size), and adds a "Download thumbgrid .avif" button that saves
+  `<stem>-thumbgrid.avif` — so a download-only encode can carry its
+  thumbnails too. New `encode-thumbgrid-preview` e2e asserts the preview
+  decodes as real AVIF and the downloaded file is AVIF.
+
+- **Upload page generates the per-GOP AVIF thumbgrid during the encode —
+  AVI transcodes AND direct .zmbc uploads (2026-09-07).** New Rust
+  `render_zmbc_thumbgrid` in `zmbc-encoder-wasm` (ravif, mirroring
+  `zmbc-inspect thumbgrid`): per-GOP keyframe early-stop decode,
+  bilinear 160×120 cells, fixed 8-col × ≤64-cell geometry,
+  stride-sampled keyframes ending on the final GOP's keyframe — decoding
+  only the sampled keyframes, never one per GOP. Transcodes render the
+  grid INSIDE the encode worker before posting the result; direct `.zmbc`
+  uploads render it in a one-off worker in parallel with the `.zmbc`
+  POST (files ≤ 1 GiB — larger keep the relay's grid, and the upload
+  page still never materialises multi-GB files). Real AVIF in every
+  browser, so the earlier canvas-based TS generator
+  (`generateServerGeometryThumbgrid`, a PNG no-op on Chromium/Firefox)
+  was removed with its tests. The grid is uploaded as
+  `<stem>-thumbgrid.avif` right after the `.zmbc` (new
+  `uploadSidecarPresigned` helper, shared with the `.meta.json`
+  sidecar), overwriting the relay's grid — the studio thumbnail picker,
+  watch scrubber and browse cards have thumbnails the moment the
+  post-upload redirect lands, with no server-side wait. The transcode
+  result card shows an on-page preview of the exact grid uploaded.
 
 ### Changed
 
-- **The local-stack launcher moved to `scripts/dev/up.sh`, next to
-  `setup.sh` (2026-08-16).** `up.sh` and `.env.example` moved off the repo
-  root into `scripts/dev/`, pairing the "run the stack" script with the
-  "build everything" one. The env template is now
-  `scripts/dev/.env.example` → copied to `scripts/dev/.env` (gitignored);
-  `ENV_FILE` still overrides the location. **Fixed en route:** the script
-  computed `PROJECT_ROOT` as `$(dirname "$0")/../../..` — a leftover from
-  when it lived at `backend/deploy/dev/up.sh` — so from the repo root it
-  resolved three levels *above* the checkout and every `cd
-  "$PROJECT_ROOT/…"` plus the `.env` lookup targeted the wrong tree. It now
-  derives `SCRIPT_DIR` from its own location, hops `../..` to the root, and
-  **asserts `Cargo.toml` is there**, failing with an explicit "this script
-  moved" message instead of silently operating outside the repository.
+- **Upload page's 50–90% progress band now reflects the real work in
+  flight (2026-09-10).** During direct `.zmbc` uploads the client already
+  renders the per-GOP AVIF thumbgrid in parallel with the POST, but the
+  band always faked a "Generating thumbnails (AVIF)…" server-side ramp.
+  It now branches on the client-grid promise at body-sent: pending →
+  "Rendering thumbnails…" ramp; grid ready → rest at 90% "Finishing
+  upload…" (nothing grid-related is left to wait for — the client grid
+  overwrites the relay's right after the POST); no grid → the legacy
+  server-side ramp. The XHR is never delayed by the render.
+
+- **AVIF thumbnail quality raised (2026-09-07).** ravif quality moves
+  85 → 95 in both Rust encoders (`zmbc-inspect` `render.rs`,
+  `zmbc-encoder` `report/png.rs`) and the new wasm encoder
+  (`zmbc-encoder-wasm` thumbgrid); the legacy in-browser canvas
+  generator's `AVIF_QUALITY` (`image-format.ts`) and `GRID_QUALITY`
+  (`thumbnail-grid.ts`) move 0.85 → 0.95 — thumbnails stay
+  artefact-free at 2× DPI while remaining a fraction of the PNG size.
+
+### Deprecated
+
+### Removed
+
+### Fixed
+
+- **Upload page's 50–90% progress band mislabelled a still-running client
+  thumbgrid render (2026-09-10).** The band's client-thumbgrid arbitration
+  attached its `.then` inside `xhr.upload.onload`, so a pending client render
+  was never shown as the work in flight — the 500 ms safety timer started the
+  server-side "Generating thumbnails (AVIF)" ramp over the genuinely-running
+  client render. The band now ramps as "Rendering thumbnails…" immediately at
+  body-sent and arbitrates on settle (grid in hand → rest at 90% "Finishing
+  upload…"; no grid → the legacy server-side ramp); an already-resolved
+  promise clears the ramp in a microtask before its first 200 ms tick, so the
+  wrong label never flashes, and the immediate ramp doubles as the
+  never-freezes guarantee that made the safety timer redundant.
+
+### Security
+
+## [0.2.0] — 2026-08-18
 
 ### Added
 
@@ -64,346 +135,6 @@ at the same version.
   GOPs (measured free on the 4×-loop fixture: same 12 keyframes, −1.8 %
   file size, 10× faster scene-boundary backward scrubs); denser
   placements add GOPs and pay their keyframe cost.
-
-### Changed
-
-- **Legacy FLAC audio restored in the streaming web player (2026-08-11).**
-  Since the `e9c72d2f` audio-prefetch rewrite, `_openStream` published a
-  block's audio only through `_notifyAudioReady` — which forwards direct
-  PCM (Opus) exclusively — so `decoder.lastAudio` stayed null for FLAC
-  files and the players' compressed-audio branch (`audio.play()` →
-  browser `decodeAudioData`) never fired: FLAC audio was completely
-  silent and the AudioContext was never created. `_openStream` now also
-  publishes `_lastAudio` from the `openGopStream` response (Opus
-  unchanged), and `AudioTimeline.currentGopAudioAvailable()` treats
-  non-empty compressed audio as available so the startup gate opens for
-  FLAC instead of timing out after 4 s. `upload-transcode-progress.spec.ts`
-  aligned with the no-probe encoder contract (`63a2be8` removed the
-  ~5/6-stream probe pass): immediate 1% pre-work tick + per-GOP ticks;
-  the spec now drives a 2048-frame AVI (8 GOPs) and asserts ≥ 9 ticks.
-
-- **PERF.md §7 scrub-latency TODO closed — backward-scrub-within-a-GOP
-  latency measured in a real browser (2026-08-11).** The design doc's
-  "~quarter second" estimate is essentially right. New live e2e
-  `tests/backward-scrub-latency.spec.ts` (800×600 fixture) times paused
-  scrubber moves in-page (`performance.now()` from the `input` dispatch to
-  the `#info` update — the harness's `Date.now()`+`getByText` polling
-  added ~0.4 s of infrastructure overhead, so in-page timing is the
-  canonical user-perceived figure), cross-checked against the
-  `[zm-gop] open blk#…` reopen line: within-GOP (11 frames re-decoded)
-  **47-60 ms end-to-end** across runs; full-GOP (all 255 frames re-decoded
-  from the keyframe) **~360-400 ms end-to-end** across runs (open ~7-16
-  ms, decoder-internal
-  352-357 ms to target, the rest ~50 ms of batch round trips). The e2e
-  asserts < 1 s / < 2 s and requires a fresh `open blk#` line per scrub
-  so a cache-hit fast path can't be mistaken for the reopen. Spec + docs
-  only.
-
-- **PERF.md §7 residency TODO closed — decoded-residency measured in a real
-  browser: 29.3 MiB peak at 800×600, not 467 MB (2026-08-11).** New live e2e
-  `tests/decoded-residency.spec.ts` plays a fresh encode of the 800×600
-  capture (`astral_blur_004.mkv` 4×-looped to ~41 s, encoded to the
-  gitignored media dir) and samples the F1 overlay's "Decoded buf." row
-  (the §7-named surface) during playback: **peak 29.3 MiB** over 45 s / 23
-  samples — exactly `WINDOW_FRAMES × frame size` (16 × 1.83 MiB), ~15.9×
-  below the 466.9 MiB whole-GOP figure, asserting < 60 MiB plus a
-  boundaries-crossed guard (window actually refilled). Caveat recorded in
-  §7: the overlay row measures only the main-thread window; the ~75 MiB
-  structural estimate also counts worker/scratch/recycled transients.
-  Notable discovery en route: the pre-existing `astral_blur.zmbc` in the
-  media dir decodes at 320×200 despite its 800×600 header (per-GOP block
-  dims), which would have understated the measurement — the spec uses a
-  fresh encode. Spec + docs only, no production code touched.
-
-- **A/V gaps at GOP boundaries fixed — two root causes in the boundary's
-  audio path, both proven by a live browser run (2026-08-11).** Cause 1:
-  `decode_gop_audio_only` (the F6 audio-only prefetch) parsed the block
-  bytes WITHOUT stripping the fourcc `GOP\0` chunk envelope that
-  `open_gop_stream` / `decode_frame_block` strip via
-  `block_payload_from_bytes` — so on every modern chunked file the
-  prefetch failed ("frame block size … exceeds max allowed payload"),
-  retried ~1,100 times over 30 s, and every GOP boundary fell back to
-  decoding the GOP's Opus inline. Cause 2 (latent): even on a prefetch
-  hit, the worker's `openGopStream` awaited `readAudio` BEFORE replying
-  `gopStreamOpened`, blocking the video stream open behind a duplicate
-  whole-GOP audio decode (27–120 ms). Fix: chunk-envelope strip in
-  `decode_gop_audio_only`; new `skip_audio` param on wasm
-  `open_gop_stream` (skips `resolve_block_audio`); `skipAudio` on the
-  worker's `openGopStream` message (skips `readAudio`); `decoder.ts`
-  `_openStream` passes it when the prefetch delivered this block's PCM
-  (`_audioOnlyCompletedBlock === blockIndex`). When the prefetch hit, the
-  boundary now opens with NO audio decode; on a miss, inline decode is
-  unchanged (safe). Tests: Rust — the skip path (the same
-  unparseable-audio block that errors with `skip_audio=false` opens fine
-  with `true`) and the chunked-envelope regression (`decode_gop_audio_only`
-  on a `write_chunk`-wrapped block parses instead of failing the size
-  check); TS — `decoder-streaming.test.ts` pins `skipAudio` true on
-  prefetch-delivered and false on missed; new live e2e
-  `audio-boundary-glitch.spec.ts` plays a real Opus capture for 30 s and
-  asserts ≥1 boundary crossed with **0 prefetch misses and 0 stalls**
-  (pre-fix: ~1,100 misses). Closes the first PERF.md §7 browser-measurement
-  TODO (GOP-boundary stall). 550 shared tests green; platform tsc clean;
-  cargo test 28/28 on zmbc-decoder-wasm; clippy no new warnings.
-
-- **Fetch-policy editor in the F1 details overlay (2026-08-11).** The
-  tunable GOP depth / request floor / request cap can now be edited in-UI:
-  number inputs (depth, floor in KB, cap in MB) prefilled with the active
-  policy, plus Apply/Reset. Apply persists (`saveFetchPolicy`) and applies
-  live via the new `Decoder.setFetchPolicy()` (normalizes, replaces the
-  instance knobs, refires `refreshPrefetch()` so the very next batch is
-  planned under the new policy); Reset restores the defaults. The overlay
-  rebuilds its HTML every rendered frame, so per-frame rebuilds are skipped
-  while an editor input is focused (no mid-keystroke clobbering) and the
-  buttons are wired via one delegated container listener. Empty fields
-  fall back to that field's default instead of clamping to the minimum.
-  Tests: overlay builder + controller (prefill, apply, reset, empty-field
-  default, focus-guard) and a streaming test pinning that `setFetchPolicy`
-  re-sizes the next batch mid-session. 547 shared tests green.
-
-- **Streaming fetch policy is user-tunable (2026-08-11).** The 1 MiB
-  request floor, the ≥2-GOP cache depth and the 8 MiB request cap are now
-  settable via URL params (`?fetchFloor=…&fetchGops=…&fetchCap=…`) or a
-  persisted preference, so power users can trade bandwidth for latency.
-  New shared `fetch-policy.ts` owns `DecoderFetchPolicy` (defaults
-  identical to the old constants; `normalizeFetchPolicy` clamps every
-  field and raises the cap to the floor when the cap is below it, rather
-  than silently dropping the floor). `Decoder` and `ZmbcRemoteFile.open`
-  take the policy; watch + simple-player resolve URL params first, then
-  the saved preference; the details overlay shows the active policy. URL
-  wins over the stored pref so shareable links work without touching
-  saved settings. Tests: `fetch-policy.test.ts` (12), custom-policy
-  fetch-span cases in `decoder-streaming.test.ts`, a custom-floor
-  initial-read test in `decoder-remote.test.ts`, and preference
-  persistence/clamp tests. 538 shared tests green.
-
-- **Streaming web playback decodes a bounded sliding window instead of a
-  whole GOP (2026-08-11, ROADMAP ).** The streaming path used to
-  accumulate an entire GOP block into one RGBA buffer in
-  `decode_frame_block` and hold up to two such buffers at once (the active
-  frame queue plus a whole-GOP decode-ahead copy of the next block) —
-  undoing the point of `GopStreamDecoder`, whose whole purpose is to
-  keep the decoder's own working set off a whole-GOP buffer. A trace
-  captured before this change, at 800×600, measured a **1228 ms**
-  GOP-boundary stall (686 ms wasm decode + 269 ms copy-out + 290 ms of
-  actual per-frame decode) and **466.9 MiB** of accumulated decoded RGBA for
-  one GOP — itself over the 192 MB decode-ahead ceiling a 2026-08-02 stopgap
-  had added.
-
-  `GopStreamDecoder` (`zmbc-core`) gained a resumable `resume()`; the wasm
-  bindings expose it as `open_gop_stream` / `stream_next_batch` /
-  `close_gop_stream`; the decode worker and `Decoder` (`decoder.ts`) speak a
-  matching `openGopStream` / `nextFrameBatch` / `closeGopStream` protocol
-  that delivers frames a batch at a time into a bounded 16-frame window
-  (refilled 8 frames at a time), recycling evicted buffers back into the
-  worker. The whole-GOP decode-ahead queue and its 192 MB pixel ceiling are
-  **deleted**, not raised — residency is now structurally bounded by the
-  window size and the current GOP's frame dimensions, independent of GOP
-  length, rather than by a ceiling that fell back to a synchronous
-  whole-GOP decode whenever a GOP exceeded it. See `docs/PERF.md` §5/§7 for
-  the full before-figures and the after design's structural bound; the
-  after-figures from an equivalent browser trace are recorded there as an
-  explicit TODO rather than invented.
-
-  **Trade-off:** a backward scrub to a frame behind the sliding window can
-  no longer resume mid-GOP — there is no whole-GOP buffer left to seek
-  within. It re-opens the containing GOP and re-decodes forward from that
-  GOP's keyframe to the target frame instead (expected to cost roughly a
-  quarter of a second at the default GOP size, per the design estimate).
-  Forward playback and forward seeks within the currently open GOP are
-  unaffected. `decode_frame_block` / `decode_frame` / `decode_gop_audio_only`
-  / `seek_and_replay` are untouched — the full-file and thumbnail paths stay
-  on the whole-GOP API by design, since neither holds two GOPs resident at
-  once.
-
-  The F1 details overlay's `nextQueueLength` / `backgroundDecodesLaunched`
-  / `backgroundDecodesSkipped` getters — which had compiled but returned a
-  constant 0 since the decode-ahead queue they measured was deleted — are
-  removed, along with the perf-plot series and overlay rows that read them;
-  `decodedQueueBytes` now reports the sliding window directly, and a new
-  `batchesPulled` counter (worker round trips that landed a frame batch)
-  replaces the retired launched/skipped pair as the window's real-activity
-  diagnostic. The decode worker's unreachable `"decodeFrameBlock"` message
-  case is deleted (nothing has sent it since `decodeFrameStreaming` moved
-  onto the stream protocol); the underlying wasm `decode_frame_block`
-  binding is untouched — the full-file and thumbnail paths still call it
-  directly. `gop-trace.ts`'s `predecode` trace kind, which had no live
-  caller left once the decode-ahead pipeline was deleted, is removed; the
-  `stream-error` counter (mid-GOP `nextFrameBatch` failures) is now wired
-  into `GopTraceStats.streamErrors` and shown as a details-overlay row and
-  a summary-line clause, both only when non-zero.
-
-- **Web-player streaming fetches are GOP-batched — 1 MiB is a floor, not a
-  target, and at least 2 undecoded GOPs are always cached ahead
-  (2026-08-11).** The prefetch pipeline previously issued one
-  `fetchFrameBlock` per GOP, each rounded up to a whole 1 MiB-aligned chunk
-  through the LRU chunk cache — small GOPs were over-fetched ~10× and a new
-  request fired the moment coverage thinned. Now every request is sized from
-  the §E.7 index by `_planBlockBatch`: at least `MIN_UNDECODED_GOPS` (2)
-  GOPs per batch, extended with more GOPs when two total under the 1 MiB
-  `MIN_BATCH_FETCH_SIZE` floor, hard-capped at `MAX_BATCH_FETCH_SIZE`
-  (8 MiB). `ZmbcRemoteFile.fetchFrameRange` fetches the exact GOP-aligned
-  span in ONE request (no grid alignment), serving any cached prefix from
-  the 1 MiB seeded at `open()` so the first GOP batch never re-downloads the
-  initial chunk. `_ensurePrefetchPipeline` refills with a single batch
-  request only when fewer than 2 undecoded GOPs are cached or in flight,
-  pruning entries on resolution so LRU eviction can't leave a stale-coverage
-  entry suppressing the next refill; `_getBlockBytes` joins an in-flight
-  batch that contains the requested block instead of duplicating it.
-  `fetchFrameBlock` and `_readBatched` are deleted — nothing on the
-  streaming path called them — and the LRU chunk cache is retired in favour
-  of a single retained initial-read slot that serves the first GOP batch's
-  overlap (same no-re-download-at-open behaviour, a fraction of the
-  machinery). Tests updated: `decoder-remote.test.ts` pins the
-  exact-span request and the cached-prefix/suffix split; `decoder-streaming
-  .test.ts` pins the single-batch fill, refire-only-when-coverage-drops, and
-  no-overlap-while-in-flight.
-
-### Fixed
-
-- **Audio clicks at every GOP boundary, plus noise and a ~1 s lag when seeking
-  (2026-08-10).** Two independent defects, both surfaced by the WebCodecs
-  switch below — the first caused by it, the second merely uncovered once the
-  4–7 s boundary stall that had been masking it went away.
-
-  **The decode worker re-entered one shared `AudioDecoder`.** Every worker
-  message handler used to run start to finish without yielding, because
-  decoding Opus was a synchronous wasm call. Making it `await` silently removed
-  that atomicity, and the main thread keeps several requests in flight at once
-  (`_callWorker` resolves by `id`, not in order). So `decodeFrameBlock` would
-  suspend inside its audio read and the audio-only prefetch — which runs at
-  *every* boundary once a GOP's pixels exceed the 192 MB decode-ahead ceiling —
-  would start decoding on the same `WebCodecsOpusDecoder` instance, swapping
-  its collector arrays and reconfiguring the decoder out from under the
-  suspended call. One GOP came back carrying its neighbour's samples, the other
-  came back silent. A `resetState` from a seek landing mid-await was worse
-  still: the resumed handler read `last_audio_start_frame` off the freshly
-  built decoder and posted the audio against the wrong timeline slot.
-  `decodeGop` now serialises and binds each call's collector to that call, and
-  the worker chains its handlers so they cannot interleave — the invariant the
-  synchronous decode used to provide for free.
-
-  **The last ~6.5 ms of every GOP's audio was never encoded.** §6.35 sized the
-  packet table as `ceil(span / 960)`, but libopus delays its output by
-  `pre_skip` (312 samples) and the decoder drops that many from the *head*, so
-  a GOP's final sample only emerges once `span + pre_skip` samples have gone
-  through the encoder. The encoder was dropped without a flush, leaving the last
-  `pre_skip − (N × 960 − span)` samples inside it — positive for roughly a third
-  of all spans, and zero-padded into silence by every decoder. A 9600-sample GOP
-  decoded to 9288 usable samples. The count is now
-  `ceil((span + pre_skip) / 960)`. Every test helper hand-rolled the same wrong
-  loop, which is why round-trips agreed with each other and no test caught it;
-  one even asserted the truncation as correct.
-
-  **Existing files keep the gap** — the samples were never written, so only
-  re-encoding restores them. Readers accept both packet counts, so files encoded
-  before this change still play. See `FORMAT.md` §6.35.
-
-### Changed
-
-- **F1 details overlay reworked (2026-08-09).** Removed two rows that
-  duplicated data already on screen (`GOP Width`/`GOP Height` repeated
-  *Resolution* verbatim). Corrected two misleading ones: `FPS (rolling)` is
-  `1000/avg(decodeTimes)` — decode throughput, not playback framerate — and is
-  now `Decode rate`, shown against the rate the file actually needs; `Audio
-  FLAC` was a hardcoded label that claimed FLAC on Opus files, and now names
-  the real codec. Added what was missing: **duration and playback position**
-  (neither was shown at all), file size and bitrate, the **audio decode
-  backend** (WebCodecs vs the below-real-time wasm fallback — see PERF.md §6),
-  and a **GOP boundaries** section reading `gopTraceStats()` for mean/p95/max
-  boundary cost, stalls, pre-decoded vs synchronous service, silent GOPs, and
-  decode-ahead outcomes broken out **by reason**. That last one matters: the
-  Cache section's single "skipped" count conflates four causes, two benign and
-  two meaning the boundary just went synchronous.
-
-- **Opus audio now decodes through the browser's WebCodecs `AudioDecoder`
-  (2026-08-09).** The wasm build's pure-Rust Opus decoder
-  (`vendor/opus-decoder`) was measured at **~26 ms per 20 ms packet**: a
-  255-packet GOP spent **~6690 ms of a 6877 ms `decode_frame_block` call** —
-  97% — decoding 5.1 s of audio. That is **0.76× real-time**, so no scheduling
-  change could hide it; decode-ahead, a larger lookahead and incremental frame
-  delivery each still need 6.7 s of CPU per 5.1 s of playback, and only move
-  where the deficit lands. The same crate manages just 2.9× real-time natively
-  against libopus's ~200×, so wasm is an aggravator, not the cause.
-
-  `ZmbcWasmDecoder::set_opus_passthrough` now hands GOPs over as **raw Opus
-  packets** — §6.35 already stores exactly that — plus `packet_lens[]`,
-  `pre_skip` and the R.8-fitted span, and the decode worker feeds them to
-  `AudioDecoder`. The wasm decoder remains the fallback wherever
-  `AudioDecoder.isConfigSupported` says no, and both paths share
-  `fit_opus_gop`, so a file is accepted or rejected identically regardless of
-  which backend runs.
-
-  This is **not** a revival of the Ogg/`decodeAudioData` path deleted in
-  `01572ba`: `AudioDecoder` consumes raw packets, so none of
-  `ensureOggOpusTags`, the page assembly or the CRC helpers come back. The only
-  header involved is a synthesised 19-byte `OpusHead`, which declares
-  `pre_skip = 0` deliberately — the lookahead drop, truncation and silence
-  padding stay in one place (`fitPlanar`, mirroring `decode_opus_gop_pcm`) so
-  the trim is bit-identical to the wasm fallback and the desktop decoder.
-
-  For the video side, the same instrumentation showed ZMBV decoding 255 frames
-  in 53 ms (0.2 ms/frame) — it was never the bottleneck.
-
-### Fixed
-
-- **Whole-GOP pixel buffer grew from empty (2026-08-09).** `decode_frame_block`
-  accumulated ~101.6 MiB of RGBA into a `Vec::new()`, reallocating and copying
-  the whole buffer ~27 times per GOP (73 ms). It is now sized once from
-  `gop_width × gop_height × 4 × frame_count` (10–13 ms). Small next to the Opus
-  finding above, but it was on the same critical path.
-
-- **Scaling shaders: wrong leftmost/topmost column at fill scales in [1,2)
-  (2026-08-09).** `ipos = v_uv * intermediate - 0.5` goes negative at the first
-  output pixel whenever the canvas exceeds the intermediate image. Both scaling
-  shaders clamped `base` but took `f` from the *unclamped* position, so the two
-  decoupled and the wrapped fraction survived: on a `[black, white, …]` source
-  at 1.25× fill the leftmost column rendered **0.9 instead of 0.0**. Realistic
-  trigger — a 640×480 capture in a ~800×600 viewport. Hidden at s ≥ 2, where
-  `b0 == b1` collapses the blend. Now the *position* is clamped before being
-  split into integer and fractional parts, which fixes both axes at once. Found
-  by simulating the GLSL against a step edge; the renderer tests run on a mock
-  GL context and can only assert canvas sizing, so the pixel math had no
-  coverage at all. `two-pass` output is unchanged where it was already correct
-  (1-output-pixel seams, flat block interiors), and the "Sharp Bilinear"
-  qualifier moved onto *Integer + Smooth*, which is the mode that implements
-  the algorithm.
-
-### Removed
-
-- **The pure-Rust `opus-decoder` fallback in the web player (2026-08-15,
-  ROADMAP ).** The vendored `opus-decoder` 0.1.1 (plus its
-  `[patch.crates-io]` entry and the `vendor/opus-decoder/` tree) is gone:
-  it decoded at 0.76× real-time in wasm (PERF §6), so the browser's
-  WebCodecs `AudioDecoder` is now the **only** Opus path. The wasm decoder
-  always hands raw §6.35 packets to JS (`RawOpusInfo` sidecar); a browser
-  without `AudioDecoder` gets silent Opus rather than a slow in-wasm
-  decode, matching the existing degrade-to-silence policy. Removed with it:
-  the in-wasm decode path (`decode_opus_gop_pcm`/`decode_opus_gop_checked`,
-  the `OpusDecoder` init, and their unit tests) and the
-  `opus_decode_bench.rs` timing probe; `set_opus_passthrough` is gone since
-  passthrough is unconditional. Kept: the desktop player's libopus bindings
-  (`opus` crate) and the shared packet-table logic in `zmbc-core::opus`.
-
-- **"Subpixel Grid AA" scaling mode (2026-08-09).** Its R/B channels were
-  shifted by ⅓ of a *source* texel (`third = s / 3.0`), making the colour
-  fringe ⅔ of a source pixel — so it **grew with zoom: 3 px at 4×, 5 px at 8×,
-  7 px at 10×, at full saturation (|R−B| = 1.0)**. That was a red/blue edge
-  halo, not the "faint … eye averages it out, ClearType-style" effect the
-  shader documented; an LCD subpixel is ⅓ of a *physical* pixel, a fixed size.
-  Correcting the shift to be display-relative left the mode differing from
-  *Integer + Smooth* on only **1.4–3 % of pixels of realistic content, by
-  ~0.23** — a refinement, not a distinct look. It was removed rather than kept
-  because (a) magnified pixel art has no sub-texel detail for subpixel AA to
-  resolve — the edge position is exactly known, it is the block boundary — and
-  (b) it silently assumed horizontal RGB subpixel order, which a browser cannot
-  detect: on BGR panels the fringe inverts (worse than not having it), and
-  OLED/pentile and rotated displays have no RGB stripe at all. The renderer
-  drops from 9 GL programs / 18 shaders to 7 / 14.
-  **Preference migration:** persisted `playerScaling: "subpixel"` is *mapped* to
-  `"two-pass"`, not dropped — the plain fallback is `"padding"`, which would
-  have bounced those users from a fill-the-viewport mode to a letterboxed one.
-
-### Added
 
 - **CPU mirror + pixel-level tests for the scaling shaders (2026-08-09).**
   `zmbc-web-player-shared/src/scaling.ts` is a line-for-line TypeScript port of
@@ -1048,8 +779,256 @@ distinguish a zoomed GOP from a natively-smaller one, e.g. a 320×200
   in-flight fetch. New `decoder-remote.test.ts` (8 tests) covers request
   counts, exact slices, chunk-boundary assembly and the whole-file-200
   refusal.
-
 ### Changed
+
+- **The local-stack launcher moved to `scripts/dev/up.sh`, next to
+  `setup.sh` (2026-08-16).** `up.sh` and `.env.example` moved off the repo
+  root into `scripts/dev/`, pairing the "run the stack" script with the
+  "build everything" one. The env template is now
+  `scripts/dev/.env.example` → copied to `scripts/dev/.env` (gitignored);
+  `ENV_FILE` still overrides the location. **Fixed en route:** the script
+  computed `PROJECT_ROOT` as `$(dirname "$0")/../../..` — a leftover from
+  when it lived at `backend/deploy/dev/up.sh` — so from the repo root it
+  resolved three levels *above* the checkout and every `cd
+  "$PROJECT_ROOT/…"` plus the `.env` lookup targeted the wrong tree. It now
+  derives `SCRIPT_DIR` from its own location, hops `../..` to the root, and
+  **asserts `Cargo.toml` is there**, failing with an explicit "this script
+  moved" message instead of silently operating outside the repository.
+
+- **Legacy FLAC audio restored in the streaming web player (2026-08-11).**
+  Since the `e9c72d2f` audio-prefetch rewrite, `_openStream` published a
+  block's audio only through `_notifyAudioReady` — which forwards direct
+  PCM (Opus) exclusively — so `decoder.lastAudio` stayed null for FLAC
+  files and the players' compressed-audio branch (`audio.play()` →
+  browser `decodeAudioData`) never fired: FLAC audio was completely
+  silent and the AudioContext was never created. `_openStream` now also
+  publishes `_lastAudio` from the `openGopStream` response (Opus
+  unchanged), and `AudioTimeline.currentGopAudioAvailable()` treats
+  non-empty compressed audio as available so the startup gate opens for
+  FLAC instead of timing out after 4 s. `upload-transcode-progress.spec.ts`
+  aligned with the no-probe encoder contract (`63a2be8` removed the
+  ~5/6-stream probe pass): immediate 1% pre-work tick + per-GOP ticks;
+  the spec now drives a 2048-frame AVI (8 GOPs) and asserts ≥ 9 ticks.
+
+- **PERF.md §7 scrub-latency TODO closed — backward-scrub-within-a-GOP
+  latency measured in a real browser (2026-08-11).** The design doc's
+  "~quarter second" estimate is essentially right. New live e2e
+  `tests/backward-scrub-latency.spec.ts` (800×600 fixture) times paused
+  scrubber moves in-page (`performance.now()` from the `input` dispatch to
+  the `#info` update — the harness's `Date.now()`+`getByText` polling
+  added ~0.4 s of infrastructure overhead, so in-page timing is the
+  canonical user-perceived figure), cross-checked against the
+  `[zm-gop] open blk#…` reopen line: within-GOP (11 frames re-decoded)
+  **47-60 ms end-to-end** across runs; full-GOP (all 255 frames re-decoded
+  from the keyframe) **~360-400 ms end-to-end** across runs (open ~7-16
+  ms, decoder-internal
+  352-357 ms to target, the rest ~50 ms of batch round trips). The e2e
+  asserts < 1 s / < 2 s and requires a fresh `open blk#` line per scrub
+  so a cache-hit fast path can't be mistaken for the reopen. Spec + docs
+  only.
+
+- **PERF.md §7 residency TODO closed — decoded-residency measured in a real
+  browser: 29.3 MiB peak at 800×600, not 467 MB (2026-08-11).** New live e2e
+  `tests/decoded-residency.spec.ts` plays a fresh encode of the 800×600
+  capture (`astral_blur_004.mkv` 4×-looped to ~41 s, encoded to the
+  gitignored media dir) and samples the F1 overlay's "Decoded buf." row
+  (the §7-named surface) during playback: **peak 29.3 MiB** over 45 s / 23
+  samples — exactly `WINDOW_FRAMES × frame size` (16 × 1.83 MiB), ~15.9×
+  below the 466.9 MiB whole-GOP figure, asserting < 60 MiB plus a
+  boundaries-crossed guard (window actually refilled). Caveat recorded in
+  §7: the overlay row measures only the main-thread window; the ~75 MiB
+  structural estimate also counts worker/scratch/recycled transients.
+  Notable discovery en route: the pre-existing `astral_blur.zmbc` in the
+  media dir decodes at 320×200 despite its 800×600 header (per-GOP block
+  dims), which would have understated the measurement — the spec uses a
+  fresh encode. Spec + docs only, no production code touched.
+
+- **A/V gaps at GOP boundaries fixed — two root causes in the boundary's
+  audio path, both proven by a live browser run (2026-08-11).** Cause 1:
+  `decode_gop_audio_only` (the F6 audio-only prefetch) parsed the block
+  bytes WITHOUT stripping the fourcc `GOP\0` chunk envelope that
+  `open_gop_stream` / `decode_frame_block` strip via
+  `block_payload_from_bytes` — so on every modern chunked file the
+  prefetch failed ("frame block size … exceeds max allowed payload"),
+  retried ~1,100 times over 30 s, and every GOP boundary fell back to
+  decoding the GOP's Opus inline. Cause 2 (latent): even on a prefetch
+  hit, the worker's `openGopStream` awaited `readAudio` BEFORE replying
+  `gopStreamOpened`, blocking the video stream open behind a duplicate
+  whole-GOP audio decode (27–120 ms). Fix: chunk-envelope strip in
+  `decode_gop_audio_only`; new `skip_audio` param on wasm
+  `open_gop_stream` (skips `resolve_block_audio`); `skipAudio` on the
+  worker's `openGopStream` message (skips `readAudio`); `decoder.ts`
+  `_openStream` passes it when the prefetch delivered this block's PCM
+  (`_audioOnlyCompletedBlock === blockIndex`). When the prefetch hit, the
+  boundary now opens with NO audio decode; on a miss, inline decode is
+  unchanged (safe). Tests: Rust — the skip path (the same
+  unparseable-audio block that errors with `skip_audio=false` opens fine
+  with `true`) and the chunked-envelope regression (`decode_gop_audio_only`
+  on a `write_chunk`-wrapped block parses instead of failing the size
+  check); TS — `decoder-streaming.test.ts` pins `skipAudio` true on
+  prefetch-delivered and false on missed; new live e2e
+  `audio-boundary-glitch.spec.ts` plays a real Opus capture for 30 s and
+  asserts ≥1 boundary crossed with **0 prefetch misses and 0 stalls**
+  (pre-fix: ~1,100 misses). Closes the first PERF.md §7 browser-measurement
+  TODO (GOP-boundary stall). 550 shared tests green; platform tsc clean;
+  cargo test 28/28 on zmbc-decoder-wasm; clippy no new warnings.
+
+- **Fetch-policy editor in the F1 details overlay (2026-08-11).** The
+  tunable GOP depth / request floor / request cap can now be edited in-UI:
+  number inputs (depth, floor in KB, cap in MB) prefilled with the active
+  policy, plus Apply/Reset. Apply persists (`saveFetchPolicy`) and applies
+  live via the new `Decoder.setFetchPolicy()` (normalizes, replaces the
+  instance knobs, refires `refreshPrefetch()` so the very next batch is
+  planned under the new policy); Reset restores the defaults. The overlay
+  rebuilds its HTML every rendered frame, so per-frame rebuilds are skipped
+  while an editor input is focused (no mid-keystroke clobbering) and the
+  buttons are wired via one delegated container listener. Empty fields
+  fall back to that field's default instead of clamping to the minimum.
+  Tests: overlay builder + controller (prefill, apply, reset, empty-field
+  default, focus-guard) and a streaming test pinning that `setFetchPolicy`
+  re-sizes the next batch mid-session. 547 shared tests green.
+
+- **Streaming fetch policy is user-tunable (2026-08-11).** The 1 MiB
+  request floor, the ≥2-GOP cache depth and the 8 MiB request cap are now
+  settable via URL params (`?fetchFloor=…&fetchGops=…&fetchCap=…`) or a
+  persisted preference, so power users can trade bandwidth for latency.
+  New shared `fetch-policy.ts` owns `DecoderFetchPolicy` (defaults
+  identical to the old constants; `normalizeFetchPolicy` clamps every
+  field and raises the cap to the floor when the cap is below it, rather
+  than silently dropping the floor). `Decoder` and `ZmbcRemoteFile.open`
+  take the policy; watch + simple-player resolve URL params first, then
+  the saved preference; the details overlay shows the active policy. URL
+  wins over the stored pref so shareable links work without touching
+  saved settings. Tests: `fetch-policy.test.ts` (12), custom-policy
+  fetch-span cases in `decoder-streaming.test.ts`, a custom-floor
+  initial-read test in `decoder-remote.test.ts`, and preference
+  persistence/clamp tests. 538 shared tests green.
+
+- **Streaming web playback decodes a bounded sliding window instead of a
+  whole GOP (2026-08-11, ROADMAP ).** The streaming path used to
+  accumulate an entire GOP block into one RGBA buffer in
+  `decode_frame_block` and hold up to two such buffers at once (the active
+  frame queue plus a whole-GOP decode-ahead copy of the next block) —
+  undoing the point of `GopStreamDecoder`, whose whole purpose is to
+  keep the decoder's own working set off a whole-GOP buffer. A trace
+  captured before this change, at 800×600, measured a **1228 ms**
+  GOP-boundary stall (686 ms wasm decode + 269 ms copy-out + 290 ms of
+  actual per-frame decode) and **466.9 MiB** of accumulated decoded RGBA for
+  one GOP — itself over the 192 MB decode-ahead ceiling a 2026-08-02 stopgap
+  had added.
+
+  `GopStreamDecoder` (`zmbc-core`) gained a resumable `resume()`; the wasm
+  bindings expose it as `open_gop_stream` / `stream_next_batch` /
+  `close_gop_stream`; the decode worker and `Decoder` (`decoder.ts`) speak a
+  matching `openGopStream` / `nextFrameBatch` / `closeGopStream` protocol
+  that delivers frames a batch at a time into a bounded 16-frame window
+  (refilled 8 frames at a time), recycling evicted buffers back into the
+  worker. The whole-GOP decode-ahead queue and its 192 MB pixel ceiling are
+  **deleted**, not raised — residency is now structurally bounded by the
+  window size and the current GOP's frame dimensions, independent of GOP
+  length, rather than by a ceiling that fell back to a synchronous
+  whole-GOP decode whenever a GOP exceeded it. See `docs/PERF.md` §5/§7 for
+  the full before-figures and the after design's structural bound; the
+  after-figures from an equivalent browser trace are recorded there as an
+  explicit TODO rather than invented.
+
+  **Trade-off:** a backward scrub to a frame behind the sliding window can
+  no longer resume mid-GOP — there is no whole-GOP buffer left to seek
+  within. It re-opens the containing GOP and re-decodes forward from that
+  GOP's keyframe to the target frame instead (expected to cost roughly a
+  quarter of a second at the default GOP size, per the design estimate).
+  Forward playback and forward seeks within the currently open GOP are
+  unaffected. `decode_frame_block` / `decode_frame` / `decode_gop_audio_only`
+  / `seek_and_replay` are untouched — the full-file and thumbnail paths stay
+  on the whole-GOP API by design, since neither holds two GOPs resident at
+  once.
+
+  The F1 details overlay's `nextQueueLength` / `backgroundDecodesLaunched`
+  / `backgroundDecodesSkipped` getters — which had compiled but returned a
+  constant 0 since the decode-ahead queue they measured was deleted — are
+  removed, along with the perf-plot series and overlay rows that read them;
+  `decodedQueueBytes` now reports the sliding window directly, and a new
+  `batchesPulled` counter (worker round trips that landed a frame batch)
+  replaces the retired launched/skipped pair as the window's real-activity
+  diagnostic. The decode worker's unreachable `"decodeFrameBlock"` message
+  case is deleted (nothing has sent it since `decodeFrameStreaming` moved
+  onto the stream protocol); the underlying wasm `decode_frame_block`
+  binding is untouched — the full-file and thumbnail paths still call it
+  directly. `gop-trace.ts`'s `predecode` trace kind, which had no live
+  caller left once the decode-ahead pipeline was deleted, is removed; the
+  `stream-error` counter (mid-GOP `nextFrameBatch` failures) is now wired
+  into `GopTraceStats.streamErrors` and shown as a details-overlay row and
+  a summary-line clause, both only when non-zero.
+
+- **Web-player streaming fetches are GOP-batched — 1 MiB is a floor, not a
+  target, and at least 2 undecoded GOPs are always cached ahead
+  (2026-08-11).** The prefetch pipeline previously issued one
+  `fetchFrameBlock` per GOP, each rounded up to a whole 1 MiB-aligned chunk
+  through the LRU chunk cache — small GOPs were over-fetched ~10× and a new
+  request fired the moment coverage thinned. Now every request is sized from
+  the §E.7 index by `_planBlockBatch`: at least `MIN_UNDECODED_GOPS` (2)
+  GOPs per batch, extended with more GOPs when two total under the 1 MiB
+  `MIN_BATCH_FETCH_SIZE` floor, hard-capped at `MAX_BATCH_FETCH_SIZE`
+  (8 MiB). `ZmbcRemoteFile.fetchFrameRange` fetches the exact GOP-aligned
+  span in ONE request (no grid alignment), serving any cached prefix from
+  the 1 MiB seeded at `open()` so the first GOP batch never re-downloads the
+  initial chunk. `_ensurePrefetchPipeline` refills with a single batch
+  request only when fewer than 2 undecoded GOPs are cached or in flight,
+  pruning entries on resolution so LRU eviction can't leave a stale-coverage
+  entry suppressing the next refill; `_getBlockBytes` joins an in-flight
+  batch that contains the requested block instead of duplicating it.
+  `fetchFrameBlock` and `_readBatched` are deleted — nothing on the
+  streaming path called them — and the LRU chunk cache is retired in favour
+  of a single retained initial-read slot that serves the first GOP batch's
+  overlap (same no-re-download-at-open behaviour, a fraction of the
+  machinery). Tests updated: `decoder-remote.test.ts` pins the
+  exact-span request and the cached-prefix/suffix split; `decoder-streaming
+  .test.ts` pins the single-batch fill, refire-only-when-coverage-drops, and
+  no-overlap-while-in-flight.
+
+- **F1 details overlay reworked (2026-08-09).** Removed two rows that
+  duplicated data already on screen (`GOP Width`/`GOP Height` repeated
+  *Resolution* verbatim). Corrected two misleading ones: `FPS (rolling)` is
+  `1000/avg(decodeTimes)` — decode throughput, not playback framerate — and is
+  now `Decode rate`, shown against the rate the file actually needs; `Audio
+  FLAC` was a hardcoded label that claimed FLAC on Opus files, and now names
+  the real codec. Added what was missing: **duration and playback position**
+  (neither was shown at all), file size and bitrate, the **audio decode
+  backend** (WebCodecs vs the below-real-time wasm fallback — see PERF.md §6),
+  and a **GOP boundaries** section reading `gopTraceStats()` for mean/p95/max
+  boundary cost, stalls, pre-decoded vs synchronous service, silent GOPs, and
+  decode-ahead outcomes broken out **by reason**. That last one matters: the
+  Cache section's single "skipped" count conflates four causes, two benign and
+  two meaning the boundary just went synchronous.
+
+- **Opus audio now decodes through the browser's WebCodecs `AudioDecoder`
+  (2026-08-09).** The wasm build's pure-Rust Opus decoder
+  (`vendor/opus-decoder`) was measured at **~26 ms per 20 ms packet**: a
+  255-packet GOP spent **~6690 ms of a 6877 ms `decode_frame_block` call** —
+  97% — decoding 5.1 s of audio. That is **0.76× real-time**, so no scheduling
+  change could hide it; decode-ahead, a larger lookahead and incremental frame
+  delivery each still need 6.7 s of CPU per 5.1 s of playback, and only move
+  where the deficit lands. The same crate manages just 2.9× real-time natively
+  against libopus's ~200×, so wasm is an aggravator, not the cause.
+
+  `ZmbcWasmDecoder::set_opus_passthrough` now hands GOPs over as **raw Opus
+  packets** — §6.35 already stores exactly that — plus `packet_lens[]`,
+  `pre_skip` and the R.8-fitted span, and the decode worker feeds them to
+  `AudioDecoder`. The wasm decoder remains the fallback wherever
+  `AudioDecoder.isConfigSupported` says no, and both paths share
+  `fit_opus_gop`, so a file is accepted or rejected identically regardless of
+  which backend runs.
+
+  This is **not** a revival of the Ogg/`decodeAudioData` path deleted in
+  `01572ba`: `AudioDecoder` consumes raw packets, so none of
+  `ensureOggOpusTags`, the page assembly or the CRC helpers come back. The only
+  header involved is a synthesised 19-byte `OpusHead`, which declares
+  `pre_skip = 0` deliberately — the lookahead drop, truncation and silence
+  padding stay in one place (`fitPlanar`, mirroring `decode_opus_gop_pcm`) so
+  the trim is bit-identical to the wasm fallback and the desktop decoder.
+
+  For the video side, the same instrumentation showed ZMBV decoding 255 frames
+  in 53 ms (0.2 ms/frame) — it was never the bottleneck.
 
 - **`--mode zlib|zstd` CLI redesign** — Replaced the legacy `-m 0|1` /
   `--mode 0|1` numeric flag with `--mode zlib|zstd` (default `zstd`).
@@ -1084,24 +1063,115 @@ distinguish a zoomed GOP from a natively-smaller one, e.g. a 320×200
   `.unwrap()` / `.expect("...")` to proper `Result` propagation.
 - **rust-toolchain.toml** — simplified to `channel = "1.97.0"` with MSRV
   grace note.
-
 ### Deprecated
 
 ### Removed
 
+- **The pure-Rust `opus-decoder` fallback in the web player (2026-08-15,
+  ROADMAP ).** The vendored `opus-decoder` 0.1.1 (plus its
+  `[patch.crates-io]` entry and the `vendor/opus-decoder/` tree) is gone:
+  it decoded at 0.76× real-time in wasm (PERF §6), so the browser's
+  WebCodecs `AudioDecoder` is now the **only** Opus path. The wasm decoder
+  always hands raw §6.35 packets to JS (`RawOpusInfo` sidecar); a browser
+  without `AudioDecoder` gets silent Opus rather than a slow in-wasm
+  decode, matching the existing degrade-to-silence policy. Removed with it:
+  the in-wasm decode path (`decode_opus_gop_pcm`/`decode_opus_gop_checked`,
+  the `OpusDecoder` init, and their unit tests) and the
+  `opus_decode_bench.rs` timing probe; `set_opus_passthrough` is gone since
+  passthrough is unconditional. Kept: the desktop player's libopus bindings
+  (`opus` crate) and the shared packet-table logic in `zmbc-core::opus`.
+
+- **"Subpixel Grid AA" scaling mode (2026-08-09).** Its R/B channels were
+  shifted by ⅓ of a *source* texel (`third = s / 3.0`), making the colour
+  fringe ⅔ of a source pixel — so it **grew with zoom: 3 px at 4×, 5 px at 8×,
+  7 px at 10×, at full saturation (|R−B| = 1.0)**. That was a red/blue edge
+  halo, not the "faint … eye averages it out, ClearType-style" effect the
+  shader documented; an LCD subpixel is ⅓ of a *physical* pixel, a fixed size.
+  Correcting the shift to be display-relative left the mode differing from
+  *Integer + Smooth* on only **1.4–3 % of pixels of realistic content, by
+  ~0.23** — a refinement, not a distinct look. It was removed rather than kept
+  because (a) magnified pixel art has no sub-texel detail for subpixel AA to
+  resolve — the edge position is exactly known, it is the block boundary — and
+  (b) it silently assumed horizontal RGB subpixel order, which a browser cannot
+  detect: on BGR panels the fringe inverts (worse than not having it), and
+  OLED/pentile and rotated displays have no RGB stripe at all. The renderer
+  drops from 9 GL programs / 18 shaders to 7 / 14.
+  **Preference migration:** persisted `playerScaling: "subpixel"` is *mapped* to
+  `"two-pass"`, not dropped — the plain fallback is `"padding"`, which would
+  have bounced those users from a fill-the-viewport mode to a letterboxed one.
+
+### Fixed
+
+- **Audio clicks at every GOP boundary, plus noise and a ~1 s lag when seeking
+  (2026-08-10).** Two independent defects, both surfaced by the WebCodecs
+  switch below — the first caused by it, the second merely uncovered once the
+  4–7 s boundary stall that had been masking it went away.
+
+  **The decode worker re-entered one shared `AudioDecoder`.** Every worker
+  message handler used to run start to finish without yielding, because
+  decoding Opus was a synchronous wasm call. Making it `await` silently removed
+  that atomicity, and the main thread keeps several requests in flight at once
+  (`_callWorker` resolves by `id`, not in order). So `decodeFrameBlock` would
+  suspend inside its audio read and the audio-only prefetch — which runs at
+  *every* boundary once a GOP's pixels exceed the 192 MB decode-ahead ceiling —
+  would start decoding on the same `WebCodecsOpusDecoder` instance, swapping
+  its collector arrays and reconfiguring the decoder out from under the
+  suspended call. One GOP came back carrying its neighbour's samples, the other
+  came back silent. A `resetState` from a seek landing mid-await was worse
+  still: the resumed handler read `last_audio_start_frame` off the freshly
+  built decoder and posted the audio against the wrong timeline slot.
+  `decodeGop` now serialises and binds each call's collector to that call, and
+  the worker chains its handlers so they cannot interleave — the invariant the
+  synchronous decode used to provide for free.
+
+  **The last ~6.5 ms of every GOP's audio was never encoded.** §6.35 sized the
+  packet table as `ceil(span / 960)`, but libopus delays its output by
+  `pre_skip` (312 samples) and the decoder drops that many from the *head*, so
+  a GOP's final sample only emerges once `span + pre_skip` samples have gone
+  through the encoder. The encoder was dropped without a flush, leaving the last
+  `pre_skip − (N × 960 − span)` samples inside it — positive for roughly a third
+  of all spans, and zero-padded into silence by every decoder. A 9600-sample GOP
+  decoded to 9288 usable samples. The count is now
+  `ceil((span + pre_skip) / 960)`. Every test helper hand-rolled the same wrong
+  loop, which is why round-trips agreed with each other and no test caught it;
+  one even asserted the truncation as correct.
+
+  **Existing files keep the gap** — the samples were never written, so only
+  re-encoding restores them. Readers accept both packet counts, so files encoded
+  before this change still play. See `FORMAT.md` §6.35.
+
+- **Whole-GOP pixel buffer grew from empty (2026-08-09).** `decode_frame_block`
+  accumulated ~101.6 MiB of RGBA into a `Vec::new()`, reallocating and copying
+  the whole buffer ~27 times per GOP (73 ms). It is now sized once from
+  `gop_width × gop_height × 4 × frame_count` (10–13 ms). Small next to the Opus
+  finding above, but it was on the same critical path.
+
+- **Scaling shaders: wrong leftmost/topmost column at fill scales in [1,2)
+  (2026-08-09).** `ipos = v_uv * intermediate - 0.5` goes negative at the first
+  output pixel whenever the canvas exceeds the intermediate image. Both scaling
+  shaders clamped `base` but took `f` from the *unclamped* position, so the two
+  decoupled and the wrapped fraction survived: on a `[black, white, …]` source
+  at 1.25× fill the leftmost column rendered **0.9 instead of 0.0**. Realistic
+  trigger — a 640×480 capture in a ~800×600 viewport. Hidden at s ≥ 2, where
+  `b0 == b1` collapses the blend. Now the *position* is clamped before being
+  split into integer and fractional parts, which fixes both axes at once. Found
+  by simulating the GLSL against a step edge; the renderer tests run on a mock
+  GL context and can only assert canvas sizing, so the pixel math had no
+  coverage at all. `two-pass` output is unchanged where it was already correct
+  (1-output-pixel seams, flat block interiors), and the "Sharp Bilinear"
+  qualifier moved onto *Integer + Smooth*, which is the mode that implements
+  the algorithm.
+
+- **Watch header subtitle starts with a separator (commit `46003f6`,
+  2026-08-07):** the metadata cluster (group · platform · party · year) now
+  leads with a “·” so it visually separates from the bold title span — the
+  header reads `name · group · platform · …`.
 ### Security
 
 - **dd61fa3** — Cap GOP-block allocation against remaining stream length to
   prevent oversized allocation from malicious/corrupt inputs.
 - **CI** — Added `cargo-audit` (known-vulnerability scan) and `cargo-deny`
   (license + advisory check) to CI pipeline.
-
-### Fixed
-
-- **Watch header subtitle starts with a separator (commit `46003f6`,
-  2026-08-07):** the metadata cluster (group · platform · party · year) now
-  leads with a “·” so it visually separates from the bold title span — the
-  header reads `name · group · platform · …`.
 
 ---
 
@@ -1224,6 +1294,6 @@ distinguish a zoomed GOP from a natively-smaller one, e.g. a 320×200
 ### Security
 -->
 
-[Unreleased]: https://github.com/kassoulet/zmbc/compare/v0.1.0...HEAD
-[0.2.0]: https://github.com/kassoulet/zmbc/compare/v0.1.0...HEAD
+[Unreleased]: https://github.com/kassoulet/zmbc/compare/v0.2.0...HEAD
+[0.2.0]: https://github.com/kassoulet/zmbc/releases/tag/v0.2.0
 [0.1.0]: https://github.com/kassoulet/zmbc/releases/tag/v0.1.0

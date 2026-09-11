@@ -16,7 +16,7 @@ dependencies are transitive to all consumers unless otherwise noted.
 | Crate | Version | Purpose |
 |---|---|---|
 | [`byteorder`](https://crates.io/crates/byteorder) | 1 | Little-endian read/write for the fourcc-chunked container (header, GOP lead-in, at-start ZIDX index). |
-| [`crc32c`](https://crates.io/crates/crc32c) | 0.6 | Per-GOP CRC-32C (GopBlock lead-in) + whole-stream CRC-32C (trailer). Hardware-accelerated when available. |
+| [`crc32c`](https://crates.io/crates/crc32c) | 0.6 | Per-chunk CRC-32C (each fourcc chunk's envelope: header, at-start ZIDX, every GOP block, META). Hardware-accelerated when available. |
 | [`flate2`](https://crates.io/crates/flate2) | 1 | zlib decompression for `CompressionType::Zlib` payloads (keyframes + delta frames + audio). **Encoder-side `flate2` is deprecated** (ROADMAP Phase 1) — `--mode zlib` emits a stderr warning; zstd is the default and recommended path. Decoder-side support is permanent for `.zmbc` files. |
 | [`zstd`](https://crates.io/crates/zstd) | 0.13 | Zstd decompression for `CompressionType::Zstd` payloads. Compiles for `wasm32-unknown-unknown` via the `wasm` feature. |
 
@@ -49,7 +49,7 @@ decoder on DOSBox captures.
 | `zmbc-avi` | — | (internal path dep) In-process AVI demux for the native ZMBV ingest path. |
 | `zmbv-decoder` | — | (internal path dep) In-process ZMBV bitstream decode — DOSBox captures skip ffmpeg entirely. |
 | `byteorder` | 1 | Writing header / GOP lead-in / at-start ZIDX index in little-endian. |
-| `crc32c` | 0.6 | Computing the trailer CRC-32C after writing all GopBlocks. |
+| `crc32c` | 0.6 | Computing the per-chunk CRC-32C for each written chunk (header, ZIDX, GOP blocks, META). |
 | [`clap`](https://crates.io/crates/clap) | 4 (derive) | CLI argument parsing (`encode`, `info`, `verify`, `tags` subcommands, plus the META `show`/`set` helpers; the old `pack` name was removed 2026-08-02). |
 | [`claxon`](https://crates.io/crates/claxon) | 0.4 | FLAC decoder — used by the `verify` subcommand to validate per-GOP audio payloads. *Also a dev-dep of zmbc-core.* |
 | `flate2` | 1 | zlib compression for `--mode zlib` re-encode. **Deprecated for new encoding** — ROADMAP Phase 1 emits a stderr warning on `--mode zlib`. Retained (not yet removed) for back-compat with the existing CLI surface. |
@@ -107,6 +107,8 @@ Browser AVI (ZMBV) → `.zmbc` encoder. Not a workspace member — built via
 | `flate2` | 1 | zlib compression for the legacy `--mode zlib` path. |
 | `byteorder` | 1.5 | RIFF chunk reading / little-endian output writing. |
 | `serde_json` | 1 | Thumbgrid layout JSON in the encode report. |
+| [`ravif`](https://crates.io/crates/ravif) | 0.13 | AVIF encoding for the in-browser per-GOP thumbgrid contact sheet (`render_zmbc_thumbgrid`; `default-features = false`). |
+| [`rgb`](https://crates.io/crates/rgb) | 0.8 | Pixel-buffer types fed to `ravif`. |
 
 ### zmbc-inspect
 

@@ -14,6 +14,7 @@ import { navigate } from "./router";
 import {
   compressionMode,
   describeTranscodeSettings,
+  audioCodecMode,
   hasForcedTranscodeSettings,
   resolveTranscodeSettings,
   type TranscodeSettings,
@@ -25,7 +26,10 @@ import {
 const CODE_DEFAULTS: TranscodeSettings = {
   compression: "zstd",
   zstdLevel: 19,
-  gopSize: 256,
+  gopSize: 255,
+  audioCodec: "flac",
+  flacLevel: 5,
+  opusBitrate: 128,
 };
 
 /** Effective settings for this page: forced > configured defaults > code defaults. */
@@ -48,10 +52,21 @@ interface EncodeState {
   metadata: AviMetadata | null;
   compressionMode: number;   // 0 = zlib, 1 = zstd
   zstdLevel: number;         // 1–22, default 19
-  gopSize: number;           // 0 = auto (256)
+  gopSize: number;           // 0 = auto (255)
+  audioCodec: TranscodeSettings["audioCodec"];
+  flacLevel: number;
+  opusBitrate: number;
   wasmReady: boolean;
   encoding: boolean;
   result: Uint8Array | null;
+  /** Real-AVIF per-GOP contact sheet returned by the encode worker (Rust
+   *  ravif — rendered inside the worker before the result is posted, the
+   *  same grid an upload ships as `<stem>-thumbgrid.avif`). Offered for
+   *  download on the result card. */
+  thumbgridAvif: Blob | null;
+  /** Blob URL of `thumbgridAvif` kept alive for the result-card preview
+   *  (revoked on cleanup / re-render). */
+  thumbgridPreviewUrl: string | null;
   fileName: string;
   worker: Worker | null;     // active encode worker
   encodeStartTime: number;
@@ -63,10 +78,15 @@ let state: EncodeState = {
   metadata: null,
   compressionMode: 1,
   zstdLevel: 19,
-  gopSize: 256,
+  gopSize: 255,
+  audioCodec: "flac",
+  flacLevel: 5,
+  opusBitrate: 128,
   wasmReady: false,
   encoding: false,
   result: null,
+  thumbgridAvif: null,
+  thumbgridPreviewUrl: null,
   fileName: "",
   worker: null,
   encodeStartTime: 0,
@@ -94,6 +114,19 @@ function syncSettingsControls(container: HTMLElement): void {
 
   const gopInput = container.querySelector("#gop-size") as HTMLInputElement | null;
   if (gopInput) gopInput.value = String(state.gopSize);
+  const audioToggle = container.querySelector("#audio-toggle");
+  audioToggle?.querySelectorAll(".toggle-btn").forEach((btn) => {
+    (btn as HTMLElement).classList.toggle("active", (btn as HTMLElement).dataset.value === state.audioCodec);
+  });
+  const flacSlider = container.querySelector("#flac-level") as HTMLInputElement | null;
+  const flacVal = container.querySelector("#flac-level-val");
+  if (flacSlider) flacSlider.value = String(state.flacLevel);
+  if (flacVal) flacVal.textContent = String(state.flacLevel);
+  const opusSlider = container.querySelector("#opus-bitrate") as HTMLInputElement | null;
+  const opusVal = container.querySelector("#opus-bitrate-val");
+  if (opusSlider) opusSlider.value = String(state.opusBitrate);
+  if (opusVal) opusVal.textContent = `${state.opusBitrate} kbps`;
+  updateAudioQualityUI(container);
 }
 
 // ── Memory estimation ───────────────────────────────────────────────────
@@ -151,9 +184,14 @@ export async function renderEncode(container: HTMLElement): Promise<void> {
     compressionMode: compressionMode(settings.compression),
     zstdLevel: settings.zstdLevel,
     gopSize: settings.gopSize,
+    audioCodec: settings.audioCodec,
+    flacLevel: settings.flacLevel,
+    opusBitrate: settings.opusBitrate,
     wasmReady: false,
     encoding: false,
     result: null,
+    thumbgridAvif: null,
+    thumbgridPreviewUrl: null,
     fileName: "",
     worker: null,
     encodeStartTime: 0,
@@ -287,12 +325,34 @@ const TEMPLATE = `
         </div>
         <div class="settings-section-body">
           <div class="setting-row">
+            <label class="setting-label">Audio codec</label>
+            <div class="toggle-group" id="audio-toggle">
+              <button class="toggle-btn active" data-value="flac">FLAC</button>
+              <button class="toggle-btn" data-value="opus">Opus</button>
+            </div>
+          </div>
+          <div class="setting-row" id="flac-level-row">
+            <label class="setting-label" for="flac-level">FLAC quality</label>
+            <div class="range-group">
+              <input type="range" id="flac-level" class="setting-range" min="0" max="8" value="5" />
+              <span class="range-value" id="flac-level-val">5</span>
+            </div>
+            <p class="setting-note">Lossless at every level; higher uses more CPU for smaller files.</p>
+          </div>
+          <div class="setting-row" id="opus-bitrate-row" hidden>
+            <label class="setting-label" for="opus-bitrate">Opus bitrate</label>
+            <div class="range-group">
+              <input type="range" id="opus-bitrate" class="setting-range" min="32" max="256" step="8" value="128" />
+              <span class="range-value" id="opus-bitrate-val">128 kbps</span>
+            </div>
+          </div>
+          <div class="setting-row">
             <label class="setting-label" for="gop-size">GOP size</label>
             <div class="input-group">
-              <input type="number" id="gop-size" class="setting-input" min="0" max="4096" value="256" />
+              <input type="number" id="gop-size" class="setting-input" min="0" max="4096" value="255" />
               <span class="input-suffix">frames</span>
             </div>
-            <p class="setting-note">0 = auto (256). Larger = better compression, less seek granularity.</p>
+            <p class="setting-note">0 = auto (255). Larger = better compression, less seek granularity.</p>
           </div>
         </div>
       </div>
@@ -324,9 +384,28 @@ const TEMPLATE = `
           <span class="result-detail" id="result-detail"></span>
         </div>
       </div>
+
+      <!-- Client-generated per-GOP thumbgrid (rendered inside the encode
+           worker — the same real-AVIF contact sheet an upload would ship
+           as <stem>-thumbgrid.avif). Hidden until the grid is ready. -->
+      <div class="upload-thumbgrid-preview" id="encode-thumbgrid-preview" hidden>
+        <div class="upload-thumbgrid-header">
+          <span class="fw-semibold">🖼️ Thumbnails ready</span>
+          <span class="upload-thumbgrid-caption" id="encode-thumbgrid-caption"></span>
+        </div>
+        <div class="upload-thumbgrid-scroll">
+          <img id="encode-thumbgrid-img" class="upload-thumbgrid-img"
+               alt="Per-GOP thumbnails generated during the encode" />
+        </div>
+      </div>
+
       <button id="download-btn" class="download-btn">
         <span class="download-icon">⬇</span>
         <span class="download-text">Download .zmbc</span>
+      </button>
+      <button id="download-thumbgrid-btn" class="download-btn-secondary" hidden>
+        <span class="download-icon">⬇</span>
+        <span class="download-text">Download thumbgrid .avif</span>
       </button>
 
       <button id="encode-another" class="encode-another-btn">Encode another file</button>
@@ -346,6 +425,9 @@ function bindEvents(container: HTMLElement): void {
   const fileInput = document.getElementById("file-input") as HTMLInputElement;
   const encodeBtn = document.getElementById("encode-btn") as HTMLButtonElement;
   const downloadBtn = document.getElementById("download-btn") as HTMLButtonElement;
+  const downloadThumbgridBtn = document.getElementById(
+    "download-thumbgrid-btn",
+  ) as HTMLButtonElement;
   const encodeAnother = document.getElementById("encode-another") as HTMLButtonElement;
   const backBtn = document.getElementById("encode-back") as HTMLButtonElement;
 
@@ -392,6 +474,27 @@ function bindEvents(container: HTMLElement): void {
     zstdVal.textContent = state.zstdLevel.toString();
   });
 
+  // ── Audio codec + quality ─────────────────────────────────────────
+  const audioToggle = document.getElementById("audio-toggle")!;
+  audioToggle.querySelectorAll(".toggle-btn").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      audioToggle.querySelectorAll(".toggle-btn").forEach((b) => b.classList.remove("active"));
+      (btn as HTMLElement).classList.add("active");
+      state.audioCodec = (btn as HTMLElement).dataset.value === "opus" ? "opus" : "flac";
+      updateAudioQualityUI(container);
+    });
+  });
+  const flacSlider = document.getElementById("flac-level") as HTMLInputElement;
+  flacSlider.addEventListener("input", () => {
+    state.flacLevel = parseInt(flacSlider.value, 10);
+    document.getElementById("flac-level-val")!.textContent = String(state.flacLevel);
+  });
+  const opusSlider = document.getElementById("opus-bitrate") as HTMLInputElement;
+  opusSlider.addEventListener("input", () => {
+    state.opusBitrate = parseInt(opusSlider.value, 10);
+    document.getElementById("opus-bitrate-val")!.textContent = `${state.opusBitrate} kbps`;
+  });
+
   // ── GOP size ───────────────────────────────────────────────────────
   const gopInput = document.getElementById("gop-size") as HTMLInputElement;
   gopInput.addEventListener("input", () => {
@@ -410,6 +513,23 @@ function bindEvents(container: HTMLElement): void {
     const baseName = state.fileName.replace(/\.avi$/i, "");
     a.href = url;
     a.download = `${baseName}.zmbc`;
+    document.body.appendChild(a);
+    a.click();
+    document.body.removeChild(a);
+    URL.revokeObjectURL(url);
+  });
+
+  // ── Download thumbgrid ────────────────────────────────────────────
+  // The per-GOP AVIF contact sheet rendered inside the encode worker —
+  // the same `<stem>-thumbgrid.avif` an upload would ship alongside the
+  // .zmbc, so a download-only encode can carry its thumbnails too.
+  downloadThumbgridBtn.addEventListener("click", () => {
+    if (!state.thumbgridAvif) return;
+    const url = URL.createObjectURL(state.thumbgridAvif);
+    const a = document.createElement("a");
+    const baseName = state.fileName.replace(/\.avi$/i, "");
+    a.href = url;
+    a.download = `${baseName}-thumbgrid.avif`;
     document.body.appendChild(a);
     a.click();
     document.body.removeChild(a);
@@ -443,6 +563,10 @@ function bindEvents(container: HTMLElement): void {
     state.worker = null;
     state.metadata?.free();
     state.metadata = null;
+    // Release the preview blob URL (re-render / route change).
+    if (state.thumbgridPreviewUrl) URL.revokeObjectURL(state.thumbgridPreviewUrl);
+    state.thumbgridPreviewUrl = null;
+    state.thumbgridAvif = null;
   };
 }
 
@@ -636,6 +760,14 @@ function updateUI(): void {
   zstdRow.style.display = state.compressionMode === 1 ? "flex" : "none";
 }
 
+function updateAudioQualityUI(root: ParentNode): void {
+  const flacRow = root.querySelector("#flac-level-row") as HTMLElement | null;
+  const opusRow = root.querySelector("#opus-bitrate-row") as HTMLElement | null;
+  const isOpus = state.audioCodec === "opus";
+  if (flacRow) flacRow.hidden = isOpus;
+  if (opusRow) opusRow.hidden = !isOpus;
+}
+
 // ── Encoding (Web Worker) ──────────────────────────────────────────────
 
 function startEncoding(): void {
@@ -687,7 +819,10 @@ function startEncoding(): void {
         break;
 
       case "result":
-        finishEncoding(msg.zmbcBytes as Uint8Array);
+        finishEncoding(
+          msg.zmbcBytes as Uint8Array,
+          msg.thumbgridBytes as Uint8Array | null,
+        );
         cleanupWorker();
         break;
 
@@ -711,6 +846,9 @@ function startEncoding(): void {
     compressionMode: state.compressionMode,
     zstdLevel: state.zstdLevel,
     gopSize: state.gopSize,
+    audioCodec: audioCodecMode(state.audioCodec),
+    flacLevel: state.flacLevel,
+    opusBitrate: state.opusBitrate,
   });
 }
 
@@ -726,8 +864,14 @@ function cleanupWorker(): void {
   if (encodeBtn) encodeBtn.disabled = false;
 }
 
-function finishEncoding(result: Uint8Array): void {
+function finishEncoding(result: Uint8Array, thumbgridBytes?: Uint8Array | null): void {
   state.result = result;
+  // The encode worker rendered the per-GOP AVIF contact sheet (Rust ravif,
+  // the same real-AVIF grid an upload ships as <stem>-thumbgrid.avif)
+  // before posting the result — keep it for the preview + download.
+  if (thumbgridBytes && thumbgridBytes.length > 0) {
+    state.thumbgridAvif = new Blob([thumbgridBytes as BlobPart], { type: "image/avif" });
+  }
   const elapsed = ((performance.now() - state.encodeStartTime) / 1000).toFixed(1);
 
   const progressFill = document.getElementById("progress-fill")!;
@@ -754,6 +898,34 @@ function finishEncoding(result: Uint8Array): void {
     const statusEl = document.getElementById("encode-status")!;
     statusEl.textContent = `Encoded in ${elapsed}s — ${resultSize} (saved ${ratio}%)`;
 
+    // Show the client-generated thumbgrid preview + download. The caption
+    // mirrors the fixed server geometry from the header's gop_count — here
+    // derived from the AVI probe + the GOP size the encode actually used
+    // (stride = ceil(gop/64)), matching the upload page's caption.
+    const gridBlob = state.thumbgridAvif;
+    const preview = document.getElementById("encode-thumbgrid-preview");
+    const previewImg = document.getElementById("encode-thumbgrid-img") as HTMLImageElement | null;
+    const previewCaption = document.getElementById("encode-thumbgrid-caption");
+    const downloadThumbgridBtn = document.getElementById(
+      "download-thumbgrid-btn",
+    ) as HTMLButtonElement | null;
+    if (preview && previewImg && gridBlob) {
+      const gopSize = state.gopSize || 255;
+      const gopCount = Math.ceil(meta.frame_count / gopSize);
+      const stride = gopCount > 64 ? Math.ceil(gopCount / 64) : 1;
+      const thumbCount = Math.ceil(gopCount / stride);
+      state.thumbgridPreviewUrl = URL.createObjectURL(gridBlob);
+      previewImg.src = state.thumbgridPreviewUrl;
+      if (previewCaption) {
+        const strideNote = stride > 1 ? ` · every ${stride}th GOP` : "";
+        previewCaption.textContent =
+          `${thumbCount} GOP thumbnail${thumbCount === 1 ? "" : "s"}${strideNote}`;
+      }
+      preview.hidden = false;
+    }
+    if (downloadThumbgridBtn) {
+      downloadThumbgridBtn.hidden = !gridBlob;
+    }
   }, 400);
 }
 

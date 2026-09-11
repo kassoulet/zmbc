@@ -776,6 +776,7 @@ export class Player {
         this.audio.play(audio, offset, {
           sequential,
           audioKey: `${this.decoder.lastAudioStartFrame}:${audio.byteLength}:compressed`,
+          startFrame: this.decoder.lastAudioStartFrame,
         });
       }
 

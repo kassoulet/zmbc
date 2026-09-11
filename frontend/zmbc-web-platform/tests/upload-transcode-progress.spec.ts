@@ -13,8 +13,8 @@
  * ending at exactly 1.0). The `#/upload` route consumes that via
  * `encode-worker.ts` (shared with `#/encode`).
  *
- * This spec drives a 2048-frame synthetic AVI (8 GOPs at the default
- * 256-frame GOP size) through the real `#/upload` transcode flow
+ * This spec drives a 2048-frame synthetic AVI (9 GOPs at the default
+ * 255-frame GOP size) through the real `#/upload` transcode flow
  * (drop → probe → Transcode → worker) and asserts the progress contract on
  * the upload progress UI:
  *   - the first displayed tick is small (≤10%) — proving the immediate
@@ -33,12 +33,12 @@
 import { test, expect } from "@playwright/test";
 import { buildMultiFrameAvi } from "./_avi-fixtures";
 
-/** Frames in the synthetic AVI — 8 GOPs of 256 at the default GOP size, so
- *  the per-GOP progress contract yields 1 initial + 8 GOP ticks. */
+/** Frames in the synthetic AVI — 9 GOPs at the default 255-frame GOP size, so
+ *  the per-GOP progress contract yields 1 initial + 9 GOP ticks. */
 const FRAME_COUNT = 2048;
 
 /** Expected ticks: the immediate pre-work tick plus one per sealed GOP. */
-const MIN_TICKS = 1 + Math.ceil(FRAME_COUNT / 256);
+const MIN_TICKS = 1 + Math.ceil(FRAME_COUNT / 255);
 
 /** Synthetic many-frame AVI built at spec-load time (no disk fixture needed). */
 const AVI_BUFFER = Buffer.from(buildMultiFrameAvi(FRAME_COUNT));
@@ -157,7 +157,7 @@ test.describe("upload AVI transcode progress", () => {
     }
 
     // 3. One tick per sealed GOP plus the immediate pre-work tick — the
-    //    per-GOP contract (2048 frames ÷ 256-frame GOP = 8 GOPs → ≥ 9
+    //    per-GOP contract (2048 frames ÷ 255-frame GOP = 9 GOPs → ≥ 10
     //    distinct percentages). A single lump at the end regresses the
     //    frozen-bar fix this test exists to fence.
     expect(

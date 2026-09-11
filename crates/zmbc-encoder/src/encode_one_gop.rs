@@ -40,8 +40,7 @@
 //!
 //! This is the single shared hot-path for GOP-atomic encoding — both
 //! callers should go through it so the wire bytes are byte-identical
-//! (any divergence would surface as a per-GOP CRC mismatch and a
-//! whole-stream CRC mismatch).
+//! (any divergence would surface as a per-chunk CRC mismatch).
 //!
 //! The 14-argument signature is dictated by the streaming worker (width,
 //! height, pixel_format, compression, zstd_level, zlib_level, frames,

@@ -207,13 +207,13 @@ Located in `zmbc-core/tests/`. Each file is a separate test binary.
 - Requires `ffmpeg` + `ffprobe` on PATH; skips cleanly if missing
 
 #### `info_footer_details_wireup.rs`
-**What it tests:** `SeekableZmbcReader` footer-invariant contract — the reader caches the whole-stream CRC at construction time.
+**What it tests:** `SeekableZmbcReader` at-start ZIDX index invariants — replaced the whole-stream CRC with per-chunk CRCs, so this covers the structural checks that remain (entry count, per-GOP size round-trips, partition invariant, GOP offset prefix-sums).
 
 | Test | What it covers |
 |------|---------------|
-| `footer_index_structural_invariants_for_uniform_gops` | Cached CRC = trailer CRC, Σ GOP sizes = frame region, per-GOP byte-exact sizes |
+| `footer_index_structural_invariants_for_uniform_gops` | Σ GOP sizes = frame region (partition invariant), per-GOP byte-exact sizes, uniform-GOP entry count |
 | `footer_index_gop_offset_matches_prefix_sum` | `gop_offset(idx)` = HEADER_SIZE + cumulative previous block sizes |
-| `computed_stream_crc_is_deterministic_across_reopens` | Two opens of same bytes → same cached CRC; matches independent recompute |
+| `computed_stream_crc_is_deterministic_across_reopens` | Two independent opens → same header + index entries (legacy name — the stream CRC it referenced was removed in ) |
 
 **Data:** Synthetic 16×16 RGB565, 5 GOPs × 4 frames, assembled in-process with CRC-32C tracking. No external files.
 
@@ -393,7 +393,7 @@ codec-aware `audio_ok` fix.
 
 | Test | What it covers |
 |------|---------------|
-| `verify_all_reference_fixtures` | `#[ignore]` — spawns `zmbc-encoder verify` on each `.zmbc` file; asserts: whole-stream CRC, per-GOP CRC, video decode of every frame, FLAC pipeline. Panics if any file fails. |
+| `verify_all_reference_fixtures` | `#[ignore]` — spawns `zmbc-encoder verify` on each `.zmbc` file; asserts: per-chunk CRC, video decode of every frame, FLAC pipeline. Panics if any file fails. |
 
 Run:
 ```bash
@@ -589,6 +589,26 @@ cargo test -p zmbc-decoder-wasm
 
 ---
 
+### zmbc-encoder-wasm (WASM)
+
+Unit tests in `zmbc-encoder-wasm/src/thumbgrid.rs` + `src/lib.rs` (behind
+`#[cfg(test)]`). The thumbgrid module mirrors `zmbc-inspect thumbgrid` as an
+in-memory function and pins the shared geometry contract:
+- `stride_and_cell_count_match_the_cli` — stride/cell-count math ≤ 64 cells
+  (identical to the CLI + web player `MAX_SERVER_THUMBS`)
+- `renders_avif_contact_sheet_for_all_gops` — 2 GOPs → 1280×120 AVIF
+  (ftyp `avif` brand + `ispe` dims parsed)
+- `caps_grid_at_64_cells_sampling_every_second` — 66 GOPs → 33 cells →
+  1280×600 (stride 2, last cell = final GOP's keyframe)
+- `decodes_only_sampled_keyframes` — same grid geometry when decoding only
+  the sampled keyframes (never one per GOP)
+- `rejects_empty_input` / `rejects_garbage_input`
+
+The crate is wasm32-only (excluded from the workspace); run tests on the
+host with `cargo test --manifest-path crates/zmbc-encoder-wasm/Cargo.toml`.
+
+---
+
 ### TypeScript tests
 
 #### `zmbc-web-platform/src/decoder.test.ts`
@@ -600,6 +620,25 @@ cd zmbc-web-platform && npx vitest run
 ```
 
 **Data:** Uses `tests/fixtures/gop_3frames.zmbc` — a small 3-frame test fixture.
+
+#### Upload thumbgrid browser specs (Playwright)
+- `upload-thumbgrid-preview.spec.ts` — drives the real `#/upload` transcode
+  against a synthetic AVI and asserts the result card previews a **real AVIF**
+  contact sheet (blob URL the browser actually decodes; ftyp `avif` brand,
+  never a canvas PNG fallback) with the server-geometry caption.
+- `upload-direct-thumbgrid.spec.ts` — drives the direct `.zmbc` upload path
+  with mocked presign relay + S3 and asserts the client-rendered
+  `<stem>-thumbgrid.avif` rides up alongside the `.zmbc` (plus the
+  `.meta.json` sidecar).
+- `encode-thumbgrid-preview.spec.ts` — drives the real `#/encode` flow
+  against a synthetic AVI and asserts the result card previews the
+  worker-rendered grid (real AVIF decode) and downloads
+  `<stem>-thumbgrid.avif` with genuinely AVIF bytes.
+
+**Run:**
+```bash
+cd zmbc-web-platform && npx playwright test tests/upload-thumbgrid-preview.spec.ts tests/upload-direct-thumbgrid.spec.ts tests/encode-thumbgrid-preview.spec.ts
+```
 
 ### Bash script tests (bats)
 

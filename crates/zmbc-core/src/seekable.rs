@@ -191,6 +191,9 @@ impl<R: Read + Seek> SeekableZmbcReader<R> {
                     self.header.flags.has_per_gop_time_audio_block(),
                 )?
                 .ok_or(ZmbzError::EmptyFrame)?;
+                // §3.2: the GOP's own dims must not exceed the header's —
+                // callers size their decoder from them.
+                gop.validate_against_header(&self.header)?;
                 self.next_block_index += 1;
                 return Ok(Some(ContainerBlock::Gop(gop)));
             }
@@ -270,6 +273,11 @@ impl<R: Read + Seek> SeekableZmbcReader<R> {
             let gop_start = index.gop_start_frame(kf_idx);
             (gop, gop_start)
         };
+
+        // §3.2: reject a GOP claiming dimensions larger than the header
+        // before `ZmbzDecoder::new_with_pixel_format` below sizes
+        // `prev_frame` + `rgba_scratch` from them.
+        gop.validate_against_header(&self.header)?;
 
         let k = gop.frame_count as usize;
         let offset_in_gop = target_us
@@ -663,6 +671,76 @@ mod tests {
 
         write_chunk(&mut buf, b"GOP\0", &block_bytes).unwrap();
         buf
+    }
+
+    /// A chunked file whose header says 8x8 but whose single GOP lead-in
+    /// declares `gop_dims` — under `MAX_DIMENSION`, so `read_gop_block`'s
+    /// absolute cap lets it through, but larger than the header advertises.
+    /// The chunk CRC is computed over the patched bytes, exactly as a
+    /// crafted file would carry it.
+    fn write_zmbc_gop_chunked_oversized_gop(gop_w: u16, gop_h: u16) -> Vec<u8> {
+        use crate::chunk::write_chunk;
+        use crate::gop_block::{GopAudioStream, GopBlock, GopVideoStream};
+
+        let mut header = make_header(8, 8, 1);
+        header.gop_count = 1;
+        let mut header_buf = Vec::new();
+        header.write(&mut header_buf).unwrap();
+
+        let video = GopVideoStream {
+            gop_video_compressed: 0,
+            gop_video_uncompressed: 0,
+            keyframe_decompressed: 0,
+            gop_video_payload: Vec::new(),
+        };
+        let block = GopBlock::with_audio(1, video, GopAudioStream::default(), gop_w, gop_h, 0xFF);
+        let mut block_bytes = Vec::new();
+        block.write(&mut block_bytes).unwrap();
+
+        let mut buf = Vec::new();
+        write_chunk(&mut buf, b"ZMBC", &header_buf[4..]).unwrap();
+        let mut zidx_content = Vec::new();
+        zidx_content.extend_from_slice(&1u32.to_le_bytes());
+        zidx_content
+            .extend_from_slice(&((CHUNK_HEADER_SIZE + block_bytes.len()) as u32).to_le_bytes());
+        zidx_content.push(1u8);
+        write_chunk(&mut buf, b"ZIDX", &zidx_content).unwrap();
+        write_chunk(&mut buf, b"GOP\0", &block_bytes).unwrap();
+        buf
+    }
+
+    /// The spec's `gop_width <= header.width` rule, enforced on the path
+    /// that actually allocates: `seek_to_frame` builds a `ZmbzDecoder` sized
+    /// to the GOP's own dims. A 4096x4096 GOP under an 8x8 header is a
+    /// 64 MiB framebuffer the header gave no warning of.
+    #[test]
+    fn seek_to_frame_rejects_a_gop_larger_than_the_header() {
+        let buf = write_zmbc_gop_chunked_oversized_gop(4096, 4096);
+        let mut reader = SeekableZmbcReader::new(Cursor::new(buf)).unwrap();
+
+        let err = reader
+            .seek_to_frame(0)
+            .expect_err("a GOP larger than the header must be rejected before decode");
+        assert!(
+            matches!(err, ZmbzError::GopDimensionsOutOfRange { .. }),
+            "expected GopDimensionsOutOfRange, got {err:?}"
+        );
+    }
+
+    /// Same rule on the sequential walk, which hands the block to callers
+    /// that then size their own decoder from it.
+    #[test]
+    fn next_frame_rejects_a_gop_larger_than_the_header() {
+        let buf = write_zmbc_gop_chunked_oversized_gop(4096, 4096);
+        let mut reader = SeekableZmbcReader::new(Cursor::new(buf)).unwrap();
+
+        let err = reader
+            .next_frame()
+            .expect_err("a GOP larger than the header must be rejected on the sequential walk");
+        assert!(
+            matches!(err, ZmbzError::GopDimensionsOutOfRange { .. }),
+            "expected GopDimensionsOutOfRange, got {err:?}"
+        );
     }
 
     #[test]

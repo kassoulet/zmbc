@@ -19,7 +19,7 @@ name: CI
 
 on:
   push:
-    branches: [main]
+    branches: [develop, main]
   pull_request:
 
 concurrency:
@@ -238,6 +238,18 @@ jobs:
             --test e2e_verify_all_fixtures \
             -- --ignored --nocapture
 
+      - name: Run encode-farm Python tests
+        # The farm's Pouet lookup parses a third-party API whose response shape
+        # is not pinned: it returns `results` as an object keyed by prod id,
+        # and parsing it as an array broke every metadata job while the farm
+        # still looked healthy (the failure is swallowed into a log line).
+        # These tests are assertions-only and stub urlopen, so they need no
+        # network and no pytest — only pyyaml, for app.py's import.
+        working-directory: backend/zmbc-encode-farm
+        run: |
+          python3 -m pip install --quiet -r requirements.txt
+          python3 test_pouet.py
+
   web:
     name: zmbc-web-platform (tsc + build + wasm-encoder test)
     runs-on: ubuntu-latest
@@ -299,10 +311,36 @@ jobs:
         # specs are excluded via `testIgnore` in playwright.config.ts
         # because they load captures from the gitignored lowres-platform
         # media dir, which a public checkout does not have.
-        run: npx playwright install --with-deps chromium
+        #
+        # firefox and webkit are installed too, but they run only
+        # `browser-matrix.spec.ts` (see the `projects` block in
+        # playwright.config.ts) — that spec is the cross-browser support guard:
+        # it asserts an Opus fixture decodes with 0 silent GOPs, which is the
+        # one failure mode the player degrades *silently* (there is no wasm
+        # Opus fallback, so a browser losing WebCodecs AudioDecoder just goes
+        # quiet). `--with-deps` is what pulls webkit's system packages
+        # (libmanette et al); a plain `install` leaves webkit unable to launch.
+        run: npx playwright install --with-deps chromium firefox webkit
 
       - name: Run Playwright browser E2E tests
         # The Vite dev server is started by Playwright's `webServer` block
         # (probe: /src/main.ts). `reuseExistingServer: !CI` forces a fresh
         # server on the runner.
+        #
+        # PW_WEBKIT enables the webkit project (opt-in so a dev box that has
+        # not run `install --with-deps webkit` is not broken by default).
+        env:
+          PW_WEBKIT: "1"
         run: npx playwright test
+
+      - name: Native-verify the web-encoded Opus capture
+        # The opus-transcode e2e (chromium project) saves its browser-encoded
+        # .zmbc to test-results/opus-web.zmbc. Verify it with the native Rust
+        # tooling so the two-phase web pipeline (WebCodecs AudioEncoder →
+        # wasm muxer) is held to the same spec-conformance bar as the encode
+        # farm path: §6.35 packet tables, per-GOP CRC-32C, header fields.
+        working-directory: .
+        run: |
+          cargo build --release -p zmbc-inspect
+          target/release/zmbc-inspect validate \
+            frontend/zmbc-web-platform/test-results/opus-web.zmbc

@@ -16,8 +16,9 @@ Shell and Python helpers for working with the ZMBC pipeline.
 | `zmbc-encode.sh` | Batch-encode `.mkv` → `.zmbc` with GOP/Opus variants in parallel |
 | `zmbc-concat.sh` | Concatenate multi-file captures into one `.zmbc` (probes + groups by spec) |
 | `_zmbc-concat-lib.sh` | Shared grouping/probing helpers sourced by the two scripts above — not run directly |
-| `zmbv-repack.sh` | Re-pack one DOSBox ZMBV+PCM `.avi` → ZMBV zlib-9 + FLAC in Matroska |
+| `zmbv-repack.sh` | Re-pack one DOSBox ZMBV+PCM `.avi` → ZMBV zlib-9 + FLAC in Matroska (lossless) |
 | `zmbv-repack-all.sh` | Batch wrapper over `zmbv-repack.sh` for a whole directory |
+| `zmbv-to-av1.sh` | Transcode one DOSBox ZMBV+PCM `.avi` → AV1 + Opus 128k in Matroska (lossy; libaom 4:4:4 CRF 20 with the screen-content tools, tuned for low-res game captures) |
 | `zmbv-cut-avi.py` | Trim a ZMBV `.avi` to a frame range (fixture prep) |
 
 ## Guards (pre-commit / CI)

@@ -13,6 +13,7 @@
 import { describe, it, expect, afterEach } from "vitest";
 
 import {
+  audioCodecMode,
   compressionMode,
   describeTranscodeSettings,
   hasForcedTranscodeSettings,
@@ -27,6 +28,9 @@ const CODE_DEFAULTS: TranscodeSettings = {
   compression: "zstd",
   zstdLevel: 19,
   gopSize: 256,
+  audioCodec: "flac",
+  flacLevel: 5,
+  opusBitrate: 128,
 };
 
 /** Clear every runtime global so each test starts from the build-time default. */
@@ -47,6 +51,9 @@ describe("resolveTranscodeSettings", () => {
       compression: "zstd",
       zstdLevel: 15,
       gopSize: 256,
+      audioCodec: "flac",
+      flacLevel: 5,
+      opusBitrate: 128,
     });
   });
 
@@ -57,6 +64,9 @@ describe("resolveTranscodeSettings", () => {
       compression: "zstd",
       zstdLevel: 22,
       gopSize: 128, // not forced → falls through to the configured default
+      audioCodec: "flac",
+      flacLevel: 5,
+      opusBitrate: 128,
     });
   });
 
@@ -66,6 +76,9 @@ describe("resolveTranscodeSettings", () => {
       compression: "zlib",
       zstdLevel: 3,
       gopSize: 64,
+      audioCodec: "flac", // not forced → code default
+      flacLevel: 5,
+      opusBitrate: 128,
     });
   });
 
@@ -75,6 +88,9 @@ describe("resolveTranscodeSettings", () => {
       compression: "zstd",
       zstdLevel: 19,
       gopSize: 256,
+      audioCodec: "flac",
+      flacLevel: 5,
+      opusBitrate: 128,
     });
   });
 });
@@ -93,6 +109,27 @@ describe("hasForcedTranscodeSettings", () => {
   it("is true when any forced field is present", () => {
     window.ZMBC_TRANSCODE_FORCED = { gopSize: 128 };
     expect(hasForcedTranscodeSettings()).toBe(true);
+  });
+
+  it("is true when only audioCodec is forced", () => {
+    window.ZMBC_TRANSCODE_FORCED = { audioCodec: "opus" };
+    expect(hasForcedTranscodeSettings()).toBe(true);
+  });
+});
+
+// ═══════════════════════════════════════════════════════════════
+describe("audioCodec setting", () => {
+  it("accepts flac and opus, drops anything else", () => {
+    window.ZMBC_TRANSCODE_DEFAULTS = { audioCodec: "opus" };
+    expect(transcodeDefaults()).toEqual({ audioCodec: "opus" });
+    window.ZMBC_TRANSCODE_DEFAULTS = { audioCodec: "mp3" } as never;
+    expect(transcodeDefaults()).toEqual({});
+  });
+
+  it("forced audioCodec wins over configured defaults", () => {
+    window.ZMBC_TRANSCODE_DEFAULTS = { audioCodec: "flac" };
+    window.ZMBC_TRANSCODE_FORCED = { audioCodec: "opus" };
+    expect(resolveTranscodeSettings(CODE_DEFAULTS).audioCodec).toBe("opus");
   });
 });
 
@@ -128,12 +165,32 @@ describe("helpers", () => {
     expect(compressionMode("zstd")).toBe(1);
   });
 
+  it("audioCodecMode maps names to encoder numbers", () => {
+    expect(audioCodecMode("flac")).toBe(0);
+    expect(audioCodecMode("opus")).toBe(1);
+  });
+
   it("describeTranscodeSettings renders a readable summary", () => {
     expect(
-      describeTranscodeSettings({ compression: "zstd", zstdLevel: 19, gopSize: 256 }),
-    ).toBe("Zstd · level 19 · 256 frames");
+      describeTranscodeSettings({
+        compression: "zstd",
+        zstdLevel: 19,
+        gopSize: 256,
+        audioCodec: "flac",
+        flacLevel: 5,
+        opusBitrate: 128,
+      }),
+    ).toBe("Zstd · level 19 · 256 frames · FLAC level 5");
+
     expect(
-      describeTranscodeSettings({ compression: "zlib", zstdLevel: 6, gopSize: 0 }),
-    ).toBe("Zlib · level 6 · auto frames");
+      describeTranscodeSettings({
+        compression: "zlib",
+        zstdLevel: 6,
+        gopSize: 0,
+        audioCodec: "opus",
+        flacLevel: 5,
+        opusBitrate: 128,
+      }),
+    ).toBe("Zlib · level 6 · auto frames · Opus 128 kbps");
   });
 });

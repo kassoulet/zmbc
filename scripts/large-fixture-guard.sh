@@ -25,7 +25,7 @@
 #
 # Edge cases handled:
 #   - Deletion push (local_sha is all-zero): skipped, no blobs to size-check.
-#   - New branch (remote_sha is all-zero): diff against origin/main if it
+#   - New branch (remote_sha is all-zero): diff against origin/develop if it
 #     exists locally, otherwise enumerate the entire tree at local_sha (still
 #     enforces the threshold for every file in the new history).
 #   - Force-push history rewrite: a per-file diff picks up large ADDITIONS;
@@ -54,8 +54,8 @@ while IFS=' ' read -r local_ref local_sha remote_ref remote_sha; do
 
     # First push of a new branch, or force-push into an empty remote ref slot.
     if [[ "$remote_sha" =~ ^0+x?$ ]]; then
-        if git rev-parse --verify --quiet origin/main >/dev/null 2>&1; then
-            base_sha="origin/main"
+        if git rev-parse --verify --quiet origin/develop >/dev/null 2>&1; then
+            base_sha="origin/develop"
         else
             base_sha=""
         fi

@@ -3,45 +3,151 @@
  * responsive during long encodes on large AVI files.
  *
  * Protocol (postMessage):
- *   Main → Worker:  { type: "encode", aviBytes, compressionMode, zstdLevel, gopSize }
- *   Worker → Main:  { type: "result", zmbcBytes }       — success
+ *   Main → Worker:  { type: "encode", aviBytes, compressionMode, zstdLevel,
+ *                     gopSize, audioCodec? }            — FLAC path (default)
+ *   Main → Worker:  { type: "encode", …, audioCodec: 1 } — two-phase Opus:
+ *                     phase 1 pre-encodes the audio with WebCodecs
+ *                     `AudioEncoder` (libopus can't compile to wasm32) and
+ *                     phase 2 muxes the raw §6.35 packet tables with
+ *                     `encode_avi_with_audio_codec`.
+ *   Main → Worker:  { type: "thumbgrid", zmbcBytes }    — render a per-GOP
+ *                     AVIF contact sheet from an already-encoded .zmbc
+ *                     (direct uploads — the transcode flow renders the grid
+ *                     inside the same wasm call below).
+ *   Worker → Main:  { type: "progress", progress, phase?: "audio" | "mux" }
+ *   Worker → Main:  { type: "result", zmbcBytes, thumbgridBytes? }
+ *                                                       — success; the
+ *                     per-GOP AVIF contact sheet (real AVIF via Rust ravif,
+ *                     never canvas) rides along when rendering succeeded
+ *   Worker → Main:  { type: "thumbgridResult", thumbgridBytes }
+ *   Worker → Main:  { type: "thumbgridError", message }
  *   Worker → Main:  { type: "error", message }           — failure
  *
  * The worker dynamically imports the `zmbc-encoder-wasm` wasm module and
- * initialises it once on the first `encode` message.
+ * initialises it once on the first request that needs it.
  */
 
 import { dbg } from "./debug";
+import { preencodeAviOpus } from "./opus-encode";
 
 let wasmReady = false;
 let encodeStartTime = 0;
 let gopCount = 0;
 
+interface EncodeMessage {
+  type: "encode";
+  aviBytes?: Uint8Array;
+  compressionMode?: number;
+  zstdLevel?: number;
+  gopSize?: number;
+  /** 0 = FLAC (wasm-encoded, default), 1 = Opus (two-phase, see above). */
+  audioCodec?: number;
+  /** Audio stream facts from `probe_avi_details` — required for Opus. */
+  audioChannels?: number;
+  audioSampleRate?: number;
+  /** FLAC compression effort (0–8), ignored for Opus. */
+  flacLevel?: number;
+  /** Opus target bitrate in kbps (32–256). */
+  opusBitrate?: number;
+}
+
+interface ThumbgridMessage {
+  type: "thumbgrid";
+  zmbcBytes?: Uint8Array;
+}
+
+/** Lazily initialise (once) and return the encoder wasm module namespace. */
+async function encoderModule(): Promise<any> {
+  const mod = await import("zmbc-encoder-wasm");
+  if (!wasmReady) {
+    await mod.default();
+    wasmReady = true;
+    dbg("[encode-worker] WASM initialized");
+  }
+  return mod;
+}
+
+/**
+ * Render a per-GOP AVIF contact sheet from an already-encoded .zmbc via
+ * the Rust `render_zmbc_thumbgrid` (ravif — real AVIF in every browser,
+ * no canvas dependency). Runs off the main thread; posts
+ * `thumbgridResult` with the AVIF bytes, or `thumbgridError` on failure.
+ */
+async function handleThumbgridRequest(zmbcBytes: Uint8Array | undefined): Promise<void> {
+  if (!zmbcBytes) {
+    self.postMessage({ type: "thumbgridError", message: "thumbgrid request missing zmbcBytes" });
+    return;
+  }
+  // De-duplicate concurrent thumbgrid renders (same class of guard as the
+  // encode path).
+  if ((self as any).__thumbgrid) return;
+  (self as any).__thumbgrid = true;
+  try {
+    dbg(`[encode-worker] Rendering thumbgrid from ${zmbcBytes.length.toLocaleString()} bytes…`);
+    const mod = await encoderModule();
+    const grid = mod.render_zmbc_thumbgrid(zmbcBytes);
+    dbg(`[encode-worker] Thumbgrid rendered: ${grid.length.toLocaleString()} bytes AVIF`);
+    self.postMessage({ type: "thumbgridResult", thumbgridBytes: grid as Uint8Array });
+  } catch (e: any) {
+    console.error("[encode-worker] Thumbgrid generation failed:", e?.message ?? String(e));
+    self.postMessage({ type: "thumbgridError", message: e?.message ?? String(e) });
+  } finally {
+    (self as any).__thumbgrid = false;
+  }
+}
+
 self.onmessage = async (e: MessageEvent) => {
-  const data = e.data;
-  if (!data || data.type !== "encode") return;
+  const data = e.data as EncodeMessage | ThumbgridMessage;
+  if (!data) return;
+
+  if (data.type === "thumbgrid") {
+    await handleThumbgridRequest((data as ThumbgridMessage).zmbcBytes);
+    return;
+  }
+  if (data.type !== "encode") return;
 
   // De-duplicate: ignore messages after the first active encode.
   if ((self as any).__encoding) return;
   (self as any).__encoding = true;
 
   try {
+    const audioCodec = data.audioCodec === 1 ? 1 : 0;
     dbg("[encode-worker] Encode request received", {
       aviBytes: `${((data.aviBytes?.length || 0) / 1024 / 1024).toFixed(1)} MB`,
       compressionMode: data.compressionMode === 1 ? "zstd" : "zlib",
       zstdLevel: data.zstdLevel,
       gopSize: data.gopSize,
+      audioCodec: audioCodec === 1 ? "opus" : "flac",
+      flacLevel: data.flacLevel ?? 5,
+      opusBitrate: data.opusBitrate ?? 128,
     });
 
-    // Single dynamic import — the module namespace contains everything.
-    const mod = await import("zmbc-encoder-wasm");
-    dbg("[encode-worker] WASM module loaded");
-
-    if (!wasmReady) {
-      await mod.default();
-      wasmReady = true;
-      dbg("[encode-worker] WASM initialized");
+    // ── Phase 1 (Opus only): browser-side audio pre-encode ─────────────
+    // No wasm needed for this phase; run it before the module import so a
+    // codec-1 request still makes progress if the wasm fetch is slow.
+    let opusAudioJson: string | null = null;
+    if (audioCodec === 1) {
+      const aviBytes = data.aviBytes;
+      if (!aviBytes) throw new Error("encode request missing aviBytes");
+      dbg("[encode-worker] Opus phase 1: pre-encoding audio with AudioEncoder…");
+      const pre = await preencodeAviOpus({
+        aviBytes,
+        gopSize: data.gopSize ?? 255,
+        audioChannels: data.audioChannels ?? 2,
+        audioSampleRate: data.audioSampleRate ?? 44100,
+        opusBitrateKbps: data.opusBitrate ?? 128,
+        onProgress: (fraction) => {
+          self.postMessage({ type: "progress", progress: fraction * 0.5, phase: "audio" });
+        },
+      });
+      void pre;
+      opusAudioJson = pre.json;
+      dbg(
+        `[encode-worker] Opus phase 1 done: ${pre.gopCount} GOP table(s), preSkip ${pre.preSkip}`,
+      );
     }
+
+    const mod = await encoderModule();
 
     encodeStartTime = performance.now();
     gopCount = 0;
@@ -51,20 +157,30 @@ self.onmessage = async (e: MessageEvent) => {
     // tick to the main thread via postMessage.
     dbg("[encode-worker] Starting encode…");
 
-    const result = mod.encode_avi_with_progress(
-      data.aviBytes,
-      data.compressionMode,
-      data.zstdLevel,
-      data.gopSize,
-      // Per-GOP progress callback — forwards fraction (0.0–1.0) to the UI
-      (progress: number) => {
-        gopCount++;
-        const elapsed = ((performance.now() - encodeStartTime) / 1000).toFixed(1);
-        dbg(
-          `[encode-worker] GOP ${gopCount} done — ${Math.round(progress * 100)}% overall (${elapsed}s elapsed)`,
-        );
-        self.postMessage({ type: "progress", progress });
-      },
+    const reportMuxProgress = (progress: number) => {
+      gopCount++;
+      const elapsed = ((performance.now() - encodeStartTime) / 1000).toFixed(1);
+      dbg(
+        `[encode-worker] GOP ${gopCount} done — ${Math.round(progress * 100)}% overall (${elapsed}s elapsed)`,
+      );
+      // Opus: mux is phase 2 → map onto the upper half of the bar.
+      const mapped = audioCodec === 1 ? 0.5 + progress * 0.5 : progress;
+      self.postMessage({ type: "progress", progress: mapped, phase: "mux" });
+    };
+
+    // The quality-aware entry point handles both codecs: FLAC uses the
+    // selected lossless compression effort, while Opus consumes the
+    // browser-pre-encoded packet tables above.
+    const result: Uint8Array = mod.encode_avi_with_audio_codec_quality(
+      data.aviBytes!,
+      data.compressionMode ?? 1,
+      data.zstdLevel ?? 19,
+      data.gopSize ?? 255,
+      reportMuxProgress,
+      null,
+      audioCodec,
+      opusAudioJson,
+      data.flacLevel ?? 5,
     );
 
     const totalTime = ((performance.now() - encodeStartTime) / 1000).toFixed(1);
@@ -73,9 +189,28 @@ self.onmessage = async (e: MessageEvent) => {
       `[encode-worker] Encode complete: ${resultSize} in ${totalTime}s (${gopCount} GOPs)`,
     );
 
+    // ── Thumbgrid: render the per-GOP AVIF contact sheet NOW, off the main
+    // thread, from the bytes already in this worker's memory (the upload
+    // page ships it as <stem>-thumbgrid.avif so the studio has thumbnails
+    // the moment the upload lands — no server-side wait). Real AVIF via
+    // Rust ravif, so every browser gets the higher-quality client grid.
+    // Best-effort: a failure must never fail the encode.
+    let thumbgridBytes: Uint8Array | null = null;
+    try {
+      thumbgridBytes = mod.render_zmbc_thumbgrid(result) as Uint8Array;
+      dbg(
+        `[encode-worker] Thumbgrid rendered: ${(thumbgridBytes.length / 1024).toFixed(0)} KB AVIF`,
+      );
+    } catch (e: any) {
+      console.warn(
+        "[encode-worker] Thumbgrid generation failed (non-fatal):",
+        e?.message ?? String(e),
+      );
+    }
+
     // Transfer the result buffer to avoid copying back to the main thread.
     self.postMessage(
-      { type: "result", zmbcBytes: result },
+      { type: "result", zmbcBytes: result, thumbgridBytes },
       { transfer: [result.buffer as ArrayBuffer] },
     );
   } catch (e: any) {

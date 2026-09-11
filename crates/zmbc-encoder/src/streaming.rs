@@ -158,7 +158,12 @@ fn reserved_zidx_entries(probes: &[crate::ffmpeg::VideoProbe], interval_frames: 
             } else {
                 0
             };
-            let frames = exact.max(estimated).max(1);
+            // Exact counts are authoritative (native ZMBV chunk count or
+            // ffprobe -count_frames); the duration×fps estimate is only a
+            // fallback when none is present. max() would let a duration
+            // inflated by a longer audio stream override a correct,
+            // smaller video frame count.
+            let frames = if exact > 0 { exact } else { estimated.max(1) };
             // Exact counts reserve exactly; estimated counts get +1 GOP
             // of margin for sub-interval frame-count error.
             let gops = frames.div_ceil(interval);
@@ -772,7 +777,9 @@ pub(crate) fn run_encode_from_video(
     }
     let meta_content: Option<Vec<u8>> = if !effective_meta.is_empty() {
         let meta = zmbc_core::Metadata::from_pairs(&effective_meta);
-        let content = zmbc_core::write_metadata(&meta);
+        // a delimiter-violating tag is a hard error rather than a
+        // silently corrupt META chunk (see `write_metadata`).
+        let content = zmbc_core::write_metadata(&meta).map_err(|e| format!("write META: {e}"))?;
         if content.is_empty() {
             None
         } else {
@@ -1367,8 +1374,8 @@ pub(crate) fn run_encode_from_video(
     // reconciler's `if actual == declared` short-circuit would then skip
     // the back-patch (returning `Ok(0)`) and the on-disk header stays at
     // 0. Force the counter here so the reconciler sees the true count
-    // and writes it. The stream CRC domain is unchanged — that CRC is
-    // hashed byte-by-byte from the underlying writes, not derived from
+    // and writes it. This counter isn't part of any CRC — per-chunk CRCs
+    // are hashed byte-by-byte from the underlying writes, not derived from
     // this counter.
     footer.recorded_frame_count = total_frames as u32;
     let actual_count = reconcile_written_frame_count(
@@ -1819,6 +1826,16 @@ mod tests {
         // duration says 60 frames, exact count says 90 → 90 @ interval 30 = 3.
         let probes = vec![probe(Some(90), 2.0)];
         assert_eq!(reserved_zidx_entries(&probes, 30), 3);
+    }
+
+    /// Regression: a duration estimate inflated by a longer audio stream
+    /// must not override a correct, smaller exact video count. The Opus
+    /// e2e clip has 30 video frames but a copied audio stream whose
+    /// duration implies ~2498 frames — reserving 228 GOPs instead of 3.
+    #[test]
+    fn exact_count_wins_over_inflated_duration_estimate() {
+        let probes = vec![probe(Some(30), 100.0)]; // duration implies 3000 frames
+        assert_eq!(reserved_zidx_entries(&probes, 11), 3);
     }
 
     /// Zero-duration unknown sources still floor at 1 GOP (never 0).

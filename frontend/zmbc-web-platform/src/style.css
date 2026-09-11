@@ -2608,6 +2608,32 @@ html.colour-rainbow {
   font-size: 18px;
 }
 
+/* Secondary download (the per-GOP thumbgrid .avif on the encode result
+   card) — outline variant of .download-btn, stacked below the primary. */
+.download-btn-secondary {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  width: 100%;
+  padding: 10px 24px;
+  margin-top: 8px;
+  background: transparent;
+  color: var(--accent);
+  border: 1px solid var(--accent);
+  border-radius: 8px;
+  font-family: inherit;
+  font-size: 14px;
+  font-weight: bold;
+  cursor: pointer;
+  transition: all 0.2s;
+}
+
+.download-btn-secondary:hover {
+  background: var(--accent);
+  color: #0a0a0a;
+}
+
 /* ── Save to collection ──────────────────────────────────────────── */
 
 .save-to-collection-btn {
@@ -4594,6 +4620,45 @@ html.colour-rainbow {
   font-size: 13px;
   color: var(--text);
   font-variant-numeric: tabular-nums;
+}
+
+/* Client-generated thumbgrid preview (rendered during the transcode — the
+   exact contact sheet uploaded as <stem>-thumbgrid.avif). */
+.upload-thumbgrid-preview {
+  margin-bottom: 20px;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  overflow: hidden;
+  background: var(--bg-card);
+}
+
+.upload-thumbgrid-header {
+  display: flex;
+  align-items: baseline;
+  gap: 10px;
+  padding: 10px 14px;
+  border-bottom: 1px solid var(--border);
+  font-size: 13px;
+  color: var(--text);
+}
+
+.upload-thumbgrid-caption {
+  font-size: 12px;
+  color: var(--text-muted);
+  font-variant-numeric: tabular-nums;
+}
+
+.upload-thumbgrid-scroll {
+  overflow: auto;
+  max-height: 320px;
+  padding: 10px;
+}
+
+.upload-thumbgrid-img {
+  display: block;
+  max-width: 100%;
+  height: auto;
+  border-radius: 2px;
 }
 
 .upload-transcode-actions {

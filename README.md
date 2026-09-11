@@ -1,6 +1,6 @@
 # ZMBC Video Platform — Archive, serve, and play pixel-perfect captures
 
-[![CI](https://github.com/kassoulet/zmbc/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/kassoulet/zmbc/actions)
+[![CI](https://github.com/kassoulet/zmbc/actions/workflows/ci.yml/badge.svg?branch=develop)](https://github.com/kassoulet/zmbc/actions)
 [![Rust](https://img.shields.io/badge/MSRV-1.97.0-dea584?logo=rust&logoColor=white)](rust-toolchain.toml)
 [![License](https://img.shields.io/badge/license-MIT%2FApache--2.0-blue)](LICENSE-MIT)
 [![Built with DeepSeek](https://vibecoded.fyi/badges/terminal/llms/deepseek.svg)](https://vibecoded.fyi/)
@@ -30,7 +30,7 @@ zmbc-encoder encode --from-video capture.avi -o archive.zmbc
 | Video | zlib-3 (stateful) | zstd-19 (planar + SUB pre-filter) |
 | Audio | uncompressed PCM | Opus 128 kbps |
 | Container | AVI (per-frame idx1 index) | GOP-atomic + at-start seek index |
-| Integrity | none | CRC-32C per GOP + whole-stream CRC |
+| Integrity | none | CRC-32C per chunk (header, index, every GOP, META) |
 | Streaming | full download | range-request one GOP at a time |
 
 **Every pixel is bit-identical to the source.** Every frame. Every time.
@@ -104,7 +104,7 @@ zmbc-encoder encode --from-video video.avi -o output.zmbc [FLAGS]
 | Flag | Effect |
 |---|---|
 | `--audio-codec opus --opus-bitrate 128` | Opus audio (default: FLAC) |
-| `--keyframe-interval 256` | GOP size (default: 256) |
+| `--keyframe-interval 255` | GOP size (default: 255) |
 | `--report report.html` | Self-contained HTML report with per-GOP stats |
 | `--multi-res` | Keep each input's native resolution per GOP |
 | `--loose-concat` | Coerce mismatched inputs to common spec |
@@ -120,7 +120,7 @@ Nearest-neighbor rendering, keyboard-driven. No CLI args needed — everything t
 
 ### Web player
 
-`frontend/zmbc-web-platform/` — a Vite + TypeScript browser shell that streams `.zmbc` files over HTTP `Content-Range` (trailer → index → keyframe → forward decode). No full download. Includes:
+`frontend/zmbc-web-platform/` — a Vite + TypeScript browser shell that streams `.zmbc` files over HTTP `Content-Range` (header → at-start index → keyframe → forward decode). No full download. Includes:
 
 - **Browse grid** — reads `manifest.json` / `catalog.json` from a media server
 - **Watch page** — WASM decoder + WebGL renderer, range-request streaming, with three viewport scaling modes (Padding / Integer + Smooth / Subpixel Grid AA) and stable video ids (`#/watch?id=…`) that survive file renames
@@ -149,7 +149,7 @@ This repo is the **platform** — `lowres.stream` is one deployment of it. You c
 
 ## Compression
 
-Running 18 demoscene captures through both compression types (`--keyframe-interval 256`):
+Running 18 demoscene captures through both compression types (`--keyframe-interval 255`):
 
 - **Zstd vs Zlib:** ~25% smaller by weighted average. Gains are largest on high-motion XRGB8888 content. Zstd is the default; use `--mode zlib` for zlib compatibility.
 - **Opus vs FLAC:** audio shrinks 72–86% at 128 kbps — transparent quality with lossless video.

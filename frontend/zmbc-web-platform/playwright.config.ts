@@ -11,6 +11,9 @@ const __dirname = fileURLToPath(new URL(".", import.meta.url));
  */
 export default defineConfig({
   testDir: "./tests",
+  // Re-unites each recorded video with the audio `audio-tap.ts` captured, so
+  // the artifacts can be reviewed by ear. Best-effort; see mux-audio.ts.
+  globalTeardown: "./tests/mux-audio.ts",
   testMatch: "**/*.spec.ts",
   // The three measurement specs (audio-boundary-glitch,
   // backward-scrub-latency, decoded-residency) load real captures from the
@@ -65,10 +68,35 @@ export default defineConfig({
     timeout: 30_000,
     cwd: __dirname,
   },
+  // Chromium runs the whole suite, as it always has. Firefox and WebKit run
+  // ONLY `browser-matrix.spec.ts` (`@matrix` / `@throttled`): the other specs
+  // were written against Chromium and several assume it (memory-regression
+  // needs `performance.memory`), so pointing every project at every spec would
+  // trade a real browser-support signal for a red suite. Widen per spec, once
+  // each is known to pass elsewhere.
+  //
+  // WebKit is opt-in via PW_WEBKIT=1 because webkit-on-Linux needs system
+  // packages (`libmanette-0.2-0`) that `npx playwright install --with-deps
+  // webkit` pulls in but a plain `install` does not — defaulting it on would
+  // break `npx playwright test` on a dev box that has not run that. CI sets it.
   projects: [
     {
       name: "chromium",
       use: { ...devices["Desktop Chrome"] },
     },
+    {
+      name: "firefox",
+      use: { ...devices["Desktop Firefox"] },
+      grep: /@matrix/,
+    },
+    ...(process.env.PW_WEBKIT
+      ? [
+          {
+            name: "webkit",
+            use: { ...devices["Desktop Safari"] },
+            grep: /@matrix/,
+          },
+        ]
+      : []),
   ],
 });

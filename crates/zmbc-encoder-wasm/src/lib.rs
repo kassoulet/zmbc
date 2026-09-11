@@ -5,10 +5,28 @@
 //! returns the .zmbc bytes ready for download.
 
 mod encoder;
+mod thumbgrid;
 
 use zmbc_avi::avi;
+use zmbc_core::AudioCodec as CoreAudioCodec;
 
 use wasm_bindgen::prelude::*;
+
+/// Audio codec for the AVI → .zmbc transcode, exposed to JavaScript.
+#[wasm_bindgen]
+pub struct AudioCodecType;
+
+#[wasm_bindgen]
+impl AudioCodecType {
+    /// FLAC — lossless, encoded in wasm (default).
+    pub fn flac() -> u8 {
+        0
+    }
+    /// Opus — raw §6.35 packets pre-encoded by the browser's AudioEncoder.
+    pub fn opus() -> u8 {
+        1
+    }
+}
 
 /// Compression mode constants exposed to JavaScript.
 #[wasm_bindgen]
@@ -32,7 +50,7 @@ impl CompressionMode {
 /// - `avi_bytes`: The raw bytes of the input AVI file.
 /// - `compression_mode`: 0 = Zlib, 1 = Zstd.
 /// - `zstd_level`: Zstd compression level (1–22). Ignored for Zlib. 0 = default (19).
-/// - `gop_size`: Number of frames per GOP. 0 = default (256).
+/// - `gop_size`: Number of frames per GOP. 0 = default (255).
 /// - `metadata_json`: Optional JSON string of metadata key-value pairs
 ///   to write into the .zmbc META chunk. Example:
 ///   `{"title":"My Demo","author":"Alice"}`. Pass `null` or omit for no metadata.
@@ -53,6 +71,9 @@ pub fn encode_avi(
         gop_size,
         None,
         metadata_json,
+        0,
+        None,
+        5,
     )
 }
 
@@ -77,7 +98,347 @@ pub fn encode_avi_with_progress(
         gop_size,
         Some(progress_callback),
         metadata_json,
+        0,
+        None,
+        5,
     )
+}
+
+/// Audio codec (0 = FLAC, 1 = Opus) for `encode_avi_with_audio_codec`.
+/// Kept in sync with [`AudioCodecType`].
+fn audio_codec_from_mode(mode: u8) -> Result<CoreAudioCodec, JsValue> {
+    match mode {
+        0 => Ok(CoreAudioCodec::Flac),
+        1 => Ok(CoreAudioCodec::Opus),
+        other => Err(JsValue::from_str(&format!(
+            "invalid audio_codec: {other}; expected 0 (FLAC) or 1 (Opus)"
+        ))),
+    }
+}
+
+/// Encode an AVI file with an explicit audio codec and pre-encoded Opus
+/// packets. The FLAC compression level uses the default value (5); callers
+/// that expose an audio-quality control should use
+/// [`encode_avi_with_audio_codec_quality`].
+///
+/// Parameters:
+/// - `audio_codec`: 0 = FLAC (encoded in wasm), 1 = Opus (`opus_audio`
+///   supplies the packets).
+/// - `opus_audio_json`: JSON object `{"header": {"preSkip": u16,
+///   "sourceSampleRate": u32, "channels": u8}, "gops": [...]}` where each
+///   GOP entry is `{"samples": u32, "packetsB64": string, "lens": [u16]}` —
+///   the GOP's 48 kHz sample span, its concatenated raw Opus packets
+///   (base64) and per-packet byte lengths. Required (non-null) when
+///   `audio_codec` is 1; ignored otherwise.
+///
+/// The per-GOP sample spans must exactly tile the R.8 audio timeline and
+/// the packet tables must be sized with
+/// `ceil((samples + preSkip) / 960)` (see `OPUS.md`); violations reject the
+/// encode with a descriptive error rather than writing a broken file.
+#[allow(clippy::too_many_arguments)]
+#[wasm_bindgen]
+pub fn encode_avi_with_audio_codec(
+    avi_bytes: &[u8],
+    compression_mode: u8,
+    zstd_level: i32,
+    gop_size: u32,
+    progress_callback: js_sys::Function,
+    metadata_json: Option<String>,
+    audio_codec: u8,
+    opus_audio_json: Option<String>,
+) -> Result<Vec<u8>, JsValue> {
+    encode_avi_with_audio_codec_quality(
+        avi_bytes,
+        compression_mode,
+        zstd_level,
+        gop_size,
+        progress_callback,
+        metadata_json,
+        audio_codec,
+        opus_audio_json,
+        5,
+    )
+}
+
+/// Encode an AVI with an explicit audio codec and FLAC compression effort.
+///
+/// `flac_level` is the lossless FLAC effort from 0 (fastest) through 8
+/// (smallest). It is ignored for Opus, whose bitrate is selected while the
+/// browser pre-encodes the raw packets.
+#[allow(clippy::too_many_arguments)]
+#[wasm_bindgen]
+pub fn encode_avi_with_audio_codec_quality(
+    avi_bytes: &[u8],
+    compression_mode: u8,
+    zstd_level: i32,
+    gop_size: u32,
+    progress_callback: js_sys::Function,
+    metadata_json: Option<String>,
+    audio_codec: u8,
+    opus_audio_json: Option<String>,
+    flac_level: u8,
+) -> Result<Vec<u8>, JsValue> {
+    let codec = audio_codec_from_mode(audio_codec)?;
+
+    // ── Parse the per-GOP Opus packet tables (base64, no serde-b64 dep) ──
+    let opus_input = if codec == CoreAudioCodec::Opus {
+        let json = opus_audio_json
+            .ok_or_else(|| JsValue::from_str("audio_codec = Opus requires opus_audio_json"))?;
+        let parsed: serde_json::Value = serde_json::from_str(&json)
+            .map_err(|e| JsValue::from_str(&format!("opus_audio_json: {e}")))?;
+
+        let header = parsed
+            .as_object()
+            .and_then(|o| o.get("header").cloned())
+            .unwrap_or(serde_json::Value::Null);
+        let (pre_skip, source_rate, channels) = if parsed.as_object().is_none() {
+            (0, 48000, 2)
+        } else {
+            parse_opus_header(&header).map_err(|e| JsValue::from_str(&e))?
+        };
+        let gops_json = parsed
+            .as_object()
+            .and_then(|o| o.get("gops").cloned())
+            .ok_or_else(|| JsValue::from_str("opus_audio_json must carry a \"gops\" array"))?;
+        let gops_json = gops_json
+            .as_array()
+            .ok_or_else(|| JsValue::from_str("opus_audio_json.gops must be an array"))?;
+
+        let mut gops = Vec::with_capacity(gops_json.len());
+        for (i, entry) in gops_json.iter().enumerate() {
+            let obj = entry.as_object().ok_or_else(|| {
+                JsValue::from_str(&format!("opus_audio_json.gops[{i}] must be an object"))
+            })?;
+            let samples = obj.get("samples").and_then(|v| v.as_u64()).ok_or_else(|| {
+                JsValue::from_str(&format!("opus_audio_json.gops[{i}].samples must be a u32"))
+            })?;
+            if samples > u32::MAX as u64 {
+                return Err(JsValue::from_str(&format!(
+                    "opus_audio_json.gops[{i}].samples overflows u32"
+                )));
+            }
+            let packets_b64 = obj
+                .get("packetsB64")
+                .and_then(|v| v.as_str())
+                .ok_or_else(|| {
+                    JsValue::from_str(&format!(
+                        "opus_audio_json.gops[{i}].packetsB64 must be a base64 string"
+                    ))
+                })?;
+            let packets = b64_decode(packets_b64).map_err(|e| {
+                JsValue::from_str(&format!("opus_audio_json.gops[{i}].packetsB64: {e}"))
+            })?;
+            if packets.is_empty() {
+                return Err(JsValue::from_str(&format!(
+                    "opus_audio_json.gops[{i}].packetsB64 decodes to zero bytes"
+                )));
+            }
+            if packets.len() > u32::MAX as usize {
+                return Err(JsValue::from_str(&format!(
+                    "opus_audio_json.gops[{i}].packetsB64 payload exceeds u32::MAX bytes"
+                )));
+            }
+            // Packet lengths MUST be supplied: Opus packet sizes are not
+            // derivable from the byte stream (CELT-coded packets have no
+            // fixed size — that is why every Opus container length-delimits
+            // them). The worker records each `AudioEncoder` output chunk's
+            // `byteLength`, which is exactly one raw packet.
+            let lens_json = obj.get("lens").and_then(|v| v.as_array()).ok_or_else(|| {
+                JsValue::from_str(&format!(
+                    "opus_audio_json.gops[{i}].lens must be an array of packet byte-lengths"
+                ))
+            })?;
+            let mut packet_lens = Vec::with_capacity(lens_json.len());
+            for (p, v) in lens_json.iter().enumerate() {
+                let n = v.as_u64().ok_or_else(|| {
+                    JsValue::from_str(&format!(
+                        "opus_audio_json.gops[{i}].lens[{p}] must be a u16"
+                    ))
+                })?;
+                if n == 0 || n > u16::MAX as u64 {
+                    return Err(JsValue::from_str(&format!(
+                        "opus_audio_json.gops[{i}].lens[{p}] = {n} out of 1..=65535"
+                    )));
+                }
+                packet_lens.push(n as u16);
+            }
+            gops.push(encoder::OpusGop {
+                samples: samples as u32,
+                packets,
+                packet_lens,
+            });
+        }
+
+        Some(encoder::OpusGopsInput {
+            pre_skip,
+            source_sample_rate: source_rate,
+            channels,
+            gops,
+        })
+    } else {
+        None
+    };
+
+    encode_avi_impl(
+        avi_bytes,
+        compression_mode,
+        zstd_level,
+        gop_size,
+        Some(progress_callback),
+        metadata_json,
+        audio_codec,
+        opus_input.as_ref(),
+        flac_level,
+    )
+}
+
+/// Parse the `header` object of `opus_audio_json`: pre-skip, source rate
+/// and channels from the browser `AudioEncoder`. Returns plain `String`
+/// errors so the function stays host-testable (JsValue aborts off-wasm).
+fn parse_opus_header(header: &serde_json::Value) -> Result<(u16, u32, u8), String> {
+    let obj = header
+        .as_object()
+        .ok_or("opus_audio_json.header must be an object")?;
+    let pre_skip = obj
+        .get("preSkip")
+        .and_then(|v| v.as_u64())
+        .ok_or("opus_audio_json.header.preSkip must be a u16")?;
+    if pre_skip > u16::MAX as u64 {
+        return Err("opus_audio_json.header.preSkip overflows u16".into());
+    }
+    let source_rate = obj
+        .get("sourceSampleRate")
+        .and_then(|v| v.as_u64())
+        .ok_or("opus_audio_json.header.sourceSampleRate must be a u32")?;
+    if source_rate == 0 || source_rate > u32::MAX as u64 {
+        return Err("opus_audio_json.header.sourceSampleRate must be in 1..=u32::MAX".into());
+    }
+    let channels = obj
+        .get("channels")
+        .and_then(|v| v.as_u64())
+        .ok_or("opus_audio_json.header.channels must be 1 or 2")?;
+    if channels != 1 && channels != 2 {
+        return Err("opus_audio_json.header.channels must be 1 or 2".into());
+    }
+    Ok((pre_skip as u16, source_rate as u32, channels as u8))
+}
+
+#[cfg(test)]
+mod opus_input_tests {
+    use super::*;
+
+    #[test]
+    fn b64_decode_round_trips_and_rejects_garbage() {
+        assert_eq!(b64_decode("").unwrap_err(), "empty base64 string");
+        assert_eq!(b64_decode("Zm9v").unwrap(), b"foo");
+        assert_eq!(b64_decode("Zm9vYmE=").unwrap(), b"fooba");
+        assert_eq!(b64_decode("Zm9vYmFy").unwrap(), b"foobar");
+        // All 256 byte values.
+        let all: Vec<u8> = (0..=255u8).collect();
+        let encoded: String = all
+            .chunks(3)
+            .map(|c| {
+                const T: &[u8; 64] =
+                    b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+                let mut q = [0u8; 3];
+                q[..c.len()].copy_from_slice(c);
+                let n = c.len();
+                let mut s = String::new();
+                s.push(T[(q[0] >> 2) as usize] as char);
+                s.push(T[(((q[0] & 3) << 4) | (q[1] >> 4)) as usize] as char);
+                if n >= 2 {
+                    s.push(T[(((q[1] & 15) << 2) | (q[2] >> 6)) as usize] as char);
+                } else {
+                    s.push('=');
+                }
+                if n >= 3 {
+                    s.push(T[(q[2] & 63) as usize] as char);
+                } else {
+                    s.push('=');
+                }
+                s
+            })
+            .collect();
+        assert_eq!(b64_decode(&encoded).unwrap(), all);
+
+        assert!(b64_decode("A").is_err());
+        assert!(b64_decode("Zm9vYmE").is_err()); // unpadded tail
+        assert!(b64_decode("Zg==Zg==").is_err()); // data after padding
+        assert!(b64_decode("Zm9!").is_err()); // invalid byte
+    }
+
+    #[test]
+    fn parse_opus_header_validates() {
+        let ok = serde_json::json!({
+            "preSkip": 312, "sourceSampleRate": 44100, "channels": 2
+        });
+        assert_eq!(parse_opus_header(&ok).unwrap(), (312, 44100, 2));
+
+        for bad in [
+            serde_json::json!({"preSkip": 70000, "sourceSampleRate": 48000, "channels": 2}),
+            serde_json::json!({"preSkip": 312, "sourceSampleRate": 0, "channels": 2}),
+            serde_json::json!({"preSkip": 312, "sourceSampleRate": 48000, "channels": 5}),
+            serde_json::json!({"preSkip": "x", "sourceSampleRate": 48000, "channels": 2}),
+        ] {
+            assert!(parse_opus_header(&bad).is_err(), "must reject {bad}");
+        }
+    }
+}
+
+/// Minimal standard base64 decode (RFC 4648, padding required).
+fn b64_decode(s: &str) -> Result<Vec<u8>, String> {
+    const REV: fn(u8) -> Option<u8> = |c: u8| match c {
+        b'A'..=b'Z' => Some(c - b'A'),
+        b'a'..=b'z' => Some(c - b'a' + 26),
+        b'0'..=b'9' => Some(c - b'0' + 52),
+        b'+' => Some(62),
+        b'/' => Some(63),
+        _ => None,
+    };
+    let bytes = s.trim().as_bytes();
+    if bytes.is_empty() {
+        return Err("empty base64 string".into());
+    }
+    let mut out = Vec::with_capacity(bytes.len() / 4 * 3);
+    let mut quad = [0u8; 4];
+    let mut qlen = 0usize;
+    let mut padding = 0usize;
+    for &c in bytes {
+        if c == b'=' {
+            padding += 1;
+            continue;
+        }
+        if padding > 0 {
+            return Err("base64 data after padding".into());
+        }
+        let v = REV(c).ok_or_else(|| format!("invalid base64 byte {c:#04x}"))?;
+        quad[qlen] = v;
+        qlen += 1;
+        if qlen == 4 {
+            out.push((quad[0] << 2) | (quad[1] >> 4));
+            out.push((quad[1] << 4) | (quad[2] >> 2));
+            out.push((quad[2] << 6) | quad[3]);
+            qlen = 0;
+        }
+    }
+    match qlen {
+        0 => {}
+        2 => {
+            out.push((quad[0] << 2) | (quad[1] >> 4));
+            if padding != 2 {
+                return Err("unpadded base64 tail".into());
+            }
+        }
+        3 => {
+            out.push((quad[0] << 2) | (quad[1] >> 4));
+            out.push((quad[1] << 4) | (quad[2] >> 2));
+            if padding != 1 {
+                return Err("unpadded base64 tail".into());
+            }
+        }
+        _ => return Err("invalid base64 length".into()),
+    }
+    Ok(out)
 }
 
 /// Parse a JSON object of string→string into a Vec of (key, value) pairs.
@@ -100,6 +461,7 @@ fn parse_metadata_from_json(json: &str) -> Result<Vec<(String, String)>, JsValue
     Ok(pairs)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn encode_avi_impl(
     avi_bytes: &[u8],
     compression_mode: u8,
@@ -107,6 +469,9 @@ fn encode_avi_impl(
     gop_size: u32,
     progress_callback: Option<js_sys::Function>,
     metadata_json: Option<String>,
+    audio_codec: u8,
+    opus_input: Option<&encoder::OpusGopsInput>,
+    flac_level: u8,
 ) -> Result<Vec<u8>, JsValue> {
     let compression = match compression_mode {
         0 => zmbc_core::CompressionType::Zlib,
@@ -124,12 +489,15 @@ fn encode_avi_impl(
         _ => Vec::new(),
     };
 
-    let gop_size = if gop_size == 0 { 256 } else { gop_size };
+    let gop_size = if gop_size == 0 { 255 } else { gop_size };
+    let audio_codec = audio_codec_from_mode(audio_codec)?;
     let options = encoder::EncodeOptions {
         compression,
         zstd_level,
         zlib_level: 6,
         gop_size,
+        audio_codec,
+        flac_level: flac_level.min(8),
         metadata,
     };
 
@@ -142,7 +510,26 @@ fn encode_avi_impl(
 
     let cb_ref: Option<&mut dyn FnMut(f64)> = wrapped_cb.as_mut().map(|f| f as &mut dyn FnMut(f64));
 
-    encoder::encode_avi(avi_bytes, &options, cb_ref).map_err(|e| JsValue::from_str(&e))
+    encoder::encode_avi_with_opus(avi_bytes, &options, opus_input, cb_ref)
+        .map_err(|e| JsValue::from_str(&e))
+}
+
+/// Render a per-GOP thumbgrid contact sheet from `.zmbc` bytes, encoded as
+/// AVIF — the browser mirror of `zmbc-inspect thumbgrid`.
+///
+/// Geometry is the fixed server contract: **8 columns × N rows of 160×120
+/// cells, at most 64 cells** — every GOP up to 64, else every Nth keyframe
+/// (stride = ceil(gop_count/64), ending on the final GOP's keyframe) — so
+/// the uploaded `<stem>-thumbgrid.avif` is sized identically by every
+/// consumer (studio picker, watch scrubber, browse cards) with no
+/// `layout.json` sidecar. Only the sampled keyframes are decoded (≤ 64
+/// decodes, never one per GOP), so it is safe to run inside the encode
+/// worker after a transcode or against a directly-uploaded `.zmbc`.
+///
+/// Returns the complete AVIF file bytes.
+#[wasm_bindgen]
+pub fn render_zmbc_thumbgrid(zmbc_bytes: &[u8]) -> Result<Vec<u8>, JsValue> {
+    thumbgrid::render_zmbc_thumbgrid(zmbc_bytes).map_err(|e| JsValue::from_str(&e))
 }
 
 /// Quick check whether the supplied bytes appear to be a valid

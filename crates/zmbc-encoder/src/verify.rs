@@ -330,6 +330,24 @@ pub(crate) fn run_verify_with_writer<W: Write>(
                     failed_blocks += 1;
                 }
 
+                // FORMAT.md: `gop_width` / `gop_height` MUST be <= the
+                // header's. Only the `!=` audit below existed, so a GOP
+                // *larger* than the header was labelled `[MULTI-RES]` and
+                // passed — the one direction that is never legal, because a
+                // `--multi-res` header stores `max(widths)`/`max(heights)`.
+                // Oversize dims size a framebuffer the header gave no warning
+                // of, so this is a hard failure, not an audit warning.
+                if g.gop_width > header.width || g.gop_height > header.height {
+                    let msg = format!(
+                        "GOP #{block_idx}: dimensions {}x{} exceed header {}x{} \
+                         (a GOP must never be larger than the header)",
+                        g.gop_width, g.gop_height, header.width, header.height
+                    );
+                    emit!(w, "  [FAIL] #{block_idx:>3}   G   {msg}");
+                    failures.push(msg);
+                    failed_blocks += 1;
+                }
+
                 // per-GOP dimension audit.
                 if (g.gop_width != header.width || g.gop_height != header.height)
                     && !header.flags.has_per_gop_variants()
@@ -667,6 +685,84 @@ mod tests {
 
     /// 30 fps at 48 kHz = 1600 samples/frame, so 3 frames span exactly 4800.
     const FR30: Framerate = Framerate { num: 30, den: 1 };
+
+    /// A one-GOP video-only `.zmbc` whose header declares `hdr_w` x `hdr_h`
+    /// but whose GOP lead-in stamps `gop_w` x `gop_h`.
+    ///
+    /// Bit 2 (`FLAG_HAS_PER_GOP_VARIANTS`) is set, since the dims differ from
+    /// the header's — that is the contract the existing audit checks,
+    /// and leaving it clear would make both cases fail for that reason
+    /// instead of the one under test.
+    fn build_zmbc_with_gop_dims(hdr_w: u16, hdr_h: u16, gop_w: u16, gop_h: u16) -> Vec<u8> {
+        let pixel_format = PixelFormat::Rgb565;
+        let compression = CompressionType::Zstd;
+        let header = zmbc_core::ZmbcHeader {
+            width: hdr_w,
+            height: hdr_h,
+            pixel_format,
+            compression,
+            audio_codec: zmbc_core::AudioCodec::None,
+            audio_channels: 0,
+            audio_sample_rate: 0,
+            audio_bits_per_sample: 0,
+            framerate: FR30,
+            frame_count: 1,
+            flags: HeaderFlags::EMPTY.with_per_gop_variants(true),
+            display_aspect_ratio: zmbc_core::PAR_SQUARE,
+            gop_count: 1,
+        };
+        let mut header_buf = Vec::new();
+        header.write(&mut header_buf).unwrap();
+
+        // The payload is encoded at the GOP's own dims, so `verify`'s decode
+        // step succeeds and the dimension audit is what is under test.
+        let mut encoder = ZmbzEncoder::new(gop_w, gop_h, pixel_format, compression);
+        let frame = vec![0u8; gop_w as usize * gop_h as usize * 2];
+        let video = encoder
+            .encode_gop_atomic_video(&[&frame[..]], None)
+            .unwrap();
+        let block = GopBlock::with_audio(1, video, GopAudioStream::default(), gop_w, gop_h, 0xFF);
+        let mut block_bytes = Vec::new();
+        block.write(&mut block_bytes).unwrap();
+
+        let mut buf = Vec::new();
+        write_chunk(&mut buf, b"ZMBC", &header_buf[4..]).unwrap();
+        let mut zidx = Vec::new();
+        zidx.extend_from_slice(&1u32.to_le_bytes());
+        zidx.extend_from_slice(&((12 + block_bytes.len()) as u32).to_le_bytes());
+        zidx.push(1u8);
+        write_chunk(&mut buf, b"ZIDX", &zidx).unwrap();
+        write_chunk(&mut buf, b"GOP\0", &block_bytes).unwrap();
+        buf
+    }
+
+    /// FORMAT.md: `gop_width` MUST be <= the header's `width`. `verify` only
+    /// compared the two for inequality, so a GOP *larger* than the header was
+    /// labelled `[MULTI-RES]` and passed — the one direction that is never
+    /// legal, since a `--multi-res` header stores `max(widths)`.
+    #[test]
+    fn verify_fails_a_gop_larger_than_the_header() {
+        let (r, out) = verify_to_string(&build_zmbc_with_gop_dims(16, 16, 64, 64), true);
+        assert!(
+            r.is_err(),
+            "a GOP larger than the header must fail verification: {out}"
+        );
+        assert!(
+            out.contains("exceed") || out.contains("larger than"),
+            "the report must name the violation: {out}"
+        );
+    }
+
+    /// The legal direction must keep verifying clean: that is exactly what
+    /// `--multi-res` produces for every input but the largest.
+    #[test]
+    fn verify_accepts_a_gop_smaller_than_the_header() {
+        let (r, out) = verify_to_string(&build_zmbc_with_gop_dims(64, 64, 16, 16), true);
+        assert!(
+            r.is_ok(),
+            "a GOP smaller than the header is legal (--multi-res): {out}"
+        );
+    }
 
     #[test]
     fn exact_opus_span_produces_no_warning() {

@@ -139,9 +139,15 @@ impl ZmbcIndex {
     /// means the index is bogus (mid-write or corrupted) and the caller
     /// should fall back to sequential scanning.
     ///
-    /// `declared_count` should equal the header's `frame_count` field; pass
-    /// 0 to skip the equality check (auto-derive mode). `declared_gops`
-    /// should equal the header's `gop_count` field (0 = unknown/skip).
+    /// `declared_gops` should equal the header's u24 `gop_count` field
+    /// (0 = unknown/skip); a mismatch against the ZIDX entry count is how a
+    /// stale index is detected.
+    ///
+    /// `declared_count` is a **leftover from the retired per-frame index** and
+    /// every production caller passes `0`. It is compared against the entry
+    /// count, which under §E.7 counts **GOPs, not frames** — so passing the
+    /// header's real `frame_count` would reject every multi-frame file. Do
+    /// not wire it up; use `declared_gops`.
     pub fn parse_from_start<R: Read + Seek>(
         source: &mut R,
         declared_count: u32,
@@ -219,6 +225,20 @@ impl ZmbcIndex {
         // reserves the chunk at a fixed size, so `gop_base` uses the chunk
         // header's declared length (not derived from the entry count).
         let gop_base = FIRST_GOP_OFFSET + CHUNK_HEADER_SIZE as u64 + hdr.length as u64;
+
+        // §3.2 parser safety: the index's offsets must be in-bounds. The
+        // entries are cumulative sizes, so strict monotonicity comes free
+        // from the `size == 0` rejection above; what is left is proving the
+        // walk stays inside the file. Without this, `gop_offset()` and
+        // `stream_end()` hand callers offsets past EOF and the failure only
+        // surfaces later, as a truncated read deep in the GOP walk.
+        let sizes_sum: u64 = entries.iter().map(|e| e.keyframe_block_size as u64).sum();
+        if gop_base.saturating_add(sizes_sum) > total_file_size {
+            return Err(ZmbzError::FooterIndexOutOfBounds {
+                offset: gop_base.saturating_add(sizes_sum),
+                index_start: FIRST_GOP_OFFSET,
+            });
+        }
 
         Ok(Self {
             index_start: FIRST_GOP_OFFSET,
@@ -573,6 +593,38 @@ mod tests {
         assert_eq!(
             idx.gop_offset(1),
             Some(idx.gop_base + (CHUNK_HEADER_SIZE as u32 + 10) as u64)
+        );
+    }
+
+    /// Parser Safety: "Validate seek-index (ZIDX) offsets are in-bounds and
+    /// monotonically increasing before trusting them." `parse_from_start`
+    /// already takes `total_file_size` — it must use it for the entries, not
+    /// only for the ZIDX chunk itself. Otherwise `gop_offset()` and
+    /// `stream_end()` hand callers offsets past EOF, and the failure only
+    /// surfaces later as a confusing truncated-read deep in the GOP walk.
+    #[test]
+    fn parse_from_start_rejects_entries_that_run_past_the_end_of_the_file() {
+        let mut buf = build_chunked_zmbc_at_start(&[10, 20], &[5, 5]);
+        let total = buf.len() as u64;
+
+        // Inflate the first entry's `keyframe_block_size` so the cumulative
+        // sum overshoots the file, then re-stamp the ZIDX chunk's CRC so the
+        // index looks authentic — exactly what a crafted file carries.
+        let zidx_hdr = crate::header::FIRST_GOP_OFFSET as usize;
+        let zidx_content = zidx_hdr + CHUNK_HEADER_SIZE;
+        let entry0 = zidx_content + ZIDX_AT_START_COUNT_SIZE;
+        buf[entry0..entry0 + 4].copy_from_slice(&u32::MAX.to_le_bytes());
+        let content_len =
+            u32::from_le_bytes(buf[zidx_hdr + 4..zidx_hdr + 8].try_into().unwrap()) as usize;
+        let crc = crc32c::crc32c(&buf[zidx_content..zidx_content + content_len]);
+        buf[zidx_hdr + 8..zidx_hdr + 12].copy_from_slice(&crc.to_le_bytes());
+
+        let mut cursor = Cursor::new(buf);
+        let err = ZmbcIndex::parse_from_start(&mut cursor, 0, 0, total)
+            .expect_err("index entries running past EOF must be rejected");
+        assert!(
+            matches!(err, ZmbzError::FooterIndexOutOfBounds { .. }),
+            "expected FooterIndexOutOfBounds, got {err:?}"
         );
     }
 

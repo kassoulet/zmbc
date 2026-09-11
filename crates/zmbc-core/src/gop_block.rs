@@ -2,19 +2,20 @@
 //! One [`GopBlock`] per GOP — see [`docs/FORMAT.md`](../docs/FORMAT.md).
 //!
 //! The `.zmbc` v1 format uses one `GopBlock` per GOP, with a **single
-//! continuous FLAC stream per GOP** (`gop_audio_payload`). This means
-//! the `fLaC` + STREAMINFO header is paid once per GOP rather than once
-//! per frame (~70 B/s of constant-rate overhead at `K = 600` / 60 fps).
+//! continuous FLAC stream per GOP** (`gop_audio_payload`). This means the
+//! `fLaC` + STREAMINFO header (~42 bytes) is paid once per GOP rather than
+//! once per frame, which at 60 fps was ~2.5 KiB/s of constant-rate overhead.
+//! `K` is capped at 255 by the §E.7 index's `u8 frame_count`.
 //!
 //! ## Lead-in byte layout (28 bytes, fixed)
 //!
 //! | Offset | Size | Field | Notes |
 //! |--------|------|--------------------------|-------|
-//! | `0x00` | 1 | `flags` (u8, bit 0 = KF) | Container-layer keyframe marker (set on **every** GOPBlock — each GOP opens with a keyframe); bits 1–7 reserved (see E2) |
+//! | `0x00` | 1 | `flags` (u8) | bit 0 = keyframe, set on **every** GOPBlock (each GOP opens with a keyframe); bit 2 = [`FrameFlags::FRAME_FLAG_GOP_BLOCK`], also set on every GOPBlock — it is the per-GOP wire-layout marker `read_container_block` dispatches on; bits 1 and 3–7 reserved (see E2) |
 //! | `0x01` | 4 | `gop_video_compressed` | u32 LE — bytes of the zlib/zstd-compressed GOP video stream |
 //! | `0x05` | 4 | `gop_video_uncompressed` | u32 LE — pre-compression video size; also the §3.2 bomb cap |
 //! | `0x09` | 4 | `keyframe_decompressed` | u32 LE — within `gop_video_uncompressed` bytes, the prefix consumed by the keyframe body |
-//! | `0x0D` | 2 | `frame_count` | u16 LE — number of video frames in this GOP (typically `K`, may vary for the trailing GOP). u16 caps at 65,535 frames per GOP — far above the practical maximum (~600). |
+//! | `0x0D` | 2 | `frame_count` | u16 LE — number of video frames in this GOP (typically `K`, may vary for the trailing GOP). u16 caps at 65,535 frames per GOP — far above the §E.7 index cap of 255. |
 //! | `0x0F` | 4 | `gop_audio_compressed` | u32 LE — bytes of the GOP audio payload (raw codec stream since §R.9, or zlib/zstd-wrapped for legacy; `0` if `AudioCodec = None`) |
 //! | `0x13` | 4 | `gop_audio_uncompressed` | u32 LE — bytes of the decoded PCM (per-frame boundary computed at decode time via the header's rational framerate + `audio_sample_rate`; `0` if `AudioCodec = None`) |
 //! | `0x17` | 2 | `gop_width` | u16 LE — actual width of this GOP's frames. MUST be ≤ header `width`. |
@@ -505,6 +506,46 @@ impl GopBlock {
         Ok(())
     }
 
+    /// §3.2 parser safety: check this GOP's dimensions against the owning
+    /// header's, the spec's normative `gop_width <= header.width` rule.
+    ///
+    /// [`read_gop_block`] enforces the absolute [`crate::header::MAX_DIMENSION`]
+    /// bound, because it has no header to compare against. This is the tighter
+    /// check, for callers that do: a `--multi-res` header stores
+    /// `max(widths)` / `max(heights)`, so every conformant GOP is `<=` it.
+    /// A GOP that is under `MAX_DIMENSION` but over the header's dims still
+    /// sizes a framebuffer far larger than the header advertises, and
+    /// `verify` reports it as `[MULTI-RES]` rather than as malformed.
+    pub fn validate_against_header(
+        &self,
+        header: &crate::header::ZmbcHeader,
+    ) -> Result<(), ZmbzError> {
+        if self.gop_width > header.width || self.gop_height > header.height {
+            return Err(ZmbzError::GopDimensionsOutOfRange {
+                gop_width: self.gop_width,
+                gop_height: self.gop_height,
+                max_width: header.width,
+                max_height: header.height,
+            });
+        }
+        // FORMAT.md: with `AudioCodec = None` every GOP MUST zero both audio
+        // size fields and carry no payload. Both fields are checked — the
+        // `verify` CLI's version of this test short-circuits on
+        // `gop_audio_compressed == 0` and so misses a GOP that declares
+        // decoded PCM bytes while carrying no payload.
+        if header.audio_codec == crate::header::AudioCodec::None
+            && (self.audio.gop_audio_compressed != 0
+                || self.audio.gop_audio_uncompressed != 0
+                || !self.audio.gop_audio_payload.is_empty())
+        {
+            return Err(ZmbzError::GopAudioPresentWithCodecNone {
+                gop_audio_compressed: self.audio.gop_audio_compressed,
+                gop_audio_uncompressed: self.audio.gop_audio_uncompressed,
+            });
+        }
+        Ok(())
+    }
+
     /// Total on-wire byte length: [`GOP_LEADIN_SIZE`]-byte lead-in +
     /// optional 1-byte `gop_pixel_format` (when `Some`) +
     /// optional 15-byte §6.35 block + video + audio payloads
@@ -643,6 +684,33 @@ pub fn read_gop_block<R: Read + Seek>(
         _ => None,
     };
 
+    // §3.2 parser safety: `gop_width` / `gop_height` are what every decode
+    // path sizes its framebuffer allocations from
+    // (`ZmbzDecoder::new_with_pixel_format`, whose own comment states it
+    // relies on a `MAX_DIMENSION` bound holding). That bound is enforced on
+    // the *header* dims in `ZmbcHeader::read`, but these per-GOP fields come
+    // straight off the wire on their own path, so without this check a
+    // crafted lead-in declaring 65535x65535 drives a ~17 GB allocation on
+    // 64-bit and overflows the `usize` sizing arithmetic on wasm32 — the
+    // untrusted-input target. The chunk CRC-32C is no defence: whoever
+    // crafts the lead-in computes the matching CRC.
+    //
+    // This is the absolute bound, checked here because `read_gop_block` has
+    // no header. The tighter, spec-normative `<= header.width/height` rule
+    // is `GopBlock::validate_against_header`, applied by callers that do.
+    if gop_width == 0
+        || gop_height == 0
+        || gop_width > crate::header::MAX_DIMENSION
+        || gop_height > crate::header::MAX_DIMENSION
+    {
+        return Err(ZmbzError::GopDimensionsOutOfRange {
+            gop_width,
+            gop_height,
+            max_width: crate::header::MAX_DIMENSION,
+            max_height: crate::header::MAX_DIMENSION,
+        });
+    }
+
     // §3.2 / parser-safety sanity: frame_count MUST be > 0 (an empty
     // GOP is malformed).
     if frame_count_u16 == 0 {
@@ -738,6 +806,25 @@ mod tests {
     /// decompresses each, concatenates uncompressed-byte-for-byte,
     /// then re-compresses the concatenation with zlib to form the
     /// single `gop_video_payload`.
+    /// Minimal header for `validate_against_header` tests.
+    fn test_header(width: u16, height: u16) -> crate::header::ZmbcHeader {
+        crate::header::ZmbcHeader {
+            width,
+            height,
+            pixel_format: crate::header::PixelFormat::Rgb565,
+            compression: CompressionType::Zlib,
+            audio_codec: crate::header::AudioCodec::None,
+            audio_channels: 0,
+            audio_sample_rate: 0,
+            framerate: crate::header::Framerate { num: 60, den: 1 },
+            frame_count: 0,
+            flags: crate::header::HeaderFlags::EMPTY,
+            audio_bits_per_sample: 0,
+            display_aspect_ratio: crate::header::PAR_SQUARE,
+            gop_count: 0,
+        }
+    }
+
     fn build_synthetic_gop_video() -> (GopVideoStream, u16) {
         let w: u16 = 8;
         let h: u16 = 8;
@@ -796,6 +883,137 @@ mod tests {
             gop_video_payload,
         };
         (video, k)
+    }
+
+    /// §3.2 parser safety: `gop_width` / `gop_height` come straight off the
+    /// wire and are used to size the decoder's framebuffer allocations
+    /// (`ZmbzDecoder::new_with_pixel_format`, which documents that it relies
+    /// on the `MAX_DIMENSION` bound holding). Nothing else caps them, so a
+    /// crafted lead-in declaring 65535x65535 must be rejected here — at the
+    /// parse boundary — before any allocation is sized from it.
+    #[test]
+    fn read_gop_block_rejects_dimensions_above_max_dimension() {
+        let (video, k) = build_synthetic_gop_video();
+        let block = GopBlock::with_audio(k, video, GopAudioStream::default(), 8, 8, 0xFF);
+        let mut buf = Vec::new();
+        block.write(&mut buf).unwrap();
+
+        // Patch `gop_width` (lead-in offset 0x17) to u16::MAX.
+        buf[0x17] = 0xFF;
+        buf[0x18] = 0xFF;
+
+        let err = read_gop_block(Cursor::new(&buf), 0, false, false)
+            .expect_err("a 65535-wide GOP must be rejected, not allocated");
+        assert!(
+            matches!(err, ZmbzError::GopDimensionsOutOfRange { .. }),
+            "expected GopDimensionsOutOfRange, got {err:?}"
+        );
+    }
+
+    /// The spec's normative per-GOP rule is tighter than the absolute
+    /// `MAX_DIMENSION` cap: `gop_width` / `gop_height` MUST be <= the
+    /// header's own dims (a `--multi-res` header stores `max(widths)`, so
+    /// this holds for every conformant file). A GOP that is under
+    /// `MAX_DIMENSION` but over the header's dims still sizes a framebuffer
+    /// far larger than the header advertises, and `verify` waves it through
+    /// as `[MULTI-RES]` because it only tests `!=`.
+    #[test]
+    fn validate_against_header_rejects_a_gop_larger_than_the_header() {
+        let (video, k) = build_synthetic_gop_video();
+        let block = GopBlock::with_audio(k, video, GopAudioStream::default(), 4096, 8, 0xFF);
+
+        let err = block
+            .validate_against_header(&test_header(320, 200))
+            .expect_err("a 4096-wide GOP under a 320-wide header must be rejected");
+        assert!(
+            matches!(
+                err,
+                ZmbzError::GopDimensionsOutOfRange {
+                    gop_width: 4096,
+                    max_width: 320,
+                    ..
+                }
+            ),
+            "expected GopDimensionsOutOfRange carrying the header bound, got {err:?}"
+        );
+    }
+
+    /// The multi-res case must keep working: a GOP smaller than the header
+    /// is exactly what `--multi-res` produces on every input but the largest.
+    #[test]
+    fn validate_against_header_accepts_a_smaller_multi_res_gop() {
+        let (video, k) = build_synthetic_gop_video();
+        let block = GopBlock::with_audio(k, video, GopAudioStream::default(), 8, 8, 0xFF);
+        block
+            .validate_against_header(&test_header(320, 200))
+            .expect("a GOP smaller than the header is legal (--multi-res)");
+    }
+
+    /// FORMAT.md, Audio-Slice Semantics and Parser Safety, states it as a
+    /// reader rule: when the header's `AudioCodec` is `None`, every GOP MUST
+    /// carry `gop_audio_compressed == 0` and `gop_audio_uncompressed == 0`.
+    /// Only the `verify` CLI checked this; no reader did.
+    #[test]
+    fn validate_against_header_rejects_audio_payload_when_codec_is_none() {
+        let (video, k) = build_synthetic_gop_video();
+        let audio = GopAudioStream {
+            gop_audio_compressed: 128,
+            gop_audio_uncompressed: 4096,
+            gop_audio_payload: vec![0u8; 128],
+        };
+        let block = GopBlock::with_audio(k, video, audio, 8, 8, 0xFF);
+
+        let err = block
+            .validate_against_header(&test_header(320, 200))
+            .expect_err("audio payload under AudioCodec::None must be rejected");
+        assert!(
+            matches!(err, ZmbzError::GopAudioPresentWithCodecNone { .. }),
+            "expected GopAudioPresentWithCodecNone, got {err:?}"
+        );
+    }
+
+    /// `verify` short-circuits its own version of this check on
+    /// `gop_audio_compressed == 0`, so a GOP declaring decoded PCM bytes
+    /// while carrying no payload slips through it. The invariant is on both
+    /// fields, so check both.
+    #[test]
+    fn validate_against_header_rejects_declared_pcm_bytes_when_codec_is_none() {
+        let (video, k) = build_synthetic_gop_video();
+        let audio = GopAudioStream {
+            gop_audio_compressed: 0,
+            gop_audio_uncompressed: 4096,
+            gop_audio_payload: Vec::new(),
+        };
+        let block = GopBlock::with_audio(k, video, audio, 8, 8, 0xFF);
+
+        let err = block
+            .validate_against_header(&test_header(320, 200))
+            .expect_err("declared PCM bytes under AudioCodec::None must be rejected");
+        assert!(
+            matches!(err, ZmbzError::GopAudioPresentWithCodecNone { .. }),
+            "expected GopAudioPresentWithCodecNone, got {err:?}"
+        );
+    }
+
+    /// Companion to the width case: a zero dimension is equally malformed
+    /// (it would size a zero-byte framebuffer and then index into it).
+    #[test]
+    fn read_gop_block_rejects_zero_dimensions() {
+        let (video, k) = build_synthetic_gop_video();
+        let block = GopBlock::with_audio(k, video, GopAudioStream::default(), 8, 8, 0xFF);
+        let mut buf = Vec::new();
+        block.write(&mut buf).unwrap();
+
+        // Patch `gop_height` (lead-in offset 0x19) to 0.
+        buf[0x19] = 0x00;
+        buf[0x1A] = 0x00;
+
+        let err = read_gop_block(Cursor::new(&buf), 0, false, false)
+            .expect_err("a zero-height GOP must be rejected");
+        assert!(
+            matches!(err, ZmbzError::GopDimensionsOutOfRange { .. }),
+            "expected GopDimensionsOutOfRange, got {err:?}"
+        );
     }
 
     #[test]

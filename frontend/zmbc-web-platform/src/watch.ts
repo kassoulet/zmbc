@@ -1265,6 +1265,7 @@ class WatchApp {
         this.audio.play(audio, offset, {
           sequential,
           audioKey: `${this.decoder.lastAudioStartFrame}:${audio.byteLength}:compressed`,
+          startFrame: this.decoder.lastAudioStartFrame,
         });
       }
       // Refresh the prefetch pipeline during playback to ensure the

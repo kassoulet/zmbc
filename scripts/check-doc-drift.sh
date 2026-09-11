@@ -184,6 +184,43 @@ for doc in "${DOCS[@]}"; do
     assert_lacks "KF_DEFAULT" "$doc" "600 frames"
 done
 
+# ===== Crate module docs =====================================================
+# The `//!` module headers in zmbc-core ARE the de-facto wire-format spec:
+# they are more detailed and more current than docs/FORMAT.md, and
+# `docs/FORMAT.md` cross-references them by name. Until this block existed
+# they were outside every automated gate, which is how `K = 600` (a value the
+# §E.7 255-frame cap made unreachable) survived in gop_block.rs long after the
+# same string was banned from the docs.
+#
+# Only the NEGATIVE assertions are applied here. A positive "must mention the
+# constant" rule does not transfer: a source file legitimately talks about one
+# constant and not the others, whereas a stale VALUE is wrong wherever it
+# appears.
+
+SOURCE_DOCS=(
+  crates/zmbc-core/src/header.rs
+  crates/zmbc-core/src/gop_block.rs
+  crates/zmbc-core/src/footer.rs
+  crates/zmbc-core/src/decode.rs
+  crates/zmbc-core/src/encode.rs
+  crates/zmbc-core/src/chunk.rs
+  crates/zmbc-core/src/metadata.rs
+)
+
+for src in "${SOURCE_DOCS[@]}"; do
+    [[ -f "$src" ]] || { echo "WARN: $src not in repo, skipping" >&2; continue; }
+    assert_lacks "GOP_LEAD_IN" "$src" "16-byte lead-in"
+    assert_lacks "GOP_LEAD_IN" "$src" "27-byte lead-in"
+    assert_lacks "GOP_LEAD_IN" "$src" "32-byte lead-in"
+    assert_lacks "GOP_LEAD_IN_WITH_TIME_AUDIO" "$src" "42-byte lead-in"
+    assert_lacks "INDEX_ENTRY_SIZE" "$src" "8-byte entry"
+    assert_lacks "INDEX_ENTRY_SIZE" "$src" "4-byte entry"
+    assert_lacks "KF_DEFAULT" "$src" "K = 256"
+    assert_lacks "KF_DEFAULT" "$src" "K = 600"
+    assert_lacks "KF_DEFAULT" "$src" "256 frames"
+    assert_lacks "KF_DEFAULT" "$src" "600 frames"
+done
+
 # ===== Forbidden tokens ======================================================
 # CLI-surface drift: `zmbc-encoder` has no `pack` subcommand (renamed to
 # `encode`, 2026-08-02 — the CLI itself hard-rejects `pack`, fenced by the

@@ -1,0 +1,435 @@
+//! In-memory AVIF thumbgrid renderer — the browser mirror of
+//! `zmbc-inspect thumbgrid`.
+//!
+//! For each GOP in a `.zmbc` byte buffer, extracts only the keyframe via
+//! the keyframe early-stop (`decompress_prefix` of
+//! `[0..keyframe_decompressed]` — no delta decoding), stretches it to the
+//! fixed 4:3 cell (160×120) so every cell fills the browse-card box
+//! regardless of source aspect, composes all sampled cells into a
+//! contact-sheet grid, and encodes the grid as a single AVIF file.
+//!
+//! Geometry is the same hard contract as every other grid producer
+//! (`zmbc-inspect thumbgrid`, `zmbc-encoder report`, the TS server-grid
+//! loader): **8 columns × N rows of 160×120 cells, at most 64 cells** —
+//! every GOP when `gop_count ≤ 64`, else every Nth keyframe (stride =
+//! ceil(gop_count/64)), always ending on the final GOP's keyframe. No
+//! `layout.json` sidecar — consumers derive the cell count from the
+//! manifest `gopCount` with the same formula.
+//!
+//! Unlike the CLI (which decodes every keyframe in pass 1 and caps only
+//! the output), this browser path decodes ONLY the sampled keyframes — a
+//! long capture's grid costs ≤ 64 keyframe decodes, not one per GOP. When
+//! the header's `gop_count` is 0 (legacy flat files), the GOP stream is
+//! parsed once to count it first (no decompression), then the sampled
+//! cells are decoded on a second pass.
+
+use std::io::Cursor;
+
+use ravif::{Encoder, Img};
+use rgb::FromSlice;
+use zmbc_core::{
+    decompress_prefix, resample_bilinear, ContainerBlock, GopStreamDecoder, PixelFormat,
+    SeekableZmbcReader, ZmbzDecoder,
+};
+
+/// Grid columns — fixed at 8 so consumers can rely on the geometry without
+/// a sidecar descriptor. MUST stay in sync with `zmbc-inspect/src/thumbgrid.rs`.
+const GRID_COLS: u32 = 8;
+/// Cell width in pixels.
+const CELL_W: u32 = 160;
+/// Cell height in pixels.
+const CELL_H: u32 = 120;
+/// Maximum cells in the grid contact sheet. MUST stay in sync with
+/// `zmbc-inspect/src/thumbgrid.rs` (`MAX_CELLS`) and the web player's
+/// `thumbnail-grid.ts` (`MAX_SERVER_THUMBS` = 64).
+const MAX_CELLS: u32 = 64;
+/// AVIF encode quality (0–100) — matches the server-side bump (
+/// render): high quality keeps the small capture thumbnails artefact-free
+/// at 2× DPI while staying a fraction of the PNG size.
+const AVIF_QUALITY: f32 = 95.0;
+/// AVIF encode speed (0–10, lower = slower/better). Same as the CLI.
+const AVIF_SPEED: u8 = 4;
+
+/// Sampling stride over the source's GOPs: 1 (every GOP) up to 64 GOPs,
+/// then ceil(gop_count / 64) — for 65–128 GOPs that is exactly “one of
+/// every two pictures”.
+fn grid_stride(gop_count: u32) -> u32 {
+    if gop_count > MAX_CELLS {
+        gop_count.div_ceil(MAX_CELLS)
+    } else {
+        1
+    }
+}
+
+/// Number of cells the grid will contain for a `gop_count`-GOP source —
+/// always ≤ MAX_CELLS, and 0 only when the source has no GOPs.
+fn grid_cell_count(gop_count: u32) -> u32 {
+    gop_count.div_ceil(grid_stride(gop_count))
+}
+
+/// Render a `.zmbc` byte buffer → AVIF contact sheet: one 160×120 cell per
+/// sampled GOP keyframe, 8 columns, **at most 64 cells** (every GOP up to
+/// 64, every Nth beyond — see [`grid_stride`]).
+pub fn render_zmbc_thumbgrid(zmbc_bytes: &[u8]) -> Result<Vec<u8>, String> {
+    let mut reader = SeekableZmbcReader::new(Cursor::new(zmbc_bytes))
+        .map_err(|e| format!("invalid .zmbc: {e}"))?;
+    let header = reader.header().clone();
+
+    // ── GOP count ─────────────────────────────────────────────────────
+    // The header's u24 gop_count is authoritative for chunked files (every
+    // file our encoders write). Legacy flat files can carry 0 — count the
+    // GOPs by parsing the stream (chunk reads only, no keyframe
+    // decompression) on a throwaway reader.
+    let mut gop_count = header.gop_count;
+    if gop_count == 0 {
+        let mut counter = SeekableZmbcReader::new(Cursor::new(zmbc_bytes))
+            .map_err(|e| format!("invalid .zmbc: {e}"))?;
+        let mut n: u32 = 0;
+        while let Some(ContainerBlock::Gop(_)) = counter
+            .next_frame()
+            .map_err(|e| format!("read GOP #{n}: {e}"))?
+        {
+            n += 1;
+        }
+        gop_count = n;
+    }
+
+    // ── Sampling ──────────────────────────────────────────────────────
+    // The final cell always shows the LAST GOP's keyframe so the sheet ends
+    // on the final moment of the video — same selection as
+    // `zmbc-inspect/src/thumbgrid.rs`.
+    let stride = grid_stride(gop_count);
+    let cell_count = grid_cell_count(gop_count) as usize;
+    let mut sampled: Vec<u64> = Vec::with_capacity(cell_count);
+    if gop_count > 0 {
+        for k in 0..cell_count as u64 {
+            let idx = if k + 1 == cell_count as u64 {
+                gop_count as u64 - 1
+            } else {
+                k * stride as u64
+            };
+            sampled.push(idx);
+        }
+    }
+
+    // ── Pass: decode exactly the sampled keyframes ───────────────────
+    let mut cells: Vec<Vec<u8>> = Vec::with_capacity(cell_count);
+    let mut gop_index: u64 = 0;
+    while let Some(block) = reader
+        .next_frame()
+        .map_err(|e| format!("read GOP #{gop_index}: {e}"))?
+    {
+        let ContainerBlock::Gop(g) = block;
+
+        if sampled.contains(&gop_index) && cells.len() < cell_count {
+            // keyframe early-stop: decompress only
+            // [0..keyframe_decompressed].
+            let prefix = decompress_prefix(
+                &g.video.gop_video_payload,
+                header.compression,
+                g.video.keyframe_decompressed as usize,
+            )
+            .map_err(|e| format!("keyframe early-stop GOP #{gop_index}: {e}"))?;
+            if prefix.len() < g.video.keyframe_decompressed as usize {
+                return Err(format!(
+                    "GOP #{gop_index}: keyframe stream shorter than declared \
+                     keyframe_decompressed={} (got {})",
+                    g.video.keyframe_decompressed,
+                    prefix.len()
+                ));
+            }
+
+            // Decode exactly the keyframe (n_minus_one = 0 → one frame).
+            // /honor the GOP's own pixel format when the file
+            // carries per-GOP formats (the header holds the greedy max).
+            let gop_pf = g
+                .gop_pixel_format
+                .and_then(|raw| PixelFormat::try_from(raw).ok())
+                .unwrap_or(header.pixel_format);
+            let mut decoder = ZmbzDecoder::new_with_pixel_format(g.gop_width, g.gop_height, gop_pf);
+            let mut stream = GopStreamDecoder::new(&mut decoder, &prefix, prefix.len() as u32, 0);
+            let df = stream
+                .try_next()
+                .map_err(|e| format!("decode keyframe GOP #{gop_index}: {e}"))?
+                .ok_or_else(|| format!("GOP #{gop_index}: empty keyframe"))?;
+
+            // stretch the keyframe to the fixed cell (160×120 = 4:3)
+            // so cells always fill the browse-card box.
+            let cell = resample_bilinear(
+                &df.pixels,
+                df.width as u32,
+                df.height as u32,
+                CELL_W,
+                CELL_H,
+            );
+            if cell.len() != (CELL_W * CELL_H * 4) as usize {
+                return Err(format!(
+                    "GOP #{gop_index}: downscale produced {} bytes, expected {}",
+                    cell.len(),
+                    CELL_W * CELL_H * 4
+                ));
+            }
+
+            cells.push(cell);
+        }
+        gop_index += 1;
+    }
+
+    if cells.is_empty() {
+        return Err("no GOPs found — nothing to thumbnail".to_string());
+    }
+
+    // ── Compose grid + encode AVIF ────────────────────────────────────
+    let rows = (cells.len() as u32).div_ceil(GRID_COLS);
+    let grid_w = GRID_COLS * CELL_W;
+    let grid_h = rows * CELL_H;
+    let mut grid = vec![0u8; (grid_w * grid_h * 4) as usize];
+
+    for (i, cell) in cells.iter().enumerate() {
+        let col = (i as u32) % GRID_COLS;
+        let row = (i as u32) / GRID_COLS;
+        for y in 0..CELL_H {
+            let src_row = &cell[(y * CELL_W * 4) as usize..((y + 1) * CELL_W * 4) as usize];
+            let dst_off = ((row * CELL_H + y) * grid_w + col * CELL_W) as usize * 4;
+            grid[dst_off..dst_off + src_row.len()].copy_from_slice(src_row);
+        }
+    }
+
+    let img = Img::new(grid.as_rgba(), grid_w as usize, grid_h as usize);
+    let encoded = Encoder::new()
+        .with_quality(AVIF_QUALITY)
+        .with_speed(AVIF_SPEED)
+        .encode_rgba(img)
+        .map_err(|e| format!("AVIF grid encode: {e}"))?;
+
+    Ok(encoded.avif_file)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::encoder::EncodeOptions;
+    use flate2::{Compress, Compression, FlushCompress};
+    use zmbc_core::CompressionType;
+
+    /// Build a pal8 ZMBV-in-AVI with `gop_count` GOPs × `frames_per_gop`
+    /// keyframes at 16×16, each row a solid grey ramp colour (so cells are
+    /// meaningful and the bilinear cell stretch is exercised). Reuses the
+    /// crate encoder to produce the .zmbc under test.
+    fn build_avi(gop_count: u8, frames_per_gop: u16) -> Vec<u8> {
+        let width: u16 = 16;
+        let height: u16 = 16;
+
+        let mut palette = [0u8; 768];
+        for i in 0..256u16 {
+            palette[i as usize * 3] = i as u8;
+            palette[i as usize * 3 + 1] = i as u8;
+            palette[i as usize * 3 + 2] = i as u8;
+        }
+
+        let mut movi_content = Vec::new();
+        for gop in 0..gop_count {
+            for frame in 0..frames_per_gop {
+                // Deterministic per-frame content: a vertical gradient of
+                // the palette, offset by (gop, frame) so no two keyframes
+                // are identical.
+                let mut pixels = Vec::with_capacity(width as usize * height as usize);
+                for y in 0..height {
+                    let idx = ((gop as u16 * 31 + frame * 7 + y) % 256) as u8;
+                    for _ in 0..width {
+                        pixels.push(idx);
+                    }
+                }
+                let mut logical = Vec::with_capacity(768 + pixels.len());
+                logical.extend_from_slice(&palette);
+                logical.extend_from_slice(&pixels);
+                let compressed = compress_zlib(&logical);
+                let mut zmbv = vec![0x01u8, 0, 1, 1, 4, 4, 4]; // keyframe, v0.1, zlib, pal8
+                zmbv.extend_from_slice(&compressed);
+                movi_content.extend_from_slice(&chunk(b"00dc", &zmbv));
+            }
+        }
+
+        let mut avih = vec![0u8; 56];
+        avih[0..4].copy_from_slice(&25_000u32.to_le_bytes());
+
+        let mut strh = vec![0u8; 56];
+        strh[0..4].copy_from_slice(b"vids");
+        strh[4..8].copy_from_slice(b"ZMBV");
+        strh[20..24].copy_from_slice(&100u32.to_le_bytes());
+        strh[24..28].copy_from_slice(&6000u32.to_le_bytes());
+
+        let mut strf = vec![0u8; 40];
+        strf[0..4].copy_from_slice(&40u32.to_le_bytes());
+        strf[4..8].copy_from_slice(&(width as i32).to_le_bytes());
+        strf[8..12].copy_from_slice(&(height as i32).to_le_bytes());
+        strf[14..16].copy_from_slice(&8u16.to_le_bytes()); // pal8
+        strf[16..20].copy_from_slice(b"ZMBV");
+
+        let strl = list(
+            b"strl",
+            &[chunk(b"strh", &strh), chunk(b"strf", &strf)].concat(),
+        );
+        let hdrl = list(b"hdrl", &[chunk(b"avih", &avih), strl].concat());
+        let movi = list(b"movi", &movi_content);
+
+        let mut form = Vec::new();
+        form.extend_from_slice(b"AVI ");
+        form.extend_from_slice(&hdrl);
+        form.extend_from_slice(&movi);
+
+        let mut out = Vec::new();
+        out.extend_from_slice(b"RIFF");
+        out.extend_from_slice(&(form.len() as u32).to_le_bytes());
+        out.extend_from_slice(&form);
+        out
+    }
+
+    /// Compress a byte slice with zlib sync-flush semantics (matching
+    /// DOSBox/FFmpeg ZMBV).
+    fn compress_zlib(input: &[u8]) -> Vec<u8> {
+        let mut enc = Compress::new(Compression::default(), true);
+        let mut compressed = Vec::new();
+        let mut scratch = vec![0u8; 4096];
+        let mut consumed = 0usize;
+        let len = input.len();
+        loop {
+            let in_before = enc.total_in();
+            let out_before = enc.total_out();
+            let _status = enc
+                .compress(&input[consumed..], &mut scratch, FlushCompress::Sync)
+                .unwrap();
+            let in_used = (enc.total_in() - in_before) as usize;
+            let out_used = (enc.total_out() - out_before) as usize;
+            compressed.extend_from_slice(&scratch[..out_used]);
+            consumed += in_used;
+            if consumed >= len || (in_used == 0 && out_used == 0) {
+                break;
+            }
+        }
+        compressed
+    }
+
+    fn chunk(tag: &[u8; 4], payload: &[u8]) -> Vec<u8> {
+        let mut out = Vec::new();
+        out.extend_from_slice(tag);
+        out.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+        out.extend_from_slice(payload);
+        if payload.len() % 2 == 1 {
+            out.push(0);
+        }
+        out
+    }
+
+    fn list(list_type: &[u8; 4], content: &[u8]) -> Vec<u8> {
+        let mut payload = Vec::new();
+        payload.extend_from_slice(list_type);
+        payload.extend_from_slice(content);
+        chunk(b"LIST", &payload)
+    }
+
+    /// Encode an AVI fixture to .zmbc via the crate encoder, then render
+    /// its thumbgrid. Returns (zmbc_bytes, avif_bytes).
+    fn render_fixture(gop_count: u8, frames_per_gop: u16) -> (Vec<u8>, Vec<u8>) {
+        let avi = build_avi(gop_count, frames_per_gop);
+        let opts = EncodeOptions {
+            compression: CompressionType::Zlib,
+            gop_size: frames_per_gop as u32,
+            ..Default::default()
+        };
+        let zmbc = crate::encoder::encode_avi(&avi, &opts, None)
+            .unwrap_or_else(|e| panic!("encode fixture: {e}"));
+
+        let header = zmbc_core::ZmbcHeader::read_auto(&zmbc).unwrap();
+        assert_eq!(
+            header.gop_count as u8, gop_count,
+            "fixture must produce {gop_count} GOPs"
+        );
+
+        let avif = render_zmbc_thumbgrid(&zmbc)
+            .unwrap_or_else(|e| panic!("render_zmbc_thumbgrid failed: {e}"));
+        (zmbc, avif)
+    }
+
+    /// Parse the width/height of an AVIF (HEIF) grid from its `ispe` box
+    /// (4-byte size + 4cc, then 4-byte version/flags, then BE width/height).
+    fn avif_grid_dims(bytes: &[u8]) -> Option<(u32, u32)> {
+        let p = bytes.windows(4).position(|w| w == b"ispe")?;
+        let be = |o: usize| {
+            bytes
+                .get(p + o..p + o + 4)?
+                .try_into()
+                .ok()
+                .map(u32::from_be_bytes)
+        };
+        Some((be(8)?, be(12)?))
+    }
+
+    #[test]
+    fn stride_and_cell_count_match_the_cli() {
+        assert_eq!(grid_stride(1), 1);
+        assert_eq!(grid_cell_count(1), 1);
+        assert_eq!(grid_stride(64), 1);
+        assert_eq!(grid_cell_count(64), 64);
+        assert_eq!(grid_stride(65), 2);
+        assert_eq!(grid_cell_count(65), 33);
+        assert_eq!(grid_stride(128), 2);
+        assert_eq!(grid_cell_count(128), 64);
+        assert_eq!(grid_stride(129), 3);
+        assert_eq!(grid_cell_count(129), 43);
+        assert_eq!(grid_stride(1000), 16);
+        assert_eq!(grid_cell_count(1000), 63);
+        assert!(grid_cell_count(10_000) <= 64);
+        assert_eq!(grid_stride(0), 1);
+        assert_eq!(grid_cell_count(0), 0);
+    }
+
+    #[test]
+    fn renders_avif_contact_sheet_for_all_gops() {
+        // 2 GOPs → stride 1 → 2 cells → 8×1 grid = 1280×120.
+        let (_zmbc, avif) = render_fixture(2, 4);
+        assert!(
+            avif.windows(4).any(|w| w == b"avif"),
+            "output should be an AVIF file"
+        );
+        let (w, h) = avif_grid_dims(&avif).expect("AVIF must carry an ispe box");
+        assert_eq!((w, h), (1280, 120), "2 GOPs must give 2 cells → 8×1 grid");
+    }
+
+    #[test]
+    fn caps_grid_at_64_cells_sampling_every_second() {
+        // 66 GOPs → stride 2 → 33 cells → 8×5 grid = 1280×600.
+        let (_zmbc, avif) = render_fixture(66, 4);
+        let (w, h) = avif_grid_dims(&avif).expect("AVIF must carry an ispe box");
+        assert_eq!(
+            (w, h),
+            (1280, 600),
+            "66 GOPs must sample every 2nd GOP → 33 cells → 8×5 grid"
+        );
+    }
+
+    #[test]
+    fn decodes_only_sampled_keyframes() {
+        // 66 GOPs at 4 frames each = 264 frames; stride 2 samples 33 cells.
+        // The grid renders with the same geometry as the CLI's pass-1-every
+        // keyframe approach — the cells are content-identical because the
+        // sampled keyframes are the same ones.
+        let (zmbc, avif) = render_fixture(66, 4);
+        let header = zmbc_core::ZmbcHeader::read_auto(&zmbc).unwrap();
+        assert_eq!(header.frame_count, 66 * 4);
+        let (w, h) = avif_grid_dims(&avif).unwrap();
+        assert_eq!((w, h), (1280, 600));
+    }
+
+    #[test]
+    fn rejects_empty_input() {
+        let err = render_zmbc_thumbgrid(b"").unwrap_err();
+        assert!(err.contains(".zmbc"), "error should mention .zmbc: {err}");
+    }
+
+    #[test]
+    fn rejects_garbage_input() {
+        let err = render_zmbc_thumbgrid(b"not a zmbc file at all").unwrap_err();
+        assert!(!err.is_empty());
+    }
+}

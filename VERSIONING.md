@@ -74,14 +74,14 @@ workspace release cycle.
 
 ## 4. Pre-1.0 Milestone Track
 
-Current version: **`0.1.0`** — initial implementation. Next milestone:
-**`0.2.0`** (in progress — its home is the `[0.2.0] — Unreleased` section at
+Current version: **`0.2.0`** — released 2026-08-18. Next milestone:
+**`0.3.0`** (better CRT shaders — its home is the `[Unreleased]` section at
 the top of `CHANGELOG.md`).
 
 | Version | Milestone | Status |
 |---------|-----------|--------|
 | `0.1.0` | GOP-atomic `.zmbc` format, encoder, desktop player, web player, inspection CLI | ✅ Shipped |
-| `0.2.0` | `--mode zlib\|zstd` CLI redesign, encode-farm metadata integration, web encoder streaming GOP pipeline, native ZMBV AVI decode (no ffmpeg), META-chunk tag stamping, repo reorg | 🔄 In progress (next release) |
+| `0.2.0` | `--mode zlib\|zstd` CLI redesign, encode-farm metadata integration, web encoder streaming GOP pipeline, native ZMBV AVI decode (no ffmpeg), META-chunk tag stamping, repo reorg | ✅ Shipped |
 | `0.3.0` | Better CRT shaders | 🔄 Planned |
 | `0.4.0` | Desktop player with ffmpeg (general player, ) | 🗓️ Future |
 | `0.5.0` | Parallel web encoder (§C.7) | 🗓️ Future |
@@ -96,11 +96,16 @@ the top of `CHANGELOG.md`).
    [`docs/RELEASE-0.2.0.md`](./docs/RELEASE-0.2.0.md)).
 2. **Update `CHANGELOG.md`** — move `[Unreleased]` entries to a dated release
    section.
-3. **Tag** — `git tag vX.Y.Z && git push --tags`.
-4. **Publish** — optional: `cargo publish -p zmbc-core`, etc. in dependency order.
-5. **Branch** — for hotfixes, create `vX.Y.x` branch from the tag.
+3. **Merge `develop` → `main`** — open a PR and squash-merge it. `main` is
+   production-only and never committed to directly; pushing to `main` fires
+   the production deploy (`.github/workflows/deploy-web-platform.yml`).
+4. **Tag** — on `main`: `git tag vX.Y.Z && git push origin main --tags`.
+5. **Publish** — optional: `cargo publish -p zmbc-core`, etc. in dependency order.
+6. **Branch** — for hotfixes, create `vX.Y.x` branch from the tag.
 
-Pre-1.0: releases are cut from `main` on an ad-hoc basis. No LTS branches.
+Branching model (pre-1.0): development happens on `develop`; `main` is the
+production branch and the only branch deployed. Releases are cut from `main`
+via a `develop` → `main` merge, on an ad-hoc basis. No LTS branches.
 
 ---
 

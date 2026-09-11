@@ -260,7 +260,7 @@ mod tests {
         // still spot-check the first GOP.
         let (bytes, _) = build_chunked_fixture(2, 4);
         let meta = zmbc_core::Metadata::single("title", "Test");
-        let meta_content = zmbc_core::write_metadata(&meta);
+        let meta_content = zmbc_core::write_metadata(&meta).unwrap();
         let mut with_meta = Vec::new();
         with_meta.extend_from_slice(&bytes);
         write_chunk(&mut with_meta, b"META", &meta_content).unwrap();
