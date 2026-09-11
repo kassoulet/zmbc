@@ -1163,6 +1163,10 @@ pub fn copy_block_raw(
 ///
 /// §3.2 / R.6: silently skips records whose global pixel coordinates fall
 /// outside the framebuffer (crafted delta targeting an OOB partial edge block).
+///
+/// Optimized by Bolt: Uses bitwise shift (`>>`) and AND (`&`) for standard block
+/// widths (`bw == 4` or `bw == 8`), eliminating dynamic integer division and
+/// modulo instructions on the hot delta decoding path.
 #[allow(clippy::too_many_arguments)]
 pub fn apply_xor_record(
     frame: &mut [u8],
@@ -1177,25 +1181,34 @@ pub fn apply_xor_record(
     bytes: &[u8],
 ) {
     debug_assert_eq!(bytes.len(), bppb, "XOR record pixels must be bppb bytes");
-    let w = width as i32;
-    let h = height as i32;
-    let lx = (local_pi % bw as usize) as i32;
-    let ly = (local_pi / bw as usize) as i32;
-    let gx = bx as i32 + lx;
-    let gy = by as i32 + ly;
+    let w = width as usize;
+    let h = height as usize;
+    let (lx, ly) = match bw {
+        4 => (local_pi & 3, local_pi >> 2),
+        8 => (local_pi & 7, local_pi >> 3),
+        _ => (local_pi % bw as usize, local_pi / bw as usize),
+    };
+    let gx = bx as usize + lx;
+    let gy = by as usize + ly;
     // §3.2: a crafted delta can target a local pixel within bw×bh whose
     // global coordinate lies beyond the right/bottom edges (partial block).
-    if gx < 0 || gy < 0 || gx >= w || gy >= h {
+    if gx >= w || gy >= h {
         return;
     }
-    let off = (gy * w + gx) as usize * bppb;
+    let off = (gy * w + gx) * bppb;
     frame[off..off + bppb].copy_from_slice(bytes);
 }
 
 /// Compute the (block-local) pixel index inside a bw-bh block given the
 /// (x, y) pixel offset inside the block.
+///
+/// Optimized by Bolt: Replaces multiplication with bitwise shifts for standard block widths.
 pub fn block_pixel_index(bw: u16, lx: u16, ly: u16) -> usize {
-    (ly as usize) * (bw as usize) + (lx as usize)
+    match bw {
+        4 => ((ly as usize) << 2) + (lx as usize),
+        8 => ((ly as usize) << 3) + (lx as usize),
+        _ => (ly as usize) * (bw as usize) + (lx as usize),
+    }
 }
 
 // ── Free-function helpers ─────────────────────────────────────────────────
