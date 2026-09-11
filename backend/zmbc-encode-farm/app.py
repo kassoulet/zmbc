@@ -1,5 +1,6 @@
 import asyncio
 import base64
+import html
 import json as json_lib
 import logging
 import os
@@ -2359,11 +2360,11 @@ def create_app(state: AppState, config: dict) -> FastAPI:
 
         job = state.jobs.get(filename)
         if job is None:
-            return HTMLResponse(f"Unknown file: {filename}", status_code=404)
+            return HTMLResponse(f"Unknown file: {html.escape(filename)}", status_code=404)
 
         if job.meta_state != "failed":
             return HTMLResponse(
-                f"File {filename} is not in failed state", status_code=400
+                f"File {html.escape(filename)} is not in failed state", status_code=400
             )
 
         # Reset to pending and clear the queued flag so scanner re-queues it
@@ -2396,7 +2397,7 @@ def create_app(state: AppState, config: dict) -> FastAPI:
 
         job = state.jobs.get(filename)
         if job is None:
-            return HTMLResponse(f"Unknown file: {filename}", status_code=404)
+            return HTMLResponse(f"Unknown file: {html.escape(filename)}", status_code=404)
 
         if action == "select":
             idx_str = form.get("candidate_index", "")
@@ -2441,7 +2442,7 @@ def create_app(state: AppState, config: dict) -> FastAPI:
             state.log_event(filename, "metadata", "confirmed", error="skipped")
 
         else:
-            return HTMLResponse(f"Unknown action: {action}", status_code=400)
+            return HTMLResponse(f"Unknown action: {html.escape(action)}", status_code=400)
 
         # If the confirmed file belongs to a concat group, propagate
         # the confirmed metadata to all other group members immediately.
@@ -2521,7 +2522,7 @@ def create_app(state: AppState, config: dict) -> FastAPI:
         """Page showing detailed info, metadata and settings for a single file."""
         job = state.jobs.get(filename)
         if job is None:
-            return HTMLResponse(f"Unknown file: {filename}", status_code=404)
+            return HTMLResponse(f"Unknown file: {html.escape(filename)}", status_code=404)
 
         meta = job.mixdown_meta()
 
