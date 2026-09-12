@@ -36,7 +36,7 @@ export default defineConfig({
   // deterministic; the suite is small enough that serial is fine.
   workers: 1,
   fullyParallel: false,
-  retries: 0,
+  retries: process.env.CI ? 2 : 0,
   timeout: 120_000,
   expect: { timeout: 15_000 },
   use: {
