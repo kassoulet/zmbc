@@ -194,12 +194,16 @@ export async function webCodecsOpusSupported(
   const probe = globals.AudioDecoder.isConfigSupported;
   if (typeof probe !== "function") return false;
   try {
-    const res = await probe.call(globals.AudioDecoder, {
+    const probePromise = probe.call(globals.AudioDecoder, {
       codec: "opus",
       sampleRate,
       numberOfChannels: channels,
       description: opusHeadDescription(channels, sampleRate),
     });
+    const timeoutPromise = new Promise<{ supported?: boolean }>((resolve) =>
+      setTimeout(() => resolve({ supported: false }), 2000),
+    );
+    const res = await Promise.race([probePromise, timeoutPromise]);
     return res?.supported === true;
   } catch {
     return false;
