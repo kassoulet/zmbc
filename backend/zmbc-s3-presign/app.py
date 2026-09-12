@@ -531,6 +531,10 @@ def parse_zmbc_header_from_bytes(data: bytes) -> dict | None:
     audio_codec, audio_channels, audio_bits, audio_sample_rate = (
         struct.unpack_from("<BBBI", content, 8)
     )
+    # Sanitize and validate audio metadata parameters to prevent malformed values
+    if audio_channels > 32 or audio_sample_rate > 1000000 or audio_bits > 64:
+        return None
+
     framerate_num, framerate_den, frame_count, flags, dar = struct.unpack_from(
         "<IIIBB", content, 15
     )
