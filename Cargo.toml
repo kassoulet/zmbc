@@ -8,6 +8,7 @@ members = [
     "crates/zmbc-decoder-wasm",
     "crates/zmbc-inspect",
     "crates/zmbc-worker-sheet",
+    "crates/zmbc-integer-zoom",
 ]
 exclude = [
     # wasm32-only encoder crate — not part of the workspace.  Build via:

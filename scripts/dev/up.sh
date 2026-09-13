@@ -402,6 +402,16 @@ setup_venv() {
     ok "  Presign deps installed"
 }
 
+# ── Build encoder binaries (for farm & presign) ────────────────────────────────
+build_encoder_binaries() {
+    info "Building zmbc-encoder (needed for farm and META metadata stamping)…"
+    (cd "$PROJECT_ROOT" && cargo build --release -p zmbc-encoder)
+    local target_dir
+    target_dir="$(cd "$PROJECT_ROOT" && cargo metadata --no-deps --format-version 1 | python3 -c 'import sys,json; print(json.load(sys.stdin)["target_directory"])')"
+    export ZMBC_ENCODER_BIN="${target_dir}/release/zmbc-encoder"
+    ok "zmbc-encoder built at ${ZMBC_ENCODER_BIN}"
+}
+
 # ── Service: Farm ───────────────────────────────────────────────────────────
 start_farm() {
     info "Starting encode farm…"
@@ -431,7 +441,7 @@ print(cfg.get('data_dir', './data'))
 " 2>/dev/null || echo "./data")
 
     # Ensure farm data dirs exist
-    mkdir -p "$farm_data_dir"/{incoming,working/{mkv,zmbc},done/{mkv,zmbc},failed/{mkv,zmbc},logs,outputs/{youtube-upload,lowres-stream}}
+    mkdir -p "$farm_data_dir"/{incoming,working/{mkv,zmbc,av1},done/{mkv,zmbc,av1},failed/{mkv,zmbc,av1},logs,outputs/{youtube-upload,lowres-stream,av1-stream}}
 
     # Start farm in background with S3 env vars pointing to local RustFS
     export MEDIA_BASE_URL="http://localhost:${RUSTFS_PORT_API}"
@@ -439,6 +449,7 @@ print(cfg.get('data_dir', './data'))
     export S3_ACCESS_KEY="${RUSTFS_ACCESS_KEY}"
     export S3_SECRET_KEY="${RUSTFS_SECRET_KEY}"
     export S3_REGION="${S3_REGION:-us-east-1}"
+    export ZMBC_ENCODER_BIN="${ZMBC_ENCODER_BIN}"
 
     ZMBC_FARM_CONFIG="$farm_config_abs" \
     ZMBC_FARM_MULTI_RES="true" \
@@ -669,6 +680,7 @@ check_prereqs
 setup_web_deps
 build_wasm
 setup_venv
+build_encoder_binaries
 start_rustfs
 start_farm
 start_presign

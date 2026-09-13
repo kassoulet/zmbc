@@ -160,8 +160,84 @@
               </div>
             </div>
           </div>
+
+          <div class="list-group-item py-3">
+            <div class="d-flex justify-content-between align-items-center">
+              <div>
+                <strong>AV1 Pipeline</strong>
+                <br><small class="text-muted">Transcode AVIs to AV1+Opus Matroska for publishing (lossy, ~20x smaller)</small>
+              </div>
+              <div class="form-check form-switch mb-0">
+                <input class="form-check-input" type="checkbox" role="switch"
+                       id="av1_enabled" name="av1_enabled"
+                       {% if config.av1_enabled %}checked{% endif %}>
+                <label class="form-check-label small" for="av1_enabled">
+                  {% if config.av1_enabled %}On{% else %}Off{% endif %}
+                </label>
+              </div>
+            </div>
+            <div class="row g-2 mt-2">
+              <div class="col-auto">
+                <label class="form-label small text-muted mb-0" for="av1_workers">Workers:</label>
+                <input type="number" class="form-control form-control-sm" style="width: 80px;"
+                       id="av1_workers" name="av1_workers" min="0" max="16" step="1"
+                       value="{{ config.av1_workers }}">
+              </div>
+            </div>
+          </div>
         </div>
       </div>
+
+      <div class="list-group-item py-3">
+        <div class="d-flex justify-content-between align-items-center">
+          <div>
+            <strong>MKV Concat Workers</strong>
+            <br><small class="text-muted">Number of workers for concatenated MKV encodes</small>
+          </div>
+          <div class="form-check form-switch mb-0">
+            <input class="form-check-input" type="checkbox" role="switch"
+                   id="mkv_concat_enabled" name="mkv_concat_enabled"
+                   {% if config.mkv_concat_enabled %}checked{% endif %}>
+            <label class="form-check-label small" for="mkv_concat_enabled">
+              {% if config.mkv_concat_enabled %}Enabled{% else %}Disabled{% endif %}
+            </label>
+          </div>
+        </div>
+        <div class="row g-2 mt-2">
+          <div class="col-auto">
+            <label class="form-label small text-muted mb-0" for="mkv_concat_workers">Workers:</label>
+            <input type="number" class="form-control form-control-sm" style="width: 80px;"
+                   id="mkv_concat_workers" name="mkv_concat_workers" min="0" max="16" step="1"
+                   value="{{ config.mkv_concat_workers }}">
+          </div>
+        </div>
+      </div>
+
+      <div class="list-group-item py-3">
+        <div class="d-flex justify-content-between align-items-center">
+          <div>
+            <strong>AV1 Concat Workers</strong>
+            <br><small class="text-muted">Number of workers for concatenated AV1 encodes</small>
+          </div>
+          <div class="form-check form-switch mb-0">
+            <input class="form-check-input" type="checkbox" role="switch"
+                   id="av1_concat_enabled" name="av1_concat_enabled"
+                   {% if config.av1_concat_enabled %}checked{% endif %}>
+            <label class="form-check-label small" for="av1_concat_enabled">
+              {% if config.av1_concat_enabled %}Enabled{% else %}Disabled{% endif %}
+            </label>
+          </div>
+        </div>
+        <div class="row g-2 mt-2">
+          <div class="col-auto">
+            <label class="form-label small text-muted mb-0" for="av1_concat_workers">Workers:</label>
+            <input type="number" class="form-control form-control-sm" style="width: 80px;"
+                   id="av1_concat_workers" name="av1_concat_workers" min="0" max="16" step="1"
+                   value="{{ config.av1_concat_workers }}">
+          </div>
+        </div>
+      </div>
+    </div>
     </div>
 
     <!-- Encoding Options -->
@@ -193,14 +269,11 @@
               <strong>Force Integer Zoom</strong>
               <br><small class="text-muted">Detect integer scaling even for native DOS resolutions (e.g. 640x400 detecting as 2x of 320x200)</small>
             </div>
-            <div class="form-check form-switch mb-0">
-              <input class="form-check-input" type="checkbox" role="switch"
-                     id="force_integer_zoom" name="force_integer_zoom"
-                     {% if config.force_integer_zoom %}checked{% endif %}>
-              <label class="form-check-label small" for="force_integer_zoom">
-                {% if config.force_integer_zoom %}On{% else %}Off{% endif %}
-              </label>
-            </div>
+            <select class="form-select form-select-sm" id="force_integer_zoom" name="force_integer_zoom" style="width: auto;">
+              <option value="auto" {% if config.force_integer_zoom == "auto" %}selected{% endif %}>Auto (real detection)</option>
+              <option value="1" {% if config.force_integer_zoom == "1" %}selected{% endif %}>Force (legacy heuristic)</option>
+              <option value="0" {% if config.force_integer_zoom == "0" %}selected{% endif %}>Disabled</option>
+            </select>
           </div>
 
           <div class="list-group-item d-flex justify-content-between align-items-center py-3">
@@ -282,6 +355,137 @@
           }
         })();
         </script>
+      </div>
+    </div>
+
+    <!-- AV1 Encoding Options -->
+    <div class="card mb-4">
+      <div class="card-header">
+        <h5 class="card-title mb-0">
+          <span class="me-2">&#x1F4E5;</span> AV1 Encoding Options
+        </h5>
+      </div>
+      <div class="card-body">
+        <div class="alert alert-warning small mb-3">
+          &#x26A0;&#xFE0F; AV1 encoding is <strong>lossy</strong> — it discards visual information for ~20x smaller files.
+          Use for publishing/sharing; the ZMBC pipeline still keeps the lossless master.
+        </div>
+        <div class="list-group list-group-flush">
+          <div class="list-group-item d-flex justify-content-between align-items-center py-3">
+            <div>
+              <strong>Encoder</strong>
+              <br><small class="text-muted">libaom-av1 supports 4:4:4 colour (best for pixel art); libsvtav1 is ~4x faster but 4:2:0 only</small>
+            </div>
+            <div class="col-md-4">
+              <select class="form-select form-select-sm" id="av1_encoder" name="av1_encoder">
+                <option value="libaom-av1" {% if config.av1_encoder == "libaom-av1" %}selected{% endif %}>libaom-av1 (4:4:4, slower)</option>
+                <option value="libsvtav1" {% if config.av1_encoder == "libsvtav1" %}selected{% endif %}>libsvtav1 (4:2:0, faster)</option>
+              </select>
+            </div>
+          </div>
+
+          <div class="list-group-item py-3">
+            <div class="row g-3">
+              <div class="col-md-6">
+                <label class="form-label fw-semibold" for="av1_crf">
+                  CRF Quality
+                  <span class="badge bg-secondary ms-1" id="av1_crf_badge">{{ config.av1_crf }}</span>
+                </label>
+                <div class="d-flex align-items-center gap-2">
+                  <input type="range" class="form-range" id="av1_crf"
+                         name="av1_crf" min="0" max="63" step="1"
+                         value="{{ config.av1_crf }}"
+                         oninput="document.getElementById('av1_crf_val').textContent=this.value;
+                                  document.getElementById('av1_crf_badge').textContent=this.value;">
+                  <span class="fw-bold text-nowrap" id="av1_crf_val" style="min-width: 2.5em;">{{ config.av1_crf }}</span>
+                </div>
+                <div class="d-flex justify-content-between small text-muted mt-1">
+                  <span>0 (lossless)</span>
+                  <span>63 (worst)</span>
+                </div>
+              </div>
+              <div class="col-md-6">
+                <label class="form-label fw-semibold" for="av1_cpu_used">
+                  CPU Used (libaom speed)
+                  <span class="badge bg-secondary ms-1" id="av1_cpu_badge">{{ config.av1_cpu_used }}</span>
+                </label>
+                <div class="d-flex align-items-center gap-2">
+                  <input type="range" class="form-range" id="av1_cpu_used"
+                         name="av1_cpu_used" min="0" max="8" step="1"
+                         value="{{ config.av1_cpu_used }}"
+                         oninput="document.getElementById('av1_cpu_val').textContent=this.value;
+                                  document.getElementById('av1_cpu_badge').textContent=this.value;">
+                  <span class="fw-bold text-nowrap" id="av1_cpu_val" style="min-width: 2.5em;">{{ config.av1_cpu_used }}</span>
+                </div>
+                <div class="d-flex justify-content-between small text-muted mt-1">
+                  <span>0 (slowest, best)</span>
+                  <span>8 (fastest)</span>
+                </div>
+              </div>
+            </div>
+          </div>
+
+          <div class="list-group-item py-3">
+            <div class="row g-3">
+              <div class="col-md-6">
+                <label class="form-label fw-semibold" for="av1_pix_fmt">Pixel Format</label>
+                <select class="form-select form-select-sm" id="av1_pix_fmt" name="av1_pix_fmt">
+                  <option value="yuv444p" {% if config.av1_pix_fmt == "yuv444p" %}selected{% endif %}>yuv444p (4:4:4, full chroma)</option>
+                  <option value="yuv420p" {% if config.av1_pix_fmt == "yuv420p" %}selected{% endif %}>yuv420p (4:2:0, smaller)</option>
+                  <option value="gbrp" {% if config.av1_pix_fmt == "gbrp" %}selected{% endif %}>gbrp (RGB, lossless colour)</option>
+                  <option value="gbrp10le" {% if config.av1_pix_fmt == "gbrp10le" %}selected{% endif %}>gbrp10le (10-bit RGB)</option>
+                  <option value="yuv420p10le" {% if config.av1_pix_fmt == "yuv420p10le" %}selected{% endif %}>yuv420p10le (10-bit 4:2:0)</option>
+                </select>
+              </div>
+              <div class="col-md-6">
+                <label class="form-label fw-semibold" for="av1_keyint_seconds">Keyframe Interval (seconds)</label>
+                <input type="number" class="form-control form-control-sm" style="width: 100px;"
+                       id="av1_keyint_seconds" name="av1_keyint_seconds" min="1" max="300" step="1"
+                       value="{{ config.av1_keyint_seconds }}">
+              </div>
+            </div>
+          </div>
+
+          <div class="list-group-item py-3">
+            <div class="row g-3">
+              <div class="col-md-6">
+                <label class="form-label fw-semibold" for="av1_opus_bitrate">
+                  Opus Audio Bitrate
+                  <span class="badge bg-secondary ms-1" id="av1_opus_badge">{{ config.av1_opus_bitrate }}</span>
+                </label>
+                <input type="text" class="form-control form-control-sm" id="av1_opus_bitrate"
+                       name="av1_opus_bitrate" placeholder="e.g. 128k, 192k, 256k"
+                       value="{{ config.av1_opus_bitrate }}">
+                <div class="small text-muted mt-1">FFmpeg bitrate string (e.g. 128k, 192k, 256k)</div>
+              </div>
+              <div class="col-md-6 d-flex align-items-end">
+                <div class="form-check form-switch">
+                  <input class="form-check-input" type="checkbox" role="switch"
+                         id="av1_half_res" name="av1_half_res"
+                         {% if config.av1_half_res %}checked{% endif %}>
+                  <label class="form-check-label" for="av1_half_res">
+                    Half Resolution (nearest-neighbor)
+                    <br><small class="text-muted">Halve each dimension (e.g. 640x480→320x240), preserving pixel-perfect look for pixel art</small>
+                  </label>
+                </div>
+              </div>
+            </div>
+          </div>
+
+          <div class="list-group-item py-3">
+            <div class="row g-3">
+              <div class="col-md-6">
+                <label class="form-label fw-semibold" for="av1_force_integer_zoom">Integer Zoom Detection</label>
+                <select class="form-select form-select-sm" id="av1_force_integer_zoom" name="av1_force_integer_zoom">
+                  <option value="auto" {% if config.av1_force_integer_zoom == "auto" %}selected{% endif %}>Auto (real detection)</option>
+                  <option value="1" {% if config.av1_force_integer_zoom == "1" %}selected{% endif %}>Force (legacy heuristic)</option>
+                  <option value="0" {% if config.av1_force_integer_zoom == "0" %}selected{% endif %}>Disabled</option>
+                </select>
+                <div class="small text-muted mt-1">Auto uses zmbc-integer-zoom to detect real integer scaling by analyzing pixel patterns</div>
+              </div>
+            </div>
+          </div>
+        </div>
       </div>
     </div>
 

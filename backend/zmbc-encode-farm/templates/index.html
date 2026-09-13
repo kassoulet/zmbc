@@ -16,6 +16,43 @@
   </div>
   {% endif %}
 
+  <!-- Farm Status Card -->
+  <div class="row g-3 mb-4">
+    <div class="col-12">
+      <div class="card {% if farm_running %}border-success{% else %}border-danger{% endif %}">
+        <div class="card-body d-flex justify-content-between align-items-center">
+          <div>
+            <h5 class="card-title mb-1">
+              <span class="me-2">{% if farm_running %}&#x25B6;&#xFE0F;{% else %}&#x23F9;&#xFE0F;{% endif %}</span>
+              Farm Status:
+              <span class="badge {% if farm_running %}bg-success{% else %}bg-danger{% endif %} ms-2">
+                {% if farm_running %}Running{% else %}Stopped{% endif %}
+              </span>
+            </h5>
+            <small class="text-muted">
+              {% if farm_running %}
+                Farm is processing jobs. Click Stop to pause (running jobs will finish).
+              {% else %}
+                Farm is idle. Click Start to begin processing queued jobs.
+              {% endif %}
+            </small>
+          </div>
+          <div>
+            {% if farm_running %}
+            <button class="btn btn-danger btn-lg" hx-post="/api/farm/stop" hx-target="#main-content" hx-swap="innerHTML">
+              &#x23F9;&#xFE0F; Stop Farm
+            </button>
+            {% else %}
+            <button class="btn btn-success btn-lg" hx-post="/api/farm/start" hx-target="#main-content" hx-swap="innerHTML">
+              &#x25B6;&#xFE0F; Start Farm
+            </button>
+            {% endif %}
+          </div>
+        </div>
+      </div>
+    </div>
+  </div>
+
   <div class="row g-3 mb-4">
     <div class="col-md">
       <div class="card text-bg-primary">
@@ -60,7 +97,7 @@
   </div>
 
   <div class="row g-3 mb-4">
-    <div class="col-md-6">
+    <div class="col-md-4">
       <div class="card">
         <div class="card-body">
           <h5 class="card-title">MKV Progress</h5>
@@ -73,7 +110,7 @@
         </div>
       </div>
     </div>
-    <div class="col-md-6">
+    <div class="col-md-4">
       <div class="card">
         <div class="card-body">
           <h5 class="card-title">ZMBC Progress</h5>
@@ -83,6 +120,19 @@
             </div>
           </div>
           <small class="text-muted">{{ progress.zmbc_done }} / {{ progress.total }}</small>
+        </div>
+      </div>
+    </div>
+    <div class="col-md-4">
+      <div class="card">
+        <div class="card-body">
+          <h5 class="card-title">AV1 Progress</h5>
+          <div class="progress mb-2" style="height: 24px;">
+            <div class="progress-bar bg-danger" role="progressbar" style="width: {{ progress.av1_pct }}%;" aria-valuenow="{{ progress.av1_pct }}" aria-valuemin="0" aria-valuemax="100">
+              {{ progress.av1_pct }}%
+            </div>
+          </div>
+          <small class="text-muted">{{ progress.av1_done }} / {{ progress.total }}</small>
         </div>
       </div>
     </div>
@@ -103,6 +153,7 @@
               <td>
                 <span class="badge
                   {%- if w.task_type == 'mkv' %} bg-primary
+                  {%- elif w.task_type == 'av1' %} bg-danger
                   {%- elif w.task_type == 'concat' %} bg-info text-dark
                   {%- else %} bg-warning text-dark{% endif %}">
                   {{ w.task_type|upper }}
@@ -150,6 +201,7 @@
               <th>Meta</th>
               <th colspan="2">MKV</th>
               <th colspan="2">ZMBC</th>
+              <th colspan="2">AV1</th>
             </tr>
           </thead>
           <tbody>
@@ -216,6 +268,26 @@
                   <small class="text-muted">{{ "%.0f"|format(t.zmbc_elapsed) }}s</small>
                 {% endif %}
               </td>
+              <td style="min-width: 100px;">
+                {% if t.av1_state == "completed" %}
+                  <span class="badge bg-success">Done</span>
+                {% elif t.av1_state == "running" %}
+                  <span class="badge bg-info">Running</span>
+                {% elif t.av1_state == "failed" %}
+                  <span class="badge bg-danger">Failed</span>
+                {% elif t.av1_state == "queued" and not av1_enabled %}
+                  <span class="badge bg-secondary" title="AV1 pipeline is disabled in Settings">Disabled</span>
+                {% elif t.av1_state == "queued" %}
+                  <span class="badge bg-secondary">Queued</span>
+                {% else %}
+                  <span class="badge bg-light text-muted">---</span>
+                {% endif %}
+              </td>
+              <td style="min-width: 80px;">
+                {% if t.av1_elapsed %}
+                  <small class="text-muted">{{ "%.0f"|format(t.av1_elapsed) }}s</small>
+                {% endif %}
+              </td>
             </tr>
           {% endfor %}
           </tbody>
@@ -234,30 +306,19 @@
         <div class="card-body">
           <h5 class="card-title text-info">&#8734; Concat Groups</h5>
           <p class="mb-2">Multi-file productions being encoded as grouped streams:</p>
-          <div class="row g-2">
+          <div class="row g-2 mb-2">
             <div class="col-auto">
               <span class="badge bg-secondary fs-6">{{ concat.total }} total</span>
             </div>
-            {% if concat.waiting > 0 %}
             <div class="col-auto">
-              <span class="badge bg-secondary fs-6">{{ concat.waiting }} waiting</span>
+              <span class="badge bg-info text-dark fs-6">ZMBC: {{ concat.zmbc.waiting }}w {{ concat.zmbc.running }}r {{ concat.zmbc.completed }}d {{ concat.zmbc.failed }}f</span>
             </div>
-            {% endif %}
-            {% if concat.running > 0 %}
             <div class="col-auto">
-              <span class="badge bg-info text-dark fs-6">{{ concat.running }} running</span>
+              <span class="badge bg-success fs-6">MKV: {{ concat.mkv.waiting }}w {{ concat.mkv.running }}r {{ concat.mkv.completed }}d {{ concat.mkv.failed }}f</span>
             </div>
-            {% endif %}
-            {% if concat.completed > 0 %}
             <div class="col-auto">
-              <span class="badge bg-success fs-6">{{ concat.completed }} done</span>
+              <span class="badge bg-danger fs-6">AV1: {{ concat.av1.waiting }}w {{ concat.av1.running }}r {{ concat.av1.completed }}d {{ concat.av1.failed }}f</span>
             </div>
-            {% endif %}
-            {% if concat.failed > 0 %}
-            <div class="col-auto">
-              <span class="badge bg-danger fs-6">{{ concat.failed }} failed</span>
-            </div>
-            {% endif %}
           </div>
         </div>
       </div>

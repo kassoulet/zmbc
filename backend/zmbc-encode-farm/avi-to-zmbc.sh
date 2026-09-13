@@ -62,10 +62,30 @@ if [[ "${ZMBC_FARM_MULTI_RES:-false}" == "true" ]]; then
     echo "avi-to-zmbc: --multi-res enabled" >&2
 fi
 
-# Force integer-zoom detection: detect integer scaling even for native DOS res
-if [[ "${ZMBC_FARM_FORCE_INTEGER_ZOOM:-false}" == "true" ]]; then
+# Integer zoom detection mode
+#   ZMBC_FARM_FORCE_INTEGER_ZOOM=auto  — run zmbc-integer-zoom detector (real frame analysis)
+#   ZMBC_FARM_FORCE_INTEGER_ZOOM=1     — force legacy heuristic (--force-integer-zoom)
+#   ZMBC_FARM_FORCE_INTEGER_ZOOM=0     — disabled
+if [[ "${ZMBC_FARM_FORCE_INTEGER_ZOOM:-auto}" == "1" ]]; then
     extra_args+=("--force-integer-zoom")
-    echo "avi-to-zmbc: --force-integer-zoom enabled" >&2
+    echo "avi-to-zmbc: --force-integer-zoom enabled (legacy)" >&2
+elif [[ "${ZMBC_FARM_FORCE_INTEGER_ZOOM:-auto}" == "auto" ]]; then
+    detector="/home/gautier/target/release/zmbc-integer-zoom"
+    if [[ -x "$detector" ]]; then
+        result=$("$detector" --input "$input" --frames 5 --json 2>/dev/null) || result=""
+        if [[ -n "$result" ]]; then
+            is_zoom=$(echo "$result" | grep -o '"is_integer_zoom": true')
+            if [[ -n "$is_zoom" ]]; then
+                extra_args+=("--force-integer-zoom")
+                base_w=$(echo "$result" | grep -o '"base_width": [0-9]*' | cut -d' ' -f2)
+                base_h=$(echo "$result" | grep -o '"base_height": [0-9]*' | cut -d' ' -f2)
+                zoom_x=$(echo "$result" | grep -o '"zoom_x": [0-9]*' | cut -d' ' -f2)
+                zoom_y=$(echo "$result" | grep -o '"zoom_y": [0-9]*' | cut -d' ' -f2)
+                echo "avi-to-zmbc: detected integer zoom ${zoom_x}x ${base_w}x${base_h} → ${zoom_x}x${zoom_y}" >&2
+            fi
+        fi
+    fi
+    # If disabled or detection found no zoom, don't pass the flag
 fi
 
 # Zstd compression level (1=fast, 19=best)
@@ -133,6 +153,8 @@ if [[ "${ZMBC_FARM_EXTRACT_THUMBNAILS:-true}" == "true" ]]; then
         if [[ -f "$thumb_file" ]]; then
             echo "avi-to-zmbc: thumbnail done — $(wc -c < "$thumb_file") bytes" >&2
         fi
+        # Clean up temporary frame files
+        find "$video_dir" -maxdepth 1 -name "frame_*.${avif_ext}" -delete 2>/dev/null || true
     else
         echo "avi-to-zmbc: ffmpeg/ffprobe not found, skipping screenshots" >&2
     fi

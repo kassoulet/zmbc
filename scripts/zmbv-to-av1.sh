@@ -63,6 +63,9 @@
 #   AV1_HALF_RES        set to 1 to halve each dimension (e.g. 640x480→320x240)
 #                       using nearest-neighbor (no interpolation), preserving
 #                       pixel-perfect appearance for pixel art / text modes
+#   AV1_FORCE_INTEGER_ZOOM  set to 1 to force integer zoom (legacy heuristic),
+#                       set to "auto" to use zmbc-integer-zoom for real detection,
+#                       set to 0 or unset to disable (default 0)
 #
 # Exit codes:
 #   64  — usage error (wrong argc, or bad AV1_ENCODER)
@@ -86,6 +89,7 @@ pix_fmt=${AV1_PIX_FMT:-yuv444p}
 keyint_seconds=${AV1_KEYINT_SECONDS:-10}
 opus_bitrate=${OPUS_BITRATE:-128k}
 half_res=${AV1_HALF_RES:-0}
+force_integer_zoom=${AV1_FORCE_INTEGER_ZOOM:-0}
 
 show_help() {
     cat >&2 <<'EOF'
@@ -105,7 +109,9 @@ zmbv-to-av1: usage: zmbv-to-av1.sh <input.avi> [<output.mkv>]
   colliding with zmbv-repack.sh's <input-stem>.mkv.
 
   Overrides: AV1_ENCODER AV1_CRF AV1_CPU_USED AV1_PRESET AV1_PIX_FMT
-             AV1_KEYINT_SECONDS OPUS_BITRATE AV1_HALF_RES   (see the script header)
+             AV1_KEYINT_SECONDS OPUS_BITRATE AV1_HALF_RES AV1_FORCE_INTEGER_ZOOM   (see the script header)
+
+  AV1_FORCE_INTEGER_ZOOM: 0=disable (default), 1=force (legacy), "auto"=real detection
 EOF
 }
 
@@ -262,6 +268,38 @@ read -r keyint fps_decimal < <(awk -v rate="$fps" -v secs="$keyint_seconds" '
 # RGB pixel formats (gbrp*) skip the matrix entirely — identity matrix, no
 # RGB→YUV conversion, so the colour survives exactly. Bigger files and
 # thinner player support; that is the trade.
+# Optional real integer zoom detection using zmbc-integer-zoom binary
+# If AV1_FORCE_INTEGER_ZOOM=auto, run the detector and apply the correct scale
+# If AV1_FORCE_INTEGER_ZOOM=1, force integer zoom (legacy behavior)
+# If AV1_FORCE_INTEGER_ZOOM=0 or unset, no integer zoom
+detect_zoom_filter() {
+    local input="$1"
+    local detector="/home/gautier/target/release/zmbc-integer-zoom"
+    
+    if [[ ! -x "$detector" ]]; then
+        echo "zmbv-to-av1: warning — zmbc-integer-zoom not found at $detector, skipping integer zoom detection" >&2
+        echo ""
+        return
+    fi
+    
+    local result
+    result=$("$detector" --input "$input" --frames 5 --json 2>/dev/null) || return
+    
+    local is_zoom base_w base_h zoom_x zoom_y
+    is_zoom=$(echo "$result" | grep -o '"is_integer_zoom": true' || echo "")
+    base_w=$(echo "$result" | grep -o '"base_width": [0-9]*' | cut -d' ' -f2)
+    base_h=$(echo "$result" | grep -o '"base_height": [0-9]*' | cut -d' ' -f2)
+    zoom_x=$(echo "$result" | grep -o '"zoom_x": [0-9]*' | cut -d' ' -f2)
+    zoom_y=$(echo "$result" | grep -o '"zoom_y": [0-9]*' | cut -d' ' -f2)
+    
+    if [[ -n "$is_zoom" && -n "$base_w" && -n "$base_h" && -n "$zoom_x" && -n "$zoom_y" ]]; then
+        echo "zmbv-to-av1: detected integer zoom ${zoom_x}x ${base_w}x${base_h} → ${zoom_x}x${zoom_y}" >&2
+        echo "scale=${base_w}:${base_h}:flags=neighbor,"
+    else
+        echo ""
+    fi
+}
+
 # Optional half-resolution with nearest-neighbor (pixel-perfect for pixel art)
 if [[ $half_res == 1 ]]; then
     half_scale="scale=iw/2:ih/2:flags=neighbor,"
@@ -269,16 +307,26 @@ else
     half_scale=""
 fi
 
+# Integer zoom detection
+zoom_filter=""
+if [[ $force_integer_zoom == 1 ]]; then
+    # Legacy: force integer zoom with heuristic
+    zoom_filter="scale='min(1,iw/320)*320:min(1,ih/200)*200:flags=neighbor',"
+elif [[ ${AV1_FORCE_INTEGER_ZOOM:-0} == "auto" ]]; then
+    # Real detection using zmbc-integer-zoom
+    zoom_filter=$(detect_zoom_filter "$input")
+fi
+
 case $pix_fmt in
     gbrp*)
-        video_filter="${half_scale}format=${pix_fmt}"
+        video_filter="${zoom_filter}${half_scale}format=${pix_fmt}"
         video_filter+=",setparams=range=pc:color_primaries=bt709:color_trc=bt709:colorspace=gbr"
         # Value 0 (identity/RGB), whose spelling differs by layer: the
         # setparams filter calls it `gbr`, the encoder option calls it `rgb`.
         color_args=(-colorspace rgb -color_primaries bt709 -color_trc bt709 -color_range pc)
         ;;
     *)
-        video_filter="${half_scale}scale=in_range=full:out_range=full:out_color_matrix=bt709,format=${pix_fmt}"
+        video_filter="${zoom_filter}${half_scale}scale=in_range=full:out_range=full:out_color_matrix=bt709,format=${pix_fmt}"
         video_filter+=",setparams=range=pc:color_primaries=bt709:color_trc=bt709:colorspace=bt709"
         color_args=(-colorspace bt709 -color_primaries bt709 -color_trc bt709 -color_range pc)
         ;;

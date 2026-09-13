@@ -79,6 +79,15 @@
       </div>
     </div>
     <div class="col-md-3">
+      <div class="card text-bg-danger">
+        <div class="card-body">
+          <h6 class="card-title">AV1 Stage</h6>
+          <span class="fs-3 fw-bold">{{ t.av1_done }}</span>
+          <br><small>{% if t.av1_savings_pct is not none %}{{ "%.1f"|format(t.av1_savings_pct) }}% savings{% else %}---{% endif %}</small>
+        </div>
+      </div>
+    </div>
+    <div class="col-md-3">
       <div class="card text-bg-info text-white">
         <div class="card-body">
           <h6 class="card-title">Data</h6>
@@ -112,7 +121,7 @@
         </div>
         <span class="ms-2 text-nowrap text-success fw-semibold">&minus;{% if t.mkv_savings_pct is not none %}{{ t.mkv_savings_pct }}%{% else %}0%{% endif %}</span>
       </div>
-      <div class="d-flex align-items-center">
+      <div class="d-flex align-items-center mb-2">
         <span class="me-2 fw-semibold" style="min-width: 60px;">ZMBC</span>
         <div class="progress flex-grow-1" style="height: 28px;">
           {% set zmbc_pct = (t.zmbc_bytes / t.input_bytes * 100) if t.input_bytes > 0 else 0 %}
@@ -121,6 +130,16 @@
           </div>
         </div>
         <span class="ms-2 text-nowrap text-warning fw-semibold">&minus;{% if t.zmbc_savings_pct is not none %}{{ t.zmbc_savings_pct }}%{% else %}0%{% endif %}</span>
+      </div>
+      <div class="d-flex align-items-center">
+        <span class="me-2 fw-semibold" style="min-width: 60px;">AV1</span>
+        <div class="progress flex-grow-1" style="height: 28px;">
+          {% set av1_pct = (t.av1_bytes / t.input_bytes * 100) if t.input_bytes > 0 else 0 %}
+          <div class="progress-bar bg-danger" role="progressbar" style="width: {{ av1_pct }}%;">
+            {% if av1_pct > 10 %}{{ (t.av1_bytes / 1048576)|round(1) }} MB{% endif %}
+          </div>
+        </div>
+        <span class="ms-2 text-nowrap text-danger fw-semibold">&minus;{% if t.av1_savings_pct is not none %}{{ t.av1_savings_pct }}%{% else %}0%{% endif %}</span>
       </div>
     </div>
   </div>
@@ -248,21 +267,27 @@
   {% endif %}
 
   <!-- Processing timeline -->
-  {% if t.mkv_time_s > 0 or t.zmbc_time_s > 0 %}
+  {% if t.mkv_time_s > 0 or t.zmbc_time_s > 0 or t.av1_time_s > 0 %}
   <div class="card mb-4">
     <div class="card-body">
       <h5 class="card-title">Processing Time</h5>
       <div class="row">
-        <div class="col-md-6">
+        <div class="col-md-4">
           <div class="d-flex justify-content-between">
             <span>MKV encode</span>
             <span class="fw-bold">{{ "%.1f"|format(t.mkv_time_s) }}s</span>
           </div>
         </div>
-        <div class="col-md-6">
+        <div class="col-md-4">
           <div class="d-flex justify-content-between">
             <span>ZMBC encode</span>
             <span class="fw-bold">{{ "%.1f"|format(t.zmbc_time_s) }}s</span>
+          </div>
+        </div>
+        <div class="col-md-4">
+          <div class="d-flex justify-content-between">
+            <span>AV1 encode</span>
+            <span class="fw-bold">{{ "%.1f"|format(t.av1_time_s) }}s</span>
           </div>
         </div>
       </div>
@@ -288,6 +313,7 @@
               <th>Duration</th>
               <th>Input</th>
               <th>ZMBC</th>
+              <th>AV1</th>
               <th>&times;&darr;</th>
               <th>Time</th>
               <th>GOP</th>
@@ -335,6 +361,13 @@
                   <span class="text-info small">grouped</span>
                 {% elif f.zmbc_output_size %}
                   {{ "%.1f"|format(f.zmbc_output_size / 1048576) }} MB
+                {% else %}&mdash;{% endif %}
+              </td>
+              <td>
+                {% if f.concat_group %}
+                  <span class="text-info small">grouped</span>
+                {% elif f.av1_output_size %}
+                  {{ "%.1f"|format(f.av1_output_size / 1048576) }} MB
                 {% else %}&mdash;{% endif %}
               </td>
               <td>

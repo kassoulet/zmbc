@@ -74,9 +74,17 @@ DEFAULT_CONFIG = {
     "mkv_workers": 4,
     "zmbc_enabled": True,
     "zmbc_workers": 2,
+    "av1_enabled": True,
+    "av1_workers": 1,
     "metadata_workers": 1,
+    "concat_workers": 1,
+    "mkv_concat_enabled": True,
+    "mkv_concat_workers": 1,
+    "av1_concat_enabled": True,
+    "av1_concat_workers": 1,
+    "farm_running": False,  # Farm starts stopped; user starts it via web UI
     "multi_res": True,
-    "force_integer_zoom": False,
+    "force_integer_zoom": "auto",
     "zstd_level": 19,
     "extract_thumbnails": True,
     "thumb_interval": 1,
@@ -84,6 +92,14 @@ DEFAULT_CONFIG = {
     "concat_opus_bitrate": 128,
     "mkv_command": os.path.join(os.path.dirname(os.path.abspath(__file__)), "avi-to-mkv.sh {input}"),
     "zmbc_command": os.path.join(os.path.dirname(os.path.abspath(__file__)), "avi-to-zmbc.sh {input}"),
+    "av1_command": os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "scripts", "zmbv-to-av1.sh {input}"),
+    "av1_encoder": "libaom-av1",
+    "av1_crf": 20,
+    "av1_cpu_used": 6,
+    "av1_pix_fmt": "yuv444p",
+    "av1_keyint_seconds": 10,
+    "av1_opus_bitrate": "128k",
+    "av1_half_res": False,
     "data_dir": "./data",
     "incoming_dir": None,
 }
@@ -156,18 +172,22 @@ class Job:
     meta_cached: bool = False
     mkv_state: str = "queued"
     zmbc_state: str = "queued"
+    av1_state: str = "queued"
     mkv_start_time: Optional[float] = None
     mkv_finish_time: Optional[float] = None
     zmbc_start_time: Optional[float] = None
     zmbc_finish_time: Optional[float] = None
+    av1_start_time: Optional[float] = None
+    av1_finish_time: Optional[float] = None
     mkv_meta: dict = field(default_factory=lambda: dict(EMPTY_META))
     zmbc_meta: dict = field(default_factory=lambda: dict(EMPTY_META))
+    av1_meta: dict = field(default_factory=lambda: dict(EMPTY_META))
 
     def mixdown_meta(self) -> dict:
-        """Merge MKV & ZMBC metadata into a single flat row for the report."""
+        """Merge MKV, ZMBC & AV1 metadata into a single flat row for the report."""
         return {
             "filename": self.filename,
-            "input_size": self.mkv_meta.get("input_size") or self.zmbc_meta.get("input_size"),
+            "input_size": self.mkv_meta.get("input_size") or self.zmbc_meta.get("input_size") or self.av1_meta.get("input_size"),
             # MKV details
             "mkv_state": self.mkv_state,
             "mkv_output_size": self.mkv_meta.get("output_size"),
@@ -180,14 +200,20 @@ class Job:
             "zmbc_ratio": self.zmbc_meta.get("compression_ratio"),
             "zmbc_time_s": self.zmbc_meta.get("encode_time_seconds"),
             "zmbc_completed_at": self.zmbc_meta.get("completed_at"),
+            # AV1 details
+            "av1_state": self.av1_state,
+            "av1_output_size": self.av1_meta.get("output_size"),
+            "av1_ratio": self.av1_meta.get("compression_ratio"),
+            "av1_time_s": self.av1_meta.get("encode_time_seconds"),
+            "av1_completed_at": self.av1_meta.get("completed_at"),
             # Shared video info
-            "width": self.mkv_meta.get("width") or self.zmbc_meta.get("width"),
-            "height": self.mkv_meta.get("height") or self.zmbc_meta.get("height"),
-            "frame_count": self.mkv_meta.get("frame_count") or self.zmbc_meta.get("frame_count"),
-            "fps": self.mkv_meta.get("fps") or self.zmbc_meta.get("fps"),
-            "duration_seconds": self.mkv_meta.get("duration_seconds") or self.zmbc_meta.get("duration_seconds"),
-            "video_codec": self.mkv_meta.get("video_codec") or self.zmbc_meta.get("video_codec"),
-            "audio_codec": self.mkv_meta.get("audio_codec") or self.zmbc_meta.get("audio_codec"),
+            "width": self.mkv_meta.get("width") or self.zmbc_meta.get("width") or self.av1_meta.get("width"),
+            "height": self.mkv_meta.get("height") or self.zmbc_meta.get("height") or self.av1_meta.get("height"),
+            "frame_count": self.mkv_meta.get("frame_count") or self.zmbc_meta.get("frame_count") or self.av1_meta.get("frame_count"),
+            "fps": self.mkv_meta.get("fps") or self.zmbc_meta.get("fps") or self.av1_meta.get("fps"),
+            "duration_seconds": self.mkv_meta.get("duration_seconds") or self.zmbc_meta.get("duration_seconds") or self.av1_meta.get("duration_seconds"),
+            "video_codec": self.mkv_meta.get("video_codec") or self.zmbc_meta.get("video_codec") or self.av1_meta.get("video_codec"),
+            "audio_codec": self.mkv_meta.get("audio_codec") or self.zmbc_meta.get("audio_codec") or self.av1_meta.get("audio_codec"),
             # Per-GOP sizes + thumbgrid AVIF for the report plot
             "gop_sizes": self.zmbc_meta.get("gop_sizes"),
             "gop_frame_counts": self.zmbc_meta.get("gop_frame_counts"),
@@ -207,14 +233,27 @@ class WorkerInfo:
 @dataclass
 class ConcatGroup:
     """Tracks a group of files sharing a production name, encoded as one
-    concatenated ZMBC directly from source AVI files (no MKV dependency)."""
+    concatenated output directly from source AVI files (no MKV dependency)."""
     production_name: str
     member_files: list[str] = field(default_factory=list)
+    # ZMBC concat
     zmbc_state: str = "waiting"  # waiting, queued, running, completed, failed
     zmbc_output: Optional[str] = None
     zmbc_start_time: Optional[float] = None
     zmbc_finish_time: Optional[float] = None
     zmbc_meta: dict = field(default_factory=dict)  # merged concat output meta (incl. gop/thumbgrid)
+    # MKV concat
+    mkv_concat_state: str = "waiting"  # waiting, queued, running, completed, failed
+    mkv_concat_output: Optional[str] = None
+    mkv_concat_start_time: Optional[float] = None
+    mkv_concat_finish_time: Optional[float] = None
+    mkv_concat_meta: dict = field(default_factory=dict)
+    # AV1 concat
+    av1_concat_state: str = "waiting"  # waiting, queued, running, completed, failed
+    av1_concat_output: Optional[str] = None
+    av1_concat_start_time: Optional[float] = None
+    av1_concat_finish_time: Optional[float] = None
+    av1_concat_meta: dict = field(default_factory=dict)
 
 
 @dataclass
@@ -234,10 +273,15 @@ class AppState:
         self.events: deque[Event] = deque(maxlen=200)
         self.mkv_queue: asyncio.Queue[str] = asyncio.Queue()
         self.zmbc_queue: asyncio.Queue[str] = asyncio.Queue()
+        self.av1_queue: asyncio.Queue[str] = asyncio.Queue()
         self.metadata_queue: asyncio.Queue[str] = asyncio.Queue()
         self.concat_groups: dict[str, ConcatGroup] = {}
         self.concat_queue: asyncio.Queue[str] = asyncio.Queue()
+        self.mkv_concat_queue: asyncio.Queue[str] = asyncio.Queue()
+        self.av1_concat_queue: asyncio.Queue[str] = asyncio.Queue()
         self.concat_queued: set[str] = set()
+        self.mkv_concat_queued: set[str] = set()
+        self.av1_concat_queued: set[str] = set()
         # Outputs already run through the per-GOP report-data backfill
         # (success or failure) — avoids hammering zmbc-inspect every pass.
         self.gop_backfill_attempted: set[str] = set()
@@ -246,27 +290,47 @@ class AppState:
         self.gop_backfill_inflight: set[str] = set()
         self.mkv_queued: set[str] = set()
         self.zmbc_queued: set[str] = set()
+        self.av1_queued: set[str] = set()
         self.metadata_queued: set[str] = set()
         self.worker_tasks: dict[str, asyncio.Task] = {}  # for restart endpoint
 
     def get_concat_summary(self) -> dict:
         """Return counts of concat group states."""
-        waiting = running = completed = failed = 0
+        zmbc_waiting = zmbc_running = zmbc_completed = zmbc_failed = 0
+        mkv_waiting = mkv_running = mkv_completed = mkv_failed = 0
+        av1_waiting = av1_running = av1_completed = av1_failed = 0
         for g in self.concat_groups.values():
             if g.zmbc_state == "completed":
-                completed += 1
+                zmbc_completed += 1
             elif g.zmbc_state == "running":
-                running += 1
+                zmbc_running += 1
             elif g.zmbc_state == "failed":
-                failed += 1
+                zmbc_failed += 1
             else:
-                waiting += 1
+                zmbc_waiting += 1
+
+            if g.mkv_concat_state == "completed":
+                mkv_completed += 1
+            elif g.mkv_concat_state == "running":
+                mkv_running += 1
+            elif g.mkv_concat_state == "failed":
+                mkv_failed += 1
+            else:
+                mkv_waiting += 1
+
+            if g.av1_concat_state == "completed":
+                av1_completed += 1
+            elif g.av1_concat_state == "running":
+                av1_running += 1
+            elif g.av1_concat_state == "failed":
+                av1_failed += 1
+            else:
+                av1_waiting += 1
         return {
             "total": len(self.concat_groups),
-            "waiting": waiting,
-            "running": running,
-            "completed": completed,
-            "failed": failed,
+            "zmbc": {"waiting": zmbc_waiting, "running": zmbc_running, "completed": zmbc_completed, "failed": zmbc_failed},
+            "mkv": {"waiting": mkv_waiting, "running": mkv_running, "completed": mkv_completed, "failed": mkv_failed},
+            "av1": {"waiting": av1_waiting, "running": av1_running, "completed": av1_completed, "failed": av1_failed},
         }
 
     def propagate_metadata_to_group(self, group_name: str,
@@ -330,14 +394,17 @@ class AppState:
     def get_pipeline_progress(self) -> dict:
         total = len(self.jobs)
         if total == 0:
-            return {"mkv_pct": 0, "zmbc_pct": 0, "mkv_done": 0, "zmbc_done": 0, "total": 0}
+            return {"mkv_pct": 0, "zmbc_pct": 0, "av1_pct": 0, "mkv_done": 0, "zmbc_done": 0, "av1_done": 0, "total": 0}
         mkv_done = sum(1 for j in self.jobs.values() if j.mkv_state == "completed")
         zmbc_done = sum(1 for j in self.jobs.values() if j.zmbc_state == "completed")
+        av1_done = sum(1 for j in self.jobs.values() if j.av1_state == "completed")
         return {
             "mkv_pct": mkv_done * 100 // total,
             "zmbc_pct": zmbc_done * 100 // total,
+            "av1_pct": av1_done * 100 // total,
             "mkv_done": mkv_done,
             "zmbc_done": zmbc_done,
+            "av1_done": av1_done,
             "total": total,
         }
 
@@ -436,12 +503,15 @@ class AppState:
             "input_bytes": 0,
             "mkv_bytes": 0,
             "zmbc_bytes": 0,
+            "av1_bytes": 0,
             "mkv_time_s": 0.0,
             "zmbc_time_s": 0.0,
+            "av1_time_s": 0.0,
             "frame_count": 0,
             "file_count": 0,
             "mkv_done": 0,
             "zmbc_done": 0,
+            "av1_done": 0,
         }
 
         # Track which files belong to concat groups
@@ -485,21 +555,30 @@ class AppState:
                 totals["zmbc_done"] += 1
                 if row["zmbc_output_size"]:
                     totals["zmbc_bytes"] += row["zmbc_output_size"]
+            if row["av1_state"] == "completed":
+                totals["av1_done"] += 1
+                if row["av1_output_size"]:
+                    totals["av1_bytes"] += row["av1_output_size"]
             if row["mkv_time_s"]:
                 totals["mkv_time_s"] += row["mkv_time_s"]
             if row["zmbc_time_s"]:
                 totals["zmbc_time_s"] += row["zmbc_time_s"]
+            if row["av1_time_s"]:
+                totals["av1_time_s"] += row["av1_time_s"]
             if row["frame_count"]:
                 totals["frame_count"] += row["frame_count"]
             totals["file_count"] += 1
 
         mkv_savings_pct = None
         zmbc_savings_pct = None
+        av1_savings_pct = None
         if totals["input_bytes"] > 0:
             if totals["mkv_bytes"] > 0:
                 mkv_savings_pct = round((1 - totals["mkv_bytes"] / totals["input_bytes"]) * 100, 1)
             if totals["zmbc_bytes"] > 0:
                 zmbc_savings_pct = round((1 - totals["zmbc_bytes"] / totals["input_bytes"]) * 100, 1)
+            if totals["av1_bytes"] > 0:
+                av1_savings_pct = round((1 - totals["av1_bytes"] / totals["input_bytes"]) * 100, 1)
 
         # Build concat group sections with member file details
         concat_sections = []
@@ -552,6 +631,8 @@ class AppState:
             section = {
                 "production_name": group.production_name,
                 "zmbc_state": group.zmbc_state,
+                "mkv_concat_state": group.mkv_concat_state,
+                "av1_concat_state": group.av1_concat_state,
                 "member_count": len(members),
                 "total_input_size": total_input,
                 "output_size": output_size,
@@ -573,6 +654,7 @@ class AppState:
                 **totals,
                 "mkv_savings_pct": mkv_savings_pct,
                 "zmbc_savings_pct": zmbc_savings_pct,
+                "av1_savings_pct": av1_savings_pct,
             },
             "files": rows,
             "concat_groups": concat_sections,
@@ -795,8 +877,11 @@ def _auto_scale_workers(state: AppState, config: dict) -> int:
     spec: list[tuple[str, bool, int, t.Any, tuple]] = [
         ("MKV", config.get("mkv_enabled", True), config["mkv_workers"], worker_loop, ("mkv",)),
         ("ZMBC", config.get("zmbc_enabled", True), config["zmbc_workers"], worker_loop, ("zmbc",)),
+        ("AV1", config.get("av1_enabled", True), config["av1_workers"], worker_loop, ("av1",)),
         ("META", True, config["metadata_workers"], metadata_worker_loop, ()),
         ("CONCAT", True, config.get("concat_workers", 1), concat_worker_loop, ()),
+        ("MKVCONCAT", config.get("mkv_concat_enabled", True), config.get("mkv_concat_workers", 1), mkv_concat_worker_loop, ()),
+        ("AV1CONCAT", config.get("av1_concat_enabled", True), config.get("av1_concat_workers", 1), av1_concat_worker_loop, ()),
     ]
     for prefix, enabled, desired, loop_fn, extra_args in spec:
         if not enabled:
@@ -814,11 +899,11 @@ def _auto_scale_workers(state: AppState, config: dict) -> int:
 def ensure_dirs(config: dict) -> None:
     base = Path(config["data_dir"])
     for sub in [
-        "working/mkv", "working/zmbc",
-        "done/mkv", "done/zmbc",
-        "failed/mkv", "failed/zmbc",
+        "working/mkv", "working/zmbc", "working/av1",
+        "done/mkv", "done/zmbc", "done/av1",
+        "failed/mkv", "failed/zmbc", "failed/av1",
         "logs",
-        "outputs/youtube-upload", "outputs/lowres-stream",
+        "outputs/youtube-upload", "outputs/lowres-stream", "outputs/av1-stream",
     ]:
         (base / sub).mkdir(parents=True, exist_ok=True)
     incoming = Path(config["incoming_dir"]) if config.get("incoming_dir") else base / "incoming"
@@ -1267,10 +1352,12 @@ async def scanner_loop(state: AppState, config: dict) -> None:
     done_dirs = {
         "mkv": (data_dir / "done" / "mkv", data_dir / "failed" / "mkv"),
         "zmbc": (data_dir / "done" / "zmbc", data_dir / "failed" / "zmbc"),
+        "av1": (data_dir / "done" / "av1", data_dir / "failed" / "av1"),
     }
     meta_patterns = {
         "mkv": data_dir / "done" / "mkv" / "*.meta.mkv.json",
         "zmbc": data_dir / "done" / "zmbc" / "*.meta.zmbc.json",
+        "av1": data_dir / "done" / "av1" / "*.meta.av1.json",
     }
 
     while True:
@@ -1384,15 +1471,32 @@ async def scanner_loop(state: AppState, config: dict) -> None:
                 state.jobs.get(m) and state.jobs[m].meta_state == "confirmed"
                 for m in members
             )
-            if (all_confirmed
-                    and group.zmbc_state == "waiting"
-                    and prod_name not in state.concat_queued):
-                state.concat_queue.put_nowait(prod_name)
-                state.concat_queued.add(prod_name)
-                group.zmbc_state = "queued"
-                state.log_event(prod_name, "concat", "queued")
+            if all_confirmed:
+                # Queue ZMBC concat
+                if config.get("zmbc_enabled", True) and group.zmbc_state == "waiting":
+                    if prod_name not in state.concat_queued:
+                        state.concat_queue.put_nowait(prod_name)
+                        state.concat_queued.add(prod_name)
+                    group.zmbc_state = "queued"
+                    state.log_event(prod_name, "concat", "queued")
 
-        # 6) Queue MKV + ZMBC work (no longer requires confirmed metadata).
+                # Queue MKV concat
+                if config.get("mkv_concat_enabled", True) and group.mkv_concat_state == "waiting":
+                    if prod_name not in state.mkv_concat_queued:
+                        state.mkv_concat_queue.put_nowait(prod_name)
+                        state.mkv_concat_queued.add(prod_name)
+                    group.mkv_concat_state = "queued"
+                    state.log_event(prod_name, "mkv_concat", "queued")
+
+                # Queue AV1 concat
+                if config.get("av1_concat_enabled", True) and group.av1_concat_state == "waiting":
+                    if prod_name not in state.av1_concat_queued:
+                        state.av1_concat_queue.put_nowait(prod_name)
+                        state.av1_concat_queued.add(prod_name)
+                    group.av1_concat_state = "queued"
+                    state.log_event(prod_name, "av1_concat", "queued")
+
+        # 6) Queue MKV + ZMBC + AV1 work (no longer requires confirmed metadata).
         # Encoding starts immediately after discovery; Pouët metadata
         # enrichment runs in parallel and is attached to the output later.
         # Respect pipeline toggles so settings take effect without restart.
@@ -1407,6 +1511,17 @@ async def scanner_loop(state: AppState, config: dict) -> None:
                 state.zmbc_queue.put_nowait(name)
                 state.zmbc_queued.add(name)
                 state.log_event(name, "zmbc", "queued")
+            # Queue AV1 for all files (concat members get their own AV1 encode)
+            # Also retry failed AV1 jobs automatically
+            if config.get("av1_enabled", True):
+                if job.av1_state == "queued" and name not in state.av1_queued:
+                    state.av1_queue.put_nowait(name)
+                    state.av1_queued.add(name)
+                    state.log_event(name, "av1", "queued")
+                elif job.av1_state == "failed" and name not in state.av1_queued:
+                    job.av1_state = "queued"
+                    state.av1_queued.add(name)
+                    state.log_event(name, "av1", "retry_queued")
 
         # 7) Write out the latest report JSON
         state.write_report_json(config["data_dir"])
@@ -1422,7 +1537,14 @@ async def worker_loop(state: AppState, config: dict, worker_id: str, task_type: 
     data_dir = config["data_dir"]
     data_dir_path = Path(data_dir)
     cmd_tpl = config[f"{task_type}_command"]
-    queue = state.mkv_queue if task_type == "mkv" else state.zmbc_queue
+    if task_type == "mkv":
+        queue = state.mkv_queue
+    elif task_type == "zmbc":
+        queue = state.zmbc_queue
+    elif task_type == "av1":
+        queue = state.av1_queue
+    else:
+        raise ValueError(f"unknown task_type: {task_type}")
     attr_state = f"{task_type}_state"
     attr_start = f"{task_type}_start_time"
     attr_finish = f"{task_type}_finish_time"
@@ -1440,10 +1562,18 @@ async def worker_loop(state: AppState, config: dict, worker_id: str, task_type: 
         if not config.get(f"{task_type}_enabled", True):
             if task_type == "mkv":
                 state.mkv_queued.discard(filename)
-            else:
+            elif task_type == "zmbc":
                 state.zmbc_queued.discard(filename)
+            elif task_type == "av1":
+                state.av1_queued.discard(filename)
             info.current_job = None
             info.started_at = None
+            continue
+
+        # If the farm is not running, re-queue and wait
+        if not config.get("farm_running", False):
+            await queue.put(filename)
+            await asyncio.sleep(1)
             continue
 
         info.current_job = filename
@@ -1469,6 +1599,13 @@ async def worker_loop(state: AppState, config: dict, worker_id: str, task_type: 
         # so the filename lands inside a shell string — quote it or a file
         # named `x; rm -rf ~ .avi` would execute (see OPUS review H2).
         cmd = cmd_tpl.replace("{input}", shlex.quote(input_path))
+        # AV1 also needs an output path
+        if task_type == "av1":
+            output_dir = data_dir_path / "outputs" / "av1-stream"
+            output_dir.mkdir(parents=True, exist_ok=True)
+            output_stem = Path(filename).stem
+            output_path = output_dir / f"{output_stem}.av1.mkv"
+            cmd = cmd.replace("{output}", shlex.quote(str(output_path)))
         log_file = log_path(data_dir, filename, task_type)
         log_file.parent.mkdir(parents=True, exist_ok=True)
 
@@ -1477,10 +1614,19 @@ async def worker_loop(state: AppState, config: dict, worker_id: str, task_type: 
             subprocess_env = os.environ.copy()
             subprocess_env["ZMBC_FARM_DATA_DIR"] = data_dir
             subprocess_env["ZMBC_FARM_MULTI_RES"] = str(config.get("multi_res", True)).lower()
-            subprocess_env["ZMBC_FARM_FORCE_INTEGER_ZOOM"] = str(config.get("force_integer_zoom", False)).lower()
+            subprocess_env["ZMBC_FARM_FORCE_INTEGER_ZOOM"] = config.get("force_integer_zoom", "auto")
             subprocess_env["ZMBC_FARM_ZSTD_LEVEL"] = str(config.get("zstd_level", 19))
             subprocess_env["ZMBC_FARM_EXTRACT_THUMBNAILS"] = str(config.get("extract_thumbnails", True)).lower()
             subprocess_env["ZMBC_FARM_THUMB_INTERVAL"] = str(config.get("thumb_interval", 1))
+            # AV1-specific environment variables
+            subprocess_env["AV1_ENCODER"] = config.get("av1_encoder", "libaom-av1")
+            subprocess_env["AV1_CRF"] = str(config.get("av1_crf", 20))
+            subprocess_env["AV1_CPU_USED"] = str(config.get("av1_cpu_used", 6))
+            subprocess_env["AV1_PIX_FMT"] = config.get("av1_pix_fmt", "yuv444p")
+            subprocess_env["AV1_KEYINT_SECONDS"] = str(config.get("av1_keyint_seconds", 10))
+            subprocess_env["OPUS_BITRATE"] = config.get("av1_opus_bitrate", "128k")
+            subprocess_env["AV1_HALF_RES"] = "1" if config.get("av1_half_res", False) else "0"
+            subprocess_env["AV1_FORCE_INTEGER_ZOOM"] = config.get("av1_force_integer_zoom", "auto")
             # The shell templates invoke `zmbc-encoder` by bare name; when
             # ZMBC_ENCODER_BIN points at a specific build, expose its
             # directory on PATH so the scripted pipeline resolves it.
@@ -1521,12 +1667,21 @@ async def worker_loop(state: AppState, config: dict, worker_id: str, task_type: 
                 # Build structured metadata from the output file + existing AVI info.
                 # We don't rely on shell scripts writing .meta.json files —
                 # compute it here so the report always has rich data.
-                output_dir = data_dir_path / "outputs" / ("lowres-stream" if task_type == "zmbc" else "youtube-upload")
+                if task_type == "zmbc":
+                    output_dir_name = "lowres-stream"
+                    output_ext = "zmbc"
+                elif task_type == "av1":
+                    output_dir_name = "av1-stream"
+                    output_ext = "av1.mkv"
+                else:
+                    output_dir_name = "youtube-upload"
+                    output_ext = "mkv"
+                output_dir = data_dir_path / "outputs" / output_dir_name
                 output_stem = Path(filename).stem
                 # Check per-video folder first, then flat directory
                 output_candidates = [
-                    output_dir / output_stem / f"{output_stem}.{'zmbc' if task_type == 'zmbc' else 'mkv'}",
-                    output_dir / f"{output_stem}.{'zmbc' if task_type == 'zmbc' else 'mkv'}",
+                    output_dir / output_stem / f"{output_stem}.{output_ext}",
+                    output_dir / f"{output_stem}.{output_ext}",
                 ]
                 output_size = None
                 for out_path in output_candidates:
@@ -1960,6 +2115,13 @@ async def concat_worker_loop(
 
     while True:
         prod_name = await state.concat_queue.get()
+
+        # If the farm is not running, re-queue and wait
+        if not config.get("farm_running", False):
+            await state.concat_queue.put(prod_name)
+            await asyncio.sleep(1)
+            continue
+
         info.current_job = prod_name
         info.started_at = time.time()
 
@@ -2162,6 +2324,498 @@ async def concat_worker_loop(
             pouet_meta = state._lookup_pouet_meta(prod_name)
             if pouet_meta:
                 await _stamp_zmbc_meta_chunk(str(output_path), pouet_meta)
+            # Queue AV1 encode for the concat output (if enabled)
+            if config.get("av1_enabled", True):
+                safe_name = prod_name.replace(" ", "_").replace("/", "_").lower()
+                if safe_name not in state.av1_queued:
+                    state.av1_queue.put_nowait(safe_name + ".avi")
+                    state.av1_queued.add(safe_name)
+                    state.log_event(prod_name, "av1", "queued", error="concat output")
+
+        state.write_report_json(config["data_dir"])
+        info.current_job = None
+        info.started_at = None
+
+
+# ── MKV Concat Worker ────────────────────────────────────────────────────
+
+async def mkv_concat_worker_loop(
+    state: AppState, config: dict, worker_id: str
+) -> None:
+    """Worker that encodes grouped files as one concatenated MKV.
+
+    Uses ffmpeg concat demuxer to join multiple AVI files into a single MKV.
+    """
+    data_dir = config["data_dir"]
+    data_dir_path = Path(data_dir)
+    outputs_dir = data_dir_path / "outputs" / "youtube-upload"
+    incoming_dir = Path(config.get("incoming_dir") or data_dir_path / "incoming")
+    info = WorkerInfo(worker_id=worker_id, task_type="mkv_concat")
+    state.workers[worker_id] = info
+    state.log_event(f"worker {worker_id}", "system", "started")
+
+    while True:
+        prod_name = await state.mkv_concat_queue.get()
+
+        # If the farm is not running, re-queue and wait
+        if not config.get("farm_running", False):
+            await state.mkv_concat_queue.put(prod_name)
+            await asyncio.sleep(1)
+            continue
+
+        info.current_job = prod_name
+        info.started_at = time.time()
+
+        group = state.concat_groups.get(prod_name)
+        if group is None:
+            info.current_job = None
+            info.started_at = None
+            continue
+
+        # Only process if MKV concat is pending (not already completed)
+        mkv_concat_done = getattr(group, "mkv_concat_state", "waiting") == "completed"
+        if mkv_concat_done:
+            info.current_job = None
+            info.started_at = None
+            continue
+
+        # Track MKV concat state on the group
+        if not hasattr(group, "mkv_concat_state"):
+            group.mkv_concat_state = "waiting"
+        if group.mkv_concat_state not in ("waiting", "queued"):
+            info.current_job = None
+            info.started_at = None
+            continue
+
+        group.mkv_concat_state = "running"
+        group.mkv_concat_start_time = time.time()
+        state.log_event(prod_name, "mkv_concat", "started")
+
+        # Build list of source AVI input paths from incoming dir
+        input_paths = []
+        for m in group.member_files:
+            avi_path = incoming_dir / m
+            if avi_path.exists():
+                input_paths.append(str(avi_path))
+
+        if not input_paths:
+            group.mkv_concat_state = "failed"
+            group.mkv_concat_finish_time = time.time()
+            state.log_event(prod_name, "mkv_concat", "failed",
+                error=f"no AVI inputs found in {incoming_dir}")
+            for m in group.member_files:
+                member_job = state.jobs.get(m)
+                if member_job:
+                    member_job.mkv_concat_state = "failed"
+                    member_job.mkv_concat_finish_time = group.mkv_concat_finish_time
+            state.write_report_json(config["data_dir"])
+            info.current_job = None
+            info.started_at = None
+            continue
+
+        # Build safe output filename from production name
+        safe_name = prod_name.replace(" ", "_").replace("/", "_").lower()
+        output_path = outputs_dir / f"{safe_name}.mkv"
+        outputs_dir.mkdir(parents=True, exist_ok=True)
+
+        # Build concat file for ffmpeg
+        concat_file = outputs_dir / f"{safe_name}.concat.txt"
+        with open(concat_file, "w") as f:
+            for inp in input_paths:
+                f.write(f"file '{inp}'\n")
+
+        # Build ffmpeg concat command
+        cmd = [
+            "ffmpeg", "-y", "-v", "error",
+            "-f", "concat", "-safe", "0", "-i", str(concat_file),
+            "-c:v", "libx264", "-preset", "medium", "-crf", "18",
+            "-c:a", "libopus", "-b:a", "128k",
+            str(output_path),
+        ]
+
+        log_file = data_dir_path / "logs" / f"{safe_name}.mkv_concat.log"
+        log_file.parent.mkdir(parents=True, exist_ok=True)
+
+        t0 = time.time()
+        try:
+            proc = await asyncio.create_subprocess_exec(
+                *cmd,
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.PIPE,
+            )
+            stdout, stderr = await proc.communicate()
+            t1 = time.time()
+            rc = proc.returncode
+
+            stdout_str = stdout.decode(errors="replace")
+            stderr_str = stderr.decode(errors="replace")
+            log_content = (
+                f"Command: {' '.join(cmd)}\n"
+                f"Start: {datetime.fromtimestamp(t0)}\n"
+                f"End: {datetime.fromtimestamp(t1)}\n"
+                f"Exit code: {rc}\n"
+                f"Duration: {t1 - t0:.1f}s\n"
+                f"--- stdout ---\n"
+                f"{stdout_str}\n"
+                f"--- stderr ---\n"
+                f"{stderr_str}\n"
+            )
+            log_file.write_text(log_content)
+
+            if rc == 0:
+                group.mkv_concat_state = "completed"
+                group.mkv_concat_output = str(output_path)
+                group.mkv_concat_finish_time = t1
+                state.log_event(prod_name, "mkv_concat", "completed", str(log_file))
+
+                # Build metadata for concat output
+                concat_meta = dict(EMPTY_META)
+                try:
+                    if output_path.is_file():
+                        concat_meta["output_size"] = output_path.stat().st_size
+                except OSError:
+                    pass
+                concat_meta["encode_time_seconds"] = t1 - t0
+                concat_meta["completed_at"] = datetime.fromtimestamp(t1).isoformat()
+
+                # Use first member's AVI metadata
+                total_input = 0
+                first_avi_meta = None
+                for m in group.member_files:
+                    member_job = state.jobs.get(m)
+                    if member_job:
+                        sz = member_job.mkv_meta.get("input_size")
+                        if sz:
+                            total_input += sz
+                        if first_avi_meta is None and member_job.mkv_meta.get("width"):
+                            first_avi_meta = member_job.mkv_meta
+                if first_avi_meta:
+                    for key in ("input_size", "width", "height", "frame_count", "fps", "video_codec", "audio_codec"):
+                        val = first_avi_meta.get(key)
+                        if val is not None and concat_meta.get(key) is None:
+                            concat_meta[key] = val
+                if total_input:
+                    concat_meta["input_size"] = total_input
+                if concat_meta.get("output_size") and total_input:
+                    concat_meta["compression_ratio"] = round(concat_meta["output_size"] / total_input, 4)
+
+                group.mkv_concat_meta = dict(concat_meta)
+
+                # Mark all member jobs as completed
+                for m in group.member_files:
+                    member_job = state.jobs.get(m)
+                    if member_job:
+                        member_job.mkv_concat_state = "completed"
+                        member_job.mkv_concat_finish_time = t1
+                        member_job.mkv_concat_meta = dict(concat_meta)
+            else:
+                error_msg = (stderr_str.strip() or stdout_str.strip() or f"exit code {rc}")[:200]
+                group.mkv_concat_state = "failed"
+                group.mkv_concat_finish_time = t1
+                state.log_event(prod_name, "mkv_concat", "failed", str(log_file), error_msg)
+                for m in group.member_files:
+                    member_job = state.jobs.get(m)
+                    if member_job:
+                        member_job.mkv_concat_state = "failed"
+                        member_job.mkv_concat_finish_time = t1
+        except Exception as exc:
+            t1 = time.time()
+            group.mkv_concat_state = "failed"
+            group.mkv_concat_finish_time = t1
+            log_file.write_text(f"Command: {' '.join(cmd)}\nException: {exc}\n")
+            state.log_event(prod_name, "mkv_concat", "failed", str(log_file), str(exc)[:200])
+
+        # Clean up concat file
+        try:
+            concat_file.unlink()
+        except OSError:
+            pass
+
+        # Extract thumbnail for concat output
+        if group.mkv_concat_state == "completed" and config.get("extract_thumbnails", True):
+            first_input = input_paths[0] if input_paths else None
+            if first_input:
+                thumb_path = output_path.with_suffix(".thumb.avif")
+                try:
+                    proc = await asyncio.create_subprocess_exec(
+                        "ffmpeg", "-y", "-i", first_input,
+                        "-vf", "select=eq(pict_type\\,I)",
+                        "-vframes", "1",
+                        str(thumb_path),
+                        stdout=asyncio.subprocess.DEVNULL,
+                        stderr=asyncio.subprocess.DEVNULL,
+                    )
+                    await proc.wait()
+                    if thumb_path.is_file():
+                        log.info("thumbnail extracted → %s (%d bytes)", thumb_path, thumb_path.stat().st_size)
+                except (OSError, FileNotFoundError):
+                    pass
+
+        state.write_report_json(config["data_dir"])
+        info.current_job = None
+        info.started_at = None
+
+
+# ── AV1 Concat Worker ──────────────────────────────────────────────────
+
+async def av1_concat_worker_loop(
+    state: AppState, config: dict, worker_id: str
+) -> None:
+    """Worker that encodes grouped files as one concatenated AV1 MKV.
+
+    Uses ffmpeg to concatenate AVI inputs, then transcode to AV1+Opus.
+    """
+    data_dir = config["data_dir"]
+    data_dir_path = Path(data_dir)
+    outputs_dir = data_dir_path / "outputs" / "av1-stream"
+    incoming_dir = Path(config.get("incoming_dir") or data_dir_path / "incoming")
+
+    info = WorkerInfo(worker_id=worker_id, task_type="av1_concat")
+    state.workers[worker_id] = info
+    state.log_event(f"worker {worker_id}", "system", "started")
+
+    while True:
+        prod_name = await state.concat_queue.get()
+
+        # If the farm is not running, re-queue and wait
+        if not config.get("farm_running", False):
+            await state.concat_queue.put(prod_name)
+            await asyncio.sleep(1)
+            continue
+
+        info.current_job = prod_name
+        info.started_at = time.time()
+
+        group = state.concat_groups.get(prod_name)
+        if group is None:
+            info.current_job = None
+            info.started_at = None
+            continue
+
+        # Only process if AV1 concat is pending
+        av1_concat_done = getattr(group, "av1_concat_state", "waiting") == "completed"
+        if av1_concat_done:
+            info.current_job = None
+            info.started_at = None
+            continue
+
+        if not hasattr(group, "av1_concat_state"):
+            group.av1_concat_state = "waiting"
+        if group.av1_concat_state not in ("waiting", "queued"):
+            info.current_job = None
+            info.started_at = None
+            continue
+
+        group.av1_concat_state = "running"
+        group.av1_concat_start_time = time.time()
+        state.log_event(prod_name, "av1_concat", "started")
+
+        # Build list of source AVI input paths from incoming dir
+        input_paths = []
+        for m in group.member_files:
+            avi_path = incoming_dir / m
+            if avi_path.exists():
+                input_paths.append(str(avi_path))
+
+        if not input_paths:
+            group.av1_concat_state = "failed"
+            group.av1_concat_finish_time = time.time()
+            state.log_event(prod_name, "av1_concat", "failed",
+                error=f"no AVI inputs found in {incoming_dir}")
+            for m in group.member_files:
+                member_job = state.jobs.get(m)
+                if member_job:
+                    member_job.av1_concat_state = "failed"
+                    member_job.av1_concat_finish_time = group.av1_concat_finish_time
+            state.write_report_json(config["data_dir"])
+            info.current_job = None
+            info.started_at = None
+            continue
+
+        # Build safe output filename from production name
+        safe_name = prod_name.replace(" ", "_").replace("/", "_").lower()
+        output_path = outputs_dir / f"{safe_name}.av1.mkv"
+        outputs_dir.mkdir(parents=True, exist_ok=True)
+
+        # Build concat file for ffmpeg
+        concat_file = outputs_dir / f"{safe_name}.concat.txt"
+        with open(concat_file, "w") as f:
+            for inp in input_paths:
+                f.write(f"file '{inp}'\n")
+
+        # Build AV1 concat + transcode command
+        # Use ffmpeg to concat + transcode to AV1+Opus in one pass
+        encoder = config.get("av1_encoder", "libaom-av1")
+        crf = config.get("av1_crf", 20)
+        cpu_used = config.get("av1_cpu_used", 6)
+        pix_fmt = config.get("av1_pix_fmt", "yuv444p")
+        keyint = config.get("av1_keyint_seconds", 10)
+        opus_bitrate = config.get("av1_opus_bitrate", "128k")
+
+        cmd = [
+            "ffmpeg", "-y", "-v", "error", "-stats",
+            "-f", "concat", "-safe", "0", "-i", str(concat_file),
+        ]
+
+        # Video encoding
+        if encoder == "libaom-av1":
+            cmd.extend([
+                "-c:v", "libaom-av1",
+                "-crf", str(crf), "-b:v", "0",
+                "-cpu-used", str(cpu_used),
+                "-row-mt", "0", "-threads", "0", "-tiles", "2x1", "-lag-in-frames", "0",
+                "-aom-params", "tune-content=screen",
+            ])
+        else:
+            cmd.extend([
+                "-c:v", "libsvtav1",
+                "-crf", str(crf),
+                "-preset", str(config.get("av1_preset", 4)),
+                "-svtav1-params", "scm=1:tune=0",
+            ])
+
+        cmd.extend([
+            "-pix_fmt", pix_fmt,
+            "-g", str(keyint * 30),  # rough keyframe interval
+        ])
+
+        # Audio encoding
+        cmd.extend([
+            "-c:a", "libopus", "-b:a", opus_bitrate,
+            "-vbr", "on", "-compression_level", "10", "-application", "audio", "-ar", "48000",
+        ])
+
+        cmd.extend(["-f", "matroska", str(output_path)])
+
+        log_file = data_dir_path / "logs" / f"{safe_name}.av1_concat.log"
+        log_file.parent.mkdir(parents=True, exist_ok=True)
+
+        t0 = time.time()
+        try:
+            subprocess_env = os.environ.copy()
+            # Pass AV1 env vars
+            subprocess_env["AV1_ENCODER"] = encoder
+            subprocess_env["AV1_CRF"] = str(crf)
+            subprocess_env["AV1_CPU_USED"] = str(cpu_used)
+            subprocess_env["AV1_PIX_FMT"] = pix_fmt
+            subprocess_env["AV1_KEYINT_SECONDS"] = str(keyint)
+            subprocess_env["OPUS_BITRATE"] = opus_bitrate
+            subprocess_env["AV1_HALF_RES"] = "1" if config.get("av1_half_res", False) else "0"
+            subprocess_env["AV1_FORCE_INTEGER_ZOOM"] = config.get("av1_force_integer_zoom", "auto")
+
+            proc = await asyncio.create_subprocess_exec(
+                *cmd,
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.PIPE,
+                env=subprocess_env,
+            )
+            stdout, stderr = await proc.communicate()
+            t1 = time.time()
+            rc = proc.returncode
+
+            stdout_str = stdout.decode(errors="replace")
+            stderr_str = stderr.decode(errors="replace")
+            log_content = (
+                f"Command: {' '.join(cmd)}\n"
+                f"Start: {datetime.fromtimestamp(t0)}\n"
+                f"End: {datetime.fromtimestamp(t1)}\n"
+                f"Exit code: {rc}\n"
+                f"Duration: {t1 - t0:.1f}s\n"
+                f"--- stdout ---\n"
+                f"{stdout_str}\n"
+                f"--- stderr ---\n"
+                f"{stderr_str}\n"
+            )
+            log_file.write_text(log_content)
+
+            if rc == 0:
+                group.av1_concat_state = "completed"
+                group.av1_concat_output = str(output_path)
+                group.av1_concat_finish_time = t1
+                state.log_event(prod_name, "av1_concat", "completed", str(log_file))
+
+                # Build metadata for concat output
+                concat_meta = dict(EMPTY_META)
+                try:
+                    if output_path.is_file():
+                        concat_meta["output_size"] = output_path.stat().st_size
+                except OSError:
+                    pass
+                concat_meta["encode_time_seconds"] = t1 - t0
+                concat_meta["completed_at"] = datetime.fromtimestamp(t1).isoformat()
+
+                # Use first member's AVI metadata
+                total_input = 0
+                first_avi_meta = None
+                for m in group.member_files:
+                    member_job = state.jobs.get(m)
+                    if member_job:
+                        sz = member_job.mkv_meta.get("input_size")
+                        if sz:
+                            total_input += sz
+                        if first_avi_meta is None and member_job.mkv_meta.get("width"):
+                            first_avi_meta = member_job.mkv_meta
+                if first_avi_meta:
+                    for key in ("input_size", "width", "height", "frame_count", "fps", "video_codec", "audio_codec"):
+                        val = first_avi_meta.get(key)
+                        if val is not None and concat_meta.get(key) is None:
+                            concat_meta[key] = val
+                if total_input:
+                    concat_meta["input_size"] = total_input
+                if concat_meta.get("output_size") and total_input:
+                    concat_meta["compression_ratio"] = round(concat_meta["output_size"] / total_input, 4)
+
+                group.av1_concat_meta = dict(concat_meta)
+
+                # Mark all member jobs as completed
+                for m in group.member_files:
+                    member_job = state.jobs.get(m)
+                    if member_job:
+                        member_job.av1_concat_state = "completed"
+                        member_job.av1_concat_finish_time = t1
+                        member_job.av1_concat_meta = dict(concat_meta)
+            else:
+                error_msg = (stderr_str.strip() or stdout_str.strip() or f"exit code {rc}")[:200]
+                group.av1_concat_state = "failed"
+                group.av1_concat_finish_time = t1
+                state.log_event(prod_name, "av1_concat", "failed", str(log_file), error_msg)
+                for m in group.member_files:
+                    member_job = state.jobs.get(m)
+                    if member_job:
+                        member_job.av1_concat_state = "failed"
+                        member_job.av1_concat_finish_time = t1
+        except Exception as exc:
+            t1 = time.time()
+            group.av1_concat_state = "failed"
+            group.av1_concat_finish_time = t1
+            log_file.write_text(f"Command: {' '.join(cmd)}\nException: {exc}\n")
+            state.log_event(prod_name, "av1_concat", "failed", str(log_file), str(exc)[:200])
+
+        # Clean up concat file
+        try:
+            concat_file.unlink()
+        except OSError:
+            pass
+
+        # Extract thumbnail for concat output
+        if group.av1_concat_state == "completed" and config.get("extract_thumbnails", True):
+            first_input = input_paths[0] if input_paths else None
+            if first_input:
+                thumb_path = output_path.with_suffix(".thumb.avif")
+                try:
+                    proc = await asyncio.create_subprocess_exec(
+                        "ffmpeg", "-y", "-i", first_input,
+                        "-vf", "select=eq(pict_type\\,I)",
+                        "-vframes", "1",
+                        str(thumb_path),
+                        stdout=asyncio.subprocess.DEVNULL,
+                        stderr=asyncio.subprocess.DEVNULL,
+                    )
+                    await proc.wait()
+                    if thumb_path.is_file():
+                        log.info("thumbnail extracted → %s (%d bytes)", thumb_path, thumb_path.stat().st_size)
+                except (OSError, FileNotFoundError):
+                    pass
 
         state.write_report_json(config["data_dir"])
         info.current_job = None
@@ -2239,10 +2893,13 @@ def create_app(state: AppState, config: dict) -> FastAPI:
     data_dir_path = Path(config["data_dir"])
     zmbc_outputs_dir = data_dir_path / "outputs" / "lowres-stream"
     youtube_outputs_dir = data_dir_path / "outputs" / "youtube-upload"
+    av1_outputs_dir = data_dir_path / "outputs" / "av1-stream"
     if zmbc_outputs_dir.exists():
         app.mount("/lowres-stream", StaticFiles(directory=str(zmbc_outputs_dir)), name="lowres-stream")
     if youtube_outputs_dir.exists():
         app.mount("/youtube-upload", StaticFiles(directory=str(youtube_outputs_dir)), name="youtube-upload")
+    if av1_outputs_dir.exists():
+        app.mount("/av1-stream", StaticFiles(directory=str(av1_outputs_dir)), name="av1-stream")
 
     # ── Web player static files ───────────────────────────────────────
     web_player_dist = Path(__file__).parent.parent / "zmbc-web-platform" / "dist"
@@ -2270,7 +2927,7 @@ def create_app(state: AppState, config: dict) -> FastAPI:
             m = int((eta_s % 3600) // 60)
             eta_str = f"{h}h {m}m"
         elif progress["total"] > 0:
-            any_pending = progress["mkv_done"] + progress["zmbc_done"] < progress["total"] * 2
+            any_pending = progress["mkv_done"] + progress["zmbc_done"] + progress["av1_done"] < progress["total"] * 3
             eta_str = "Calculating..." if any_pending else "Done"
         else:
             eta_str = "---"
@@ -2279,12 +2936,13 @@ def create_app(state: AppState, config: dict) -> FastAPI:
         recent = list(state.events)[:20]
         concat_summary = state.get_concat_summary()
 
-        # Per-task progress: each job's MKV and ZMBC state with timing
+        # Per-task progress: each job's MKV, ZMBC and AV1 state with timing
         per_task = []
         for job in sorted(state.jobs.values(), key=lambda x: x.filename):
             now = time.time()
             mkv_elapsed = None
             zmbc_elapsed = None
+            av1_elapsed = None
             if job.mkv_state == "running" and job.mkv_start_time:
                 mkv_elapsed = now - job.mkv_start_time
             elif job.mkv_state == "completed" and job.mkv_start_time and job.mkv_finish_time:
@@ -2293,6 +2951,10 @@ def create_app(state: AppState, config: dict) -> FastAPI:
                 zmbc_elapsed = now - job.zmbc_start_time
             elif job.zmbc_state == "completed" and job.zmbc_start_time and job.zmbc_finish_time:
                 zmbc_elapsed = job.zmbc_finish_time - job.zmbc_start_time
+            if job.av1_state == "running" and job.av1_start_time:
+                av1_elapsed = now - job.av1_start_time
+            elif job.av1_state == "completed" and job.av1_start_time and job.av1_finish_time:
+                av1_elapsed = job.av1_finish_time - job.av1_start_time
 
             per_task.append({
                 "filename": job.filename,
@@ -2302,6 +2964,8 @@ def create_app(state: AppState, config: dict) -> FastAPI:
                 "mkv_elapsed": mkv_elapsed,
                 "zmbc_state": job.zmbc_state,
                 "zmbc_elapsed": zmbc_elapsed,
+                "av1_state": job.av1_state,
+                "av1_elapsed": av1_elapsed,
             })
 
         return render_template("index.html",
@@ -2317,6 +2981,8 @@ def create_app(state: AppState, config: dict) -> FastAPI:
             per_task=per_task,
             mkv_enabled=config.get("mkv_enabled", True),
             zmbc_enabled=config.get("zmbc_enabled", True),
+            av1_enabled=config.get("av1_enabled", True),
+            farm_running=config.get("farm_running", False),
         )
 
     @app.get("/report", response_class=HTMLResponse)
@@ -2404,6 +3070,45 @@ def create_app(state: AppState, config: dict) -> FastAPI:
 
         redirect_to = _safe_redirect_url(referer, ("/",), default="/")
         return RedirectResponse(url=redirect_to, status_code=303)
+
+    @app.post("/api/av1/retry")
+    async def retry_av1(request: Request):
+        """Reset a failed AV1 encode back to queued for retry."""
+        form = await request.form()
+        filename = form.get("filename", "")
+        referer = request.headers.get("referer", "/")
+
+        if not filename:
+            return HTMLResponse("Missing filename", status_code=400)
+
+        job = state.jobs.get(filename)
+        if job is None:
+            return HTMLResponse(f"Unknown file: {html.escape(filename)}", status_code=404)
+
+        if job.av1_state != "failed":
+            return HTMLResponse(
+                f"File {html.escape(filename)} is not in failed state", status_code=400
+            )
+
+        job.av1_state = "queued"
+        state.av1_queued.discard(filename)
+        state.log_event(filename, "av1", "retry")
+
+        redirect_to = _safe_redirect_url(referer, ("/", "/failed"), default="/")
+        return RedirectResponse(url=redirect_to, status_code=303)
+
+    @app.post("/api/av1/retry-all")
+    async def retry_all_av1(request: Request):
+        """Reset all failed AV1 encodes back to queued for retry."""
+        count = 0
+        for job in state.jobs.values():
+            if job.av1_state == "failed":
+                job.av1_state = "queued"
+                state.av1_queued.discard(job.filename)
+                state.log_event(job.filename, "av1", "retry")
+                count += 1
+        state.log_event("av1", "system", "retry_all", error=f"reset {count} failed jobs")
+        return JSONResponse({"status": "ok", "reset_count": count})
 
     @app.post("/api/metadata/confirm")
     async def confirm_metadata(request: Request):
@@ -2557,7 +3262,7 @@ def create_app(state: AppState, config: dict) -> FastAPI:
         # Build encoding settings summary
         settings = {
             "multi_res": config.get("multi_res", True),
-            "force_integer_zoom": config.get("force_integer_zoom", False),
+            "force_integer_zoom": config.get("force_integer_zoom", "auto"),
             "zstd_level": config.get("zstd_level", 19),
             "audio_codec": config.get("concat_audio_codec", "opus"),
             "opus_bitrate": config.get("concat_opus_bitrate", 128),
@@ -2663,8 +3368,11 @@ def create_app(state: AppState, config: dict) -> FastAPI:
         # Pipeline toggles
         config["mkv_enabled"] = form.get("mkv_enabled") == "on"
         config["zmbc_enabled"] = form.get("zmbc_enabled") == "on"
+        config["av1_enabled"] = form.get("av1_enabled") == "on"
         config["multi_res"] = form.get("multi_res") == "on"
-        config["force_integer_zoom"] = form.get("force_integer_zoom") == "on"
+        fiz = form.get("force_integer_zoom", "")
+        if fiz in ("auto", "1", "0"):
+            config["force_integer_zoom"] = fiz
         config["extract_thumbnails"] = form.get("extract_thumbnails") == "on"
         thumb_interval_str = form.get("thumb_interval", "")
         if thumb_interval_str:
@@ -2675,13 +3383,49 @@ def create_app(state: AppState, config: dict) -> FastAPI:
                 pass
 
         # Worker counts
-        for key in ("mkv_workers", "zmbc_workers"):
+        for key in ("mkv_workers", "zmbc_workers", "av1_workers", "mkv_concat_workers", "av1_concat_workers"):
             val = form.get(key, "")
             if val:
                 try:
                     config[key] = max(0, min(16, int(val)))
                 except (ValueError, TypeError):
                     pass
+
+        # AV1 encoding options
+        av1_encoder = form.get("av1_encoder", "")
+        if av1_encoder in ("libaom-av1", "libsvtav1"):
+            config["av1_encoder"] = av1_encoder
+        av1_crf_str = form.get("av1_crf", "")
+        if av1_crf_str:
+            try:
+                val = int(av1_crf_str)
+                config["av1_crf"] = max(0, min(63, val))
+            except (ValueError, TypeError):
+                pass
+        av1_cpu_used_str = form.get("av1_cpu_used", "")
+        if av1_cpu_used_str:
+            try:
+                val = int(av1_cpu_used_str)
+                config["av1_cpu_used"] = max(0, min(8, val))
+            except (ValueError, TypeError):
+                pass
+        av1_pix_fmt = form.get("av1_pix_fmt", "")
+        if av1_pix_fmt in ("yuv444p", "yuv420p", "gbrp", "gbrp10le", "yuv420p10le"):
+            config["av1_pix_fmt"] = av1_pix_fmt
+        av1_keyint_str = form.get("av1_keyint_seconds", "")
+        if av1_keyint_str:
+            try:
+                val = int(av1_keyint_str)
+                config["av1_keyint_seconds"] = max(1, min(300, val))
+            except (ValueError, TypeError):
+                pass
+        av1_opus_bitrate = form.get("av1_opus_bitrate", "")
+        if av1_opus_bitrate:
+            config["av1_opus_bitrate"] = av1_opus_bitrate
+        config["av1_half_res"] = form.get("av1_half_res") == "on"
+        av1_fiz = form.get("av1_force_integer_zoom", "")
+        if av1_fiz in ("auto", "1", "0"):
+            config["av1_force_integer_zoom"] = av1_fiz
 
         # Save to YAML file
         try:
@@ -2701,7 +3445,7 @@ def create_app(state: AppState, config: dict) -> FastAPI:
             msg += f" Started {spawned} new worker(s)."
 
         state.log_event("settings", "system", "updated",
-            error=f"zstd_level={config['zstd_level']}, audio={config.get('concat_audio_codec','opus')}, mkv={config['mkv_enabled']}, zmbc={config['zmbc_enabled']}")
+            error=f"zstd_level={config['zstd_level']}, audio={config.get('concat_audio_codec','opus')}, mkv={config['mkv_enabled']}, zmbc={config['zmbc_enabled']}, av1={config['av1_enabled']}")
 
         return render_template("settings.html",
             request=request,
@@ -2727,8 +3471,8 @@ def create_app(state: AppState, config: dict) -> FastAPI:
         state.worker_tasks.clear()
 
         # Clear queues to prevent stale jobs from being picked up
-        for q in (state.mkv_queue, state.zmbc_queue,
-                  state.metadata_queue, state.concat_queue):
+        for q in (state.mkv_queue, state.zmbc_queue, state.av1_queue,
+                  state.metadata_queue, state.concat_queue, state.mkv_concat_queue, state.av1_concat_queue):
             while not q.empty():
                 try:
                     q.get_nowait()
@@ -2738,8 +3482,11 @@ def create_app(state: AppState, config: dict) -> FastAPI:
         # Reset queued flags so scanner re-queues them
         state.mkv_queued.clear()
         state.zmbc_queued.clear()
+        state.av1_queued.clear()
         state.metadata_queued.clear()
         state.concat_queued.clear()
+        state.mkv_concat_queued.clear()
+        state.av1_concat_queued.clear()
 
         # Recreate worker tasks with current config
         new_workers = 0
@@ -2755,6 +3502,12 @@ def create_app(state: AppState, config: dict) -> FastAPI:
                 t = asyncio.create_task(worker_loop(state, config, wid, "zmbc"))
                 state.worker_tasks[wid] = t
                 new_workers += 1
+        if config.get("av1_enabled", True):
+            for i in range(config["av1_workers"]):
+                wid = f"AV1-{i + 1}"
+                t = asyncio.create_task(worker_loop(state, config, wid, "av1"))
+                state.worker_tasks[wid] = t
+                new_workers += 1
         for i in range(config["metadata_workers"]):
             wid = f"META-{i + 1}"
             t = asyncio.create_task(metadata_worker_loop(state, config, wid))
@@ -2765,12 +3518,41 @@ def create_app(state: AppState, config: dict) -> FastAPI:
             t = asyncio.create_task(concat_worker_loop(state, config, wid))
             state.worker_tasks[wid] = t
             new_workers += 1
+        for i in range(config.get("mkv_concat_workers", 1)):
+            wid = f"MKVCONCAT-{i + 1}"
+            t = asyncio.create_task(mkv_concat_worker_loop(state, config, wid))
+            state.worker_tasks[wid] = t
+            new_workers += 1
+        for i in range(config.get("av1_concat_workers", 1)):
+            wid = f"AV1CONCAT-{i + 1}"
+            t = asyncio.create_task(av1_concat_worker_loop(state, config, wid))
+            state.worker_tasks[wid] = t
+            new_workers += 1
 
         state.log_event("api", "system", "restarted",
             error=f"cancelled {cancelled}, started {new_workers} workers")
 
         redirect_to = _safe_redirect_url(referer, ("/", "/settings"), default="/settings")
         return RedirectResponse(url=redirect_to, status_code=303)
+
+    @app.post("/api/farm/start")
+    async def start_farm(request: Request):
+        """Start the farm (enable job processing)."""
+        config["farm_running"] = True
+        state.log_event("api", "system", "farm_started")
+        return JSONResponse({"status": "ok", "farm_running": True})
+
+    @app.post("/api/farm/stop")
+    async def stop_farm(request: Request):
+        """Stop the farm (disable job processing; running jobs finish)."""
+        config["farm_running"] = False
+        state.log_event("api", "system", "farm_stopped")
+        return JSONResponse({"status": "ok", "farm_running": False})
+
+    @app.get("/api/farm/status")
+    async def farm_status():
+        """Get current farm running status."""
+        return JSONResponse({"farm_running": config.get("farm_running", False)})
 
     @app.get("/api/workers")
     async def api_workers():
@@ -2956,6 +3738,11 @@ async def main():
             wid = f"ZMBC-{i + 1}"
             t = asyncio.create_task(worker_loop(state, config, wid, "zmbc"))
             state.worker_tasks[wid] = t
+    if config.get("av1_enabled", True):
+        for i in range(config["av1_workers"]):
+            wid = f"AV1-{i + 1}"
+            t = asyncio.create_task(worker_loop(state, config, wid, "av1"))
+            state.worker_tasks[wid] = t
     for i in range(config["metadata_workers"]):
         wid = f"META-{i + 1}"
         t = asyncio.create_task(metadata_worker_loop(state, config, wid))
@@ -2963,6 +3750,14 @@ async def main():
     for i in range(config.get("concat_workers", 1)):
         wid = f"CONCAT-{i + 1}"
         t = asyncio.create_task(concat_worker_loop(state, config, wid))
+        state.worker_tasks[wid] = t
+    for i in range(config.get("mkv_concat_workers", 1)):
+        wid = f"MKVCONCAT-{i + 1}"
+        t = asyncio.create_task(mkv_concat_worker_loop(state, config, wid))
+        state.worker_tasks[wid] = t
+    for i in range(config.get("av1_concat_workers", 1)):
+        wid = f"AV1CONCAT-{i + 1}"
+        t = asyncio.create_task(av1_concat_worker_loop(state, config, wid))
         state.worker_tasks[wid] = t
 
     import uvicorn

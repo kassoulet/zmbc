@@ -1937,6 +1937,58 @@ html.colour-rainbow {
   margin-bottom: 4px;
 }
 
+/* ── Tabbed details overlay ──────────────────────────────────────── */
+.details-tabs {
+  display: flex;
+  flex-direction: column;
+}
+
+.details-tab-bar {
+  display: flex;
+  gap: 2px;
+  margin-bottom: 8px;
+  border-bottom: 1px solid rgba(255, 255, 255, 0.06);
+  padding-bottom: 4px;
+}
+
+.details-tab {
+  background: transparent;
+  border: none;
+  color: rgba(255, 255, 255, 0.5);
+  font-family: 'Courier New', monospace;
+  font-size: 10px;
+  padding: 4px 8px;
+  cursor: pointer;
+  border-radius: 3px;
+  transition: color 0.1s, background 0.1s;
+  text-transform: uppercase;
+  letter-spacing: 0.5px;
+}
+
+.details-tab:hover {
+  color: #ffffff;
+  background: rgba(255, 255, 255, 0.05);
+}
+
+.details-tab.active {
+  color: #d4943a;
+  background: rgba(212, 148, 58, 0.15);
+}
+
+.details-tab-panel {
+  display: none;
+  animation: fadeIn 0.1s ease;
+}
+
+.details-tab-panel.active {
+  display: block;
+}
+
+@keyframes fadeIn {
+  from { opacity: 0; }
+  to { opacity: 1; }
+}
+
 /* ── Platform chips (inside details overlay) ────────────────────── */
 .details-platform-chips {
   display: flex;

@@ -239,7 +239,7 @@ ${row("Crossed", `${g.boundaries}`)}${row(
     `
       : "";
 
-  return `
+return `
     ${data.platforms && data.platforms.length > 0 ? `
     <div class="details-section">
       <div class="details-section-title">Platforms</div>
@@ -248,166 +248,197 @@ ${row("Crossed", `${g.boundaries}`)}${row(
       </div>
     </div>
     ` : ""}
-    <div class="details-section">
-      <div class="details-section-title">Video</div>
-      <div class="details-row">
-        <span class="details-label">Resolution</span>
-        <span class="details-value">${data.dimW} × ${data.dimH}${h.width !== data.dimW || h.height !== data.dimH ? ` <span class="details-note">(max ${h.width}×${h.height})</span>` : ""}</span>
+    <div class="details-tabs">
+      <div class="details-tab-bar">
+        <button class="details-tab active" data-tab="video">Video</button>
+        <button class="details-tab" data-tab="stream">Stream</button>
+        ${data.totalGopBlocks > 1 ? `<button class="details-tab" data-tab="gop">GOP</button>` : ""}
+        <button class="details-tab" data-tab="performance">Performance</button>
+        <button class="details-tab" data-tab="cache">Cache</button>
+        <button class="details-tab" data-tab="plot">Plot</button>
       </div>
-      <div class="details-row">
-        <span class="details-label">Framerate</span>
-        <span class="details-value">${h.framerate_num} / ${h.framerate_den} (${(h.framerate_num / h.framerate_den).toFixed(4)} Hz)</span>
-      </div>
-      <div class="details-row">
-        <span class="details-label">Aspect ratio</span>
-        <span class="details-value">${aspectRatioLabel(h.display_aspect_ratio)}</span>
-      </div>
-      <div class="details-row">
-        <span class="details-label">Pixel format</span>
-        <span class="details-value">${pixelFormatLabel(h.pixel_format)}</span>
-      </div>
-      <div class="details-row">
-        <span class="details-label">Compression</span>
-        <span class="details-value">${compressionLabel(h.compression)}</span>
-      </div>
-      <div class="details-row">
-        <span class="details-label">Audio</span>
-        <span class="details-value">${h.audio_codec !== 0
-          ? `${audioLabel(h.audio_codec)} · ${h.audio_channels}ch · ${h.audio_sample_rate} Hz · ${h.audio_bits_per_sample} bit`
-          : "None"}</span>
-      </div>
-      <div class="details-row">
-        <span class="details-label">Frames</span>
-        <span class="details-value">${data.frameCount}</span>
-      </div>
-      <div class="details-row">
-        <span class="details-label">Duration</span>
-        <span class="details-value">${formatDuration(durationSec)}${
-          posSec !== null
-            ? ` <span class="details-note">at ${formatDuration(posSec)}</span>`
-            : ""
-        }</span>
-      </div>
-${sizeRow}${bitrateRow}    </div>
-    <div class="details-section">
-      <div class="details-section-title">Stream</div>
-      <div class="details-row">
-        <span class="details-label">Mode</span>
-        <span class="details-value">${data.streaming ? "Streaming (range-request)" : "Full-file"}</span>
-      </div>
-      <div class="details-row">
-        <span class="details-label">Decoder</span>
-        <span class="details-value">${data.decoderLabel}</span>
-      </div>
-      <div class="details-row">
-        <span class="details-label">Viewport</span>
-        <span class="details-value">${data.vpW} × ${data.vpH} px</span>
-      </div>
-    </div>
-    ${data.totalGopBlocks > 1 ? `
-    <div class="details-section">
-      <div class="details-section-title">GOP</div>
-      <div class="details-row">
-        <span class="details-label">Block</span>
-        <span class="details-value">${data.currentGopBlock + 1} / ${data.totalGopBlocks}</span>
-      </div>
-      <div class="details-row">
-        <span class="details-label">Frame range</span>
-        <span class="details-value">${data.currentGopStartFrame + 1}–${data.currentGopStartFrame + data.currentGopFrameCount} (${data.currentGopFrameCount} frames)</span>
-      </div>
-    </div>
-    ` : ""}
-    ${boundarySection}
-    <div class="details-section">
-      <div class="details-section-title">Performance</div>
-      <div class="details-row">
-        <span class="details-label">Decode</span>
-        <span class="details-value">${decodeLast.toFixed(1)} ms</span>
-      </div>
-      <div class="details-row">
-        <span class="details-label">Decode rate</span>
-        <span class="details-value">${fpsEstimate} fps <span class="details-note">vs ${fps.toFixed(2)} needed</span></span>
-      </div>
-      <div class="details-row">
-        <span class="details-label">Samples</span>
-        <span class="details-value">${data.decodeTimes.length}</span>
-      </div>
-    </div>
-    <div class="details-section">
-      <div class="details-section-title">Cache</div>
-      <div class="details-row">
-        <span class="details-label">Frame buf.</span>
-        <span class="details-value">${data.frameQueueLen}</span>
-      </div>
-      <div class="details-row">
-        <span class="details-label">Decoded buf.</span>
-        <span class="details-value">${(data.decodedQueueBytes / (1024 * 1024)).toFixed(1)} MB</span>
-      </div>
-      <div class="details-row">
-        <span class="details-label">Batches pulled</span>
-        <span class="details-value">${data.batchesPulled}</span>
-      </div>
-      <div class="details-row">
-        <span class="details-label">Blocks decoded</span>
-        <span class="details-value" id="stat-blocks-decoded">${data.totalDecodedBlocks}</span>
-      </div>
-      <div class="details-row">
-        <span class="details-label">GOP cache</span>
-        <span class="details-value">${data.gopCacheSize} blocks (${(data.gopCacheBytes / 1024).toFixed(0)} KB)</span>
-      </div>
-      <div class="details-row">
-        <span class="details-label">Prefetch</span>
-        <span class="details-value">${data.prefetchQueueLen} in-flight</span>
-      </div>
-      ${data.fetchPolicy ? `<div class="details-fetch-editor" id="fetch-policy-editor">
+
+      <div class="details-tab-panel active" data-tab="video">
         <div class="details-row">
-          <span class="details-label">Fetch policy</span>
-          <span class="details-value">${data.fetchPolicy.minUndecodedGops} GOPs · ${(data.fetchPolicy.minBatchFetchSize / 1024).toFixed(0)} KB floor · ${(data.fetchPolicy.maxBatchFetchBytes / (1024 * 1024)).toFixed(0)} MB cap</span>
+          <span class="details-label">Resolution</span>
+          <span class="details-value">${data.dimW} × ${data.dimH}${h.width !== data.dimW || h.height !== data.dimH ? ` <span class="details-note">(max ${h.width}×${h.height})</span>` : ""}</span>
         </div>
-        <div class="details-fetch-fields">
-          <label class="details-fetch-label">GOPs<input type="number" id="fetch-policy-gops" min="1" max="16" step="1" value="${data.fetchPolicy.minUndecodedGops}"></label>
-          <label class="details-fetch-label">Floor KB<input type="number" id="fetch-policy-floor" min="1" step="1" value="${Math.round(data.fetchPolicy.minBatchFetchSize / 1024)}"></label>
-          <label class="details-fetch-label">Cap MB<input type="number" id="fetch-policy-cap" min="1" step="1" value="${Math.round(data.fetchPolicy.maxBatchFetchBytes / (1024 * 1024))}"></label>
+        <div class="details-row">
+          <span class="details-label">Framerate</span>
+          <span class="details-value">${h.framerate_num} / ${h.framerate_den} (${(h.framerate_num / h.framerate_den).toFixed(4)} Hz)</span>
         </div>
-        <div class="details-fetch-actions">
-          <button type="button" data-fetch-action="apply">Apply</button>
-          <button type="button" data-fetch-action="reset">Reset</button>
+        <div class="details-row">
+          <span class="details-label">Aspect ratio</span>
+          <span class="details-value">${aspectRatioLabel(h.display_aspect_ratio)}</span>
         </div>
-      </div>` : ""}
-      <div class="details-row">
-        <span class="details-label">Bandwidth</span>
-        <span class="details-value">${data.bandwidthEstimate > 0 ? `${(data.bandwidthEstimate / 1024).toFixed(0)} KB/s` : '—'}</span>
+        <div class="details-row">
+          <span class="details-label">Pixel format</span>
+          <span class="details-value">${pixelFormatLabel(h.pixel_format)}</span>
+        </div>
+        <div class="details-row">
+          <span class="details-label">Video codec</span>
+          <span class="details-value">ZMBC / ${compressionLabel(h.compression)} (${pixelFormatLabel(h.pixel_format)})</span>
+        </div>
+        <div class="details-row">
+          <span class="details-label">Compression</span>
+          <span class="details-value">${compressionLabel(h.compression)}</span>
+        </div>
+        <div class="details-row">
+          <span class="details-label">Audio</span>
+          <span class="details-value">${h.audio_codec !== 0
+            ? `${audioLabel(h.audio_codec)} · ${h.audio_channels}ch · ${h.audio_sample_rate} Hz · ${h.audio_bits_per_sample} bit`
+            : "None"}</span>
+        </div>
+        <div class="details-row">
+          <span class="details-label">Frames</span>
+          <span class="details-value">${data.frameCount}</span>
+        </div>
+        <div class="details-row">
+          <span class="details-label">Duration</span>
+          <span class="details-value">${formatDuration(durationSec)}${
+            posSec !== null
+              ? ` <span class="details-note">at ${formatDuration(posSec)}</span>`
+              : ""
+          }</span>
+        </div>
+        ${sizeRow}${bitrateRow}
       </div>
-      <div class="details-row">
-        <span class="details-label">Frame cache</span>
-        <span class="details-value">${data.cacheHit ? '<span style="color:#44aa66">✓ hit</span>' : 'miss'}</span>
+
+      <div class="details-tab-panel" data-tab="stream">
+        <div class="details-row">
+          <span class="details-label">Mode</span>
+          <span class="details-value">${data.streaming ? "Streaming (range-request)" : "Full-file"}</span>
+        </div>
+        <div class="details-row">
+          <span class="details-label">Decoder</span>
+          <span class="details-value">${data.decoderLabel}</span>
+        </div>
+        <div class="details-row">
+          <span class="details-label">Viewport</span>
+          <span class="details-value">${data.vpW} × ${data.vpH} px</span>
+        </div>
       </div>
-      <div class="details-row">
-        <span class="details-label">Audio buf.</span>
-        <span class="details-value">${
-          h.audio_codec === 0
-            ? "—"
-            : data.hasCachedAudio
-              ? ok(`✓ ${audioLabel(h.audio_codec)}`)
-              : "—"
-        }</span>
+
+      ${data.totalGopBlocks > 1 ? `
+      <div class="details-tab-panel" data-tab="gop">
+        <div class="details-row">
+          <span class="details-label">Block</span>
+          <span class="details-value">${data.currentGopBlock + 1} / ${data.totalGopBlocks}</span>
+        </div>
+        <div class="details-row">
+          <span class="details-label">Frame range</span>
+          <span class="details-value">${data.currentGopStartFrame + 1}–${data.currentGopStartFrame + data.currentGopFrameCount} (${data.currentGopFrameCount} frames)</span>
+        </div>
+        ${boundarySection}
       </div>
-      <div class="details-row">
-        <span class="details-label">Buf dur.</span>
-        <span class="details-value">${bufDur}</span>
+      ` : ""}
+
+      <div class="details-tab-panel" data-tab="performance">
+        <div class="details-row">
+          <span class="details-label">Decode</span>
+          <span class="details-value">${decodeLast.toFixed(1)} ms</span>
+        </div>
+        <div class="details-row">
+          <span class="details-label">Decode rate</span>
+          <span class="details-value">${fpsEstimate} fps <span class="details-note">vs ${fps.toFixed(2)} needed</span></span>
+        </div>
+        <div class="details-row">
+          <span class="details-label">Samples</span>
+          <span class="details-value">${data.decodeTimes.length}</span>
+        </div>
       </div>
-      <div class="details-row">
-        <span class="details-label">Audio ctx</span>
-        <span class="details-value">${ctxState}</span>
+
+      <div class="details-tab-panel" data-tab="cache">
+        <div class="details-row">
+          <span class="details-label">Frame buf.</span>
+          <span class="details-value">${data.frameQueueLen}</span>
+        </div>
+        <div class="details-row">
+          <span class="details-label">Decoded buf.</span>
+          <span class="details-value">${(data.decodedQueueBytes / (1024 * 1024)).toFixed(1)} MB</span>
+        </div>
+        <div class="details-row">
+          <span class="details-label">Batches pulled</span>
+          <span class="details-value">${data.batchesPulled}</span>
+        </div>
+        <div class="details-row">
+          <span class="details-label">Blocks decoded</span>
+          <span class="details-value" id="stat-blocks-decoded">${data.totalDecodedBlocks}</span>
+        </div>
+        <div class="details-row">
+          <span class="details-label">GOP cache</span>
+          <span class="details-value">${data.gopCacheSize} blocks (${(data.gopCacheBytes / 1024).toFixed(0)} KB)</span>
+        </div>
+        <div class="details-row">
+          <span class="details-label">Prefetch</span>
+          <span class="details-value">${data.prefetchQueueLen} in-flight</span>
+        </div>
+        ${data.fetchPolicy ? `<div class="details-fetch-editor" id="fetch-policy-editor">
+          <div class="details-row">
+            <span class="details-label">Fetch policy</span>
+            <span class="details-value">${data.fetchPolicy.minUndecodedGops} GOPs · ${(data.fetchPolicy.minBatchFetchSize / 1024).toFixed(0)} KB floor · ${(data.fetchPolicy.maxBatchFetchBytes / (1024 * 1024)).toFixed(0)} MB cap</span>
+          </div>
+          <div class="details-fetch-fields">
+            <label class="details-fetch-label">GOPs<input type="number" id="fetch-policy-gops" min="1" max="16" step="1" value="${data.fetchPolicy.minUndecodedGops}"></label>
+            <label class="details-fetch-label">Floor KB<input type="number" id="fetch-policy-floor" min="1" step="1" value="${Math.round(data.fetchPolicy.minBatchFetchSize / 1024)}"></label>
+            <label class="details-fetch-label">Cap MB<input type="number" id="fetch-policy-cap" min="1" step="1" value="${Math.round(data.fetchPolicy.maxBatchFetchBytes / (1024 * 1024))}"></label>
+          </div>
+          <div class="details-fetch-actions">
+            <button type="button" data-fetch-action="apply">Apply</button>
+            <button type="button" data-fetch-action="reset">Reset</button>
+          </div>
+        </div>` : ""}
+        <div class="details-row">
+          <span class="details-label">Bandwidth</span>
+          <span class="details-value">${data.bandwidthEstimate > 0 ? `${(data.bandwidthEstimate / 1024).toFixed(0)} KB/s` : '—'}</span>
+        </div>
+        <div class="details-row">
+          <span class="details-label">Frame cache</span>
+          <span class="details-value">${data.cacheHit ? '<span style="color:#44aa66">✓ hit</span>' : 'miss'}</span>
+        </div>
+        <div class="details-row">
+          <span class="details-label">Audio buf.</span>
+          <span class="details-value">${
+            h.audio_codec === 0
+              ? "—"
+              : data.hasCachedAudio
+                ? ok(`✓ ${audioLabel(h.audio_codec)}`)
+                : "—"
+          }</span>
+        </div>
+        <div class="details-row">
+          <span class="details-label">Buf dur.</span>
+          <span class="details-value">${bufDur}</span>
+        </div>
+        <div class="details-row">
+          <span class="details-label">Audio ctx</span>
+          <span class="details-value">${ctxState}</span>
+        </div>
+        <div class="details-row">
+          <span class="details-label">Audio src</span>
+          <span class="details-value">${srcState}</span>
+        </div>
+        ${audioBackendRow}${audioTimelineRows(data.audioTimeline, data.audioOnlyPreDecodes)}
       </div>
-      <div class="details-row">
-        <span class="details-label">Audio src</span>
-        <span class="details-value">${srcState}</span>
+
+      <div class="details-tab-panel" data-tab="plot">
+        <canvas id="perf-plot-canvas" class="perf-plot-canvas" width="280" height="100"></canvas>
       </div>
-${audioBackendRow}${audioTimelineRows(data.audioTimeline, data.audioOnlyPreDecodes)}    </div>
-    <div class="details-section">
-      <div class="details-section-title">Performance Plot</div>
-      <canvas id="perf-plot-canvas" class="perf-plot-canvas" width="280" height="100"></canvas>
     </div>
+    <script>
+      (function() {
+        const tabs = document.querySelectorAll(".details-tab");
+        const panels = document.querySelectorAll(".details-tab-panel");
+        tabs.forEach(tab => {
+          tab.addEventListener("click", () => {
+            const target = tab.dataset.tab;
+            tabs.forEach(t => t.classList.remove("active"));
+            panels.forEach(p => p.classList.remove("active"));
+            tab.classList.add("active");
+            document.querySelector('.details-tab-panel[data-tab="' + target + '"]').classList.add("active");
+          });
+        });
+      })();
+    </script>
   `;
 }
