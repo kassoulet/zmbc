@@ -76,12 +76,17 @@ pub const INNER_FLAG_SKIP_FRAME: u8 = 0x08;
 
 /// Reverse the PNG-Sub filter on a single plane of `width` pixels.
 /// raw[0] = filtered[0]; raw[i] = filtered[i] + raw[i−1] (wrapping u8).
-/// Optimized by Bolt: Uses `chunks_exact_mut` to partition the plane
-/// into exact row slices, completely eliminating any indexing bounds checks on slice boundaries.
+/// Optimized by Bolt: Caches the previous pixel value on the stack (`prev`)
+/// and iterates over `&mut row_slice[1..]` to eliminate repeated slice memory re-reads
+/// during PNG-Sub filter prefix-sum reconstruction.
 pub fn reverse_sub_filter_plane(plane: &mut [u8], width: usize, height: usize) {
     for row_slice in plane.chunks_exact_mut(width).take(height) {
-        for i in 1..width {
-            row_slice[i] = row_slice[i].wrapping_add(row_slice[i - 1]);
+        if width > 1 {
+            let mut prev = row_slice[0];
+            for px in &mut row_slice[1..] {
+                prev = px.wrapping_add(prev);
+                *px = prev;
+            }
         }
     }
 }
