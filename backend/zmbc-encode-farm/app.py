@@ -2188,6 +2188,12 @@ async def concat_worker_loop(
         t0 = time.time()
         try:
             subprocess_env = os.environ.copy()
+            subprocess_env["ZMBC_FARM_DATA_DIR"] = data_dir
+            subprocess_env["ZMBC_FARM_MULTI_RES"] = str(config.get("multi_res", True)).lower()
+            subprocess_env["ZMBC_FARM_FORCE_INTEGER_ZOOM"] = config.get("force_integer_zoom", "auto")
+            subprocess_env["ZMBC_FARM_ZSTD_LEVEL"] = str(config.get("zstd_level", 19))
+            subprocess_env["ZMBC_FARM_EXTRACT_THUMBNAILS"] = str(config.get("extract_thumbnails", True)).lower()
+            subprocess_env["ZMBC_FARM_THUMB_INTERVAL"] = str(config.get("thumb_interval", 1))
 
             proc = await asyncio.create_subprocess_exec(
                 *cmd,
@@ -2438,10 +2444,19 @@ async def mkv_concat_worker_loop(
 
         t0 = time.time()
         try:
+            subprocess_env = os.environ.copy()
+            subprocess_env["ZMBC_FARM_DATA_DIR"] = data_dir
+            subprocess_env["ZMBC_FARM_MULTI_RES"] = str(config.get("multi_res", True)).lower()
+            subprocess_env["ZMBC_FARM_FORCE_INTEGER_ZOOM"] = config.get("force_integer_zoom", "auto")
+            subprocess_env["ZMBC_FARM_ZSTD_LEVEL"] = str(config.get("zstd_level", 19))
+            subprocess_env["ZMBC_FARM_EXTRACT_THUMBNAILS"] = str(config.get("extract_thumbnails", True)).lower()
+            subprocess_env["ZMBC_FARM_THUMB_INTERVAL"] = str(config.get("thumb_interval", 1))
+
             proc = await asyncio.create_subprocess_exec(
                 *cmd,
                 stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.PIPE,
+                env=subprocess_env,
             )
             stdout, stderr = await proc.communicate()
             t1 = time.time()
@@ -2693,6 +2708,12 @@ async def av1_concat_worker_loop(
         t0 = time.time()
         try:
             subprocess_env = os.environ.copy()
+            subprocess_env["ZMBC_FARM_DATA_DIR"] = data_dir
+            subprocess_env["ZMBC_FARM_MULTI_RES"] = str(config.get("multi_res", True)).lower()
+            subprocess_env["ZMBC_FARM_FORCE_INTEGER_ZOOM"] = config.get("force_integer_zoom", "auto")
+            subprocess_env["ZMBC_FARM_ZSTD_LEVEL"] = str(config.get("zstd_level", 19))
+            subprocess_env["ZMBC_FARM_EXTRACT_THUMBNAILS"] = str(config.get("extract_thumbnails", True)).lower()
+            subprocess_env["ZMBC_FARM_THUMB_INTERVAL"] = str(config.get("thumb_interval", 1))
             # Pass AV1 env vars
             subprocess_env["AV1_ENCODER"] = encoder
             subprocess_env["AV1_CRF"] = str(crf)

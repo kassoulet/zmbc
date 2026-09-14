@@ -13,7 +13,7 @@ av1_concat_enabled: true
 av1_concat_workers: 1
 farm_running: true
 multi_res: true
-force_integer_zoom: false
+force_integer_zoom: "auto"
 zstd_level: 19
 extract_thumbnails: true
 thumb_interval: 1.0
