@@ -156,8 +156,10 @@ test.describe("far backward seek", () => {
     await page.goto("/#/watch?url=/fixtures/far_seek_8gops.zmbc");
     await waitForWatchLoaded(page);
 
-    // Open the details overlay so the live decode-block counter renders.
+    // Open the details overlay and switch to the Cache tab, where the live
+    // decode-block counter renders (the overlay opens on the Video tab).
     await page.keyboard.press("F1");
+    await page.locator('.details-tab[data-tab="cache"]').click();
     await expect(page.locator("#stat-blocks-decoded")).toBeVisible({
       timeout: 10_000,
     });

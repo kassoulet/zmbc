@@ -86,6 +86,33 @@ at the same version.
 
 ### Fixed
 
+- **Details overlay tab switching was dead in the browser (2026-09-14).**
+  The F1 overlay's tab bar (Video/Stream/GOP/Performance/Cache/Plot) relied
+  on an inline `<script>` inside the overlay HTML, but the overlay is
+  injected via `innerHTML`, and scripts inserted that way never execute —
+  clicking a tab did nothing at all. Tab state is now owned by
+  `DetailsOverlayController` (a `_activeTab` field that survives the
+  per-frame innerHTML rebuild), passed into `buildDetailsOverlayHTML` via
+  the new `activeTab` field, and tab clicks are handled by the delegated
+  container listener that already survives rebuilds. A stale `gop` tab
+  falls back to `video` when the file's block count drops to 1. The
+  `far-backward-seek` e2e now selects the Cache tab before reading the
+  decode-block counter.
+
+- **`zmbc-decoder-wasm` test fixture generators wrote to a stale path
+  (2026-09-14).** The `generate_*_fixture` tests still wrote
+  `gop_3frames.zmbc` / `multi_res_2gops.zmbc` to `../zmbc-web-platform/`
+  (the frontend's pre-move location), so running the ignored generator
+  tests silently recreated the old directory layout. They now write to
+  `frontend/zmbc-web-platform/tests/fixtures/`, and both fixtures were
+  regenerated with the current builder code (their bytes had drifted).
+
+- **Details overlay tests updated for the tabbed layout (2026-09-14).**
+  The tab-bar rework in `7fa32da1` left 6 `details-overlay` tests and the
+  `far-backward-seek` e2e asserting the old always-visible section layout;
+  they now assert the tab bar, the GOP-panel gating on `totalGopBlocks > 1`,
+  and the Cache tab location of the decode-block counter.
+
 - **Upload page's 50–90% progress band mislabelled a still-running client
   thumbgrid render (2026-09-10).** The band's client-thumbgrid arbitration
   attached its `.then` inside `xhr.upload.onload`, so a pending client render

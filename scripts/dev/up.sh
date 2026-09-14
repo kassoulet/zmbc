@@ -453,7 +453,7 @@ print(cfg.get('data_dir', './data'))
 
     ZMBC_FARM_CONFIG="$farm_config_abs" \
     ZMBC_FARM_MULTI_RES="true" \
-    ZMBC_FARM_FORCE_INTEGER_ZOOM="true" \
+    ZMBC_FARM_FORCE_INTEGER_ZOOM="auto" \
     ZMBC_FARM_ZSTD_LEVEL="1" \
     "$VENV_DIR/bin/python3" app.py &
     FARM_PID=$!

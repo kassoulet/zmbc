@@ -71,6 +71,15 @@ export function audioTimelineRows(
   return rows.join("");
 }
 
+/** The overlay's tab panels. */
+export type DetailsOverlayTab =
+  | "video"
+  | "stream"
+  | "gop"
+  | "performance"
+  | "cache"
+  | "plot";
+
 /** All the data needed to render the details overlay HTML. */
 export interface DetailsOverlayData {
   header: HeaderInfo;
@@ -90,6 +99,13 @@ export interface DetailsOverlayData {
   currentGopBlock: number;
   currentGopStartFrame: number;
   currentGopFrameCount: number;
+  /** Which tab panel is active. Defaults to "video" when omitted.
+   *
+   *  The overlay's innerHTML is rebuilt on every rendered frame, and scripts
+   *  inserted via innerHTML never execute — the original inline <script> tab
+   *  switcher was dead code, so tab state must be owned by the controller
+   *  (which survives rebuilds) and passed back in here. */
+  activeTab?: DetailsOverlayTab;
   decodeTimes: number[];
   frameQueueLen: number;
   cacheHit: boolean;
@@ -239,6 +255,10 @@ ${row("Crossed", `${g.boundaries}`)}${row(
     `
       : "";
 
+  /** Class suffix for the panel/tab matching the active tab. */
+  const tabActive = (t: DetailsOverlayTab): string =>
+    (data.activeTab ?? "video") === t ? " active" : "";
+
 return `
     ${data.platforms && data.platforms.length > 0 ? `
     <div class="details-section">
@@ -247,18 +267,24 @@ return `
         ${[...new Set(data.platforms)].map((p) => `<span class="details-platform-chip">${escapeHtml(p)}</span>`).join("")}
       </div>
     </div>
-    ` : ""}
-    <div class="details-tabs">
+    ` : ""}      <div class="details-tabs">
       <div class="details-tab-bar">
-        <button class="details-tab active" data-tab="video">Video</button>
-        <button class="details-tab" data-tab="stream">Stream</button>
-        ${data.totalGopBlocks > 1 ? `<button class="details-tab" data-tab="gop">GOP</button>` : ""}
-        <button class="details-tab" data-tab="performance">Performance</button>
-        <button class="details-tab" data-tab="cache">Cache</button>
-        <button class="details-tab" data-tab="plot">Plot</button>
+        ${(
+          [
+            ["video", "Video"],
+            ["stream", "Stream"],
+            ...(data.totalGopBlocks > 1 ? [["gop", "GOP"]] : []),
+            ["performance", "Performance"],
+            ["cache", "Cache"],
+            ["plot", "Plot"],
+          ] as [DetailsOverlayTab, string][]
+        ).map(
+          ([tab, label]) =>
+            `<button class="details-tab${tab === (data.activeTab ?? "video") ? " active" : ""}" data-tab="${tab}">${label}</button>`,
+        ).join("")}
       </div>
 
-      <div class="details-tab-panel active" data-tab="video">
+      <div class="details-tab-panel${tabActive("video")}" data-tab="video">
         <div class="details-row">
           <span class="details-label">Resolution</span>
           <span class="details-value">${data.dimW} × ${data.dimH}${h.width !== data.dimW || h.height !== data.dimH ? ` <span class="details-note">(max ${h.width}×${h.height})</span>` : ""}</span>
@@ -304,7 +330,7 @@ return `
         ${sizeRow}${bitrateRow}
       </div>
 
-      <div class="details-tab-panel" data-tab="stream">
+      <div class="details-tab-panel${tabActive("stream")}" data-tab="stream">
         <div class="details-row">
           <span class="details-label">Mode</span>
           <span class="details-value">${data.streaming ? "Streaming (range-request)" : "Full-file"}</span>
@@ -320,7 +346,7 @@ return `
       </div>
 
       ${data.totalGopBlocks > 1 ? `
-      <div class="details-tab-panel" data-tab="gop">
+      <div class="details-tab-panel${tabActive("gop")}" data-tab="gop">
         <div class="details-row">
           <span class="details-label">Block</span>
           <span class="details-value">${data.currentGopBlock + 1} / ${data.totalGopBlocks}</span>
@@ -333,7 +359,7 @@ return `
       </div>
       ` : ""}
 
-      <div class="details-tab-panel" data-tab="performance">
+      <div class="details-tab-panel${tabActive("performance")}" data-tab="performance">
         <div class="details-row">
           <span class="details-label">Decode</span>
           <span class="details-value">${decodeLast.toFixed(1)} ms</span>
@@ -348,7 +374,7 @@ return `
         </div>
       </div>
 
-      <div class="details-tab-panel" data-tab="cache">
+      <div class="details-tab-panel${tabActive("cache")}" data-tab="cache">
         <div class="details-row">
           <span class="details-label">Frame buf.</span>
           <span class="details-value">${data.frameQueueLen}</span>
@@ -419,26 +445,9 @@ return `
           <span class="details-value">${srcState}</span>
         </div>
         ${audioBackendRow}${audioTimelineRows(data.audioTimeline, data.audioOnlyPreDecodes)}
-      </div>
-
-      <div class="details-tab-panel" data-tab="plot">
+      </div>        <div class="details-tab-panel${tabActive("plot")}" data-tab="plot">
         <canvas id="perf-plot-canvas" class="perf-plot-canvas" width="280" height="100"></canvas>
       </div>
     </div>
-    <script>
-      (function() {
-        const tabs = document.querySelectorAll(".details-tab");
-        const panels = document.querySelectorAll(".details-tab-panel");
-        tabs.forEach(tab => {
-          tab.addEventListener("click", () => {
-            const target = tab.dataset.tab;
-            tabs.forEach(t => t.classList.remove("active"));
-            panels.forEach(p => p.classList.remove("active"));
-            tab.classList.add("active");
-            document.querySelector('.details-tab-panel[data-tab="' + target + '"]').classList.add("active");
-          });
-        });
-      })();
-    </script>
   `;
 }

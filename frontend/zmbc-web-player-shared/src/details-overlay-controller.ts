@@ -15,7 +15,10 @@
  */
 import type { AudioPlayer } from "./audio";
 import type { Decoder } from "./decoder";
-import { buildDetailsOverlayHTML } from "./details-overlay";
+import {
+  buildDetailsOverlayHTML,
+  type DetailsOverlayTab,
+} from "./details-overlay";
 import { gopTraceStats } from "./gop-trace";
 import { DEFAULT_FETCH_POLICY } from "./fetch-policy";
 import type { DecoderFetchPolicy } from "./fetch-policy";
@@ -40,6 +43,11 @@ export interface DetailsOverlaySource {
 
 export class DetailsOverlayController {
   private _visible = false;
+  /** Which tab panel is showing. The overlay's innerHTML is rebuilt every
+   *  rendered frame and scripts inserted via innerHTML never execute, so the
+   *  tab state cannot live in the DOM — the controller owns it and passes it
+   *  into each rebuild. */
+  private _activeTab: DetailsOverlayTab = "video";
   /** True once the delegated Apply/Reset listener is attached to the overlay
    *  container. The overlay's innerHTML is rebuilt every rendered frame, so
    *  direct button listeners would be dropped on the next rebuild; one
@@ -98,6 +106,11 @@ export class DetailsOverlayController {
 
     const decoder = this.source.decoder;
     const audio = this.source.audio;
+    // The GOP panel only exists for multi-block files; a file change can
+    // shrink the count under the currently-selected tab.
+    if (this._activeTab === "gop" && decoder.totalGopBlocks <= 1) {
+      this._activeTab = "video";
+    }
     const rect = document.getElementById(this.viewportId)?.getBoundingClientRect();
 
     el.innerHTML = buildDetailsOverlayHTML({
@@ -114,6 +127,7 @@ export class DetailsOverlayController {
       currentGopBlock: decoder.currentGopBlock,
       currentGopStartFrame: decoder.currentGopStartFrame,
       currentGopFrameCount: decoder.currentGopFrameCount,
+      activeTab: this._activeTab,
       decodeTimes: this.source.decodeTimes,
       frameQueueLen: decoder.frameQueueLength,
       cacheHit: decoder.lastFrameCacheHit,
@@ -147,12 +161,23 @@ export class DetailsOverlayController {
     this.source.afterRender?.();
   }
 
-  /** Attach the one delegated listener for the fetch-policy editor's
-   *  Apply/Reset buttons, if not already attached. */
+  /** Attach the one delegated listener for the tab bar and the fetch-policy
+   *  editor's Apply/Reset buttons, if not already attached. Delegation is
+   *  required: the overlay's innerHTML is rebuilt every rendered frame, so
+   *  direct listeners would be dropped on the next rebuild. */
   private _wire(el: HTMLElement): void {
     if (this._wired) return;
     this._wired = true;
     el.addEventListener("click", (e) => {
+      const tabTarget = (e.target as HTMLElement).closest<HTMLElement>(".details-tab");
+      if (tabTarget) {
+        const tab = tabTarget.dataset.tab as DetailsOverlayTab | undefined;
+        if (tab) {
+          this._activeTab = tab;
+          this.render();
+        }
+        return;
+      }
       const target = (e.target as HTMLElement).closest("[data-fetch-action]");
       if (!target) return;
       const action = target.getAttribute("data-fetch-action");
