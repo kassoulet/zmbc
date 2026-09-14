@@ -1,8 +1,6 @@
 use anyhow::{Context, Result};
 use clap::Parser;
-use image::{imageops, GrayImage, Luma};
 use serde::Serialize;
-use std::collections::HashMap;
 use std::path::Path;
 
 #[derive(Parser, Debug)]
@@ -297,7 +295,7 @@ fn detect_integer_zoom(
         }
 
         for &(base_w, base_h) in &common_bases {
-            if input_width % base_w == 0 && input_height % base_h == 0 {
+            if input_width.is_multiple_of(base_w) && input_height.is_multiple_of(base_h) {
                 let zoom_x = input_width / base_w;
                 let zoom_y = input_height / base_h;
 
@@ -351,7 +349,7 @@ fn analyze_frame_for_zoom(
     let mut total = 0u64;
 
     // Sample a grid of positions in the base resolution
-    let sample_step = (base_w.max(base_h) / 8).max(4) as u32;
+    let sample_step = (base_w.max(base_h) / 8).max(4);
     for by in (0..base_h).step_by(sample_step as usize) {
         for bx in (0..base_w).step_by(sample_step as usize) {
             let base_x = bx * zoom_x;
@@ -369,11 +367,9 @@ fn analyze_frame_for_zoom(
                 for dx in 0..zoom_x {
                     let px = base_x + dx;
                     let py = base_y + dy;
-                    if px < w && py < h {
-                        if frame.get_pixel(px, py)[0] != reference {
-                            block_match = false;
-                            break;
-                        }
+                    if px < w && py < h && frame.get_pixel(px, py)[0] != reference {
+                        block_match = false;
+                        break;
                     }
                 }
                 if !block_match {
