@@ -286,7 +286,7 @@ export async function renderStudio(container: HTMLElement, url: string): Promise
   // Bind events
   bindEvents();
 
-  // Show the "Watch now" link immediately — users land here right after an
+  // Show the "Watch now" button immediately — users land here right after an
   // upload, and should be able to jump straight to the web player (watch
   // page) without having to save metadata first.
   updateWatchButton();
@@ -546,9 +546,9 @@ const TEMPLATE = `
       <button id="studio-save-btn" class="studio-btn studio-btn-primary studio-btn-lg">
         💾 Update
       </button>
-      <a id="studio-watch-btn" class="studio-btn studio-btn-watch studio-btn-lg" style="display:none" href="javascript:void(0)">
+      <button id="studio-watch-btn" type="button" class="studio-btn studio-btn-watch studio-btn-lg" style="display:none">
         ▶ Watch now
-      </a>
+      </button>
       <span id="studio-save-status" class="studio-save-status"></span>
       <button id="studio-reset-btn" class="studio-btn studio-btn-outline">Reset</button>
     </div>
@@ -1150,8 +1150,8 @@ async function saveMeta(): Promise<void> {
     statusEl.textContent = `✅ Metadata uploaded: ${metaFilename}`;
     statusEl.className = "studio-save-status success";
 
-    // Show the "Watch now" link pointing to the watch page (already visible
-    // from load; this just re-points it at the same URL after a re-save).
+    // "Watch now" is already visible from load; the save path re-runs this
+    // after a re-save so the button tracks the (possibly new) media URL.
     updateWatchButton();
 
     // Show a temporary toast notification
@@ -1170,11 +1170,10 @@ async function saveMeta(): Promise<void> {
 
 // ── Event binding ──────────────────────────────────────────────────────
 
-/** Point the "Watch now" button at the watch page for the current media URL. */
+/** Show the "Watch now" button once a media URL is available to watch. */
 function updateWatchButton(): void {
-  const watchBtn = document.getElementById("studio-watch-btn") as HTMLAnchorElement | null;
+  const watchBtn = document.getElementById("studio-watch-btn") as HTMLButtonElement | null;
   if (!watchBtn || !state.url) return;
-  watchBtn.href = `#/watch?url=${encodeURIComponent(state.url)}`;
   watchBtn.style.display = "inline-flex";
 }
 
@@ -1214,6 +1213,12 @@ function bindEvents(): void {
   // Save button
   const saveBtn = document.getElementById("studio-save-btn") as HTMLButtonElement;
   saveBtn.addEventListener("click", saveMeta);
+
+  // "Watch now" button — jump to the watch page for the current media URL.
+  const watchBtn = document.getElementById("studio-watch-btn") as HTMLButtonElement | null;
+  watchBtn?.addEventListener("click", () => {
+    if (state.url) navigate(`#/watch?url=${encodeURIComponent(state.url)}`);
+  });
 
   // Reset button
   const resetBtn = document.getElementById("studio-reset-btn") as HTMLButtonElement;

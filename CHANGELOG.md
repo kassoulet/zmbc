@@ -86,6 +86,15 @@ at the same version.
 
 ### Fixed
 
+- **Anchor-as-button cleanup in the studio and watch views (2026-09-14).**
+  The studio "Watch now" control was an `<a href="javascript:void(0)">`
+  placeholder link; it is now a real `<button type="button">` whose click
+  navigates to `#/watch?url=…` through the router's `navigate()` helper,
+  with `updateWatchButton()` reduced to a visibility toggle. The watch
+  view's Pouët comment link dropped its `href="#"` placeholder. A full
+  audit of all 36 anchor sites across both frontend packages found no
+  other anchor-as-button cases.
+
 - **Details overlay tab switching was dead in the browser (2026-09-14).**
   The F1 overlay's tab bar (Video/Stream/GOP/Performance/Cache/Plot) relied
   on an inline `<script>` inside the overlay HTML, but the overlay is

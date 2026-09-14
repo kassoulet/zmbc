@@ -3386,7 +3386,7 @@ html.colour-rainbow {
   font-size: 14px;
 }
 
-/* "Watch now" button — appears after save, links to watch page */
+/* "Watch now" button — shown once a media URL is available; navigates to the watch page */
 .studio-btn-watch {
   display: inline-flex;
   align-items: center;
