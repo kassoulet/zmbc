@@ -15,16 +15,19 @@
  * an explicit \"auto\" mode that re-tracks the OS is not implemented
  * (deferred as overengineering for v1).
  *
- * FOUC prevention: the inline <script> in each index.html runs this
+ * FOUC prevention: the inline <script> in index.html runs this
  * resolution BEFORE the stylesheet is parsed, so the page never renders
- * in the wrong theme on first paint.
+ * in the wrong theme on first paint. (This only works because index.html
+ * is a parsed document — scripts inserted via innerHTML never execute,
+ * so views whose HTML is template-injected must call
+ * `applyThemePreference` at startup instead.)
  */
 
 export type Theme = "light" | "dark";
 
-// Keep in sync with the inline FOUC <script> in both web-player
-// index.html files — the script can't import from this module (it runs
-// before any modules load) so it hard-codes the same literal.
+// Keep in sync with the inline FOUC <script> in index.html — the script
+// can't import from this module (it runs before any modules load) so it
+// hard-codes the same literal.
 const STORAGE_KEY = "zmbc-theme";
 const ATTR = "data-theme";
 
