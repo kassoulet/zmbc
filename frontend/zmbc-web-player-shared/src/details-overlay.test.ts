@@ -398,25 +398,24 @@ describe("Cache section", () => {
 // ═══════════════════════════════════════════════════════════════════════
 
 describe("Layout", () => {
-  it("renders all 5 section titles when GOP blocks > 1", () => {
+  it("renders all 6 tabs when GOP blocks > 1", () => {
     const html = buildDetailsOverlayHTML(makeData({ totalGopBlocks: 5 }));
-    expect(html).toContain("Video");
-    expect(html).toContain("Stream");
-    expect(html).toContain("GOP");
-    expect(html).toContain("Performance");
-    expect(html).toContain("Cache");
+    for (const tab of ["video", "stream", "gop", "performance", "cache", "plot"]) {
+      expect(html).toContain(`data-tab="${tab}"`);
+    }
+    expect(html.match(/<button class="details-tab/g)!.length).toBe(6);
   });
 
-  it("renders 5 section titles (no GOP + Performance Plot) when totalGopBlocks <= 1", () => {
+  it("renders 5 tabs (no GOP) when totalGopBlocks <= 1", () => {
     const html = buildDetailsOverlayHTML(makeData({ totalGopBlocks: 1 }));
-    expect(html).toContain("Video");
-    expect(html).toContain("Stream");
-    expect(html).toContain("Performance");
-    expect(html).toContain("Cache");
-    expect(html).toContain("Performance Plot");
-    // No GOP section is rendered (only when totalGopBlocks > 1)
-    expect(html).not.toContain("class=\"details-section-title\">GOP");
-    expect(html.match(/details-section-title/g)!.length).toBe(5);
+    expect(html).toContain(`data-tab="video"`);
+    expect(html).toContain(`data-tab="stream"`);
+    expect(html).toContain(`data-tab="performance"`);
+    expect(html).toContain(`data-tab="cache"`);
+    expect(html).toContain(`data-tab="plot"`);
+    // The GOP tab/panel is only rendered when totalGopBlocks > 1
+    expect(html).not.toContain(`data-tab="gop"`);
+    expect(html.match(/<button class="details-tab/g)!.length).toBe(5);
   });
 });
 
@@ -593,26 +592,34 @@ describe("GOP boundary health", () => {
 
   it("is omitted before any boundary has been crossed", () => {
     expect(buildDetailsOverlayHTML(makeData({}))).not.toContain("GOP boundaries");
+    // GOP panel renders (blocks > 1) but the boundaries section is gated on
+    // boundaries > 0, so crossing none still omits it.
     expect(
-      buildDetailsOverlayHTML(makeData({ gopStats: stats({ boundaries: 0 }) })),
+      buildDetailsOverlayHTML(
+        makeData({ totalGopBlocks: 5, gopStats: stats({ boundaries: 0 }) }),
+      ),
     ).not.toContain("GOP boundaries");
   });
 
   it("reports mean, p95 and max cost", () => {
-    const html = buildDetailsOverlayHTML(makeData({ gopStats: stats() }));
+    const html = buildDetailsOverlayHTML(
+      makeData({ totalGopBlocks: 5, gopStats: stats() }),
+    );
     expect(html).toContain("GOP boundaries");
     expect(html).toMatch(/mean 2\.0 ms/);
     expect(html).toMatch(/p95 5\.0 ms/);
   });
 
   it("says 'none' when no boundary stalled", () => {
-    const html = buildDetailsOverlayHTML(makeData({ gopStats: stats() }));
+    const html = buildDetailsOverlayHTML(
+      makeData({ totalGopBlocks: 5, gopStats: stats() }),
+    );
     expect(html).toContain("none");
   });
 
   it("warns when boundaries stalled, and counts synchronous decodes", () => {
     const html = buildDetailsOverlayHTML(
-      makeData({ gopStats: stats({ stalls: 4, syncDecodes: 4, swaps: 6 }) }),
+      makeData({ totalGopBlocks: 5, gopStats: stats({ stalls: 4, syncDecodes: 4, swaps: 6 }) }),
     );
     expect(html).toContain("4 over");
     expect(html).toContain("4 synchronous");
@@ -621,21 +628,23 @@ describe("GOP boundary health", () => {
 
   it("surfaces silent GOPs, which are otherwise invisible", () => {
     const html = buildDetailsOverlayHTML(
-      makeData({ gopStats: stats({ silentGops: 2 }) }),
+      makeData({ totalGopBlocks: 5, gopStats: stats({ silentGops: 2 }) }),
     );
     expect(html).toContain("Silent GOPs");
   });
 
   it("surfaces mid-GOP stream errors, which are otherwise invisible", () => {
     const html = buildDetailsOverlayHTML(
-      makeData({ gopStats: stats({ streamErrors: 3 }) }),
+      makeData({ totalGopBlocks: 5, gopStats: stats({ streamErrors: 3 }) }),
     );
     expect(html).toContain("Stream errors");
     expect(html).toContain("3");
   });
 
   it("omits the stream-errors row on a healthy session", () => {
-    const html = buildDetailsOverlayHTML(makeData({ gopStats: stats() }));
+    const html = buildDetailsOverlayHTML(
+      makeData({ totalGopBlocks: 5, gopStats: stats() }),
+    );
     expect(html).not.toContain("Stream errors");
   });
 });
