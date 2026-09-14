@@ -382,8 +382,8 @@ mod tests {
     #[ignore]
     fn generate_multi_res_fixture() {
         let (data, _offsets) = build_test_zmbc_multi_res_2gops_chunked();
-        let path = "../zmbc-web-platform/tests/fixtures/multi_res_2gops.zmbc";
-        std::fs::create_dir_all("../zmbc-web-platform/tests/fixtures").unwrap();
+        let path = "../../frontend/zmbc-web-platform/tests/fixtures/multi_res_2gops.zmbc";
+        std::fs::create_dir_all("../../frontend/zmbc-web-platform/tests/fixtures").unwrap();
         std::fs::write(path, &data).unwrap();
     }
 
@@ -541,8 +541,8 @@ mod tests {
     #[ignore]
     fn generate_gop_fixture() {
         let (data, _offsets) = build_test_zmbc_gop_with_footer_chunked();
-        let path = "../zmbc-web-platform/tests/fixtures/gop_3frames.zmbc";
-        std::fs::create_dir_all("../zmbc-web-platform/tests/fixtures").unwrap();
+        let path = "../../frontend/zmbc-web-platform/tests/fixtures/gop_3frames.zmbc";
+        std::fs::create_dir_all("../../frontend/zmbc-web-platform/tests/fixtures").unwrap();
         std::fs::write(path, &data).unwrap();
     }
 }
