@@ -271,6 +271,14 @@ describe("GOP section", () => {
 // Section: Performance
 // ═══════════════════════════════════════════════════════════════════════
 
+/** The Frame budget row's own markup — colour assertions must not be able to
+ *  pass or fail on some other row that happens to use the same hex. */
+function budgetRow(html: string): string {
+  const m = html.match(/id="dov-frame-budget">([\s\S]*?)<\/span>\s*<\/div>/);
+  if (!m) throw new Error("frame-budget row not found in overlay HTML");
+  return m[1];
+}
+
 describe("Performance section", () => {
   it("shows the latest decode time", () => {
     const html = buildDetailsOverlayHTML(makeData({ decodeTimes: [5.5, 6.0, 7.2] }));
@@ -310,6 +318,63 @@ describe("Performance section", () => {
   it("shows sample count", () => {
     const html = buildDetailsOverlayHTML(makeData({ decodeTimes: [1, 2, 3, 4] }));
     expect(html).toContain("4");
+  });
+
+  // ── Render / present timing ──────────────────────────────────────
+  //
+  // Decode time alone never explained the Raspberry Pi 4 reports: a file can
+  // decode inside its frame budget and still miss it on texture upload or on
+  // the compositor. These three rows are that missing half.
+
+  it("shows last, mean and p95 for the render window", () => {
+    const html = buildDetailsOverlayHTML(makeData({ renderTimes: [10, 20, 30] }));
+    expect(html).toContain("Render");
+    // last = 30, mean = 20, p95 (nearest-rank over 3 samples) = 30
+    expect(html).toContain("30.0 ms · mean 20.0 · p95 30.0");
+  });
+
+  it("shows last, mean and p95 for the presentation window", () => {
+    const html = buildDetailsOverlayHTML(makeData({ presentTimes: [4, 8] }));
+    expect(html).toContain("Present");
+    expect(html).toContain("8.0 ms · mean 6.0 · p95 8.0");
+  });
+
+  it("reads '—' for render and present when the view does not measure them", () => {
+    // A view with no instrumentation must not report 0.0 ms — "not measured"
+    // and "instant" are opposite conclusions for someone chasing a stall.
+    const html = buildDetailsOverlayHTML(makeData({}));
+    expect(html).toContain('id="dov-render">—');
+    expect(html).toContain('id="dov-present">—');
+  });
+
+  it("reports the frame budget as decode + render against the frame interval", () => {
+    // 29.97 fps → 33.4 ms budget; decode mean 10 + render mean 5 = 15 → 45%.
+    const html = buildDetailsOverlayHTML(
+      makeData({ decodeTimes: [10, 10], renderTimes: [5, 5] }),
+    );
+    expect(html).toContain("Frame budget");
+    expect(html).toContain("45%");
+    expect(html).toContain("of 33.4 ms");
+  });
+
+  it("marks a frame budget at or past 100% in the error colour", () => {
+    // decode 30 + render 10 = 40 ms against a 33.3 ms budget → 120%.
+    const html = buildDetailsOverlayHTML(
+      makeData({ decodeTimes: [30, 30], renderTimes: [10, 10] }),
+    );
+    expect(budgetRow(html)).toContain("120%");
+    expect(budgetRow(html)).toContain("#dd6644");
+  });
+
+  it("leaves a healthy frame budget uncoloured", () => {
+    // Colouring the common case green would leave nothing to stand out.
+    // Scoped to the row: other rows legitimately use the same green.
+    const html = buildDetailsOverlayHTML(
+      makeData({ decodeTimes: [1, 1], renderTimes: [1, 1] }),
+    );
+    const row = budgetRow(html);
+    expect(row).toContain("6%");
+    expect(row).not.toContain("color:");
   });
 });
 

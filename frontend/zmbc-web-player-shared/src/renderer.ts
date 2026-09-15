@@ -13,6 +13,27 @@ import {
   scalingFragmentShader,
 } from "./shaders";
 
+/** Main-thread cost of the most recent [`Renderer.uploadFrame`], in ms.
+ *
+ *  Both figures are wall time on the main thread, **not** GPU time: WebGL
+ *  calls queue commands rather than executing them, so what these measure is
+ *  the driver work that blocks the thread — `texImage2D`'s reallocate-and-
+ *  copy of the whole frame, and the draw's state setup. On a desktop GPU
+ *  that is a fraction of a millisecond and invisible; on a Raspberry Pi 4 the
+ *  upload alone can take a double-digit slice of the frame budget, which is
+ *  exactly the case this instrumentation exists to expose.
+ *
+ *  A true GPU-side figure would need `EXT_disjoint_timer_query_webgl2`, which
+ *  the browsers this player targets do not expose. The play loop measures the
+ *  complementary half — when the picture actually reached the screen — since
+ *  only it can observe the next compositor tick. */
+export interface RenderTiming {
+  /** `texImage2D` (texture upload) cost of the last frame. */
+  uploadMs: number;
+  /** `draw()` cost of the last frame: canvas reconcile + shader passes. */
+  drawMs: number;
+}
+
 export class Renderer {
   private gl: WebGL2RenderingContext;
   private mainProgram: WebGLProgram;
@@ -59,11 +80,36 @@ export class Renderer {
   private videoH = 0;
   /** Width (px) of the most recent texture upload. Tracks dims that
    *  `texImage2D` was called with so future uploads of the same
-   *  dimensions can skip the implicit GPU reallocation. ROADMAP . */
+   *  dimensions skip the GPU reallocation (see `uploadFrame`). ROADMAP . */
   private _texW = 0;
   /** Height (px) of the most recent texture upload. Symmetric with
    *  [`Renderer._texW`]. ROADMAP . */
   private _texH = 0;
+
+  /** Memoized result of [`Renderer._fitSize`], in device pixels.
+   *
+   *  Computing it reads `getComputedStyle(parent)` and `parent.clientWidth`,
+   *  both of which flush pending style and layout. That ran once per rendered
+   *  frame (RPI.md §3.4) to recompute a value that only moves when the parent
+   *  box or the DPR does — so it is cached, and invalidated from the events
+   *  that actually change it. `null` means "recompute on next use". */
+  private _fitCache: { w: number; h: number } | null = null;
+  /** Watches the canvas's parent so a layout change that does NOT raise a
+   *  window resize (fullscreen, a sibling panel opening, a flex reflow) still
+   *  invalidates the cached fit. Null when the platform has no
+   *  `ResizeObserver` — see `_fitCacheUsable`. */
+  private _resizeObserver: ResizeObserver | null = null;
+  /** The element `_resizeObserver` is currently watching, so a reparented
+   *  canvas re-targets instead of observing a detached node. */
+  private _observedParent: Element | null = null;
+  /** DPR the cached fit was computed at. A zoom or monitor change moves the
+   *  device-pixel size without touching the CSS box, which no
+   *  `ResizeObserver` reports. */
+  private _fitCacheDpr = 0;
+
+  /** Cost of the last [`Renderer.uploadFrame`]. Mutated in place every frame
+   *  so a reader can hold the object rather than re-fetching it. */
+  public readonly timing: RenderTiming = { uploadMs: 0, drawMs: 0 };
 
   public crtPreset: CRTPreset = "off";
   /** Viewport scaling mode: `padding` keeps the classic integer-scaled,
@@ -74,7 +120,21 @@ export class Renderer {
   public scalingMode: ScalingMode = "two-pass";
 
   constructor(canvas: HTMLCanvasElement) {
-    const gl = canvas.getContext("webgl2", { antialias: false, preserveDrawingBuffer: false });
+    // Context attributes are a bandwidth decision, not a cosmetic one, on a
+    // tiled memory-bound GPU (RPI.md §3.2):
+    //  - `alpha: false` — the player draws an opaque picture, so the
+    //    compositor can blit it instead of blending it over the page every
+    //    frame. Left at its `true` default this is the costliest of the three.
+    //  - `depth` / `stencil` — a fullscreen quad tests neither, and on a tiler
+    //    an attached depth buffer is written and resolved per frame. Stencil
+    //    already defaults to false; stated so a later edit cannot flip it.
+    const gl = canvas.getContext("webgl2", {
+      alpha: false,
+      depth: false,
+      stencil: false,
+      antialias: false,
+      preserveDrawingBuffer: false,
+    });
     if (!gl) throw new Error("WebGL2 not available");
     this.gl = gl;
     this.canvas = canvas;
@@ -154,6 +214,39 @@ export class Renderer {
     gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
   }
 
+  /** GPU identity and limits, for the console profile and bug reports.
+   *
+   *  `WEBGL_debug_renderer_info` is masked by default in Firefox and Safari
+   *  as a fingerprinting surface, so both strings are frequently null — that
+   *  is the normal case, not an error, and the caller reports it as masked
+   *  rather than treating it as a failure. */
+  debugInfo(): { renderer: string | null; vendor: string | null; maxTextureSize: number | null } {
+    const gl = this.gl;
+    let renderer: string | null = null;
+    let vendor: string | null = null;
+    try {
+      const ext = gl.getExtension("WEBGL_debug_renderer_info");
+      if (ext) {
+        renderer = gl.getParameter(ext.UNMASKED_RENDERER_WEBGL) ?? null;
+        vendor = gl.getParameter(ext.UNMASKED_VENDOR_WEBGL) ?? null;
+      }
+    } catch {
+      /* extension absent or blocked — masked, as above */
+    }
+    let maxTextureSize: number | null = null;
+    try {
+      maxTextureSize = gl.getParameter(gl.MAX_TEXTURE_SIZE) ?? null;
+    } catch {
+      /* mock contexts in tests do not implement every parameter */
+    }
+    return { renderer, vendor, maxTextureSize };
+  }
+
+  /** Canvas backing-store size in device pixels, for the console profile. */
+  get backingStore(): { w: number; h: number } {
+    return { w: this.canvas.width, h: this.canvas.height };
+  }
+
   /** Set a fixed viewport size (from the header's max dimensions for
    *  multi-res files). Once set, the canvas stays at these dimensions
    *  regardless of individual frame sizes — smaller GOP frames are
@@ -225,19 +318,80 @@ export class Renderer {
       this.videoW = width;
       this.videoH = height;
     }
+    // Same dimensions as the last upload → overwrite the existing storage
+    // instead of respecifying it. `texImage2D` reallocates the texture's
+    // GPU-side storage every call; `texSubImage2D` writes into what is
+    // already there. For a single-resolution file — the overwhelming
+    // majority — that is every frame after the first. This is the
+    // optimization `_texW`/`_texH` were introduced for and, until RPI.md
+    // §3.3, never actually performed.
+    const sameSize = uploadW === this._texW && uploadH === this._texH;
     this._texW = uploadW;
     this._texH = uploadH;
 
+    const tUpload = performance.now();
     gl.bindTexture(gl.TEXTURE_2D, this.texture);
-    gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA8, uploadW, uploadH, 0, gl.RGBA, gl.UNSIGNED_BYTE, pixels);
+    if (sameSize) {
+      gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, 0, uploadW, uploadH, gl.RGBA, gl.UNSIGNED_BYTE, pixels);
+    } else {
+      gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA8, uploadW, uploadH, 0, gl.RGBA, gl.UNSIGNED_BYTE, pixels);
+    }
+    this.timing.uploadMs = performance.now() - tUpload;
 
+    const tDraw = performance.now();
     this.draw();
+    this.timing.drawMs = performance.now() - tDraw;
   }
 
   /** Resize canvas to fit parent while preserving integer scale. */
   resize(): void {
+    this.invalidateFit();
     this._reconcileCanvasSize();
     this.draw();
+  }
+
+  /** Discard the memoized canvas fit so the next draw re-measures the parent.
+   *
+   *  Public because the owning view knows about layout changes the renderer
+   *  cannot see. Calling it spuriously costs one extra measurement; not
+   *  calling it when the layout moved leaves the canvas at a stale size, so
+   *  when in doubt, call it. */
+  invalidateFit(): void {
+    this._fitCache = null;
+  }
+
+  /** [`Renderer._fitSize`] behind the memo.
+   *
+   *  The cache is only trusted when a `ResizeObserver` is watching the parent:
+   *  without one, a parent that resizes without a window resize event would
+   *  never invalidate, and the canvas would silently stop tracking its box.
+   *  On such a platform this degrades to the original measure-every-frame
+   *  behaviour, which is slow but never wrong. */
+  private _cachedFitSize(): { w: number; h: number } {
+    const dpr = this._dpr();
+    this._observeParent();
+    if (this._fitCache && this._resizeObserver && this._fitCacheDpr === dpr) {
+      return this._fitCache;
+    }
+    const fit = this._fitSize();
+    this._fitCache = fit;
+    this._fitCacheDpr = dpr;
+    return fit;
+  }
+
+  /** Point the `ResizeObserver` at the canvas's current parent, creating it on
+   *  first use. Re-targets if the canvas has been reparented; does nothing on
+   *  a platform without `ResizeObserver` (older jsdom in the test suite). */
+  private _observeParent(): void {
+    const parent = this.canvas.parentElement;
+    if (!parent || parent === this._observedParent) return;
+    if (!this._resizeObserver) {
+      if (typeof ResizeObserver === "undefined") return;
+      this._resizeObserver = new ResizeObserver(() => this.invalidateFit());
+    }
+    if (this._observedParent) this._resizeObserver.unobserve(this._observedParent);
+    this._resizeObserver.observe(parent);
+    this._observedParent = parent;
   }
 
   /** Compute the canvas size that fits the parent element.
@@ -350,7 +504,7 @@ export class Renderer {
     // box is the same picture measured in CSS pixels, so it divides by DPR
     // and may legitimately be fractional (768 device px at DPR 1.25 is
     // 614.4 CSS px, which lands back on 768 device px exactly).
-    const { w, h } = this._fitSize();
+    const { w, h } = this._cachedFitSize();
     const dpr = this._dpr();
     if (this.canvas.width !== w || this.canvas.height !== h) {
       this.canvas.width = w;
@@ -377,7 +531,11 @@ export class Renderer {
 
     const crtProg = this.crtPrograms.get(this.crtPreset);
 
-    if (this.scalingMode === "padding") {
+    // `padding` always draws one tap. A fractional mode does too whenever the
+    // canvas happens to land on an exact integer multiple of the texture, in
+    // which case the sharp-bilinear shader provably degenerates to NEAREST —
+    // see `_isIntegerScale`. Both take the cheap path.
+    if (this.scalingMode === "padding" || (!crtProg && this._isIntegerScale(cw, ch))) {
       gl.bindFramebuffer(gl.FRAMEBUFFER, null);
       gl.viewport(0, 0, cw, ch);
       gl.bindVertexArray(this.vao);
@@ -414,6 +572,34 @@ export class Renderer {
       this._drawScaleDirect(cw, ch);
     }
     gl.bindVertexArray(null);
+  }
+
+  /** True when the canvas is an exact, equal integer multiple of the texture
+   *  on both axes — the case where the sharp-bilinear shader does four
+   *  texture taps to produce what one tap would.
+   *
+   *  Why the outputs are identical, not merely similar: with `cw = texW * s`
+   *  and `ch = texH * s` for the same integer `s`, the shader's own
+   *  `s = floor(min(cw/texW, ch/texH))` recovers that `s`, so `intermediate`
+   *  equals the canvas size. The centre of output pixel *(i, j)* then maps to
+   *  `ipos = v_uv * intermediate - 0.5 = (i, j)` exactly, making `f` zero and
+   *  `b0 == b1`; all four taps read the same texel and both `mix`es return it
+   *  unchanged. That texel is `floor((i, j) / s)` — the nearest-neighbour
+   *  source pixel. So this is a pure fragment-cost saving with no visual
+   *  difference (RPI.md §3.1).
+   *
+   *  Both axes are checked even though `_fitSize` scales the viewport by a
+   *  single factor: a multi-res GOP whose aspect differs from the viewport's
+   *  gets different ratios against the canvas (the canvas keeps the
+   *  *viewport's* aspect, not the texture's), and there the equality genuinely
+   *  fails. Excludes factors below 1 — a downscale is a different sampling
+   *  problem and keeps the full shader. */
+  private _isIntegerScale(cw: number, ch: number): boolean {
+    const texW = this._texW || this.videoW;
+    const texH = this._texH || this.videoH;
+    if (texW <= 0 || texH <= 0) return false;
+    const sx = cw / texW;
+    return sx >= 1 && Number.isInteger(sx) && sx === ch / texH;
   }
 
   /** Draw the video texture to the canvas with the current scaling shader
@@ -504,6 +690,12 @@ export class Renderer {
    *  Safe to call multiple times. ROADMAP audit (finding 2). */
   dispose(): void {
     const gl = this.gl;
+    // Before the GL teardown: a live ResizeObserver keeps the canvas's parent
+    // reachable and would keep calling back into a disposed renderer.
+    this._resizeObserver?.disconnect();
+    this._resizeObserver = null;
+    this._observedParent = null;
+    this._fitCache = null;
     gl.deleteProgram(this.mainProgram);
     for (const prog of this.crtPrograms.values()) {
       gl.deleteProgram(prog);

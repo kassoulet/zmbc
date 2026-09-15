@@ -12,11 +12,13 @@ import { Renderer } from "zmbc-web-player-shared/renderer";
 import { CRTPreset, ScalingMode, SCALING_MODES, scalingModeLabel } from "zmbc-web-player-shared/shaders";
 import { installAudioTraceHook } from "zmbc-web-player-shared/audio";
 import { installFetchTraceHook, traceFetch } from "zmbc-web-player-shared/fetch-trace";
-import { installGopTraceHook } from "zmbc-web-player-shared/gop-trace";
+import { installGopTraceHook, gopTraceStats } from "zmbc-web-player-shared/gop-trace";
 import { AudioTimeline, type AudioTimelineHost } from "zmbc-web-player-shared/audio-timeline";
 import { DetailsOverlayController } from "zmbc-web-player-shared/details-overlay-controller";
 import { gopAudioOffset, resyncFrame } from "zmbc-web-player-shared/audio-sync";
 import { escapeHtml } from "zmbc-web-player-shared/dom";
+import { PerfConsole, perfConsoleEnabled, type PerfSnapshot } from "zmbc-web-player-shared/perf-console";
+import { pixelFormatLabel, audioLabel, compressionLabel } from "zmbc-web-player-shared/format-helpers";
 import { navigate } from "./router";
 import { loadManifest } from "./manifest";
 import { getGridCell, loadServerThumbgrid, type ThumbnailGrid } from "zmbc-web-player-shared/thumbnail-grid";
@@ -273,7 +275,7 @@ export function renderWatch(container: HTMLElement, url: string, query?: URLSear
   // (`?gops=4&floor=256k&cap=4m`) — lets power users trade bandwidth for
   // latency per-link.
   const decoder = new Decoder(decodeWorker, resolveFetchPolicy(query));
-  const app = new WatchApp(decoder, renderer, url, container, true);
+  const app = new WatchApp(decoder, renderer, url, container, true, query);
   (container as any).__watchCleanup = () => app.destroy();
   app.init().catch((e) => showError(`Error: ${e.message}`));
 }
@@ -433,6 +435,20 @@ class WatchApp {
 
   /** Rolling window of frame decode latencies (ms). */
   private _decodeTimes: number[] = [];
+  /** Rolling window of renderer cost (ms): `texImage2D` upload + draw, as
+   *  measured by `Renderer.timing`. Separate from decode because on a slow
+   *  GPU (Raspberry Pi 4) the two fail independently — a file can decode
+   *  comfortably inside the frame budget and still miss it on upload. */
+  private _renderTimes: number[] = [];
+  /** Rolling window of presentation latency (ms): from the start of the
+   *  texture upload to the compositor tick that actually put the frame on
+   *  screen. This is the only number here that includes GPU time; the
+   *  WebGL calls themselves only queue work. */
+  private _presentTimes: number[] = [];
+  /** True while a presentation measurement is awaiting its rAF callback.
+   *  One sample in flight is enough — queueing a callback per frame would
+   *  make the instrumentation part of what it is measuring. */
+  private _presentPending = false;
   /** Plot history: array of [gopCacheSize, bandwidthKBps, decodeMs, frameQueueLen].
    *  Kept for the performance plot canvas. Max ~300 samples (5 min @ 1 Hz).
    *  Bandwidth comes from `decoder.bandwidthEstimate` (accurate sliding-window
@@ -444,6 +460,10 @@ class WatchApp {
   private _plotHistory: number[][] = [];
   /** Timer handle for periodic performance plot redraw. */
   private _perfPlotTimer: ReturnType<typeof requestAnimationFrame> | null = null;
+  /** Console profile + rolling performance summary. Independent of the F1
+   *  overlay on purpose: on a slow device the overlay competes for the very
+   *  budget it reports, and a console line can be pasted into a bug report. */
+  private _perfConsole: PerfConsole;
 
   constructor(
     private decoder: Decoder,
@@ -451,15 +471,22 @@ class WatchApp {
     private url: string,
     container: HTMLElement,
     hasWorker?: boolean,
+    query?: URLSearchParams | null,
   ) {
     const app = this;
     this.hasWorker = hasWorker ?? false;
+    this._perfConsole = new PerfConsole(
+      () => app._perfSnapshot(),
+      perfConsoleEnabled(query),
+    );
     this.container = container;
     this.timeline = new AudioTimeline(this._audioHost());
     this.overlay = new DetailsOverlayController({
       decoder: this.decoder,
       audio: this.timeline.audio,
       decodeTimes: this._decodeTimes,
+      renderTimes: this._renderTimes,
+      presentTimes: this._presentTimes,
       get platforms() {
         return app._sidecarMeta?.platforms ?? [];
       },
@@ -525,6 +552,11 @@ class WatchApp {
 
     // Start periodic performance monitoring (cached scrubber, plot).
     this._startPerfMonitoring();
+
+    // Console profile + rolling summary. Logged here because this is the
+    // first point where the GPU strings, the canvas backing store and the
+    // header are all known.
+    this._logPerfProfile();
 
     // Mark this video as watched in user preferences.
     markWatched(this.url);
@@ -808,6 +840,7 @@ class WatchApp {
    *  the gate explicitly via `timeline.openGate()`. */
   private startPlayLoop(): void {
     this.lastFrameTime = performance.now();
+    this._perfConsole.start();
     this.loop();
   }
 
@@ -833,6 +866,10 @@ class WatchApp {
 
   private pause(): void {
     this.playing = false;
+    // One final line at the pause boundary, then silence: a paused player
+    // has nothing new to report and should not keep writing to the console.
+    this._perfConsole.emit();
+    this._perfConsole.stop();
     this.updatePlayButton();
     this.timeline.stopBackground();
     // Suspend the AudioContext — otherwise the current GOP's audio keeps
@@ -1196,6 +1233,7 @@ class WatchApp {
       clearInterval(this._perfPlotTimer);
       this._perfPlotTimer = null;
     }
+    this._perfConsole.stop();
     this.timeline.clearPending();
     if (this._audioTraceCleanup) {
       this._audioTraceCleanup();
@@ -1222,6 +1260,97 @@ class WatchApp {
     this.decoder.free();
   }
 
+  /** The scrubber input, looked up once. `getElementById` per frame is small
+   *  but it is on the hot path and the element does not change for the life
+   *  of the view. Lazy rather than constructor-time: the view is constructed
+   *  before its template is in the document. */
+  private _scrubberCache: HTMLInputElement | null = null;
+  private _scrubberEl(): HTMLInputElement {
+    return (this._scrubberCache ??= getEl<HTMLInputElement>("scrubber"));
+  }
+
+  /** The timecode readout, cached for the same reason as the scrubber. */
+  private _infoCache: HTMLSpanElement | null = null;
+  private _infoEl(): HTMLSpanElement {
+    return (this._infoCache ??= getEl<HTMLSpanElement>("info"));
+  }
+
+  /** Last timecode string written, so an unchanged one is not rewritten. */
+  private _lastTimecode = "";
+
+  /** Current numbers for one console summary line, or null when there is
+   *  nothing meaningful yet (no header, or not a single frame decoded). */
+  private _perfSnapshot(): PerfSnapshot | null {
+    if (!this.header || this._decodeTimes.length === 0) return null;
+    return {
+      frame: this.currentFrame,
+      fps: this.header.framerate_den > 0
+        ? this.header.framerate_num / this.header.framerate_den
+        : 0,
+      decodeTimes: this._decodeTimes,
+      renderTimes: this._renderTimes,
+      presentTimes: this._presentTimes,
+      gopStats: gopTraceStats(),
+      bandwidthEstimate: this.decoder.bandwidthEstimate,
+      gopCacheSize: this.decoder.gopCacheSize,
+      frameQueueLen: this.decoder.frameQueueLength,
+    };
+  }
+
+  /** Log the one-time session profile. Called once the first frame has been
+   *  drawn, which is the earliest point at which the GPU strings, the canvas
+   *  backing store and the header are all known. */
+  private _logPerfProfile(): void {
+    if (!this.header) return;
+    const gpu = this.renderer.debugInfo();
+    const store = this.renderer.backingStore;
+    this._perfConsole.logProfile({
+      gpuRenderer: gpu.renderer,
+      gpuVendor: gpu.vendor,
+      maxTextureSize: gpu.maxTextureSize,
+      videoW: this.header.width,
+      videoH: this.header.height,
+      fps: this.header.framerate_den > 0
+        ? this.header.framerate_num / this.header.framerate_den
+        : 0,
+      pixelFormat: pixelFormatLabel(this.header.pixel_format),
+      compression: compressionLabel(this.header.compression),
+      audio: this.header.audio_codec !== 0
+        ? `${audioLabel(this.header.audio_codec)} · ${this.header.audio_channels}ch · ${this.header.audio_sample_rate} Hz`
+        : "none",
+      decoderLabel: this.hasWorker ? "Web Worker" : "Main thread",
+      streaming: this.decoder.streaming,
+      audioBackend: this.decoder.audioBackend,
+      scalingMode: this.renderer.scalingMode,
+      crtPreset: this.renderer.crtPreset,
+      canvasW: store.w,
+      canvasH: store.h,
+      devicePixelRatio: typeof window === "undefined" ? 1 : window.devicePixelRatio,
+    });
+  }
+
+  /** Append to a rolling latency window, dropping the oldest sample past
+   *  `TIMING_WINDOW`. Mutates in place: the overlay controller holds a
+   *  reference to the array, not a copy. */
+  private _pushTiming(window: number[], ms: number): void {
+    window.push(ms);
+    if (window.length > TIMING_WINDOW) window.shift();
+  }
+
+  /** Record how long the frame issued at `t0` took to reach the screen.
+   *
+   *  Skipped while a previous sample is still outstanding, so the window
+   *  fills from a sparse sample of frames rather than every one — enough for
+   *  a mean and a p95, without one rAF callback per decoded frame. */
+  private _measurePresentation(t0: number): void {
+    if (this._presentPending) return;
+    this._presentPending = true;
+    requestAnimationFrame(() => {
+      this._presentPending = false;
+      this._pushTiming(this._presentTimes, performance.now() - t0);
+    });
+  }
+
   /** @param sequential True only when the playback loop is advancing to the
    *   next frame. Lets `AudioPlayer` keep the running source instead of
    *   inferring "sequential vs seek" from wall-clock spacing, which
@@ -1238,19 +1367,34 @@ class WatchApp {
       // returns the pixel buffer — single-res callers can keep using it.
       const dec = await this.decoder.decodeFrameAt(index);
       const decodeMs = performance.now() - t0;
+      const tRender = performance.now();
       this.renderer.uploadFrame(dec.pixels, dec.width, dec.height);
-      getEl<HTMLInputElement>("scrubber").value = String(index);
+      this._pushTiming(
+        this._renderTimes,
+        this.renderer.timing.uploadMs + this.renderer.timing.drawMs,
+      );
+      // `uploadFrame` has only QUEUED the GL commands — the picture is not on
+      // screen when it returns. The next animation frame runs after the
+      // compositor has taken this one, so that delta is the closest portable
+      // measure of upload-to-glass. Sampled one-at-a-time (see
+      // `_presentPending`) so the measurement cannot congest the frame.
+      this._measurePresentation(tRender);
+      this._scrubberEl().value = String(index);
       // Time display (M:SS), not frame numbers. `data-frame` keeps the exact
-      // position available for tests and the details overlay.
-      const infoEl = getEl<HTMLSpanElement>("info");
+      // position available for tests and the details overlay, so it tracks
+      // every frame; the visible timecode only changes about once a second,
+      // so writing it every frame is ~29 redundant reflows out of 30 at
+      // 30 fps (RPI.md §3.5).
+      const infoEl = this._infoEl();
       infoEl.dataset.frame = String(index);
-      infoEl.textContent = `${formatTimecode(index, this.header)} / ${formatTimecode(this.decoder.frameCount - 1, this.header)}`;
+      const timecode = `${formatTimecode(index, this.header)} / ${formatTimecode(this.decoder.frameCount - 1, this.header)}`;
+      if (timecode !== this._lastTimecode) {
+        this._lastTimecode = timecode;
+        infoEl.textContent = timecode;
+      }
 
       // Track decode timing for live stats in details overlay.
-      this._decodeTimes.push(decodeMs);
-      if (this._decodeTimes.length > TIMING_WINDOW) {
-        this._decodeTimes.shift();
-      }
+      this._pushTiming(this._decodeTimes, decodeMs);
 
       // Keep the details overlay live during playback.
       this.overlay.render();

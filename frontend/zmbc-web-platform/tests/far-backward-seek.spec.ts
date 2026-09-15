@@ -9,7 +9,7 @@
  *
  * This spec drives the watch page's scrubber across the whole 8-GOP
  * fixture and asserts the *decode-block count* (surfaced in the details
- * overlay as `#stat-blocks-decoded`) stays flat: each far seek decodes a
+ * overlay as `#dov-blocks-decoded`) stays flat: each far seek decodes a
  * bounded number of GOP blocks (~2), not one per GOP crossed.
  *
  * The fixture (`far_seek_8gops.zmbc`) is a 16×16 RGB565, 32-frame,
@@ -125,7 +125,7 @@ async function seekToFrame(
 async function readStableBlocksDecoded(
   page: import("@playwright/test").Page,
 ): Promise<number> {
-  const locator = page.locator("#stat-blocks-decoded");
+  const locator = page.locator("#dov-blocks-decoded");
   await expect(locator).toBeVisible({ timeout: 10_000 });
 
   let prev = -1;
@@ -133,7 +133,7 @@ async function readStableBlocksDecoded(
     const text = await locator.textContent();
     const n = parseInt(text ?? "", 10);
     if (Number.isNaN(n)) {
-      throw new Error(`#stat-blocks-decoded is not a number: "${text}"`);
+      throw new Error(`#dov-blocks-decoded is not a number: "${text}"`);
     }
     if (n === prev) return n;
     prev = n;
@@ -160,7 +160,7 @@ test.describe("far backward seek", () => {
     // decode-block counter renders (the overlay opens on the Video tab).
     await page.keyboard.press("F1");
     await page.locator('.details-tab[data-tab="cache"]').click();
-    await expect(page.locator("#stat-blocks-decoded")).toBeVisible({
+    await expect(page.locator("#dov-blocks-decoded")).toBeVisible({
       timeout: 10_000,
     });
 

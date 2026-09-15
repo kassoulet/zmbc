@@ -15,10 +15,7 @@
  */
 import type { AudioPlayer } from "./audio";
 import type { Decoder } from "./decoder";
-import {
-  buildDetailsOverlayHTML,
-  type DetailsOverlayTab,
-} from "./details-overlay";
+import { DetailsOverlayRenderer, type DetailsOverlayTab } from "./details-overlay";
 import { gopTraceStats } from "./gop-trace";
 import { DEFAULT_FETCH_POLICY } from "./fetch-policy";
 import type { DecoderFetchPolicy } from "./fetch-policy";
@@ -30,6 +27,13 @@ export interface DetailsOverlaySource {
   readonly audio: AudioPlayer;
   /** Rolling decode latencies for the FPS estimate. */
   readonly decodeTimes: number[];
+  /** Rolling renderer cost (texture upload + draw), in ms. Optional: a view
+   *  that does not instrument its `Renderer` shows "—" for the Render row. */
+  readonly renderTimes?: number[];
+  /** Rolling presentation latency (upload start → compositor tick), in ms.
+   *  Optional for the same reason as
+   *  [`DetailsOverlaySource.renderTimes`]. */
+  readonly presentTimes?: number[];
   /** Platform chips from the `.meta.json` sidecar; only the watch page has them. */
   readonly platforms?: string[];
   /** "Web Worker" or "Main thread" — the watch page can run either. */
@@ -80,7 +84,77 @@ export class DetailsOverlayController {
    *  wrapped their render in this identical try/catch, so it moves here. */
   render(): void {
     try {
-      this._render();
+      // Cheapest guard first: a closed overlay must cost nothing per frame.
+      // Everything below reads decoder/audio state and measures the viewport,
+      // which on a low-end device is real work to throw away.
+      if (!this._visible) return;
+      const el = document.getElementById(this.elementId);
+      const header = this.source.decoder.getHeader();
+      if (!el || !header) return;
+      // While a fetch-policy input has focus, leave the DOM alone — patching
+      // values under the caret clobbers the keystroke being typed.
+      if (this._editorInputFocused()) return;
+
+      const decoder = this.source.decoder;
+      const audio = this.source.audio;
+
+      // The GOP panel only exists for multi-block files; a file change can
+      // shrink the count under the currently-selected tab.
+      if (this._activeTab === "gop" && decoder.totalGopBlocks <= 1) {
+        this._activeTab = "video";
+      }
+
+      const rect = document.getElementById(this.viewportId)?.getBoundingClientRect();
+
+      this._renderer.render(el, {
+        header,
+        platforms: this.source.platforms ?? [],
+        dimW: decoder.lastGopWidth || header.width,
+        dimH: decoder.lastGopHeight || header.height,
+        frameCount: decoder.frameCount,
+        streaming: decoder.streaming,
+        decoderLabel: this.source.decoderLabel,
+        vpW: rect ? Math.round(rect.width) : 0,
+        vpH: rect ? Math.round(rect.height) : 0,
+        totalGopBlocks: decoder.totalGopBlocks,
+        currentGopBlock: decoder.currentGopBlock,
+        currentGopStartFrame: decoder.currentGopStartFrame,
+        currentGopFrameCount: decoder.currentGopFrameCount,
+        activeTab: this._activeTab,
+        decodeTimes: this.source.decodeTimes,
+        renderTimes: this.source.renderTimes,
+        presentTimes: this.source.presentTimes,
+        frameQueueLen: decoder.frameQueueLength,
+        cacheHit: decoder.lastFrameCacheHit,
+        hasCachedAudio: audio.hasCachedBuffer,
+        cachedAudioDuration: audio.cachedBufferDuration,
+        audioContextState: audio.contextState,
+        audioSourceActive: audio.hasActiveSource,
+        audioTimeline: audio.timelineDiagnostics,
+        audioOnlyPreDecodes: decoder.audioOnlyPreDecodes,
+        gopCacheSize: decoder.gopCacheSize,
+        gopCacheBytes: decoder.gopCacheBytes,
+        prefetchQueueLen: decoder.prefetchQueueLength,
+        fetchPolicy: decoder.fetchPolicy,
+        decodedQueueBytes: decoder.decodedQueueBytes,
+        batchesPulled: decoder.batchesPulled,
+        totalDecodedBlocks: decoder.totalDecodedBlocks,
+        // Read from the decoder in BOTH views now. `simple-player.ts` hardcoded
+        // 0 here, so its overlay reported no bandwidth while the estimate was
+        // being maintained perfectly well a getter away — a copy-paste omission,
+        // not a deliberate difference.
+        bandwidthEstimate: decoder.bandwidthEstimate,
+        currentFrame: this.source.currentFrame,
+        audioBackend: decoder.audioBackend,
+        // Boundary health comes from the trace module rather than a second set
+        // of counters, so the overlay and the console cannot disagree.
+        gopStats: gopTraceStats(),
+        fileBytes: decoder.fileBytes,
+      });
+
+      this._renderer.setActiveTab(this._activeTab);
+      this._wire(el);
+      this.source.afterRender?.();
     } catch (e) {
       console.warn("Details overlay render error:", e);
     }
@@ -97,69 +171,7 @@ export class DetailsOverlayController {
     return a.closest("#fetch-policy-editor") !== null;
   }
 
-  private _render(): void {
-    if (!this._visible) return;
-    const el = document.getElementById(this.elementId);
-    const header = this.source.decoder.getHeader();
-    if (!el || !header) return;
-    if (this._editorInputFocused()) return;
-
-    const decoder = this.source.decoder;
-    const audio = this.source.audio;
-    // The GOP panel only exists for multi-block files; a file change can
-    // shrink the count under the currently-selected tab.
-    if (this._activeTab === "gop" && decoder.totalGopBlocks <= 1) {
-      this._activeTab = "video";
-    }
-    const rect = document.getElementById(this.viewportId)?.getBoundingClientRect();
-
-    el.innerHTML = buildDetailsOverlayHTML({
-      header,
-      platforms: this.source.platforms ?? [],
-      dimW: decoder.lastGopWidth || header.width,
-      dimH: decoder.lastGopHeight || header.height,
-      frameCount: decoder.frameCount,
-      streaming: decoder.streaming,
-      decoderLabel: this.source.decoderLabel,
-      vpW: rect ? Math.round(rect.width) : 0,
-      vpH: rect ? Math.round(rect.height) : 0,
-      totalGopBlocks: decoder.totalGopBlocks,
-      currentGopBlock: decoder.currentGopBlock,
-      currentGopStartFrame: decoder.currentGopStartFrame,
-      currentGopFrameCount: decoder.currentGopFrameCount,
-      activeTab: this._activeTab,
-      decodeTimes: this.source.decodeTimes,
-      frameQueueLen: decoder.frameQueueLength,
-      cacheHit: decoder.lastFrameCacheHit,
-      hasCachedAudio: audio.hasCachedBuffer,
-      cachedAudioDuration: audio.cachedBufferDuration,
-      audioContextState: audio.contextState,
-      audioSourceActive: audio.hasActiveSource,
-      audioTimeline: audio.timelineDiagnostics,
-      audioOnlyPreDecodes: decoder.audioOnlyPreDecodes,
-      gopCacheSize: decoder.gopCacheSize,
-      gopCacheBytes: decoder.gopCacheBytes,
-      prefetchQueueLen: decoder.prefetchQueueLength,
-      fetchPolicy: decoder.fetchPolicy,
-      decodedQueueBytes: decoder.decodedQueueBytes,
-      batchesPulled: decoder.batchesPulled,
-      totalDecodedBlocks: decoder.totalDecodedBlocks,
-      // Read from the decoder in BOTH views now. `simple-player.ts` hardcoded
-      // 0 here, so its overlay reported no bandwidth while the estimate was
-      // being maintained perfectly well a getter away — a copy-paste omission,
-      // not a deliberate difference.
-      bandwidthEstimate: decoder.bandwidthEstimate,
-      currentFrame: this.source.currentFrame,
-      audioBackend: decoder.audioBackend,
-      // Boundary health comes from the trace module rather than a second set
-      // of counters, so the overlay and the console cannot disagree.
-      gopStats: gopTraceStats(),
-      fileBytes: decoder.fileBytes,
-    });
-
-    this._wire(el);
-    this.source.afterRender?.();
-  }
+  private _renderer = new DetailsOverlayRenderer();
 
   /** Attach the one delegated listener for the tab bar and the fetch-policy
    *  editor's Apply/Reset buttons, if not already attached. Delegation is
@@ -174,7 +186,7 @@ export class DetailsOverlayController {
         const tab = tabTarget.dataset.tab as DetailsOverlayTab | undefined;
         if (tab) {
           this._activeTab = tab;
-          this.render();
+          this._renderer.setActiveTab(tab);
         }
         return;
       }
@@ -216,6 +228,12 @@ export class DetailsOverlayController {
   private _applyPolicy(policy: DecoderFetchPolicy): void {
     saveFetchPolicy(policy);
     this.source.decoder.setFetchPolicy(policy);
+    // Force a full rebuild rather than the per-frame incremental update: the
+    // editor's INPUT `value=` attributes are part of the static structure the
+    // fast path never touches, so a plain render() would leave the boxes
+    // showing what the user typed instead of the clamped values the decoder
+    // actually adopted.
+    this._renderer.invalidate();
     this.render();
   }
 }

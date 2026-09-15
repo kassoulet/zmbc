@@ -74,7 +74,7 @@ function createMockGL() {
     bindTexture: vi.fn(),
     texParameteri: vi.fn(),
     activeTexture: vi.fn(),
-    texImage2D: vi.fn(),
+    texImage2D: vi.fn(), texSubImage2D: vi.fn(),
     uniform1i: vi.fn(),
     uniform2f: vi.fn(),
 
@@ -438,6 +438,168 @@ describe("Renderer", () => {
     expect(mockGL.uniform2f).toHaveBeenCalledTimes(2);
     expect(mockGL.uniform2f).toHaveBeenCalledWith(expect.anything(), 320, 240);
     expect(mockGL.uniform2f).toHaveBeenCalledWith(expect.anything(), canvas.width, canvas.height);
+  });
+
+  // ── RPI.md §3.4 — cached canvas fit ────────────────────────────────
+
+  it("re-measures every draw when the platform has no ResizeObserver", () => {
+    // The cache is only safe while something watches the parent. Without a
+    // ResizeObserver a parent that resizes without a window resize event
+    // would never invalidate, so the renderer must fall back to measuring
+    // every frame — slower, but never stale. jsdom has no ResizeObserver,
+    // which is exactly the path this asserts.
+    expect(typeof ResizeObserver).toBe("undefined");
+    const renderer = new Renderer(canvas);
+    renderer.setViewport(320, 240);
+    expect(canvas.width).toBe(1440);
+
+    // Parent shrinks with no resize event and no explicit invalidation.
+    stubParent(canvas, 640, 480);
+    renderer.uploadFrame(makePixels(320, 240), 320, 240);
+    expect(canvas.width).toBe(640);
+  });
+
+  it("invalidateFit is safe to call when nothing has changed", () => {
+    const renderer = new Renderer(canvas);
+    renderer.setViewport(320, 240);
+    const before = canvas.width;
+    renderer.invalidateFit();
+    renderer.uploadFrame(makePixels(320, 240), 320, 240);
+    expect(canvas.width).toBe(before);
+  });
+
+  // ── RPI.md §3.2 — context attributes ───────────────────────────────
+
+  it("asks for an opaque drawing buffer with no depth or stencil", () => {
+    // These are bandwidth, not cosmetics: an alpha channel makes the
+    // compositor blend the canvas over the page every frame, and on a tiled
+    // GPU an attached depth buffer is written and resolved per frame. A
+    // fullscreen opaque quad needs none of it.
+    let attrs: any;
+    HTMLCanvasElement.prototype.getContext = function (
+      type: string,
+      options?: any,
+    ): any {
+      if (type === "webgl2") {
+        attrs = options;
+        return mockGL;
+      }
+      return null;
+    };
+    new Renderer(canvas);
+    expect(attrs).toMatchObject({
+      alpha: false,
+      depth: false,
+      stencil: false,
+      antialias: false,
+      preserveDrawingBuffer: false,
+    });
+  });
+
+  // ── RPI.md §3.1 — integer-scale fast path ──────────────────────────
+  //
+  // Sharp-bilinear does four texture taps to produce what one tap would
+  // whenever the canvas is an exact integer multiple of the texture. The
+  // cheap path must be taken there, and ONLY there.
+
+  it("an exact integer scale draws with the one-tap program, not the scaling shader", () => {
+    // 1280×960 parent, 320×240 video → scale exactly 4 on both axes.
+    stubParent(canvas, 1280, 960);
+    const renderer = new Renderer(canvas);
+    renderer.scalingMode = "two-pass";
+    renderer.setViewport(320, 240);
+    expect(canvas.width).toBe(1280);
+    expect(canvas.height).toBe(960);
+
+    mockGL.uniform2f.mockClear();
+    mockGL.drawArrays.mockClear();
+    renderer.uploadFrame(makePixels(320, 240), 320, 240);
+
+    // u_videoSize / u_canvasSize belong to the scaling program alone, so no
+    // uniform2f means the one-tap program ran.
+    expect(mockGL.uniform2f).not.toHaveBeenCalled();
+    expect(mockGL.drawArrays).toHaveBeenCalledTimes(1);
+  });
+
+  it("a fractional scale keeps the sharp-bilinear program", () => {
+    // 1920×1080 parent, 320×240 video → 4.5, not an integer.
+    const renderer = new Renderer(canvas);
+    renderer.scalingMode = "two-pass";
+    renderer.setViewport(320, 240);
+    mockGL.uniform2f.mockClear();
+    renderer.uploadFrame(makePixels(320, 240), 320, 240);
+    expect(mockGL.uniform2f).toHaveBeenCalledTimes(2);
+  });
+
+  it("a multi-res GOP whose aspect differs from the viewport keeps the shader", () => {
+    // `_fitSize` scales the VIEWPORT by one factor, so the canvas always keeps
+    // the viewport's aspect. A GOP texture with a different aspect therefore
+    // scales by different factors on the two axes (here 1280/160 = 8 across
+    // but 960/240 = 4 down), and the shader's single `s` cannot satisfy both —
+    // the degeneracy argument does not hold and the full path must run.
+    stubParent(canvas, 1280, 960);
+    const renderer = new Renderer(canvas);
+    renderer.scalingMode = "two-pass";
+    renderer.setViewport(320, 240);
+    mockGL.uniform2f.mockClear();
+    renderer.uploadFrame(makePixels(160, 240), 160, 240);
+    expect(mockGL.uniform2f).toHaveBeenCalledTimes(2);
+  });
+
+  it("an integer scale with a CRT preset still renders through the framebuffer", () => {
+    // The fast path is excluded under CRT: the preset needs its canvas-sized
+    // intermediate, which only the FBO path produces.
+    stubParent(canvas, 1280, 960);
+    const renderer = new Renderer(canvas);
+    renderer.scalingMode = "two-pass";
+    renderer.crtPreset = "scanline";
+    renderer.setViewport(320, 240);
+    mockGL.drawArrays.mockClear();
+    renderer.uploadFrame(makePixels(320, 240), 320, 240);
+    expect(mockGL.drawArrays).toHaveBeenCalledTimes(2);
+    expect(mockGL.framebufferTexture2D).toHaveBeenCalled();
+  });
+
+  // ── RPI.md §3.3 — texture respecify vs overwrite ───────────────────
+
+  it("a repeat upload at the same size overwrites the texture instead of reallocating", () => {
+    const renderer = new Renderer(canvas);
+    renderer.setViewport(320, 240);
+
+    renderer.uploadFrame(makePixels(320, 240), 320, 240);
+    // First upload allocates.
+    expect(mockGL.texImage2D).toHaveBeenCalledTimes(1);
+    expect(mockGL.texSubImage2D).not.toHaveBeenCalled();
+
+    mockGL.texImage2D.mockClear();
+    renderer.uploadFrame(makePixels(320, 240), 320, 240);
+    expect(mockGL.texImage2D).not.toHaveBeenCalled();
+    expect(mockGL.texSubImage2D).toHaveBeenCalledTimes(1);
+    expect(mockGL.texSubImage2D).toHaveBeenLastCalledWith(
+      expect.any(Number), // TEXTURE_2D
+      0,                  // level
+      0,                  // xoffset
+      0,                  // yoffset
+      320,
+      240,
+      expect.any(Number), // RGBA
+      expect.any(Number), // UNSIGNED_BYTE
+      expect.any(Uint8Array),
+    );
+  });
+
+  it("a dimension change reallocates — the multi-res path must not sub-image", () => {
+    const renderer = new Renderer(canvas);
+    renderer.setViewport(320, 240);
+    renderer.uploadFrame(makePixels(320, 240), 320, 240);
+    mockGL.texImage2D.mockClear();
+    mockGL.texSubImage2D.mockClear();
+
+    // A smaller GOP: writing it into the old 320×240 storage would leave the
+    // previous frame's pixels around the edges.
+    renderer.uploadFrame(makePixels(160, 120), 160, 120);
+    expect(mockGL.texSubImage2D).not.toHaveBeenCalled();
+    expect(mockGL.texImage2D).toHaveBeenCalledTimes(1);
   });
 
   it("fractional + CRT renders through the intermediate framebuffer", () => {

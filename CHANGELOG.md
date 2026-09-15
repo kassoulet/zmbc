@@ -17,6 +17,21 @@ at the same version.
 
 ### Added
 
+- **Web-player render/presentation instrumentation and console profiling
+  (2026-09-15).** `Renderer.timing` exposes per-frame `uploadMs`
+  (`texImage2D`) and `drawMs`; both players measure presentation latency
+  (texture upload → the compositor tick that puts the frame on screen). The
+  F1 details overlay's Performance tab gained **Render**, **Present** (each
+  `last · mean · p95`) and **Frame budget** (decode + render as a share of
+  one frame interval; amber at 75 %, red at 100 %). New
+  `zmbc-web-player-shared/perf-console` logs a one-time session profile (GPU
+  via `WEBGL_debug_renderer_info`, cores/RAM, video geometry and codec,
+  decoder path, output geometry and scale) plus a rolling one-line summary
+  every 5 s while playing — on by default, `?perf=0` silences it. Motivated
+  by a Raspberry Pi 4 report: the overlay competes for the budget it
+  measures on slow hardware, and a console line can be pasted into a bug
+  report. Analysis in `RPI.md`.
+
 - **`zmbv-to-av1.sh` — lossy ZMBV+PCM `.avi` → AV1+Opus Matroska
   transcode script (2026-09-10).** For publishing/sharing captures where
   ~20× smaller matters more than bit-exactness (the `.zmbc` pipeline still
@@ -62,6 +77,21 @@ at the same version.
 
 ### Changed
 
+- **Web-player render path optimized for low-end GPUs (2026-09-15).** None of
+  these change what is drawn. An **integer-scale fast path** binds the
+  one-tap `NEAREST` program instead of the four-tap sharp-bilinear shader
+  whenever the canvas is an exact equal integer multiple of the texture
+  (where the shader provably degenerates to nearest-neighbour). The WebGL
+  context now requests `alpha: false, depth: false, stencil: false`, so the
+  compositor takes an opaque blit and no depth buffer is written and
+  resolved per frame. `uploadFrame` calls `texSubImage2D` when the frame
+  dimensions are unchanged instead of respecifying the texture's GPU storage
+  every frame. The per-frame `getComputedStyle` + `clientWidth` layout flush
+  in `draw()` is memoized behind a `ResizeObserver` (falling back to
+  measuring every frame where none exists). `showFrame`'s per-frame
+  `getElementById` lookups are cached and the visible timecode is compared
+  before writing.
+
 - **Upload page's 50–90% progress band now reflects the real work in
   flight (2026-09-10).** During direct `.zmbc` uploads the client already
   renders the per-GOP AVIF thumbgrid in parallel with the POST, but the
@@ -85,6 +115,23 @@ at the same version.
 ### Removed
 
 ### Fixed
+
+- **Details overlay: dead tab switcher, per-frame rebuild while closed, and
+  four smaller defects (2026-09-15).** `setActiveTab`'s `forEach` callback
+  parameter shadowed the method's `tab` argument, making every comparison
+  `Element === string`, so no tab or panel ever became active. The overlay
+  rebuilt its full markup on every rendered frame even when hidden, because
+  the `_visible` and `_editorInputFocused` guards were lost when `_render()`
+  was inlined into `render()`. `buildDetailsOverlayHTML` had been stubbed to
+  return a literal string; the template is extracted back into it and
+  `DetailsOverlayRenderer` calls it for the initial build. Three ids the
+  incremental update path writes to (`dov-gop-boundary`,
+  `dov-audio-timeline`, `dov-audio-decode`) did not exist in the template,
+  freezing the GOP-boundary stats, audio timeline and audio-decode rows at
+  their first-render values. The decode-rate estimate divided by a zero mean
+  and rendered `Infinity fps`. The fetch-policy editor stopped showing
+  clamped values after Apply — `DetailsOverlayRenderer.invalidate()` now
+  forces the full rebuild that INPUT `value=` attributes need.
 
 - **Anchor-as-button cleanup in the studio and watch views (2026-09-14).**
   The studio "Watch now" control was an `<a href="javascript:void(0)">`

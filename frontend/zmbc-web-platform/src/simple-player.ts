@@ -12,9 +12,11 @@ import { resolveFetchPolicy } from "zmbc-web-player-shared/fetch-policy";
 import type { DecoderFetchPolicy } from "zmbc-web-player-shared/fetch-policy";
 import { installAudioTraceHook } from "zmbc-web-player-shared/audio";
 import { installFetchTraceHook } from "zmbc-web-player-shared/fetch-trace";
-import { installGopTraceHook } from "zmbc-web-player-shared/gop-trace";
 import { AudioTimeline, type AudioTimelineHost } from "zmbc-web-player-shared/audio-timeline";
 import { DetailsOverlayController } from "zmbc-web-player-shared/details-overlay-controller";
+import { PerfConsole, perfConsoleEnabled, type PerfSnapshot } from "zmbc-web-player-shared/perf-console";
+import { pixelFormatLabel, audioLabel, compressionLabel } from "zmbc-web-player-shared/format-helpers";
+import { installGopTraceHook, gopTraceStats } from "zmbc-web-player-shared/gop-trace";
 import { gopAudioOffset, resyncFrame } from "zmbc-web-player-shared/audio-sync";
 import JSZip from "jszip";
 import { canvasToBlob, isAvifSupported } from "zmbc-web-player-shared/image-format";
@@ -157,11 +159,24 @@ export class Player {
 
   /** Rolling window of frame decode latencies (ms). */
   private _decodeTimes: number[] = [];
+  /** Rolling window of renderer cost (ms): texture upload + draw. See the
+   *  matching field on the watch view for why it is tracked apart from
+   *  decode. */
+  private _renderTimes: number[] = [];
+  /** Rolling window of presentation latency (ms): upload start to the
+   *  compositor tick that put the frame on screen. */
+  private _presentTimes: number[] = [];
+  /** True while a presentation sample awaits its rAF callback. */
+  private _presentPending = false;
 
   /** Whether the details overlay is visible. */
   /** F1 overlay — visibility + data plumbing live in the shared controller
    *  (OPUS-REVIEW.md R1, presentation half). */
   private overlay!: DetailsOverlayController;
+
+  /** Console profile + rolling performance summary — see the watch view's
+   *  copy for why this is independent of the F1 overlay. */
+  private _perfConsole: PerfConsole;
 
   /** @param fetchPolicy Optional session streaming fetch policy (GOP depth /
    *   request floor / cap). Resolved from URL params + saved preference by
@@ -175,10 +190,16 @@ export class Player {
     this.decoder = new Decoder(decodeWorker, fetchPolicy);
     this.timeline = new AudioTimeline(this._audioHost());
     const player = this;
+    this._perfConsole = new PerfConsole(
+      () => player._perfSnapshot(),
+      perfConsoleEnabled(typeof location === "undefined" ? null : new URLSearchParams(location.search)),
+    );
     this.overlay = new DetailsOverlayController({
       decoder: this.decoder,
       audio: this.timeline.audio,
       decodeTimes: this._decodeTimes,
+      renderTimes: this._renderTimes,
+      presentTimes: this._presentTimes,
       decoderLabel: "Web Worker",
       get currentFrame() {
         return player.currentFrame;
@@ -406,6 +427,7 @@ export class Player {
     this.setStatus("Loaded");
     await this.showFrame(0);
     this.renderer.resize();
+    this._logPerfProfile();
   }
 
   // ── playlist ──────────────────────────────────────────────────────────
@@ -607,6 +629,7 @@ export class Player {
    *  loop idles while `timeline.waitingForAudio` is set, so callers must open
    *  the gate explicitly via `timeline.openGate()`. */
   private startPlayLoop(): void {
+    this._perfConsole.start();
     this.lastFrameTime = performance.now();
     this.playLoop();
   }
@@ -635,6 +658,8 @@ export class Player {
    *  transition so every pause path (transport buttons, keyboard arrows,
    *  scrubber, track switch, export) also stops the audio. */
   private pause(): void {
+    this._perfConsole.emit();
+    this._perfConsole.stop();
     this.playing = false;
     this.updatePlayButton();
     this.timeline.stopBackground();
@@ -734,6 +759,74 @@ export class Player {
 
 
 
+  /** Current numbers for one console summary line, or null when there is
+   *  nothing meaningful yet. */
+  private _perfSnapshot(): PerfSnapshot | null {
+    if (!this.header || this._decodeTimes.length === 0) return null;
+    return {
+      frame: this.currentFrame,
+      fps: this.header.framerate_den > 0
+        ? this.header.framerate_num / this.header.framerate_den
+        : 0,
+      decodeTimes: this._decodeTimes,
+      renderTimes: this._renderTimes,
+      presentTimes: this._presentTimes,
+      gopStats: gopTraceStats(),
+      bandwidthEstimate: this.decoder.bandwidthEstimate,
+      gopCacheSize: this.decoder.gopCacheSize,
+      frameQueueLen: this.decoder.frameQueueLength,
+    };
+  }
+
+  /** Log the one-time session profile, once the first frame is drawn. */
+  private _logPerfProfile(): void {
+    if (!this.header) return;
+    const gpu = this.renderer.debugInfo();
+    const store = this.renderer.backingStore;
+    this._perfConsole.logProfile({
+      gpuRenderer: gpu.renderer,
+      gpuVendor: gpu.vendor,
+      maxTextureSize: gpu.maxTextureSize,
+      videoW: this.header.width,
+      videoH: this.header.height,
+      fps: this.header.framerate_den > 0
+        ? this.header.framerate_num / this.header.framerate_den
+        : 0,
+      pixelFormat: pixelFormatLabel(this.header.pixel_format),
+      compression: compressionLabel(this.header.compression),
+      audio: this.header.audio_codec !== 0
+        ? `${audioLabel(this.header.audio_codec)} · ${this.header.audio_channels}ch · ${this.header.audio_sample_rate} Hz`
+        : "none",
+      decoderLabel: "Web Worker",
+      streaming: this.decoder.streaming,
+      audioBackend: this.decoder.audioBackend,
+      scalingMode: this.renderer.scalingMode,
+      crtPreset: this.renderer.crtPreset,
+      canvasW: store.w,
+      canvasH: store.h,
+      devicePixelRatio: typeof window === "undefined" ? 1 : window.devicePixelRatio,
+    });
+  }
+
+  /** Append to a rolling latency window, dropping the oldest sample past
+   *  `TIMING_WINDOW`. Mutates in place: the overlay controller holds a
+   *  reference to the array, not a copy. */
+  private _pushTiming(window: number[], ms: number): void {
+    window.push(ms);
+    if (window.length > TIMING_WINDOW) window.shift();
+  }
+
+  /** Record how long the frame issued at `t0` took to reach the screen.
+   *  One sample in flight at a time — see the watch view's copy. */
+  private _measurePresentation(t0: number): void {
+    if (this._presentPending) return;
+    this._presentPending = true;
+    requestAnimationFrame(() => {
+      this._presentPending = false;
+      this._pushTiming(this._presentTimes, performance.now() - t0);
+    });
+  }
+
   /** @param sequential True only when the playback loop is advancing to the
    *   next frame. Lets `AudioPlayer` keep the running source instead of
    *   inferring "sequential vs seek" from wall-clock spacing, which
@@ -751,15 +844,18 @@ export class Player {
       const t0 = performance.now();
       const dec = await this.decoder.decodeFrameAt(index);
       const decodeMs = performance.now() - t0;
+      const tRender = performance.now();
       this.renderer.uploadFrame(dec.pixels, dec.width, dec.height);
+      this._pushTiming(
+        this._renderTimes,
+        this.renderer.timing.uploadMs + this.renderer.timing.drawMs,
+      );
+      this._measurePresentation(tRender);
       this.scrubber.value = String(index);
       this.frameInfo.textContent = `Frame ${index + 1} / ${this.decoder.frameCount}`;
 
       // Track decode timing for live stats in details overlay.
-      this._decodeTimes.push(decodeMs);
-      if (this._decodeTimes.length > TIMING_WINDOW) {
-        this._decodeTimes.shift();
-      }
+      this._pushTiming(this._decodeTimes, decodeMs);
 
       // Keep the details overlay live during playback.
       this.overlay.render();
@@ -922,6 +1018,7 @@ export class Player {
    */
   destroy(): void {
     this.playing = false;
+    this._perfConsole.stop();
     this.timeline.clearPending();
     this.timeline.releaseGate();
     cancelAnimationFrame(this.animId);

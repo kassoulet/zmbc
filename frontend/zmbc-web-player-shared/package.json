@@ -22,7 +22,8 @@
     "./gop-stats": "./src/gop-stats.ts",
     "./meta-stamp": "./src/meta-stamp.ts",
     "./fetch-trace": "./src/fetch-trace.ts",
-    "./fetch-policy": "./src/fetch-policy.ts"
+    "./fetch-policy": "./src/fetch-policy.ts",
+    "./perf-console": "./src/perf-console.ts"
   },
   "dependencies": {
     "zmbc-decoder-wasm": "file:../zmbc-web-platform/pkg"
