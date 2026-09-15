@@ -1544,6 +1544,49 @@ SharedArrayBuffer path, etc.) is ever planned.**
 
 ---
 
+### §C.10 Investigate WebGL scaling shaders — WebGL2-based scaling pipeline
+
+**Status:** [ ] open — investigation / feasibility study
+
+**Priority:** Low (cosmetic/quality)
+
+**Background:** The current WebGL scaling uses two vertex/fragment shader pairs
+(`padding` and `two-pass`). The `two-pass` mode (labeled "Sharp Bilinear")
+implements a bilinear upscale in the first pass and nearest-neighbour in the
+second, but has two known defects fixed in 2026-08-09:
+1. **Edge column bug** — both shaders clamped `base` to the image while
+   taking `fract(ipos)` from the unclamped position, causing the leftmost
+   column to render 0.9 instead of 0.0 at certain fill scales (1×–2×).
+2. **Subpixel fringe mode** — a third retired mode computed `third = s / 3.0`
+   from source texels, producing a saturated R/B fringe that grew with zoom
+   (3 px at 4×, 5 px at 8×, 7 px at 10×, peak |R−B| = 1.00).
+
+**Investigation items:**
+- Investigate whether a single-pass WebGL2 bilinear shader with explicit
+  border handling can replace the two-pass approach, reducing shader
+  complexity and eliminating the edge-column defect at its root.
+- Evaluate WebGL2's `texelFetch` with explicit LOD for true nearest-neighbour
+  vs the current `nearest` sampler which is clamped by `CLAMP_TO_EDGE`.
+- Investigate whether `GL_NEAREST` with `texelFetchOffset` can provide
+  true integer-zoom without the edge-column artifact.
+- Assess whether a single-pass shader with explicit integer-zoom detection
+  in GLSL (porting `validation::gop_integer_zoom_factor` logic to GLSL)
+  can eliminate the need for CPU-side `--force-integer-zoom` detection.
+- Benchmark shader compile time, uniform updates, and frame time on
+  integrated vs discrete GPUs (Intel UHD 630, AMD Radeon 680M, NVIDIA RTX 3080).
+- Evaluate whether WebGPU compute shaders could provide a better path for
+  high-quality integer-zoom scaling with per-GOP parameterization.
+
+**Acceptance criteria:**
+- A clear recommendation doc in `docs/` with benchmark numbers, shader
+  code comparisons, and a migration path.
+- If a single-pass WebGL2 shader is viable, a prototype branch with
+  regression tests (`renderer.test.ts` + visual diffs).
+- If WebGPU is the path forward, a spike branch demonstrating the compute
+  shader approach.
+
+---
+
 ## §B — Blocked (external resources)
 
 **Status:** 1 blocked item. Cannot make progress without external input.
