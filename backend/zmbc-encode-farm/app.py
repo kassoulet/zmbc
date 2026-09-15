@@ -676,8 +676,15 @@ class AppState:
     def _build_manifest_entry(self, url: str, title: str,
                                  header_info: dict, pouet_meta: dict,
                                  file_size: int,
-                                 thumbnail: Optional[str] = None) -> dict:
+                                 thumbnail: Optional[str] = None,
+                                 folder_name: Optional[str] = None) -> dict:
         """Build a dict matching the web player's ManifestEntry schema."""
+        # Determine group name: use Pouët groups if available, otherwise fall back to folder name
+        pouet_groups = pouet_meta.get("groups") or []
+        group_name = pouet_groups[0] if pouet_groups else folder_name
+        groups = pouet_groups if pouet_groups else ([folder_name] if folder_name else [])
+        group = group_name if group_name else (folder_name if folder_name else None)
+
         entry: dict = {
             "url": url,
             "title": title,
@@ -695,8 +702,8 @@ class AppState:
             "audioCodec": header_info.get("audio_codec"),
             # Keep both the legacy primary `group` field and the complete
             # Pouët credit list so the web card can show every group.
-            "group": pouet_meta.get("author") or (pouet_meta.get("groups") or [None])[0],
-            "groups": pouet_meta.get("groups") or [],
+            "group": group,
+            "groups": groups,
             "pouet_id": pouet_meta.get("pouet_id"),
             # Keep the legacy primary `platform` field and the complete
             # Pouët platform list so the web card can show every platform.
@@ -757,7 +764,7 @@ class AppState:
                 return job.meta_confirmed
         return {}
 
-    def _write_video_metadata(self, output_path: str, prod_name: str) -> None:
+    def _write_video_metadata(self, output_path: str, prod_name: str, folder_name: Optional[str] = None) -> None:
         """Write a .meta.json file alongside a .zmbc output for the web player.
 
         Combines ZMBC header info (resolution, frames, fps, codec) with Pouët
@@ -778,6 +785,7 @@ class AppState:
                 pouet_meta=pouet_meta,
                 file_size=out.stat().st_size,
                 thumbnail=thumb,
+                folder_name=folder_name if folder_name else out.parent.name,
             )
             out.with_suffix(".meta.json").write_text(json_lib.dumps(entry, indent=2))
         except OSError:
@@ -820,6 +828,7 @@ class AppState:
                             pouet_meta=pouet_meta,
                             file_size=output_path.stat().st_size,
                             thumbnail=thumb,
+                            folder_name=group_name,
                         ))
 
             # Collect individual .zmbc outputs (not part of concat groups)
@@ -842,6 +851,7 @@ class AppState:
                         pouet_meta=pouet_meta,
                         file_size=zmbc_file.stat().st_size,
                         thumbnail=thumb,
+                        folder_name=zmbc_file.parent.name,
                     ))
                 except OSError:
                     pass
@@ -1707,7 +1717,7 @@ async def worker_loop(state: AppState, config: dict, worker_id: str, task_type: 
                     for out_path in output_candidates:
                         try:
                             if out_path.is_file():
-                                state._write_video_metadata(str(out_path), prod_name)
+                                state._write_video_metadata(str(out_path), prod_name, folder_name=out_path.parent.name)
                                 # stamp Pouët const fields into the .zmbc META chunk.
                                 if job.meta_confirmed:
                                     await _stamp_zmbc_meta_chunk(str(out_path), job.meta_confirmed)
@@ -2325,7 +2335,7 @@ async def concat_worker_loop(
         # Write per-video .meta.json after concat completes
         # (catalog is updated inside write_report_json)
         if group.zmbc_state == "completed":
-            state._write_video_metadata(str(output_path), prod_name)
+            state._write_video_metadata(str(output_path), prod_name, folder_name=prod_name)
             # stamp Pouët const fields into the concat .zmbc META chunk.
             pouet_meta = state._lookup_pouet_meta(prod_name)
             if pouet_meta:
