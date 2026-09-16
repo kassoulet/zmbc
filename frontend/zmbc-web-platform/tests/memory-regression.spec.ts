@@ -20,9 +20,10 @@
 
 import { test, expect } from "@playwright/test";
 import { createHmac } from "crypto";
-import { readFileSync } from "fs";
+import { existsSync, readFileSync, writeFileSync } from "fs";
 import { resolve } from "path";
 import { fileURLToPath } from "url";
+import { buildMinimalAvi } from "./_avi-fixtures";
 
 const __dirname = fileURLToPath(new URL(".", import.meta.url));
 
@@ -31,12 +32,15 @@ const MOCK_SECRET = "zmbc-mock-auth-dev-secret-2026";
 
 /** Path to the test AVI fixture (pal8, 4×1, single keyframe). */
 const TEST_AVI = resolve(__dirname, "fixtures", "minimal.avi");
+if (!existsSync(TEST_AVI)) {
+  writeFileSync(TEST_AVI, buildMinimalAvi());
+}
 
 /** Path to the test .zmbc fixture (3-frame pal8 GOP, no audio). */
 const TEST_ZMBC = resolve(__dirname, "fixtures", "gop_3frames.zmbc");
 
 /** Path to the test .zmbc fixture with FLAC audio (16×16 pal8, 30 frames, mono 48 kHz). */
-const TEST_ZMBC_AUDIO = resolve(__dirname, "fixtures", "tiny_opus_8gops.zmbc");
+const TEST_ZMBC_AUDIO = resolve(__dirname, "fixtures", "tiny_audio.zmbc");
 
 /** Read the .zmbc fixtures for route interception. */
 const ZMBC_BODY = readFileSync(TEST_ZMBC);
@@ -215,7 +219,7 @@ test.describe("player page memory", () => {
   });
 
   test("player with audio-enabled .zmbc loaded stays under memory threshold", async ({ page }) => {
-    await loadZmbc(page, ZMBC_AUDIO_BODY, "tiny_opus_8gops.zmbc");
+    await loadZmbc(page, ZMBC_AUDIO_BODY, "tiny_audio.zmbc");
     // The AudioContext overhead (~7 MB) is browser-internal and not
     // visible in performance.memory.usedJSHeapSize, so the same generous
     // threshold applies. This test exercises the full FLAC decode path
@@ -282,7 +286,7 @@ test.describe("decoder memory stress", () => {
     await page.waitForLoadState("networkidle");
     await page.waitForTimeout(1000);
 
-    await page.locator("#url-input").fill("/fixtures/tiny_opus_8gops.zmbc");
+    await page.locator("#url-input").fill("/fixtures/tiny_audio.zmbc");
     await page.locator("#btn-load-url").click();
 
     // Wait for the video to load.
@@ -387,7 +391,7 @@ test.describe("watch page memory", () => {
   });
 
   test("watch page with audio-enabled .zmbc loaded stays under memory threshold", async ({ page }) => {
-    await loadZmbcInWatch(page, ZMBC_AUDIO_BODY, "tiny_opus_8gops.zmbc");
+    await loadZmbcInWatch(page, ZMBC_AUDIO_BODY, "tiny_audio.zmbc");
     // The AudioContext overhead (~7 MB) is browser-internal and not
     // visible in performance.memory.usedJSHeapSize. This test exercises
     // the full FLAC decode path through the watch page's Web Worker
@@ -432,7 +436,7 @@ test.describe("concurrent page memory", () => {
     await playerPage.waitForLoadState("networkidle");
     await playerPage.waitForTimeout(1000);
 
-    await playerPage.locator("#url-input").fill("/fixtures/tiny_opus_8gops.zmbc");
+    await playerPage.locator("#url-input").fill("/fixtures/tiny_audio.zmbc");
     await playerPage.locator("#btn-load-url").click();
 
     await expect(playerPage.locator("#status-text")).not.toContainText("Loading", { timeout: 20_000 });
@@ -445,7 +449,7 @@ test.describe("concurrent page memory", () => {
     const watchPage = await context.newPage();
     await serveZmbcWithRangeSupport(watchPage, ZMBC_AUDIO_BODY);
 
-    await watchPage.goto("/#/watch?url=/fixtures/tiny_opus_8gops.zmbc");
+    await watchPage.goto("/#/watch?url=/fixtures/tiny_audio.zmbc");
     await watchPage.waitForLoadState("networkidle");
 
     await expect(watchPage.locator("#app.watch")).toHaveAttribute("data-state", "streaming", { timeout: 20_000 });
@@ -563,7 +567,7 @@ test.describe("concurrent studio + watch page memory", () => {
     const studioPage = page;
     await serveZmbcWithRangeSupport(studioPage, ZMBC_AUDIO_BODY);
 
-    await signInMockUserAndNavigate(studioPage, "/#/studio?url=/fixtures/tiny_opus_8gops.zmbc");
+    await signInMockUserAndNavigate(studioPage, "/#/studio?url=/fixtures/tiny_audio.zmbc");
     await studioPage.waitForLoadState("networkidle");
 
     // Wait for studio to be fully ready (WASM decoder + metadata loaded).
@@ -579,7 +583,7 @@ test.describe("concurrent studio + watch page memory", () => {
     const watchPage = await context.newPage();
     await serveZmbcWithRangeSupport(watchPage, ZMBC_AUDIO_BODY);
 
-    await watchPage.goto("/#/watch?url=/fixtures/tiny_opus_8gops.zmbc");
+    await watchPage.goto("/#/watch?url=/fixtures/tiny_audio.zmbc");
     await watchPage.waitForLoadState("networkidle");
 
     await expect(watchPage.locator("#app.watch")).toHaveAttribute("data-state", "streaming", { timeout: 20_000 });
