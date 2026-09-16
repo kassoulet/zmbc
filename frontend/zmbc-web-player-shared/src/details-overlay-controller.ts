@@ -150,6 +150,7 @@ export class DetailsOverlayController {
         // of counters, so the overlay and the console cannot disagree.
         gopStats: gopTraceStats(),
         fileBytes: decoder.fileBytes,
+        missedFrames: decoder.missedFrames,
       });
 
       this._renderer.setActiveTab(this._activeTab);

@@ -1083,7 +1083,7 @@ class WatchApp {
       ctx.fillStyle = "rgba(255,255,255,0.15)";
       ctx.font = "10px monospace";
       ctx.textAlign = "center";
-      ctx.fillText("Collecting data…", w / 2, h / 2 + 3);
+      ctx.fillText("Collecting data\u2026", w / 2, h / 2 + 3);
       return;
     }
 
@@ -1102,56 +1102,134 @@ class WatchApp {
     if (maxBW === 0) maxBW = 1;
     if (maxDecode === 0) maxDecode = 1;
 
-    const plotW = w - 2;
-    const plotH = h - 2;
-    const pad = 1;
+    // Plot area with margins for labels
+    const marginLeft = 36;
+    const marginRight = 4;
+    const marginTop = 20;
+    const marginBottom = 16;
+    const plotW = w - marginLeft - marginRight;
+    const plotH = h - marginTop - marginBottom;
 
-    // ── Cache size (green area) ──
+    // Draw background grid
+    ctx.strokeStyle = "rgba(255,255,255,0.05)";
+    ctx.lineWidth = 1;
+    // Horizontal grid lines (4)
+    for (let i = 0; i <= 4; i++) {
+      const y = marginTop + (i / 4) * plotH;
+      ctx.beginPath();
+      ctx.moveTo(marginLeft, y);
+      ctx.lineTo(marginLeft + plotW, y);
+      ctx.stroke();
+    }
+    // Vertical grid lines (5)
+    for (let i = 0; i <= 5; i++) {
+      const x = marginLeft + (i / 5) * plotW;
+      ctx.beginPath();
+      ctx.moveTo(x, marginTop);
+      ctx.lineTo(x, marginTop + plotH);
+      ctx.stroke();
+    }
+
+    // \u2500\u2500 Cache size (green area) \u2500\u2500
     ctx.beginPath();
-    ctx.moveTo(pad, pad + plotH);
+    ctx.moveTo(marginLeft, marginTop + plotH);
     for (let i = 0; i < data.length; i++) {
-      const x = pad + (i / (data.length - 1)) * plotW;
-      const y = pad + plotH - (data[i][0] / maxCache) * plotH;
+      const x = marginLeft + (i / (data.length - 1)) * plotW;
+      const y = marginTop + plotH - (data[i][0] / maxCache) * plotH;
       ctx.lineTo(x, y);
     }
-    ctx.lineTo(pad + plotW, pad + plotH);
+    ctx.lineTo(marginLeft + plotW, marginTop + plotH);
     ctx.closePath();
     ctx.fillStyle = "rgba(68, 170, 102, 0.15)";
     ctx.fill();
 
-    // ── Bandwidth (blue line) ──
+    // \u2500\u2500 Bandwidth (blue line) \u2500\u2500
     ctx.beginPath();
     for (let i = 0; i < data.length; i++) {
-      const x = pad + (i / (data.length - 1)) * plotW;
-      const y = pad + plotH - (data[i][1] / maxBW) * plotH;
+      const x = marginLeft + (i / (data.length - 1)) * plotW;
+      const y = marginTop + plotH - (data[i][1] / maxBW) * plotH;
       if (i === 0) ctx.moveTo(x, y);
       else ctx.lineTo(x, y);
     }
-    ctx.strokeStyle = "rgba(110, 190, 240, 0.8)";
+    ctx.strokeStyle = "rgba(110, 190, 240, 0.9)";
     ctx.lineWidth = 1.5;
     ctx.stroke();
 
-    // ── Decode time (orange line) ──
+    // \u2500\u2500 Decode time (orange line) \u2500\u2500
     ctx.beginPath();
     for (let i = 0; i < data.length; i++) {
-      const x = pad + (i / (data.length - 1)) * plotW;
-      const y = pad + plotH - (data[i][2] / maxDecode) * plotH;
+      const x = marginLeft + (i / (data.length - 1)) * plotW;
+      const y = marginTop + plotH - (data[i][2] / maxDecode) * plotH;
       if (i === 0) ctx.moveTo(x, y);
       else ctx.lineTo(x, y);
     }
-    ctx.strokeStyle = "rgba(212, 148, 58, 0.8)";
+    ctx.strokeStyle = "rgba(212, 148, 58, 0.9)";
     ctx.lineWidth = 1.5;
     ctx.stroke();
 
-    // ── Labels ──
-    ctx.fillStyle = "rgba(255,255,255,0.2)";
+    // \u2500\u2500 Legend \u2500\u2500
+    const legendY = marginTop + 4;
     ctx.font = "8px monospace";
     ctx.textAlign = "left";
-    ctx.fillText(`cache:${maxCache}`, 2, 8);
+    // Cache (green square)
+    ctx.fillStyle = "rgba(68, 170, 102, 0.5)";
+    ctx.fillRect(marginLeft + 2, legendY, 8, 8);
+    ctx.fillStyle = "rgba(255,255,255,0.7)";
+    ctx.fillText("Cache (GOPs)", marginLeft + 14, legendY + 6);
+    // Bandwidth (blue line)
+    ctx.strokeStyle = "rgba(110, 190, 240, 0.9)";
+    ctx.lineWidth = 2;
+    ctx.beginPath();
+    ctx.moveTo(marginLeft + 90, legendY + 4);
+    ctx.lineTo(marginLeft + 110, legendY + 4);
+    ctx.stroke();
+    ctx.fillStyle = "rgba(255,255,255,0.7)";
+    ctx.fillText("BW (KB/s)", marginLeft + 114, legendY + 6);
+    // Decode (orange line)
+    ctx.strokeStyle = "rgba(212, 148, 58, 0.9)";
+    ctx.beginPath();
+    ctx.moveTo(marginLeft + 185, legendY + 4);
+    ctx.lineTo(marginLeft + 205, legendY + 4);
+    ctx.stroke();
+    ctx.fillStyle = "rgba(255,255,255,0.7)";
+    ctx.fillText("Decode (ms)", marginLeft + 209, legendY + 6);
+
+    // \u2500\u2500 Y-axis labels (right side, for each metric) \u2500\u2500
+    ctx.fillStyle = "rgba(255,255,255,0.5)";
+    ctx.font = "7px monospace";
     ctx.textAlign = "right";
-    ctx.fillText(`bw:${maxBW.toFixed(0)}K`, w - 2, 8);
+    // Cache max
+    ctx.fillStyle = "rgba(68, 170, 102, 0.8)";
+    ctx.fillText(`${maxCache}`, marginLeft - 2, marginTop + 8);
+    // Bandwidth max
+    ctx.fillStyle = "rgba(110, 190, 240, 0.8)";
+    ctx.fillText(`${maxBW.toFixed(0)}K`, marginLeft - 2, marginTop + plotH * 0.5 + 3);
+    // Decode max
+    ctx.fillStyle = "rgba(212, 148, 58, 0.8)";
+    ctx.fillText(`${maxDecode.toFixed(0)}ms`, marginLeft - 2, marginTop + plotH - 2);
+
+    // \u2500\u2500 Current values (latest sample) \u2500\u2500
+    const latest = data[data.length - 1];
+    ctx.font = "7px monospace";
     ctx.textAlign = "left";
-    ctx.fillText(`dec:${maxDecode.toFixed(0)}ms`, 2, h - 2);
+    ctx.fillStyle = "rgba(68, 170, 102, 0.9)";
+    ctx.fillText(`Cache: ${latest[0]}`, marginLeft + 2, marginTop + plotH + 12);
+    ctx.fillStyle = "rgba(110, 190, 240, 0.9)";
+    ctx.fillText(`BW: ${latest[1].toFixed(0)} KB/s`, marginLeft + 90, marginTop + plotH + 12);
+    ctx.fillStyle = "rgba(212, 148, 58, 0.9)";
+    ctx.fillText(`Decode: ${latest[2].toFixed(1)} ms`, marginLeft + 190, marginTop + plotH + 12);
+
+    // \u2500\u2500 Time axis label \u2500\u2500
+    ctx.fillStyle = "rgba(255,255,255,0.4)";
+    ctx.font = "7px monospace";
+    ctx.textAlign = "center";
+    const intervalSec = 0.5; // 2 Hz sampling
+    const totalSec = (data.length - 1) * intervalSec;
+    ctx.fillText(`${totalSec.toFixed(0)}s`, marginLeft + plotW / 2, h - 2);
+    ctx.textAlign = "left";
+    ctx.fillText("now", marginLeft + plotW - 10, h - 2);
+    ctx.textAlign = "right";
+    ctx.fillText(`${totalSec.toFixed(0)}s ago`, marginLeft - 2, h - 2);
   }
 
   /** Load the pre-built server thumbgrid (AVIF contact sheet, fixed 8-col

@@ -1040,6 +1040,8 @@ export class Decoder {
   private _currentBlockIndex: number = -1;
   /** Total frames decoded up to and including the current queue. */
   private _cumulativeFrameCount: number = 0;
+  /** Number of frames that were skipped/dropped (not decoded/presented). */
+  private _missedFrames: number = 0;
   /** Audio of the most recent GOP block, or null when it carried none.
    *
    *  One value, not five loose fields — see [`GopAudio`]. */
@@ -1562,6 +1564,10 @@ export class Decoder {
           }
         : null;
       this._notifyAudioReady(this._lastAudio);
+      // Track missed frames
+      if (this._currentFrame >= 0 && index > this._currentFrame + 1) {
+        this._missedFrames += index - this._currentFrame - 1;
+      }
       this._currentFrame = index;
       return result;
     }
@@ -2471,6 +2477,11 @@ export class Decoder {
    *  @see _totalDecodedBlocks */
   get totalDecodedBlocks(): number {
     return this._totalDecodedBlocks;
+  }
+
+  /** Number of frames that were skipped/dropped (not decoded/presented). */
+  get missedFrames(): number {
+    return this._missedFrames;
   }
 
   /** Total bytes of compressed GOP data currently in the GOP buffer. */

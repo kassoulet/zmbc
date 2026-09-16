@@ -159,6 +159,8 @@ export interface DetailsOverlayData {
   gopStats?: GopTraceStats;
   /** Total compressed size of the file, when known. */
   fileBytes?: number;
+  /** Number of frames that were skipped/dropped (not decoded/presented). */
+  missedFrames?: number;
 }
 
 /** `h:mm:ss` / `m:ss` — seconds alone are unreadable past a minute. */
@@ -334,6 +336,7 @@ export class DetailsOverlayRenderer {
     setText("dov-present", formatLatencyStats(data.presentTimes));
     setHtml("dov-frame-budget", formatFrameBudget(data));
     setText("dov-samples", String(data.decodeTimes.length));
+    setText("dov-dropped-frames", String(data.missedFrames ?? 0));
     setText("dov-frame-buf", String(data.frameQueueLen));
     setText("dov-decoded-buf", `${(data.decodedQueueBytes / (1024 * 1024)).toFixed(1)} MB`);
     setText("dov-batches", String(data.batchesPulled));
@@ -644,6 +647,10 @@ ${row("Crossed", `${g.boundaries}`)}${row(
         <div class="details-row">
           <span class="details-label">Samples</span>
           <span class="details-value" id="dov-samples">${data.decodeTimes.length}</span>
+        </div>
+        <div class="details-row">
+          <span class="details-label">Dropped frames</span>
+          <span class="details-value" id="dov-dropped-frames">${data.missedFrames ?? 0}</span>
         </div>
       </div>
 
