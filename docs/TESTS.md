@@ -385,6 +385,27 @@ codec-aware `audio_ok` fix.
 |------|---------------|
 | `e2e_verify_opus_codec` | Encodes via `encode --audio-codec opus --opus-bitrate 96`, asserts `verify -i` exits 0, no `[FAIL]` block, "bit-rot-free" summary, stale "FLAC magic" string never leaks |
 
+#### `e2e_from_zmbc_recompress.rs`
+**What it tests:** the `encode --from-zmbc` re-encode path — the one
+lowres-platform's catalog-sync uses to recompress the media bucket. Builds its
+own `.zmbc` sources in-process via the public `zmbc_core` API, so unlike most
+e2es in this crate it needs **no ffmpeg and no fixtures** and always runs.
+
+| Test | What it covers |
+|------|---------------|
+| `e2e_from_zmbc_recompress_zlib_to_zstd` | zlib source → zstd output, exits 0 and writes a non-empty file |
+| `e2e_from_zmbc_output_has_correct_compression_and_frame_count` | `info -i` reports zstd and preserves frame count + resolution |
+| `e2e_from_zmbc_output_passes_verify` | Output is bit-rot-free (`verify -i`) |
+| `e2e_from_zmbc_preserves_keyframe_interval` | `--keyframe-interval 1` re-chunks without losing frames |
+| `e2e_from_zmbc_missing_source_exits_nonzero` | Missing source file → non-zero exit + a diagnostic on stderr |
+| `e2e_from_zmbc_output_accepts_directory` | `-o <dir>/` derives the output name from the input stem |
+| `e2e_from_zmbc_recompress_flac_to_opus_with_bitrate` | FLAC → Opus at 96 kbps: Opus in `info`, frame count preserved, `verify` clean |
+| `e2e_from_zmbc_recompress_flac_to_opus_uses_bitrate_flag` | `--opus-bitrate` is actually wired: 6 kbps < 256 kbps in output size, both verify |
+| `e2e_from_zmbc_opus_resamples_non_48k_source` | **regression.** A 44.1 kHz source re-encoded to Opus must be *resampled*, not relabelled. Decodes the output through an independent §6.35 oracle and asserts the header's 48 kHz, each GOP's R.8 sample count, and that the **last 5 ms of every GOP carries signal** — the sample count alone cannot catch the bug, because `encode_gop_opus_raw` silence-pads the short stream to fill the slot, which is exactly why `verify` stayed green |
+
+**Data:** synthetic RGB565 16×16 frames at 60 fps; for the audio tests a
+440 Hz sine at 44.1 kHz mono, FLAC-encoded per frame via `flacenc`.
+
 #### `e2e_lossless_round_trip.rs`
 **The main audio/video integrity e2e test.** See [dedicated section](#zmbc-encoder--e2e-lossless-round-trip).
 

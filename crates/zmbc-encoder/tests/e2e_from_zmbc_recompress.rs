@@ -13,14 +13,16 @@
 //! public `zmbc_core` API, so they do not depend on ffmpeg or
 //! fixture-generation scripts.
 
+use std::io::Cursor;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
 
+use opus::{Channels as OpusChannels, Decoder as OpusDecoder};
 use zmbc_core::{
-    chunk::CHUNK_HEADER_SIZE, write_chunk, AudioCodec, CompressionType, Framerate, GopAudioStream,
-    GopBlock, HeaderFlags, PixelFormat, ZmbcHeader, ZmbzEncoder, INDEX_ENTRY_SIZE_AT_START,
-    PAR_SQUARE, ZIDX_AT_START_COUNT_SIZE,
+    chunk::CHUNK_HEADER_SIZE, write_chunk, AudioCodec, CompressionType, ContainerBlock, Framerate,
+    GopAudioStream, GopBlock, HeaderFlags, PixelFormat, SeekableZmbcReader, ZmbcHeader,
+    ZmbzEncoder, INDEX_ENTRY_SIZE_AT_START, PAR_SQUARE, ZIDX_AT_START_COUNT_SIZE,
 };
 
 // ── Per-test-process temp dir ───────────────────────────────────────────
@@ -599,6 +601,171 @@ fn e2e_from_zmbc_recompress_flac_to_opus_with_bitrate() {
         verify_stdout.contains("bit-rot-free"),
         "verify should confirm file is clean\n{verify_stdout}"
     );
+}
+
+/// Decode every Opus GOP in `path` into interleaved i16 PCM, one `Vec` per
+/// GOP. Written independently of the shipping decoders on purpose — an oracle
+/// that shares their code cannot disagree with them.
+///
+/// §6.35 fixed-packet layout: concatenate every packet's output through one
+/// decoder, drop `pre_skip` **once** from the stream head (Opus is
+/// stream-delayed), then truncate to the table's `gop_audio_samples`.
+fn decode_opus_gops(path: &Path, channels: u8) -> Vec<Vec<i16>> {
+    const DECODE_RATE: u32 = 48_000;
+    let bytes = std::fs::read(path).unwrap_or_else(|e| panic!("read {}: {e}", path.display()));
+    let mut reader = SeekableZmbcReader::new(Cursor::new(bytes))
+        .unwrap_or_else(|e| panic!("invalid .zmbc {}: {e}", path.display()));
+    let header = reader.header().clone();
+    let ch_cfg = match channels {
+        1 => OpusChannels::Mono,
+        2 => OpusChannels::Stereo,
+        other => panic!("unsupported channel count {other}"),
+    };
+    let chan = channels as usize;
+
+    let mut gops: Vec<Vec<i16>> = Vec::new();
+    while let Some(block) = reader.next_frame().expect("next_frame") {
+        let ContainerBlock::Gop(g) = block;
+        if g.audio.gop_audio_payload.is_empty() {
+            continue;
+        }
+        let cap = if g.audio.gop_audio_uncompressed > 0 {
+            g.audio.gop_audio_uncompressed as usize
+        } else {
+            header.max_audio_payload_bytes()
+        };
+        let payload = zmbc_core::decompress_audio(
+            &g.audio.gop_audio_payload,
+            header.compression,
+            header.flags.has_audio_payload_raw(),
+            cap,
+        )
+        .unwrap_or_else(|e| panic!("decompress GOP audio: {e}"));
+        let table = g
+            .opus_packets
+            .as_ref()
+            .expect("Opus GOP must carry its §6.35 packet table");
+
+        let mut dec = OpusDecoder::new(DECODE_RATE, ch_cfg).expect("opus decoder init");
+        // Maximum Opus frame is 120 ms.
+        let mut scratch = vec![0i16; (DECODE_RATE as usize) * 120 / 1000 * chan];
+        let mut stream: Vec<i16> = Vec::new();
+        let mut pos = 0usize;
+        for (i, &len) in table.packet_lens.iter().enumerate() {
+            let end = pos + len as usize;
+            assert!(
+                end <= payload.len(),
+                "packet {i} overruns payload ({end} > {})",
+                payload.len()
+            );
+            let n = dec
+                .decode(&payload[pos..end], &mut scratch, false)
+                .unwrap_or_else(|e| panic!("opus decode packet {i}: {e}"));
+            pos = end;
+            stream.extend_from_slice(&scratch[..n * chan]);
+        }
+        assert_eq!(pos, payload.len(), "under-read of the GOP payload");
+        let drop = (table.pre_skip as usize * chan).min(stream.len());
+        stream.drain(..drop);
+        stream.resize(table.gop_audio_samples as usize * chan, 0);
+        gops.push(stream);
+    }
+    gops
+}
+
+/// RMS of interleaved PCM. Returns 0.0 for an empty slice.
+fn rms_i16(samples: &[i16]) -> f64 {
+    if samples.is_empty() {
+        return 0.0;
+    }
+    let sum_sq: f64 = samples.iter().map(|&s| (s as f64) * (s as f64)).sum();
+    (sum_sq / samples.len() as f64).sqrt()
+}
+
+/// regression: a non-48 kHz source re-encoded to Opus must be
+/// **resampled**, not relabelled.
+///
+/// `build_audio_zmbc` writes a 440 Hz sine at 44.1 kHz, 60 fps, mono. With
+/// `--keyframe-interval 4` each output GOP holds 4 frames, so it carries
+/// 44100·4/60 = 2940 source samples and owns a 48000·4/60 = 3200-sample slot
+/// on the player's timeline (R.8). Resampled, those 2940 samples fill the slot
+/// exactly. Handed to the 48 kHz Opus encoder unresampled they cover only 2940
+/// of the 3200 and `encode_gop_opus_raw` silence-pads the remaining 260 — 8.1%
+/// of every GOP, which is both the audible periodic gap and the ~8.8% speed-up.
+///
+/// The sample-count assertion alone cannot catch this (the silence pad keeps
+/// the slot full, which is why `verify` stayed green); the tail energy is what
+/// separates the two.
+#[test]
+fn e2e_from_zmbc_opus_resamples_non_48k_source() {
+    const GOP_FRAMES: usize = 4;
+    const SLOT_SAMPLES: usize = 3200; // 48000 · 4/60
+    const SOURCE_SAMPLES: usize = 2940; // 44100 · 4/60
+
+    let tmp = TestTempDir::new("from_zmbc_opus_resample");
+    let (source, _total_frames, _width, _height) =
+        build_audio_zmbc(tmp.path(), &[GOP_FRAMES, GOP_FRAMES]);
+
+    let output = tmp.path().join("resampled_opus.zmbc");
+    let (ok, _stdout, stderr) = run_pack_from_zmbc(
+        &source,
+        &output,
+        &[
+            "--mode",
+            "zstd",
+            "--audio-codec",
+            "opus",
+            "--opus-bitrate",
+            "128",
+            "--keyframe-interval",
+            "4",
+        ],
+    );
+    assert!(
+        ok,
+        "encode --from-zmbc --audio-codec opus should exit 0; stderr:\n{stderr}"
+    );
+
+    // The stored Opus stream is always 48 kHz whatever the source rate — the
+    // header field and the encode-path source rate are different quantities.
+    let bytes = std::fs::read(&output).expect("read output");
+    let reader = SeekableZmbcReader::new(Cursor::new(bytes)).expect("open output");
+    assert_eq!(
+        reader.header().audio_sample_rate,
+        48_000,
+        "Opus header must record the canonical 48 kHz stream rate"
+    );
+
+    let gops = decode_opus_gops(&output, 1);
+    assert_eq!(
+        gops.len(),
+        2,
+        "--keyframe-interval 4 over 8 frames should produce 2 GOPs"
+    );
+
+    for (i, pcm) in gops.iter().enumerate() {
+        assert_eq!(
+            pcm.len(),
+            SLOT_SAMPLES,
+            "GOP {i}: must fill its R.8 timeline slot"
+        );
+        let overall = rms_i16(pcm);
+        assert!(
+            overall > 1000.0,
+            "GOP {i}: decoded audio is silent (rms {overall:.0}) — the fixture tone is missing"
+        );
+        // The last 5 ms. Unresampled this window sits entirely inside the
+        // 260-sample silence pad (3200 − 240 = 2960 > 2940); resampled it is
+        // still the sine.
+        let tail = &pcm[SLOT_SAMPLES - 240..];
+        let tail_rms = rms_i16(tail);
+        assert!(
+            tail_rms > overall * 0.4,
+            "GOP {i}: the last 5 ms is near-silent (rms {tail_rms:.0} vs {overall:.0} over the \
+             whole GOP) — the {SOURCE_SAMPLES}-sample 44.1 kHz source was stored as if it were \
+             already 48 kHz and silence-padded to {SLOT_SAMPLES}"
+        );
+    }
 }
 
 #[test]

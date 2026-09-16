@@ -116,6 +116,36 @@ at the same version.
 
 ### Fixed
 
+- **`encode --from-zmbc --audio-codec opus` silently skipped the resampler;
+  any non-48 kHz source played ~8.8% fast (2026-09-16, ).** The header's
+  `audio_sample_rate` field and the encode path's *source* rate were one
+  value. `effective_audio_sample_rate` returns a hardcoded 48000 for Opus,
+  which is correct for the header field it is documented to serve — on the
+  `--from-video` path ffmpeg's libopus really has resampled. The
+  `--from-zmbc` path has no ffmpeg: it slices the decoded source PCM at the
+  source rate, but applied `effective_audio_sample_rate` at the
+  `write_zmbc_reencode` call site and passed that header-intended 48000 down
+  as the source rate, so `encode_gop_opus_raw`'s `source_rate ==
+  OPUS_SAMPLE_RATE` gate concluded nothing needed resampling. 44.1 kHz PCM
+  therefore reached a 48 kHz Opus encoder relabelled rather than converted,
+  and because each GOP's timeline slot is still sized from the video
+  framerate the short stream was silence-padded to fit — roughly 8.1% of
+  every GOP was a periodic gap, on top of the speed-up. `write_zmbc_reencode`
+  now takes `source_audio_sample_rate` (the rate the PCM slices are actually
+  at, feeding both the encode call and the `source_frames_before` resampler
+  phase seed) and applies `effective_audio_sample_rate` itself for the header
+  field alone; `--from-zmbc` passes the source rate through untouched. Pure
+  plumbing — the phase-correct `Resampler` already existed. The `--input`
+  path (FLAC/None only, where the transform is the identity), the ffmpeg path
+  and the wasm encoder already kept the two rates apart and were never wrong.
+  New `e2e_from_zmbc_opus_resamples_non_48k_source` decodes the output
+  through an independent §6.35 oracle and asserts each GOP's last 5 ms
+  carries signal; the sample count alone cannot catch this, because the
+  silence pad keeps the slot full, which is why `verify` stayed green.
+  `docs/FORMAT.md`'s `Audio Sample Rate` header row now states that it is the
+  rate of the **stored** stream — always 48000 for Opus — which is the
+  ambiguity the bug lived in.
+
 - **Details overlay: dead tab switcher, per-frame rebuild while closed, and
   four smaller defects (2026-09-15).** `setActiveTab`'s `forEach` callback
   parameter shadowed the method's `tab` argument, making every comparison

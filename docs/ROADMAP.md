@@ -40,6 +40,7 @@ is unchanged (historical record).
 
 | Date | ID | Summary |
 |---|---|---|
+| 2026-09-16 | | **`--from-zmbc --audio-codec opus` silently skipped the resampler — any non-48 kHz source played ~8.8% fast.** `effective_audio_sample_rate` returns a hardcoded 48000 for Opus, which is right for the header field it is documented to serve (on the ffmpeg path libopus really has resampled). The `--from-zmbc` path has no ffmpeg: it slices the decoded source PCM at `src_sample_rate`, but called `effective_audio_sample_rate` at the `write_zmbc_reencode` call site and handed that header-intended 48000 down as the *source* rate — so `encode_gop_opus_raw`'s gate (`source_rate == OPUS_SAMPLE_RATE`) skipped the resampler and 44.1 kHz PCM reached a 48 kHz encoder relabelled, not converted. Because each GOP's slot is still sized from the video framerate, the short stream was silence-padded to fit: ~8.1% of every GOP was a periodic gap, on top of the speed-up. **Fix:** the two quantities no longer share a call — `write_zmbc_reencode` takes `source_audio_sample_rate` (the rate the PCM slices are actually at, feeding both the encode and the `source_frames_before` phase seed) and applies `effective_audio_sample_rate` itself for the header alone. Plumbing only; the phase-correct `Resampler` already existed. `run_encode_from_flat` (FLAC/None, where the transform is the identity), the ffmpeg path and the wasm encoder already kept the rates apart and were never wrong. **Test:** `e2e_from_zmbc_opus_resamples_non_48k_source` — a 44.1 kHz 440 Hz-sine fixture at `--keyframe-interval 4`, decoded through an independent §6.35 oracle; each GOP's 2940 source samples must fill its 3200-sample R.8 slot, so the assertion is that the **last 5 ms carries signal**. Sample count alone cannot catch this — the silence pad keeps the slot full, which is why `verify` stayed green and why the originally-sketched assertion would not have worked. Mutation-verified: tail RMS 71 vs 5428 with the fix reverted. Also corrected two docs that encoded the ambiguity the bug lived in — `FORMAT.md`'s `Audio Sample Rate` row (it is the **stored** stream's rate, always 48000 for Opus) and `e2e_opus_audio_pipeline.rs`'s note claiming it held the source rate. |
 | 2026-09-15 | — | **Web-player render path: measured, repaired and optimized for low-end GPUs (Raspberry Pi 4).** Prompted by a Pi 4 report of slow rendering. **(1) Repaired `details-overlay.ts`**, which was a half-finished incremental-DOM rewrite in the working tree that did not parse (`tsc` TS1005 ×2 — the frontend did not build). Three live defects came with it: `setActiveTab`'s `forEach` callback parameter shadowed the method argument, so every comparison was `Element === string` and no tab ever switched; the `_visible` / `_editorInputFocused` guards were dropped when `_render()` was inlined into `render()`, so the overlay rebuilt ~700 lines of markup *every frame even while closed*; and `buildDetailsOverlayHTML` was stubbed to a literal string, silently gutting the ~70-case test file built on it (the template is now extracted back into that pure function, which `DetailsOverlayRenderer` calls for the initial build — one definition, tests keep their subject). Also fixed: three ids the incremental path writes to (`dov-gop-boundary`, `dov-audio-timeline`, `dov-audio-decode`) did not exist in the template, so those rows would have frozen at first-render values; `fpsEstimate` divided by a zero mean (`Infinity fps`); and the fetch-policy editor stopped reflecting clamped values after Apply (new `DetailsOverlayRenderer.invalidate()` forces a full rebuild, since INPUT `value=` attributes are static structure the fast path never touches). The overlay-id rename `stat-blocks-decoded` → `dov-blocks-decoded` was followed in `far-backward-seek.spec.ts` rather than reverted — `cacheElements()` keys on `[id^='dov-']`, so reverting would have silently dropped that counter from per-frame updates. **(2) Added render/presentation instrumentation.** `Renderer.timing` records `uploadMs` (`texImage2D`) and `drawMs` per frame; both players measure presentation latency as upload-start → next `requestAnimationFrame` (the compositor tick), sampled one-at-a-time so the measurement cannot congest the frame. The overlay's Performance tab gained **Render**, **Present** (each `last · mean · p95` — p95 because the failure mode is a run that averages fine and spikes every GOP) and **Frame budget** (`mean(decode)+mean(render)` as a share of the frame interval; uncoloured when healthy, amber ≥75 %, red ≥100 %). **(3) Console reporting** (`perf-console.ts`, on by default, `?perf=0` to silence): a one-time collapsed session profile (GPU strings via `WEBGL_debug_renderer_info` — reported as masked, not null, on Firefox/Safari — plus cores/RAM, video geometry and codec, decoder path, output geometry and scale) and a rolling one-line summary every 5 s while playing. The overlay competes for the very budget it measures on a Pi, and a number on screen cannot be pasted into a bug report. **(4) Five render-path optimizations, none of which changes what is drawn:** an integer-scale fast path binds the one-tap `NEAREST` program instead of the four-tap sharp-bilinear shader when the canvas is an exact equal integer multiple of the texture (proved in the doc comment: `f` is zero, `b0 == b1`, all four taps read `floor((i,j)/s)` — the nearest-neighbour texel); the GL context now requests `alpha: false, depth: false, stencil: false` (an opaque blit instead of per-frame compositor blending, and no depth buffer written/resolved per frame on a tiler); `uploadFrame` calls `texSubImage2D` when dimensions are unchanged instead of respecifying GPU storage every frame — the optimization `_texW`/`_texH` were introduced for and never actually performed; the per-frame `getComputedStyle(parent)` + `clientWidth` layout flush in `draw()` is memoized behind a `ResizeObserver` + DPR check, falling back to measure-every-frame where no `ResizeObserver` exists (slower but never stale); and `showFrame`'s per-frame `getElementById` calls are cached with the timecode compared before writing (~29 of 30 `textContent` writes dropped at 30 fps). `desynchronized` deliberately not taken — it can tear. Decoupling the render cadence from the decode cadence is written up but deliberately NOT done: it is the only change here that can affect A/V sync and it needs Pi measurements first. **No Pi 4 was available** — every rationale is read off the source or the hardware's published characteristics, which is why the instrumentation landed alongside. Full analysis, rankings and the open items in `RPI.md`. Validation: shared vitest 604, platform vitest 322, both packages `tsc --noEmit` clean, Playwright 43 green (incl. a new `perf-console` spec asserting the profile, the rolling summary and `?perf=0`), doc-drift 136/0, mermaid 13/0, element-ids 75/0. |
 | 2026-09-14 | — | **Anchor-as-button audit: the last `javascript:void(0)`/`href="#"` placeholders are gone.** Audited all 36 anchor sites across both frontend packages. The studio "Watch now" control — an `<a href="javascript:void(0)">` placeholder link — is now a real `<button type="button">`: navigation moved into a `bindEvents` click listener using the router's `navigate()` helper (`#/watch?url=…` built at click time from `state.url`), and `updateWatchButton()` only toggles visibility (the href juggling and `HTMLAnchorElement` cast are gone; CSS needed no change — `.studio-btn-watch` styles both elements identically). `#watch-pouet` in the watch view, a genuine external link, dropped its `href="#"` placeholder: it is `hidden` until a pouet.net href is assigned, and an anchor without `href` is not clickable or focusable (assigning `.href` later still works), so a logic bug can no longer produce a silent scroll-to-top. Everything else checked out as genuine links — hash-nav, external `target="_blank"` links, the conditional-href `watch-tag-link` pills, commit links, and the `createElement("a") + download` blob-save idiom (never rendered); button-like divs (`featured-slide`, watch canvas) already carry `role="button" tabindex="0"`. Platform `tsc --noEmit` clean, 322 vitest green. |
 | 2026-09-14 | — | **F1 overlay tab switching actually works now — the inline `<script>` tab switcher was dead code.** The `7fa32da1` tab rework shipped a `<script>` INSIDE the overlay HTML, but the overlay is injected via `innerHTML` and scripts inserted that way never execute per spec, so no tab was ever clickable in the app (only the hardcoded `active` Video panel ever showed; the vitest suite didn't catch it because `buildDetailsOverlayHTML` is a pure string function). Fix: the controller owns tab state — `DetailsOverlayController._activeTab` survives the per-frame innerHTML rebuild, is passed into `buildDetailsOverlayHTML` via the new optional `activeTab` field (defaults `"video"`; tab-bar buttons AND every panel's `active` class are now data-driven), and clicks are handled by the delegated container listener that already survives rebuilds (the `_wire` handler now dispatches `.details-tab` clicks before the fetch-policy `[data-fetch-action]` check). A stale `gop` tab falls back to `video` when `totalGopBlocks <= 1`. Discovered by the `far-backward-seek` e2e, which needs the Cache panel visible to read `#stat-blocks-decoded`: the click had no effect. Playwright suite fully green (46 passed incl. that spec now selecting the Cache tab), platform `tsc --noEmit` clean, shared vitest 568 green. Also this date: `scripts/dev/up.sh` + `lowres-platform/up.sh` export `ZMBC_FARM_FORCE_INTEGER_ZOOM="auto"` (the old `"true"` matched no `avi-to-zmbc.sh` case, silently disabling detection in dev). |
@@ -172,11 +173,12 @@ is unchanged (historical record).
 
 ## §A — Active in-repo work
 
-**Status:** 7 active open (, , , , , ,
+**Status:** 5 active open (, , , ,
 ) + 1 deferred
 post-1.0. shipped 2026-07-31; closed
 2026-07-31 (commit `4805dbd`); shipped 2026-08-04; shipped
-2026-08-06; shipped 2026-08-09; shipped 2026-08-11.
+2026-08-06; shipped 2026-08-09; shipped 2026-08-11;
+shipped 2026-08-15; shipped 2026-09-16.
 **Infra split (2026-08-01):** , , , , ,
 , , , , , moved to
 the private infra repo (lowres-platform) —
@@ -1076,50 +1078,59 @@ row), `crates/zmbc-decoder-wasm/`,
 
 ### `--from-zmbc --audio-codec opus` skips the resampler — audio plays ~8.8% fast
 
-**Status:** [ ] open — Priority: Medium
+**Status:** [x] shipped 2026-09-16 — Priority: Medium.
 
-**Goal:** resample to 48 kHz when transcoding an existing `.zmbc` whose
-audio is not already at 48 kHz. Today the resampler is silently bypassed
-and the output is wrong.
+**What was wrong:** `effective_audio_sample_rate` is documented as *"the
+effective audio sample rate **to store in the header**"* and returns a
+hardcoded 48000 for Opus — correct for its stated purpose, because on the
+ffmpeg path libopus really has resampled the audio. The `--from-zmbc` path
+has no ffmpeg: it decodes the source FLAC to PCM and slices it at
+`src_sample_rate`, pushing raw s16le at the ORIGINAL rate. But it called
+`effective_audio_sample_rate` at the `write_zmbc_reencode` call site and
+passed that header-intended 48000 down as the *source* rate, so the
+resampler gate in `encode_gop_opus_raw` (`source_rate == OPUS_SAMPLE_RATE`)
+concluded no resampling was needed. 44.1 kHz PCM reached a 48 kHz Opus
+encoder as if it were already 48 kHz — the audio plays **~8.8% fast**
+(48000/44100) and, because each GOP's timeline slot is still sized from the
+video framerate, the short stream is silence-padded to fit: a periodic
+~8.1%-per-GOP gap rather than one continuous drift.
 
-**Repro:** `zmbc-encoder --from-zmbc <in.zmbc> --audio-codec opus`, where
-`in.zmbc` carries FLAC audio at any rate other than 48 kHz (44.1 kHz is
-the common case). Verified by reading the path, not yet by a test.
+**The fix:** the header value and the source rate are two different
+quantities and no longer share one call. `write_zmbc_reencode`'s parameter
+is now `source_audio_sample_rate` — the rate the PCM slices are actually at
+— and the function applies `effective_audio_sample_rate` itself, for the
+header field alone. `--from-zmbc` passes `src_sample_rate` through
+untouched, so both the `splice_gop_atomic_audio` source rate and the
+`source_frames_before` resampler phase seed are now at the source rate and
+`encode_gop_opus_raw` resamples. Pure plumbing — the resampler already
+existed and is phase-correct across GOP boundaries
+(`Resampler::at_input_offset`). `run_encode_from_flat` is FLAC/None only,
+where `effective_audio_sample_rate` is the identity, so it is unaffected;
+the ffmpeg path (`streaming.rs`) and the wasm encoder already kept the two
+rates apart and were never wrong.
 
-**Why it happens:** `effective_audio_sample_rate` (`pack.rs:1160`) is
-documented as *"the effective audio sample rate **to store in the
-header**"* and returns a hardcoded 48000 for Opus, which is correct for
-its stated purpose — on the ffmpeg path libopus really has resampled the
-audio. On the `--from-zmbc` path there is no ffmpeg: `pack.rs:~1520`
-decodes the source FLAC to PCM and slices it at `src_sample_rate`,
-pushing raw s16le at the ORIGINAL rate. But `pack.rs:1681` passes that
-header-intended 48000 down as the *source* rate, and the resampler gate
-at `audio.rs:483` reads `source_rate == OPUS_SAMPLE_RATE` and concludes
-no resampling is needed.
+**Test:** `e2e_from_zmbc_opus_resamples_non_48k_source` — a 44.1 kHz /
+60 fps / 440 Hz-sine `.zmbc` re-encoded to Opus with
+`--keyframe-interval 4`, decoded back through an independent §6.35 oracle.
+Each 4-frame GOP holds 2940 source samples and owns a 3200-sample slot;
+resampled it fills the slot, unresampled the last 260 samples are the pad.
+The test asserts the header's 48 kHz, the per-GOP R.8 sample count, and
+that the **last 5 ms carries signal** — the sample count alone cannot catch
+this (the pad keeps the slot full, which is exactly why `verify` stayed
+green and why the original sketch's proposed assertion would not have
+worked). Mutation-verified: with the fix reverted the tail RMS is 71 against
+5428 over the whole GOP.
 
-So 44100 Hz PCM is handed to a 48000 Hz Opus encoder as if it were
-already 48 kHz: the audio plays **~8.8% fast** (48000/44100), and because
-each GOP's timeline slot is still sized from the video framerate, the
-short stream is silence-padded to fit — roughly 8.8% silence per GOP,
-i.e. a periodic gap rather than one continuous drift.
-
-**Fix sketch:** the header value and the source rate are two different
-quantities and must stop sharing one call. Pass `src_sample_rate`
-unchanged into the encode path and let `encode_opus_gop` resample from it,
-keeping `effective_audio_sample_rate` for the header field alone. The
-resampler already exists and is phase-correct across GOP boundaries
-(`Resampler::at_input_offset`, §F8), so this is a plumbing fix, not new
-DSP.
-
-**Test:** the bug is invisible to every current test because no fixture
-exercises `--from-zmbc` with non-48 kHz audio into Opus. Add one that
-asserts the GOP's decoded sample count matches its R.8 span — the same
-invariant `verify` already enforces, which would have caught this.
+**Also corrected:** `docs/FORMAT.md`'s header table now states that
+`Audio Sample Rate` is the rate of the **stored** stream — always 48000 for
+Opus — since the bare "u32 LE, Hz" was the ambiguity the bug lived in; and
+`e2e_opus_audio_pipeline.rs`'s sample-rate note, which claimed the header
+field held the *source* rate.
 
 **Cross-references:** `crates/zmbc-encoder/src/pack.rs`
-(`effective_audio_sample_rate`, the `--from-zmbc` audio slice),
-`crates/zmbc-encoder/src/audio.rs` (`encode_opus_gop`, `Resampler`),
-`docs/OPUS.md` (R.8 span arithmetic).
+(`effective_audio_sample_rate`, `write_zmbc_reencode`),
+`crates/zmbc-encoder/src/audio.rs` (`encode_gop_opus_raw`, `Resampler`),
+`docs/FORMAT.md` (§6.35 writer contract, R.8 span arithmetic).
 
 ---
 

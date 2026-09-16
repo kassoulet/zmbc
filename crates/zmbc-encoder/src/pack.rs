@@ -1731,11 +1731,7 @@ fn run_encode_from_zmbc(
         emit_footer,
         interval,
         force_keyframes,
-        if has_audio {
-            effective_audio_sample_rate(audio_codec, src_sample_rate)
-        } else {
-            0
-        },
+        if has_audio { src_sample_rate } else { 0 },
         if has_audio { src_channels } else { 0 },
         &palettes,
         zstd_level,
@@ -1977,7 +1973,13 @@ fn write_zmbc_reencode(
     emit_footer: bool,
     interval_frames: usize,
     forced_keyframes: &[usize],
-    audio_sample_rate: u32,
+    // The rate the `audio_slices` PCM is actually at — NOT the rate that goes
+    // in the header. For Opus the stored stream is always 48 kHz
+    // (`effective_audio_sample_rate`, applied below) while the slices stay at
+    // the source rate and `encode_gop_opus_raw` resamples them; conflating the
+    // two handed 44.1 kHz PCM to a 48 kHz encoder as if it were already
+    // resampled, and the audio played ~8.8% fast.
+    source_audio_sample_rate: u32,
     audio_channels: u8,
     palettes: &Pal8PaletteMap,
     zstd_level: i32,
@@ -1999,7 +2001,7 @@ fn write_zmbc_reencode(
         compression,
         audio_codec,
         audio_channels,
-        audio_sample_rate,
+        effective_audio_sample_rate(audio_codec, source_audio_sample_rate),
         framerate,
         raw_frames.len() as u32,
         emit_footer,
@@ -2162,7 +2164,7 @@ fn write_zmbc_reencode(
                             source_frames_before: cumulative_samples(
                                 *gop_start_frame,
                                 framerate,
-                                audio_sample_rate,
+                                source_audio_sample_rate,
                             ) as u64,
                             // R.8 span of this GOP's frames at 48 kHz — the
                             // slot the player will schedule for it.
@@ -2179,7 +2181,7 @@ fn write_zmbc_reencode(
                         };
                         splice_gop_atomic_audio(
                             audio_data,
-                            audio_sample_rate,
+                            source_audio_sample_rate,
                             audio_channels,
                             AUDIO_BITS_PER_SAMPLE,
                             audio_codec,

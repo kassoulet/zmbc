@@ -12,12 +12,14 @@
 //! test-tones).
 //!
 //! **Sample rate note:** The `opus` crate's `Decoder::new()` only accepts
-//! 8000/12000/16000/24000/48000 Hz. ffmpeg's libopus auto-resamples the
-//! source (e.g. 44100 → 48000 Hz) internally, and the decoder must match.
-//! Both the test and the player's `new_opus` use the canonical 48000 Hz
-//! rate — the header's `audio_sample_rate` is the *source* rate and is
-//! only consulted for the global framerate-based per-frame sample math
-//! (R.8 floor math), not for Opus decode.
+//! 8000/12000/16000/24000/48000 Hz, so every Opus stream is resampled to
+//! 48000 Hz before encoding — by ffmpeg's libopus on the `--from-video`
+//! path, by `encode_gop_opus_raw`'s own `Resampler` on `--from-zmbc`.
+//! An Opus header therefore records 48000 Hz, the rate of the **stored**
+//! stream, never the source rate (`effective_audio_sample_rate`); the
+//! source rate is a separate quantity that only the encode path sees.
+//! Both the test and the player's `new_opus` decode at that canonical rate.
+//! Conflating the two is — see `e2e_from_zmbc_recompress.rs`.
 //!
 //! The test skips cleanly when ffmpeg/ffprobe/cargo/libopus are missing or
 //! the fixture is absent — no CI dependency on external tools beyond what
