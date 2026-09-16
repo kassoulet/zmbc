@@ -1498,17 +1498,28 @@ pub fn raw_to_rgba_into(raw: &[u8], bpp: u8, palette: &[u8; 768], dest: &mut [u8
             }
         }
         24 => {
+            // Bitwise 32-bit register construction for 24-bpp BGR -> RGBA conversion.
             for (chunk, out_chunk) in raw.chunks_exact(3).zip(dest.chunks_exact_mut(4)) {
                 let chunk_arr: &[u8; 3] = chunk.try_into().unwrap();
                 let out_arr: &mut [u8; 4] = out_chunk.try_into().unwrap();
-                *out_arr = [chunk_arr[2], chunk_arr[1], chunk_arr[0], 255];
+                let out_p = (chunk_arr[2] as u32)
+                    | ((chunk_arr[1] as u32) << 8)
+                    | ((chunk_arr[0] as u32) << 16)
+                    | 0xFF00_0000;
+                *out_arr = out_p.to_le_bytes();
             }
         }
         32 => {
+            // Packed 32-bit integer register bitwise shuffle for 32-bpp BGRX -> RGBA conversion.
             for (chunk, out_chunk) in raw.chunks_exact(4).zip(dest.chunks_exact_mut(4)) {
                 let chunk_arr: &[u8; 4] = chunk.try_into().unwrap();
                 let out_arr: &mut [u8; 4] = out_chunk.try_into().unwrap();
-                *out_arr = [chunk_arr[2], chunk_arr[1], chunk_arr[0], 255];
+                let p = u32::from_le_bytes(*chunk_arr);
+                let out_p = 0xFF00_0000
+                    | ((p & 0x00FF_0000) >> 16)
+                    | (p & 0x0000_FF00)
+                    | ((p & 0x0000_00FF) << 16);
+                *out_arr = out_p.to_le_bytes();
             }
         }
         _ => {}

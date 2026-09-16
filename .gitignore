@@ -52,10 +52,10 @@ frontend/zmbc-web-platform/test-results/
 .venv/
 
 # ── Generated test fixtures and artifacts ──────────────────────────────────
-fixture.zmbc
-minimal.avi
-tiny_audio.zmbc
-data/
+/fixture.zmbc
+/minimal.avi
+/tiny_audio.zmbc
+/data/
 test-results/
 zmbc-inspect/inspect_test*.html
 

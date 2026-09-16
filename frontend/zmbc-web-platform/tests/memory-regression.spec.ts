@@ -20,9 +20,10 @@
 
 import { test, expect } from "@playwright/test";
 import { createHmac } from "crypto";
-import { readFileSync } from "fs";
+import { existsSync, readFileSync, writeFileSync } from "fs";
 import { resolve } from "path";
 import { fileURLToPath } from "url";
+import { buildMinimalAvi } from "./_avi-fixtures";
 
 const __dirname = fileURLToPath(new URL(".", import.meta.url));
 
@@ -31,6 +32,9 @@ const MOCK_SECRET = "zmbc-mock-auth-dev-secret-2026";
 
 /** Path to the test AVI fixture (pal8, 4×1, single keyframe). */
 const TEST_AVI = resolve(__dirname, "fixtures", "minimal.avi");
+if (!existsSync(TEST_AVI)) {
+  writeFileSync(TEST_AVI, buildMinimalAvi());
+}
 
 /** Path to the test .zmbc fixture (3-frame pal8 GOP, no audio). */
 const TEST_ZMBC = resolve(__dirname, "fixtures", "gop_3frames.zmbc");
