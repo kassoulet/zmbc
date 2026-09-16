@@ -17,6 +17,7 @@ import type { AudioPlayer } from "./audio";
 import type { Decoder } from "./decoder";
 import { DetailsOverlayRenderer, type DetailsOverlayTab } from "./details-overlay";
 import { gopTraceStats } from "./gop-trace";
+import { paceTraceStats } from "./pace-trace";
 import { DEFAULT_FETCH_POLICY } from "./fetch-policy";
 import type { DecoderFetchPolicy } from "./fetch-policy";
 import { saveFetchPolicy } from "./user-preferences";
@@ -149,6 +150,7 @@ export class DetailsOverlayController {
         // Boundary health comes from the trace module rather than a second set
         // of counters, so the overlay and the console cannot disagree.
         gopStats: gopTraceStats(),
+        paceStats: paceTraceStats(),
         fileBytes: decoder.fileBytes,
         missedFrames: decoder.missedFrames,
       });

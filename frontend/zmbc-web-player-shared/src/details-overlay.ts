@@ -9,6 +9,7 @@
 
 import type { AudioTimelineDiagnostics } from "./audio";
 import type { GopTraceStats } from "./gop-trace";
+import type { PaceTraceStats } from "./pace-trace";
 import { GOP_STALL_WARN_MS } from "./gop-trace";
 import type { HeaderInfo } from "./decoder";
 import { pixelFormatLabel, audioLabel, compressionLabel, aspectRatioLabel } from "./format-helpers";
@@ -157,6 +158,8 @@ export interface DetailsOverlayData {
   audioBackend?: "webcodecs" | "unavailable";
   /** Boundary health from `gopTraceStats()`. */
   gopStats?: GopTraceStats;
+  /** Play-loop pacing health from `paceTraceStats()`. */
+  paceStats?: PaceTraceStats;
   /** Total compressed size of the file, when known. */
   fileBytes?: number;
   /** Number of frames that were skipped/dropped (not decoded/presented). */
@@ -178,6 +181,28 @@ function formatBytes(n: number): string {
   if (n < 1024 * 1024) return `${(n / 1024).toFixed(0)} KB`;
   if (n < 1024 * 1024 * 1024) return `${(n / (1024 * 1024)).toFixed(1)} MB`;
   return `${(n / (1024 * 1024 * 1024)).toFixed(2)} GB`;
+}
+
+/** Pacing verdict: whether the picture is actually advancing one frame per
+ *  frame interval, and what it did about falling behind.
+ *
+ *  `resyncs` is the one to read: it counts the times the audio clock snapped
+ *  the picture forward, i.e. the visible jumps a viewer reports as stutter.
+ *  Late ticks alone are normal on any machine. */
+function formatPacing(p: PaceTraceStats | undefined): string {
+  if (!p) return "—";
+  if (p.late === 0 && p.resyncs === 0) {
+    return `<span style="color:#44aa66">keeping up</span>`;
+  }
+  const late = `${p.late} late`;
+  if (p.resyncs === 0) {
+    return `${late} <span class="details-note">(p95 ${p.p95LateMs.toFixed(0)} ms, absorbed)</span>`;
+  }
+  return (
+    `${late} · <span style="color:#dd6644">${p.resyncs} resync` +
+    `</span> <span class="details-note">(${p.resyncFrames} frames skipped,` +
+    ` max jump ${p.maxResyncJump})</span>`
+  );
 }
 
 /** Sustained decode rate implied by the rolling window, as a display string.
@@ -335,6 +360,7 @@ export class DetailsOverlayRenderer {
     setText("dov-render", formatLatencyStats(data.renderTimes));
     setText("dov-present", formatLatencyStats(data.presentTimes));
     setHtml("dov-frame-budget", formatFrameBudget(data));
+    setHtml("dov-pacing", formatPacing(data.paceStats));
     setText("dov-samples", String(data.decodeTimes.length));
     setText("dov-dropped-frames", String(data.missedFrames ?? 0));
     setText("dov-frame-buf", String(data.frameQueueLen));
@@ -643,6 +669,10 @@ ${row("Crossed", `${g.boundaries}`)}${row(
         <div class="details-row">
           <span class="details-label">Frame budget</span>
           <span class="details-value" id="dov-frame-budget">${formatFrameBudget(data)}</span>
+        </div>
+        <div class="details-row">
+          <span class="details-label">Pacing</span>
+          <span class="details-value" id="dov-pacing">${formatPacing(data.paceStats)}</span>
         </div>
         <div class="details-row">
           <span class="details-label">Samples</span>

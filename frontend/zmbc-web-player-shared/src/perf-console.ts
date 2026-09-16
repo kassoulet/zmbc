@@ -18,6 +18,7 @@
  * without anyone having to find a flag first. `?perf=0` turns them off.
  */
 import type { GopTraceStats } from "./gop-trace";
+import type { PaceTraceStats } from "./pace-trace";
 
 /** Prefix on every line, so a session's output greps out of a noisy console. */
 const TAG = "[zmbc perf]";
@@ -107,6 +108,8 @@ export interface PerfSnapshot {
   renderTimes: readonly number[];
   presentTimes: readonly number[];
   gopStats?: GopTraceStats;
+  /** Play-loop pacing health from `paceTraceStats()`. */
+  paceStats?: PaceTraceStats;
   /** Bytes/second over the decoder's sliding window. */
   bandwidthEstimate: number;
   gopCacheSize: number;
@@ -152,6 +155,15 @@ export function formatPerfSummary(s: PerfSnapshot): string {
       `gop ${g.boundaries}x p95 ${g.p95Ms.toFixed(0)}ms` +
         (g.stalls > 0 ? ` ${g.stalls} STALLS` : "") +
         (g.silentGops > 0 ? ` ${g.silentGops} SILENT` : ""),
+    );
+  }
+  // Pacing before the network: a viewer's "it stutters" is far more often
+  // this than bandwidth, and a resync is the line that says so.
+  const p = s.paceStats;
+  if (p && (p.late > 0 || p.resyncs > 0)) {
+    parts.push(
+      `pace ${p.late} late` +
+        (p.resyncs > 0 ? ` ${p.resyncs} RESYNC (${p.resyncFrames}f skipped)` : ""),
     );
   }
   if (s.bandwidthEstimate > 0) {

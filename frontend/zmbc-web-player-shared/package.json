@@ -23,7 +23,8 @@
     "./meta-stamp": "./src/meta-stamp.ts",
     "./fetch-trace": "./src/fetch-trace.ts",
     "./fetch-policy": "./src/fetch-policy.ts",
-    "./perf-console": "./src/perf-console.ts"
+    "./perf-console": "./src/perf-console.ts",
+    "./pace-trace": "./src/pace-trace.ts"
   },
   "dependencies": {
     "zmbc-decoder-wasm": "file:../zmbc-web-platform/pkg"

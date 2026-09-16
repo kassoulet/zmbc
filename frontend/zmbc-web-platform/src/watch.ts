@@ -13,6 +13,13 @@ import { CRTPreset, ScalingMode, SCALING_MODES, scalingModeLabel } from "zmbc-we
 import { installAudioTraceHook } from "zmbc-web-player-shared/audio";
 import { installFetchTraceHook, traceFetch } from "zmbc-web-player-shared/fetch-trace";
 import { installGopTraceHook, gopTraceStats } from "zmbc-web-player-shared/gop-trace";
+import {
+  installPaceTraceHook,
+  tracePace,
+  tracePaceReset,
+  tracePaceSummary,
+  paceTraceStats,
+} from "zmbc-web-player-shared/pace-trace";
 import { AudioTimeline, type AudioTimelineHost } from "zmbc-web-player-shared/audio-timeline";
 import { DetailsOverlayController } from "zmbc-web-player-shared/details-overlay-controller";
 import { gopAudioOffset, resyncFrame } from "zmbc-web-player-shared/audio-sync";
@@ -304,6 +311,8 @@ class WatchApp {
   /** Removes the `__zmbcFetchTrace()` console hook on destroy. */
   private _fetchTraceCleanup: (() => void) | null = null;
   private _gopTraceCleanup: (() => void) | null = null;
+  /** Removes the `__zmbcPaceTrace()` console hook on destroy. */
+  private _paceTraceCleanup: (() => void) | null = null;
 
   /** Live view of this app for `AudioTimeline`. Getters, not values, so the
    *  timeline reads current state rather than a construction-time snapshot. */
@@ -502,6 +511,7 @@ class WatchApp {
     this._audioTraceCleanup = installAudioTraceHook(this.timeline.audio);
     this._fetchTraceCleanup = installFetchTraceHook();
     this._gopTraceCleanup = installGopTraceHook();
+    this._paceTraceCleanup = installPaceTraceHook();
     this.decoder.setAudioReadyCallback(this.timeline.onAudioReady);
   }
 
@@ -840,6 +850,7 @@ class WatchApp {
    *  the gate explicitly via `timeline.openGate()`. */
   private startPlayLoop(): void {
     this.lastFrameTime = performance.now();
+    tracePaceReset(`${this.header?.width}x${this.header?.height}@${this._intervalMs().toFixed(1)}ms`);
     this._perfConsole.start();
     this.loop();
   }
@@ -870,6 +881,9 @@ class WatchApp {
     // has nothing new to report and should not keep writing to the console.
     this._perfConsole.emit();
     this._perfConsole.stop();
+    // Pacing verdict for the stretch just played, while the numbers still
+    // refer to it — a summary printed only at teardown mixes every stretch.
+    tracePaceSummary(true);
     this.updatePlayButton();
     this.timeline.stopBackground();
     // Suspend the AudioContext — otherwise the current GOP's audio keeps
@@ -892,6 +906,12 @@ class WatchApp {
     }
   }
 
+  /** One frame interval in ms, or 0 before the header is known. */
+  private _intervalMs(): number {
+    if (!this.header || this.header.framerate_num === 0) return 0;
+    return (1000 * this.header.framerate_den) / this.header.framerate_num;
+  }
+
   private loop(): void {
     if (!this.playing || !this.header) return;
 
@@ -900,6 +920,12 @@ class WatchApp {
     // during a single async `showFrame` (which awaits range-request + WASM
     // decode), causing concurrent mutations of the Decoder's streaming state.
     if (this._decodingFrame) {
+      // Only a *late* tick is worth recording: rAF runs at the display rate,
+      // which is routinely faster than the frame rate, so most blocked ticks
+      // are simply the loop being asked before it was due.
+      if (this._intervalMs() > 0 && performance.now() - this.lastFrameTime >= this._intervalMs()) {
+        tracePace({ kind: "blocked", frame: this.currentFrame });
+      }
       this.animId = requestAnimationFrame(() => this.loop());
       return;
     }
@@ -914,27 +940,79 @@ class WatchApp {
       return;
     }
 
-    const interval = (1000 * this.header.framerate_den) / this.header.framerate_num;
+    const interval = this._intervalMs();
     const now = performance.now();
+    const elapsed = now - this.lastFrameTime;
 
-    if (now - this.lastFrameTime >= interval) {
+    if (elapsed >= interval) {
       const max = this.decoder.frameCount;
+      // A tick that arrives more than one interval late means the picture
+      // stood still for the difference. Consume those missed intervals here
+      // rather than discarding them: `lastFrameTime` re-bases below as if the
+      // tick were on time, so a `+1` advance would leave the picture
+      // permanently one frame behind real time for every late tick. The audio
+      // clock keeps real time regardless, so that debt accumulated until
+      // `resyncFrame` discharged it in one >=4-frame lurch (the threshold is
+      // MAX_AV_DRIFT_FRAMES = 3, so a snap is never smaller than 4 frames).
+      //
+      // Catching up turns that into a 1-frame skip at the moment of lateness,
+      // which is far less perceptible and stops the debt from building.
+      //
+      // Measured on the 384x272 50.12 fps capture, interleaved A/B under
+      // identical load (same boundary and stall counts in both arms):
+      // Firefox went from 3-4 snaps / 13-16 frames lurched per 25 s to zero,
+      // and a LOADED Chromium from 9-15 snaps / 38-60 frames to zero. This is
+      // not a Firefox bug — Firefox reaches the threshold on an idle machine
+      // because its per-frame cost runs 2-3x Chromium's, and Chromium reaches
+      // it too once the machine is busy.
+      const missed = Math.floor(elapsed / interval) - 1;
+      // Bounded by half the decoder's resident window: a larger jump would
+      // land outside it and cost batch pulls, making the next tick later
+      // still. Past that the deficit is a real stall (a long GOP open, a
+      // hidden tab), which `resyncFrame` is the right instrument for.
+      // Never skip past the final frame: the clamp keeps a catch-up from
+      // ending playback early and dropping the last frames of the file.
+      const framesLeft = Math.max(0, max - 1 - (this.currentFrame + 1));
+      const catchUp = Math.min(missed, Decoder.WINDOW_FRAMES / 2, framesLeft);
+      if (missed >= 1) {
+        tracePace({
+          kind: "late",
+          frame: this.currentFrame,
+          lateMs: elapsed - interval,
+          frames: missed,
+          detail: catchUp < missed ? `caught up ${catchUp} (capped)` : `caught up ${catchUp}`,
+        });
+      }
+
+      const wallTarget = this.currentFrame + 1 + catchUp;
       // Reconcile against the audio clock before advancing. Inert while A/V
       // agree within MAX_AV_DRIFT_FRAMES; past that the audio clock wins, so a
       // late GOP's epoch shift cannot become permanent drift. See resyncFrame.
       const target = resyncFrame({
         currentFrame: this.currentFrame,
-        wallTarget: this.currentFrame + 1,
+        wallTarget,
         audioPosition: this.audio.mediaPosition,
         framerateNum: this.header.framerate_num,
         framerateDen: this.header.framerate_den,
       });
+      if (target > wallTarget) {
+        // The audio clock won and the picture is about to jump. Recorded
+        // because this is the *visible* symptom of falling behind, and a jump
+        // can land outside the decoder's resident window — costing batch
+        // pulls that make the next tick later still.
+        tracePace({
+          kind: "resync",
+          frame: this.currentFrame,
+          toFrame: target,
+          frames: target - wallTarget,
+        });
+      }
       if (target >= max) {
         this.pause();
         return;
       }
       this.currentFrame = target;
-      this.lastFrameTime = now - ((now - this.lastFrameTime) % interval);
+      this.lastFrameTime = now - (elapsed % interval);
       this.showFrame(this.currentFrame, true).catch((e) => showError(`Decode error: ${e.message}`));
     }
 
@@ -1325,6 +1403,10 @@ class WatchApp {
       this._gopTraceCleanup();
       this._gopTraceCleanup = null;
     }
+    if (this._paceTraceCleanup) {
+      this._paceTraceCleanup();
+      this._paceTraceCleanup = null;
+    }
     this.audio.close();
     // Release the WebGL context — wasm-bindgen objects aren't the only
     // thing that isn't GC'd: browsers cap live WebGL contexts and force-lose
@@ -1369,6 +1451,7 @@ class WatchApp {
       renderTimes: this._renderTimes,
       presentTimes: this._presentTimes,
       gopStats: gopTraceStats(),
+      paceStats: paceTraceStats(),
       bandwidthEstimate: this.decoder.bandwidthEstimate,
       gopCacheSize: this.decoder.gopCacheSize,
       frameQueueLen: this.decoder.frameQueueLength,
