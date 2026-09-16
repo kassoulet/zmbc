@@ -35,7 +35,7 @@ const __dirname = fileURLToPath(new URL(".", import.meta.url));
 const TEST_ZMBC = resolve(__dirname, "fixtures", "gop_3frames.zmbc");
 
 /** Path to the .zmbc fixture with FLAC audio (16×16 pal8, 30 frames, mono 48 kHz). */
-const TEST_ZMBC_AUDIO = resolve(__dirname, "fixtures", "tiny_audio.zmbc");
+const TEST_ZMBC_AUDIO = resolve(__dirname, "fixtures", "tiny_opus_8gops.zmbc");
 
 /** Read the fixtures for route interception. */
 const ZMBC_BODY = readFileSync(TEST_ZMBC);
@@ -43,7 +43,7 @@ const ZMBC_AUDIO_BODY = readFileSync(TEST_ZMBC_AUDIO);
 
 /**
  * Audio-fixture bytes with the header framerate patched from 60/1 to 6/1.
- * `tiny_audio.zmbc` is 30 frames, so at its real 60 fps it plays dry in
+ * `tiny_opus_8gops.zmbc` is 30 frames, so at its real 60 fps it plays dry in
  * ~0.5 s and the end-of-video path auto-pauses (which also suspends the
  * AudioContext) — that makes the running/suspended assertions racy. At
  * 6 fps the same 30 frames give a ~5 s deterministic runway. Only
@@ -63,7 +63,7 @@ const ZMBC_AUDIO_BODY_SLOW = (() => {
   // test would validate nothing. Fail loudly instead.
   if (buf.toString("ascii", 0, 4) !== "ZMBC" || buf.readUInt32LE(4) !== 32) {
     throw new Error(
-      "tiny_audio.zmbc is not chunked-format ZMBC — header-patch offsets are wrong",
+      "tiny_opus_8gops.zmbc is not chunked-format ZMBC — header-patch offsets are wrong",
     );
   }
   buf.writeUInt32LE(6, 27);
@@ -145,7 +145,7 @@ test.describe("watch page — audio pause/resume (OPUS-REVIEW finding 3)", () =>
     test.setTimeout(60_000);
 
     await serveZmbcWithRangeSupport(page, ZMBC_AUDIO_BODY_SLOW);
-    await page.goto("/#/watch?url=/fixtures/tiny_audio.zmbc");
+    await page.goto("/#/watch?url=/fixtures/tiny_opus_8gops.zmbc");
     await waitForWatchLoaded(page);
 
     // The details overlay exposes live AudioPlayer state in the "Audio ctx"

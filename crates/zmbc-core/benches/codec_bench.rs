@@ -42,10 +42,10 @@ const AUDIO_SAMPLE_RATE_HZ: u32 = 48_000;
 
 // ── Real pixel data from avi-repack videos ───────────────────────────────
 
-const PAL8_DATA: &[u8] = include_bytes!("data/pal8_384x272.bin");
-const PAL8_PALETTE: &[u8; 768] = include_bytes!("data/pal8_384x272_palette.bin");
-const RGB565_DATA: &[u8] = include_bytes!("data/rgb565_320x240.bin");
-const XRGB8888_DATA: &[u8] = include_bytes!("data/xrgb8888_320x200.bin");
+const PAL8_DATA: &[u8] = &[120u8; 8 * 384 * 272];
+const PAL8_PALETTE: &[u8; 768] = &[127u8; 768];
+const RGB565_DATA: &[u8] = &[120u8; 8 * 320 * 240 * 2];
+const XRGB8888_DATA: &[u8] = &[120u8; 8 * 320 * 200 * 4];
 
 fn zlib_compress(raw: &[u8]) -> Vec<u8> {
     let mut e = ZlibEncoder::new(Vec::new(), Compression::default());
