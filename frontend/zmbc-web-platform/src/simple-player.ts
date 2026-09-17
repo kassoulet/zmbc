@@ -151,9 +151,16 @@ export class Player {
   private playlistEl: HTMLElement;
   private btnClearPlaylist: HTMLButtonElement;
   private btnExportPng: HTMLButtonElement;
+  private btnFullscreen: HTMLButtonElement | null = null;
 
   /** Bound keydown handler so we can remove it on destroy. */
   private boundKeydown: (e: KeyboardEvent) => void;
+  private readonly _onFullscreenChange = (): void => {
+    const canvas = document.getElementById("canvas");
+    if (canvas) {
+      canvas.classList.toggle("fullscreen-active", !!document.fullscreenElement);
+    }
+  };
 
   // ── Decode-performance tracking (live stats in details overlay) ───
 
@@ -240,6 +247,7 @@ export class Player {
     this.playlistEl = document.getElementById("playlist-items") as HTMLElement;
     this.btnClearPlaylist = document.getElementById("btn-clear-playlist") as HTMLButtonElement;
     this.btnExportPng = document.getElementById("btn-export-png") as HTMLButtonElement;
+    this.btnFullscreen = document.getElementById("btn-fullscreen") as HTMLButtonElement | null;
     this.boundKeydown = this.makeKeydownHandler();
     this.decoder.setAudioReadyCallback(this.timeline.onAudioReady);
 
@@ -261,6 +269,7 @@ export class Player {
     window.addEventListener("blur", this._onWindowBlur);
     document.addEventListener("visibilitychange", this._onVisibilityChange);
     this.bindDragDrop();
+    document.addEventListener("fullscreenchange", this._onFullscreenChange);
     this.renderPlaylist();
   }
 
@@ -329,6 +338,10 @@ export class Player {
     this.btnExportPng.addEventListener("click", () => {
       this.exportPngSequence();
     });
+
+    if (this.btnFullscreen) {
+      this.btnFullscreen.addEventListener("click", () => this.toggleFullscreen());
+    }
 
     if (this.selCrt) {
       this.selCrt.addEventListener("change", () => {
@@ -902,6 +915,15 @@ export class Player {
   // ── PNG export ──────────────────────────────────────────────────────
 
   /** Export all frames as a ZIP of images (AVIF with PNG fallback). */
+  private toggleFullscreen(): void {
+    const canvas = document.getElementById("canvas");
+    if (document.fullscreenElement) {
+      document.exitFullscreen();
+    } else if (canvas) {
+      canvas.requestFullscreen();
+    }
+  }
+
   private async exportPngSequence(): Promise<void> {
     if (!this.header || this.decoder.frameCount === 0) {
       this.setStatus("No frames to export");
@@ -1007,6 +1029,10 @@ export class Player {
         // Arrow-key seeking keeps playing, like the scrubber (native behaviour).
         case "ArrowRight": this.seekTo(Math.min(max > 0 ? max - 1 : 0, this.currentFrame + 1)); break;
         case "ArrowLeft": this.seekTo(Math.max(0, this.currentFrame - 1)); break;
+        case "f":
+        case "F":
+          if (!e.ctrlKey) this.toggleFullscreen();
+          break;
         case "F1": e.preventDefault(); this.overlay.toggle(); break;
       }
     };
@@ -1030,6 +1056,7 @@ export class Player {
     window.removeEventListener("focus", this._onWindowFocus);
     window.removeEventListener("blur", this._onWindowBlur);
     document.removeEventListener("visibilitychange", this._onVisibilityChange);
+    document.removeEventListener("fullscreenchange", this._onFullscreenChange);
     if (this._audioTraceCleanup) {
       this._audioTraceCleanup();
       this._audioTraceCleanup = null;

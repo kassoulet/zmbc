@@ -66,6 +66,7 @@ const SIMPLE_PLAYER_HTML = `
       <input type="text" id="url-input" placeholder="https://example.com/demo.zmbc" />
       <button id="btn-load-url">Load URL</button>
       <button id="btn-export-png" title="Export all frames as ZIP of PNGs">📦 Export PNGs</button>
+      <button id="btn-fullscreen" class="control-btn" title="Toggle Fullscreen (F)" aria-label="Toggle Fullscreen">⛶</button>
       <label for="s-volume" class="volume-label" id="s-volume-label" title="Volume">🔊</label>
       <input type="range" id="s-volume" class="volume-slider" min="0" max="1" step="0.05" value="1" title="Volume">
       ${isCrtEnabled() ? `<label class="crt-label" for="sel-crt">CRT:</label>
