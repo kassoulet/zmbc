@@ -56,6 +56,27 @@ test.use({ video: "on" });
 /** CPU slowdown multipliers: a rate of N runs the renderer N times slower. */
 const CPU_THROTTLE_RATES = [2, 4, 8] as const;
 
+/** A minimal test manifest for the Opus fixture. */
+const TEST_MANIFEST = {
+  version: 1,
+  baseUrl: "./",
+  entries: [
+    {
+      url: "/fixtures/tiny_opus_8gops.zmbc",
+      title: "Opus Test Fixture",
+      width: 16,
+      height: 16,
+      frameCount: 30,
+      gopCount: 8,
+      framerateNum: 60,
+      framerateDen: 1,
+      pixelFormat: 0x20, // RGB555
+      compression: 1, // zstd
+      audioCodec: 1, // Opus
+    },
+  ],
+};
+
 /** Serve the fixture with real 206 Range responses, as the player requires. */
 async function serveFixture(page: Page): Promise<void> {
   await page.route("**/*.zmbc", async (route) => {
@@ -81,6 +102,16 @@ async function serveFixture(page: Page): Promise<void> {
       status: 200,
       contentType: "application/octet-stream",
       body: FIXTURE_BODY,
+    });
+  });
+
+  // Serve a mock manifest for the fallback metadata lookup.
+  // The watch page tries to load the catalog manifest to enrich metadata.
+  await page.route("**/manifest.json", async (route) => {
+    await route.fulfill({
+      status: 200,
+      contentType: "application/json",
+      body: JSON.stringify(TEST_MANIFEST),
     });
   });
 }
