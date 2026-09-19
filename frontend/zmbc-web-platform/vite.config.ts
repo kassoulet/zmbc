@@ -263,6 +263,12 @@ export default defineConfig({
     exclude: ["zmbc-decoder-wasm", "zmbc-encoder-wasm", "zmbc-web-player-shared"],
   },
   server: {
+    // Use polling instead of native file watching to avoid ENOSPC
+    // (inotify watcher limit) on systems with many watched files.
+    watch: {
+      usePolling: true,
+      interval: 1000,
+    },
     proxy: {
       // Catalog manifest comes from the S3 bucket key that nginx also serves
       // in prod/staging (`{OBJECT_KEY_PREFIX}manifest.json`, maintained by the
