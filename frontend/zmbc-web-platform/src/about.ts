@@ -229,6 +229,10 @@ export function renderAbout(container: HTMLElement): void {
 
   container.innerHTML = `
     <div class="about-page">
+      <div class="about-topbar">
+        <a href="#/" class="back-btn" aria-label="Back to Browse">←</a>
+      </div>
+
       <div class="about-hero">
         <div class="about-logo-wrapper">
           <div class="about-logo-glow"></div>

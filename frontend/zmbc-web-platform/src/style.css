@@ -5430,6 +5430,24 @@ html.colour-rainbow {
   background: var(--bg);
 }
 
+/* ── Top bar: back control above the hero ───────────────────────────── */
+
+/* `.about-page` centres its children, so the bar has to stretch itself to
+   push the button to the left edge. */
+.about-topbar {
+  display: flex;
+  align-self: stretch;
+  padding: 16px 24px 0;
+  box-sizing: border-box;
+}
+
+/* `.back-btn` is authored for <button>; this one is an <a> (real hash
+   navigation, like the "Back to Browse" control at the foot of the page),
+   so the link underline has to be suppressed. */
+.about-topbar .back-btn {
+  text-decoration: none;
+}
+
 /* ── Hero section: huge floating logo ───────────────────────────────── */
 
 .about-hero {
@@ -6120,6 +6138,10 @@ html.colour-rainbow {
 /* ── About page responsive ──────────────────────────────────────────── */
 
 @media (max-width: 640px) {
+  .about-topbar {
+    padding: 12px 16px 0;
+  }
+
   .about-hero {
     padding: 48px 16px 32px;
     min-height: 40vh;
@@ -6708,6 +6730,10 @@ html.colour-rainbow {
   .about-logo-glow {
     width: 140px;
     height: 140px;
+  }
+
+  .about-topbar {
+    padding: 10px 12px 0;
   }
 
   .about-hero {
