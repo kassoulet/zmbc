@@ -102,6 +102,7 @@ DEFAULT_CONFIG = {
     "av1_half_res": False,
     "data_dir": "./data",
     "incoming_dir": None,
+    "skip_existing": True,
 }
 
 
@@ -936,6 +937,31 @@ def log_path(data_dir: str, filename: str, stage: str) -> Path:
     return candidate
 
 
+def _outputs_exist(config: dict, filename: str, in_concat_group: bool = False) -> bool:
+    """Check if output files already exist for a given input filename.
+
+    Returns True if any enabled pipeline has completed output.
+    """
+    data_dir = Path(config["data_dir"])
+    stem = Path(filename).stem
+
+    # Individual outputs (not concat)
+    if not in_concat_group:
+        if config.get("mkv_enabled", True):
+            mkv_out = data_dir / "outputs" / "youtube-upload" / f"{stem}.mkv"
+            if mkv_out.is_file():
+                return True
+        if config.get("zmbc_enabled", True):
+            zmbc_out = data_dir / "outputs" / "lowres-stream" / f"{stem}.zmbc"
+            if zmbc_out.is_file():
+                return True
+        if config.get("av1_enabled", True):
+            av1_out = data_dir / "outputs" / "av1-stream" / f"{stem}.av1.mkv"
+            if av1_out.is_file():
+                return True
+    return False
+
+
 def extract_avi_metadata(filepath: str) -> dict:
     """Use ffprobe to extract video metadata from an AVI file.
     Returns an EMPTY_META dict populated with whatever ffprobe reports.
@@ -1407,9 +1433,14 @@ async def scanner_loop(state: AppState, config: dict) -> None:
 
         # 3) Scan incoming dir for new files
         incoming_dir.mkdir(parents=True, exist_ok=True)
+        skip_existing = config.get("skip_existing", True)
         for f in sorted(incoming_dir.glob("*.avi")):
             name = f.name
             if name not in state.jobs:
+                # Check if outputs already exist (skip_existing feature)
+                if skip_existing and _outputs_exist(config, name, in_concat_group=False):
+                    state.log_event(name, "scanner", "skipped", error="outputs already exist")
+                    continue
                 job = Job(filename=name)
                 # Extract AVI metadata via ffprobe so the report has
                 # width/height/frame_count/fps immediately (doesn't depend
@@ -1482,6 +1513,30 @@ async def scanner_loop(state: AppState, config: dict) -> None:
                 for m in members
             )
             if all_confirmed:
+                # Check if concat outputs already exist (skip_existing feature)
+                skip_existing = config.get("skip_existing", True)
+                if skip_existing:
+                    safe_name = prod_name.replace(" ", "_").replace("/", "_").lower()
+                    outputs_dir = Path(config["data_dir"]) / "outputs"
+                    if config.get("zmbc_enabled", True):
+                        zmbc_concat_out = outputs_dir / "lowres-stream" / f"{safe_name}.zmbc"
+                        if zmbc_concat_out.is_file():
+                            log.info("skipping ZMBC concat for %s: output exists", prod_name)
+                            group.zmbc_state = "completed"
+                            group.zmbc_output = str(zmbc_concat_out)
+                    if config.get("mkv_concat_enabled", True):
+                        mkv_concat_out = outputs_dir / "youtube-upload" / f"{safe_name}.mkv"
+                        if mkv_concat_out.is_file():
+                            log.info("skipping MKV concat for %s: output exists", prod_name)
+                            group.mkv_concat_state = "completed"
+                            group.mkv_concat_output = str(mkv_concat_out)
+                    if config.get("av1_concat_enabled", True):
+                        av1_concat_out = outputs_dir / "av1-stream" / f"{safe_name}.av1.mkv"
+                        if av1_concat_out.is_file():
+                            log.info("skipping AV1 concat for %s: output exists", prod_name)
+                            group.av1_concat_state = "completed"
+                            group.av1_concat_output = str(av1_concat_out)
+
                 # Queue ZMBC concat
                 if config.get("zmbc_enabled", True) and group.zmbc_state == "waiting":
                     if prod_name not in state.concat_queued:
@@ -3458,6 +3513,9 @@ def create_app(state: AppState, config: dict) -> FastAPI:
         if av1_fiz in ("auto", "1", "0"):
             config["av1_force_integer_zoom"] = av1_fiz
 
+        # Skip existing files
+        config["skip_existing"] = form.get("skip_existing") == "on"
+
         # Save to YAML file
         try:
             save_config(config)
@@ -3476,7 +3534,7 @@ def create_app(state: AppState, config: dict) -> FastAPI:
             msg += f" Started {spawned} new worker(s)."
 
         state.log_event("settings", "system", "updated",
-            error=f"zstd_level={config['zstd_level']}, audio={config.get('concat_audio_codec','opus')}, mkv={config['mkv_enabled']}, zmbc={config['zmbc_enabled']}, av1={config['av1_enabled']}")
+            error=f"zstd_level={config['zstd_level']}, audio={config.get('concat_audio_codec','opus')}, mkv={config['mkv_enabled']}, zmbc={config['zmbc_enabled']}, av1={config['av1_enabled']}, skip_existing={config.get('skip_existing', True)}")
 
         return render_template("settings.html",
             request=request,
