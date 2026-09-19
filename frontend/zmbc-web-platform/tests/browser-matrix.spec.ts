@@ -107,7 +107,16 @@ async function serveFixture(page: Page): Promise<void> {
 
   // Serve a mock manifest for the fallback metadata lookup.
   // The watch page tries to load the catalog manifest to enrich metadata.
+  // In CI, Vite proxies /lowres-stream/manifest.json to RustFS (which doesn't exist).
+  // Mock both the direct manifest.json and the proxied path.
   await page.route("**/manifest.json", async (route) => {
+    await route.fulfill({
+      status: 200,
+      contentType: "application/json",
+      body: JSON.stringify(TEST_MANIFEST),
+    });
+  });
+  await page.route("**/lowres-stream/manifest.json", async (route) => {
     await route.fulfill({
       status: 200,
       contentType: "application/json",
