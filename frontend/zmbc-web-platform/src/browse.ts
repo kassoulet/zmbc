@@ -588,7 +588,8 @@ function renderFeaturedSection(
     const ratingHtml = popularityText
       ? `<span class="featured-rating">★ ${popularityText}</span>`
       : "";
-    return `<div class="featured-slide" data-id="${escapeHtml(entryId(entry))}" data-index="${idx}" role="button" tabindex="0">
+    const watchUrl = `#/watch?id=${encodeURIComponent(entryId(entry))}`;
+    return `<a class="featured-slide" href="${watchUrl}" data-id="${escapeHtml(entryId(entry))}" data-index="${idx}" tabindex="0">
       <div class="featured-slide-bg" style="${thumbStyle}"></div>
       <div class="featured-slide-overlay">
         <div class="featured-slide-content">
@@ -602,7 +603,7 @@ function renderFeaturedSection(
         </div>
       </div>
       ${idx === 0 ? '<div class="featured-indicator featured-indicator-active"></div>' : '<div class="featured-indicator"></div>'}
-    </div>`;
+    </a>`;
   }).join("");
 
   // Dots navigation.
@@ -644,19 +645,8 @@ function renderFeaturedSection(
   }
 
   // Click slide to watch — routed by the stable video id.
-  slides.forEach((slide) => {
-    const id = (slide as HTMLElement).dataset.id;
-    slide.addEventListener("click", () => {
-      if (id) navigate(`/watch?id=${encodeURIComponent(id)}`);
-    });
-    slide.addEventListener("keydown", (e: Event) => {
-      const ke = e as KeyboardEvent;
-      if (ke.key === "Enter" || ke.key === " ") {
-        ke.preventDefault();
-        if (id) navigate(`/watch?id=${encodeURIComponent(id)}`);
-      }
-    });
-  });
+  // Now that slides are <a> tags with href, browser handles navigation natively.
+  // Keyboard activation (Enter/Space) is handled natively by <a> for links.
 
   prevBtn.addEventListener("click", () => goToSlide(currentIndex - 1));
   nextBtn.addEventListener("click", () => goToSlide(currentIndex + 1));
@@ -1208,9 +1198,12 @@ function renderChips(): void {
 // ── Card building ──────────────────────────────────────────────────────
 
 function makeManifestCard(entry: ManifestEntry): HTMLElement {
-  const card = document.createElement("div");
+  const watchUrl = `#/watch?id=${encodeURIComponent(entryId(entry))}`;
+  const card = document.createElement("a");
   card.className = "card";
-  card.setAttribute("role", "button");
+  card.href = watchUrl;
+  // Accessibility: link role is implicit for <a>, but we keep tabIndex=0
+  // for focus styling consistency with the previous button-like behavior.
   card.tabIndex = 0;
 
   // Add a "seen" badge if the user has watched this video before.
@@ -1241,6 +1234,7 @@ function makeManifestCard(entry: ManifestEntry): HTMLElement {
     editBtn.textContent = "✏️";
     editBtn.addEventListener("click", (e) => {
       e.stopPropagation();
+      e.preventDefault();
       navigate(`/studio?id=${encodeURIComponent(entryId(entry))}`);
     });
     card.appendChild(editBtn);
@@ -1256,8 +1250,9 @@ function makeManifestCard(entry: ManifestEntry): HTMLElement {
     setupThumbgridCard(card, imgEl, entry.thumbnail, entry);
   }
 
-  const open = () => navigate(`/watch?id=${encodeURIComponent(entryId(entry))}`);
-  bindCardClick(card, open);
+  // Keyboard activation (Enter/Space) is handled natively by <a> for links.
+  // We only need to ensure the link is focusable (tabIndex=0 above).
+  // No custom click handler needed — the browser handles navigation via href.
   return card;
 }
 

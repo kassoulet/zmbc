@@ -239,16 +239,15 @@ describe("card rendering — manifest entries", () => {
     expect(c.querySelectorAll(".card")).toHaveLength(3);
   });
 
-  it("card click triggers navigate with the entry's stable id", async () => {
+  it("card is a link with the correct href to the entry's stable id", async () => {
     const url = "https://example.com/foo.zmbc";
     loadManifest.mockResolvedValue({ version: 1, entries: [{ url, title: "X" }] });
     const c = makeContainer();
     renderBrowse(c);
     await flush();
-    (c.querySelector(".card") as HTMLElement).click();
-    expect(navigate).toHaveBeenCalledWith(
-      `/watch?id=${encodeURIComponent(entryId({ url, title: "X" }))}`,
-    );
+    const card = c.querySelector(".card") as HTMLAnchorElement;
+    expect(card.tagName).toBe("A");
+    expect(card.href).toContain(`/watch?id=${encodeURIComponent(entryId({ url, title: "X" }))}`);
   });
 
   it("thumbnail is a thumbgrid div when provided, placeholder div otherwise", async () => {
