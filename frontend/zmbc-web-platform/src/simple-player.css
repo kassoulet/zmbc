@@ -29,6 +29,14 @@
   image-rendering: pixelated;
 }
 
+#app.simple-player canvas.fullscreen-active {
+  cursor: none;
+}
+
+#app.simple-player:fullscreen canvas {
+  cursor: none;
+}
+
 #controls {
   width: 100%;
   padding: 8px 16px;
