@@ -6,8 +6,7 @@ import "./simple-player.css";
 import { setupDropZone } from "zmbc-web-player-shared/dom-helpers";
 import { Decoder, HeaderInfo } from "zmbc-web-player-shared/decoder";
 import { Renderer } from "zmbc-web-player-shared/renderer";
-import { CRTPreset, ScalingMode } from "zmbc-web-player-shared/shaders";
-import { getPlayerScaling, savePlayerScaling } from "zmbc-web-player-shared/user-preferences";
+import { DisplayControls } from "zmbc-web-player-shared/display-controls";
 import { resolveFetchPolicy } from "zmbc-web-player-shared/fetch-policy";
 import type { DecoderFetchPolicy } from "zmbc-web-player-shared/fetch-policy";
 import { installAudioTraceHook } from "zmbc-web-player-shared/audio";
@@ -146,8 +145,8 @@ export class Player {
   private fileInput: HTMLInputElement;
   private urlInput: HTMLInputElement;
   private btnLoadUrl: HTMLButtonElement;
-  private selCrt: HTMLSelectElement | null;
-  private selScale: HTMLSelectElement | null;
+  /** Scale / aspect / CRT controls (shared with the watch page). */
+  private display: DisplayControls;
   private playlistEl: HTMLElement;
   private btnClearPlaylist: HTMLButtonElement;
   private btnExportPng: HTMLButtonElement;
@@ -237,13 +236,20 @@ export class Player {
     this.fileInput = document.getElementById("file-input") as HTMLInputElement;
     this.urlInput = document.getElementById("url-input") as HTMLInputElement;
     this.btnLoadUrl = document.getElementById("btn-load-url") as HTMLButtonElement;
-    this.selCrt = isCrtEnabled()
-      ? (document.getElementById("sel-crt") as HTMLSelectElement | null)
-      : null;
-    this.selScale = document.getElementById("sel-scale") as HTMLSelectElement | null;
-    // Restore the persisted scaling mode (the canvas re-fits on resize).
-    this.renderer.scalingMode = getPlayerScaling() as ScalingMode;
-    if (this.selScale) this.selScale.value = this.renderer.scalingMode;
+    // Persisted scale / aspect / CRT, keyboard S / A / C.
+    this.display = new DisplayControls({
+      renderer: this.renderer,
+      scaleSelect: document.getElementById("sel-scale") as HTMLSelectElement | null,
+      crtSelect: isCrtEnabled() ? (document.getElementById("sel-crt") as HTMLSelectElement | null) : null,
+      aspectButton: document.getElementById("btn-aspect") as HTMLButtonElement | null,
+      crtSettingsButton: document.getElementById("btn-crt-settings") as HTMLButtonElement | null,
+      crtPanel: document.getElementById("s-crt-panel"),
+      crtEnabled: isCrtEnabled(),
+      redraw: () => {
+        if (this.header) this.showFrame(this.currentFrame).catch(() => {});
+      },
+      notify: (msg) => this.setStatus(msg),
+    });
     this.playlistEl = document.getElementById("playlist-items") as HTMLElement;
     this.btnClearPlaylist = document.getElementById("btn-clear-playlist") as HTMLButtonElement;
     this.btnExportPng = document.getElementById("btn-export-png") as HTMLButtonElement;
@@ -343,26 +349,6 @@ export class Player {
       this.btnFullscreen.addEventListener("click", () => this.toggleFullscreen());
     }
 
-    if (this.selCrt) {
-      this.selCrt.addEventListener("change", () => {
-        this.renderer.crtPreset = this.selCrt!.value as CRTPreset;
-        this.showFrame(this.currentFrame);
-      });
-    }
-
-    // Scaling mode selector — re-fits the canvas and redraws the current
-    // frame with the new shader, then persists the choice.
-    if (this.selScale) {
-      this.selScale.addEventListener("change", () => {
-        const mode = this.selScale!.value as ScalingMode;
-        if (mode === this.renderer.scalingMode) return;
-        this.renderer.scalingMode = mode;
-        savePlayerScaling(mode);
-        this.renderer.resize();
-        this.showFrame(this.currentFrame);
-      });
-    }
-
     // Keyboard shortcuts
     document.addEventListener("keydown", this.boundKeydown);
   }
@@ -431,6 +417,7 @@ export class Player {
     // Pin viewport to the header's max dimensions so multi-res files
     // don't cause the canvas to resize between GOPs of different sizes.
     this.renderer.setViewport(this.header.width, this.header.height);
+    this.display.setVideo(this.header.width, this.header.height, this.header.display_aspect_ratio);
 
     this.currentFrame = 0;
     const fc = this.decoder.frameCount;
@@ -814,7 +801,8 @@ export class Player {
       streaming: this.decoder.streaming,
       audioBackend: this.decoder.audioBackend,
       scalingMode: this.renderer.scalingMode,
-      crtPreset: this.renderer.crtPreset,
+      crtPreset: this.renderer.crtDeluxe ? `deluxe:${this.renderer.crtDeluxe.preset}` : this.renderer.crtPreset,
+      pixelAspect: this.renderer.pixelAspectRatio,
       canvasW: store.w,
       canvasH: store.h,
       devicePixelRatio: typeof window === "undefined" ? 1 : window.devicePixelRatio,
@@ -1034,6 +1022,7 @@ export class Player {
           if (!e.ctrlKey) this.toggleFullscreen();
           break;
         case "F1": e.preventDefault(); this.overlay.toggle(); break;
+        default: if (this.display.handleKey(e)) e.preventDefault();
       }
     };
   }
@@ -1057,6 +1046,7 @@ export class Player {
     window.removeEventListener("blur", this._onWindowBlur);
     document.removeEventListener("visibilitychange", this._onVisibilityChange);
     document.removeEventListener("fullscreenchange", this._onFullscreenChange);
+    this.display.destroy();
     if (this._audioTraceCleanup) {
       this._audioTraceCleanup();
       this._audioTraceCleanup = null;

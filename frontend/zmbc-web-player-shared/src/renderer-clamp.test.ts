@@ -53,7 +53,10 @@ function createMockGL() {
     createTexture: vi.fn(() => ({})),
     bindTexture: vi.fn(), texParameteri: vi.fn(),
     activeTexture: vi.fn(), texImage2D: vi.fn(), texSubImage2D: vi.fn(),
-    uniform1i: vi.fn(), uniform2f: vi.fn(), useProgram: vi.fn(),
+    uniform1i: vi.fn(), uniform2f: vi.fn(),
+    uniform1f: vi.fn(),
+    uniform3f: vi.fn(),
+    uniform4f: vi.fn(), useProgram: vi.fn(),
     viewport: vi.fn(), bindFramebuffer: vi.fn(),
     drawArrays: vi.fn(),
   };

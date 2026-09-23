@@ -892,6 +892,12 @@ were removed; for historical AVI comparison, use the archived
 
 ### 6.5 Thumbnail grids — 4:3 cell rendering
 
+> **Player vs thumbnails.** Thumbnails always stretch to a fixed 4:3 cell
+> (below). The web *player* follows the header's `display_aspect_ratio`
+> instead: `PAR_4_3` stretches rows by 1.2 (320×200 → 4:3), `PAR_SQUARE`
+> shows stored pixels, and the viewer can force square pixels with the
+> 4:3 / 1:1 toggle (`Renderer.setPixelAspect`, `display-controls.ts`).
+
 Thumbnail contact sheets are generated in four places, all sharing one
 rendering rule so the studio slider, browse cards, and moderation view
 agree on what a GOP looks like:

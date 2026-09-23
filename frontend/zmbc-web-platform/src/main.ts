@@ -24,7 +24,7 @@ import { resolveFetchPolicy } from "zmbc-web-player-shared/fetch-policy";
 import { initColour, getCurrentColour, setColour, VALID_PRESETS, PRESET_LABELS, PRESET_SWATCH } from "zmbc-web-player-shared/colour";
 import { isMockAuthEnabled, renderAuthButton } from "./auth";
 import { isCrtEnabled, isUploadEnabled, isStudioEnabled, isLandingMode } from "./features";
-import { SCALING_MODES, scalingModeLabel } from "zmbc-web-player-shared/shaders";
+import { crtOptionsHtml, scaleOptionsHtml } from "zmbc-web-player-shared/display-controls";
 import { escapeHtml } from "zmbc-web-player-shared/dom";
 import { gitCommit, gitCommitUrl } from "virtual:zmbc-versions";
 
@@ -52,9 +52,10 @@ const SIMPLE_PLAYER_HTML = `
            to fill the viewport. -->
       <div class="scale-method" title="How the low-res frame is upscaled to the viewport">
         <label for="sel-scale" class="scale-method-label">Scale method</label>
-        <select id="sel-scale" class="control-select">
-          ${SCALING_MODES.map((m) => `<option value="${m}">${scalingModeLabel(m)}</option>`).join("")}
+        <select id="sel-scale" class="control-select" title="Scale method (S)">
+          ${scaleOptionsHtml()}
         </select>
+        <button id="btn-aspect" class="control-btn aspect-btn" hidden></button>
       </div>
     </div>
     <div id="status">
@@ -70,13 +71,11 @@ const SIMPLE_PLAYER_HTML = `
       <label for="s-volume" class="volume-label" id="s-volume-label" title="Volume">🔊</label>
       <input type="range" id="s-volume" class="volume-slider" min="0" max="1" step="0.05" value="1" title="Volume">
       ${isCrtEnabled() ? `<label class="crt-label" for="sel-crt">CRT:</label>
-      <select id="sel-crt">
-        <option value="off">Off</option>
-        <option value="scanline">Scanlines</option>
-        <option value="shadow-mask">Shadow Mask</option>
-        <option value="aperture-grille">Aperture Grille</option>
-        <option value="phosphor-rgb">Phosphor RGB</option>
-      </select>` : ""}
+      <select id="sel-crt" title="CRT emulation (C)">
+        ${crtOptionsHtml()}
+      </select>
+      <button id="btn-crt-settings" class="control-btn" title="CRT Deluxe settings" aria-label="CRT Deluxe settings" hidden>⚙</button>
+      <div id="s-crt-panel" class="crt-panel" hidden></div>` : ""}
     </div>
   </div>
   <div id="playlist">

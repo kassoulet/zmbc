@@ -317,6 +317,42 @@ describe("browse preferences", () => {
   });
 });
 
+// ── Player aspect + CRT ────────────────────────────────────────────────
+
+describe("player aspect and CRT", () => {
+  it("aspect defaults to auto and round-trips square", () => {
+    expect(mod!.getPlayerAspect()).toBe("auto");
+    mod!.savePlayerAspect("square");
+    expect(mod!.getPlayerAspect()).toBe("square");
+    mod!.savePlayerAspect("sideways");
+    expect(mod!.getPlayerAspect()).toBe("square");
+  });
+
+  it("CRT defaults to off and round-trips tier and Deluxe choices", () => {
+    expect(mod!.getPlayerCrt()).toBe("off");
+    mod!.savePlayerCrt("shadow-mask");
+    expect(mod!.getPlayerCrt()).toBe("shadow-mask");
+    mod!.savePlayerCrt("deluxe:crt-26");
+    expect(mod!.getPlayerCrt()).toBe("deluxe:crt-26");
+    mod!.savePlayerCrt("<script>");
+    expect(mod!.getPlayerCrt()).toBe("deluxe:crt-26");
+  });
+
+  it("Deluxe sliders are clamped on save and rejected when malformed", async () => {
+    expect(mod!.getPlayerCrtDeluxe()).toBeNull();
+    mod!.savePlayerCrtDeluxe({ details: 2, destruction: -1, curvature: 0.5 });
+    expect(mod!.getPlayerCrtDeluxe()).toEqual({ details: 1, destruction: 0, curvature: 0.5 });
+    seedPrefs({
+      version: 1,
+      watchHistory: [],
+      browse: { query: "", platforms: [], types: [], groups: [], visibility: "public" },
+      playerCrtDeluxe: { details: "x", destruction: 0, curvature: 0 },
+    });
+    await reset();
+    expect(mod!.getPlayerCrtDeluxe()).toBeNull();
+  });
+});
+
 // ── Player scaling mode ───────────────────────────────────────────────
 
 describe("player scaling mode", () => {
@@ -329,6 +365,8 @@ describe("player scaling mode", () => {
     expect(mod!.getPlayerScaling()).toBe("padding");
     mod!.savePlayerScaling("two-pass");
     expect(mod!.getPlayerScaling()).toBe("two-pass");
+    mod!.savePlayerScaling("smooth");
+    expect(mod!.getPlayerScaling()).toBe("smooth");
   });
 
   it("migrates the retired subpixel mode to two-pass, not to the default", async () => {

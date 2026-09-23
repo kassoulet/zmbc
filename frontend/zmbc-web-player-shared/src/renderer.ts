@@ -1,17 +1,28 @@
 /**
- * WebGL renderer with nearest-neighbor sampling, viewport scaling modes
- * (padding / integer+smooth) and CRT preset passthrough.
+ * WebGL renderer: viewport scaling (integer / sharp bilinear / smooth) with
+ * pixel-aspect correction, the source-space CRT tier, and the lazily
+ * compiled CRT Deluxe post-processing tier.
  */
 import {
   CRTPreset,
+  CRT_LITE_FRAGMENT,
   CRT_VERTEX,
-  crtFragmentShader,
+  CrtLiteParams,
+  crtParams,
   NEAREST_FRAGMENT,
   NEAREST_VERTEX,
   NOFLIP_VERTEX,
+  SCALING_TWOPASS_FRAGMENT,
   ScalingMode,
-  scalingFragmentShader,
 } from "./shaders";
+import {
+  CRT_DELUXE_BLEND_FRAGMENT,
+  CRT_DELUXE_POST_FRAGMENT,
+  CrtDeluxeSettings,
+  deluxeLiteParams,
+  deluxePostUniforms,
+  ghostMix,
+} from "./crt-deluxe";
 
 /** Main-thread cost of the most recent [`Renderer.uploadFrame`], in ms.
  *
@@ -34,41 +45,48 @@ export interface RenderTiming {
   drawMs: number;
 }
 
+/** An offscreen colour target (CRT Deluxe passes). */
+interface RenderTarget {
+  fbo: WebGLFramebuffer;
+  tex: WebGLTexture;
+  w: number;
+  h: number;
+}
+
+/** Lazily created CRT Deluxe GL state. */
+interface DeluxeState {
+  post: WebGLProgram;
+  blend: WebGLProgram;
+  postLoc: Record<string, WebGLUniformLocation | null>;
+  blendLoc: Record<string, WebGLUniformLocation | null>;
+  /** CRT-tier output. */
+  lite: RenderTarget;
+  /** Ghost accumulator ping-pong. */
+  accum: [RenderTarget, RenderTarget];
+  accumRead: number;
+  /** Accumulator contents are stale (resized / ghosting just enabled). */
+  accumFresh: boolean;
+}
+
 export class Renderer {
   private gl: WebGL2RenderingContext;
+  /** One-tap NEAREST program: integer scales and the Pi fast path. */
   private mainProgram: WebGLProgram;
-  /** CRT programs keyed by preset name. */
-  private crtPrograms: Map<string, WebGLProgram> = new Map();
-  /** Scaling programs keyed by `${mode}:${variant}` — variant is `direct`
-   *  (video texture → canvas, uses NEAREST_VERTEX) or `fbo` (video texture
-   *  → intermediate framebuffer, uses NOFLIP_VERTEX so the intermediate
-   *  matches the video texture's orientation for the CRT pass). */
-  private scalingPrograms: Map<string, WebGLProgram> = new Map();
-  private scalingTexLocs: Map<string, WebGLUniformLocation> = new Map();
-  private scalingVideoSizeLocs: Map<string, WebGLUniformLocation> = new Map();
-  private scalingCanvasSizeLocs: Map<string, WebGLUniformLocation> = new Map();
-  /** Intermediate framebuffer + texture: the scaling pass renders here when
-   *  a fractional scaling mode is combined with a CRT preset, so the CRT
-   *  scanlines/masks land on output pixels (a canvas-sized image sampled
-   *  1:1) instead of shimmering on a fractionally-sampled video texture. */
-  private _scaleFbo: WebGLFramebuffer | null = null;
-  private _scaleTex: WebGLTexture | null = null;
-  private _scaleTexW = 0;
-  private _scaleTexH = 0;
-  /** Set once when the FBO is verified complete; if it can't be created
-   *  the renderer falls back to a direct scaling draw (CRT skipped). */
-  private _fboReady = false;
-  /** True once the FBO has been attempted. Guards against re-creating
-   *  (and leaking) a framebuffer on every draw when creation keeps
-   *  failing. */
-  private _fboAttempted = false;
-  /** Cached `u_texture` uniform location for the main program. Fetching
-   *  it on every `draw()` (i.e. every rendered frame) is wasted work —
-   *  the location is program-invariant. ROADMAP audit (finding 9c). */
+  /** Sharp-bilinear / bilinear scaling program. */
+  private scaleProgram: WebGLProgram;
+  /** Source-space CRT-tier program (all presets are uniform sets over it). */
+  private crtProgram: WebGLProgram;
+  /** Cached uniform locations, fetched once per program — fetching them on
+   *  every `draw()` (i.e. every rendered frame) is wasted work. ROADMAP
+   *  audit (finding 9c). */
   private mainTexLoc: WebGLUniformLocation;
-  /** Cached `u_texture` uniform locations for the CRT programs, keyed by
-   *  preset name. Symmetric with [`Renderer.mainTexLoc`]. */
-  private crtTexLocs: Map<string, WebGLUniformLocation> = new Map();
+  private scaleLoc: Record<"tex" | "videoSize" | "canvasSize" | "sharp", WebGLUniformLocation | null>;
+  private crtLoc: Record<"tex" | "videoSize" | "canvasSize" | "scan" | "mask" | "geom", WebGLUniformLocation | null>;
+  /** CRT Deluxe programs + targets, created on first use. */
+  private _deluxe: DeluxeState | null = null;
+  /** Set when Deluxe could not be initialised; it is not retried. */
+  private _deluxeFailed = false;
+  private _t0 = typeof performance === "undefined" ? 0 : performance.now();
   private texture: WebGLTexture;
   private vao: WebGLVertexArrayObject;
   /** Fullscreen-quad position buffer. Retained so `dispose()` can release it. */
@@ -111,13 +129,24 @@ export class Renderer {
    *  so a reader can hold the object rather than re-fetching it. */
   public readonly timing: RenderTiming = { uploadMs: 0, drawMs: 0 };
 
+  /** CRT-tier preset. Ignored while [`Renderer.crtDeluxe`] is set. */
   public crtPreset: CRTPreset = "off";
+  /** CRT Deluxe settings; `null` = Deluxe off. When the GPU cannot run the
+   *  Deluxe pipeline the renderer clears this, draws the preset's CRT-tier
+   *  image instead and calls [`Renderer.onDeluxeUnavailable`]. */
+  public crtDeluxe: CrtDeluxeSettings | null = null;
+  /** Called once if CRT Deluxe had to be disabled. */
+  public onDeluxeUnavailable: (() => void) | null = null;
   /** Viewport scaling mode: `padding` keeps the classic integer-scaled,
-   *  letterboxed canvas; `two-pass` fills the whole viewport with a
+   *  letterboxed canvas; `two-pass` / `smooth` fill the whole viewport with a
    *  fractional scale. Defaults to `two-pass` (Sharp Bilinear); the player
    *  overrides it from the saved preference. Changing it re-fits the canvas
    *  on the next draw. */
   public scalingMode: ScalingMode = "two-pass";
+  /** Displayed height of one source pixel relative to its width: 1 for
+   *  square pixels, 1.2 for the header's `PAR_4_3` (320×200 → 4:3). Set via
+   *  [`Renderer.setPixelAspect`]. */
+  private pixelAspect = 1;
 
   constructor(canvas: HTMLCanvasElement) {
     // Context attributes are a bandwidth decision, not a cosmetic one, on a
@@ -140,36 +169,26 @@ export class Renderer {
     this.canvas = canvas;
 
     this.mainProgram = compileProgram(gl, NEAREST_VERTEX, NEAREST_FRAGMENT);
+    this.scaleProgram = compileProgram(gl, NEAREST_VERTEX, SCALING_TWOPASS_FRAGMENT);
+    this.crtProgram = compileProgram(gl, CRT_VERTEX, CRT_LITE_FRAGMENT);
 
-    // Compile all CRT preset programs at load time.
-    for (const preset of ["scanline", "shadow-mask", "aperture-grille", "phosphor-rgb"] as CRTPreset[]) {
-      const fs = crtFragmentShader(preset);
-      if (fs) {
-        const prog = compileProgram(gl, CRT_VERTEX, fs);
-        this.crtPrograms.set(preset, prog);
-      }
-    }
-
-    // Compile the scaling-mode programs (direct + FBO variants).
-    for (const mode of ["two-pass"] as const) {
-      const fs = scalingFragmentShader(mode);
-      if (!fs) continue;
-      for (const variant of ["direct", "fbo"] as const) {
-        const vs = variant === "direct" ? NEAREST_VERTEX : NOFLIP_VERTEX;
-        const key = `${mode}:${variant}`;
-        const prog = compileProgram(gl, vs, fs);
-        this.scalingPrograms.set(key, prog);
-        this.scalingTexLocs.set(key, gl.getUniformLocation(prog, "u_texture")!);
-        this.scalingVideoSizeLocs.set(key, gl.getUniformLocation(prog, "u_videoSize")!);
-        this.scalingCanvasSizeLocs.set(key, gl.getUniformLocation(prog, "u_canvasSize")!);
-      }
-    }
-
-    // Cache `u_texture` uniform locations once per program (not per frame).
     this.mainTexLoc = gl.getUniformLocation(this.mainProgram, "u_texture")!;
-    for (const [preset, prog] of this.crtPrograms) {
-      this.crtTexLocs.set(preset, gl.getUniformLocation(prog, "u_texture")!);
-    }
+    const sp = this.scaleProgram;
+    this.scaleLoc = {
+      tex: gl.getUniformLocation(sp, "u_texture"),
+      videoSize: gl.getUniformLocation(sp, "u_videoSize"),
+      canvasSize: gl.getUniformLocation(sp, "u_canvasSize"),
+      sharp: gl.getUniformLocation(sp, "u_sharp"),
+    };
+    const cp = this.crtProgram;
+    this.crtLoc = {
+      tex: gl.getUniformLocation(cp, "u_texture"),
+      videoSize: gl.getUniformLocation(cp, "u_videoSize"),
+      canvasSize: gl.getUniformLocation(cp, "u_canvasSize"),
+      scan: gl.getUniformLocation(cp, "u_scan"),
+      mask: gl.getUniformLocation(cp, "u_mask"),
+      geom: gl.getUniformLocation(cp, "u_geom"),
+    };
 
     // VAO for fullscreen quad
     this.vao = gl.createVertexArray()!;
@@ -255,6 +274,21 @@ export class Renderer {
     this.videoW = w;
     this.videoH = h;
     this.resize();
+  }
+
+  /** Set the displayed height of a source pixel relative to its width
+   *  (1 = square; 1.2 = `PAR_4_3`, where 320×200 is shown as 4:3). The
+   *  texture keeps its stored size — only the canvas fit changes. */
+  setPixelAspect(par: number): void {
+    const v = Number.isFinite(par) && par > 0 ? par : 1;
+    if (v === this.pixelAspect) return;
+    this.pixelAspect = v;
+    this.resize();
+  }
+
+  /** Current pixel aspect (see [`Renderer.setPixelAspect`]). */
+  get pixelAspectRatio(): number {
+    return this.pixelAspect;
   }
 
   /** Upload RGBA pixel data and draw. WebGL's `texImage2D` reallocates
@@ -458,6 +492,10 @@ export class Renderer {
     const dpr = this._dpr();
     const avail = this._availableSpace(parent);
     const maxW = avail.w * dpr;
+    // The DISPLAYED picture: a non-square pixel aspect stretches rows only,
+    // so the width stays the storage width (PAR_4_3: 320×200 → 320×240).
+    const dispW = this.videoW;
+    const dispH = this.videoH * this.pixelAspect;
     if (this.scalingMode === "padding") {
       // Padding mode letterboxes an integer-scaled canvas; the 0.75 viewport
       // cap keeps the player controls below visible on full-window layouts.
@@ -465,11 +503,15 @@ export class Renderer {
       // magnification actually reaching the screen. At fractional DPR that
       // costs size — 384×272 in a 960×680 device box takes 2×, not 2.5× —
       // which is the trade "crisp" exists to make.
+      //
+      // With a non-square pixel aspect the WIDTH is the exact multiple and
+      // the height follows the aspect (320×200 at 4× → 1280×960); rows are
+      // then sharp-bilinear, exact again whenever 1.2·n is whole (n = 5, 10).
       const maxH =
         (parent ? Math.min(avail.h, window.innerHeight * 0.75) : 0) * dpr;
-      let scale = Math.floor(Math.min(maxW / this.videoW, maxH / this.videoH));
+      let scale = Math.floor(Math.min(maxW / dispW, maxH / dispH));
       if (scale < 1) scale = 1;
-      return { w: this.videoW * scale, h: this.videoH * scale };
+      return { w: dispW * scale, h: Math.max(1, Math.round(dispH * scale)) };
     }
     // Fill modes use the whole viewport area — no 0.75 cap. As defense in
     // depth, never size beyond the window itself: a content-driven parent
@@ -480,13 +522,13 @@ export class Renderer {
         ? Math.min(avail.h, window.innerHeight)
         : window.innerHeight) * dpr;
     const maxWCapped = Math.min(maxW, window.innerWidth * dpr);
-    const scale = Math.min(maxWCapped / this.videoW, maxH / this.videoH);
+    const scale = Math.min(maxWCapped / dispW, maxH / dispH);
     if (!Number.isFinite(scale) || scale <= 0) {
-      return { w: this.videoW, h: this.videoH };
+      return { w: dispW, h: Math.max(1, Math.round(dispH)) };
     }
     return {
-      w: Math.max(1, Math.round(this.videoW * scale)),
-      h: Math.max(1, Math.round(this.videoH * scale)),
+      w: Math.max(1, Math.round(dispW * scale)),
+      h: Math.max(1, Math.round(dispH * scale)),
     };
   }
 
@@ -529,154 +571,250 @@ export class Renderer {
     const cw = this.canvas.width;
     const ch = this.canvas.height;
 
-    const crtProg = this.crtPrograms.get(this.crtPreset);
-
-    // `padding` always draws one tap. A fractional mode does too whenever the
-    // canvas happens to land on an exact integer multiple of the texture, in
-    // which case the sharp-bilinear shader provably degenerates to NEAREST —
-    // see `_isIntegerScale`. Both take the cheap path.
-    if (this.scalingMode === "padding" || (!crtProg && this._isIntegerScale(cw, ch))) {
-      gl.bindFramebuffer(gl.FRAMEBUFFER, null);
-      gl.viewport(0, 0, cw, ch);
-      gl.bindVertexArray(this.vao);
-      gl.activeTexture(gl.TEXTURE0);
-      gl.bindTexture(gl.TEXTURE_2D, this.texture);
-
-      if (crtProg) {
-        gl.useProgram(crtProg);
-        gl.uniform1i(this.crtTexLocs.get(this.crtPreset)!, 0);
-      } else {
-        gl.useProgram(this.mainProgram);
-        gl.uniform1i(this.mainTexLoc, 0);
+    if (this.crtDeluxe) {
+      const settings = this.crtDeluxe;
+      if (this._drawDeluxe(cw, ch, settings)) {
+        gl.bindVertexArray(null);
+        return;
       }
-
-      gl.drawArrays(gl.TRIANGLES, 0, 6);
+      // Deluxe unavailable on this GPU: keep the preset's CRT-tier look.
+      this.crtDeluxe = null;
+      this._drawCrt(null, cw, ch, deluxeLiteParams(settings));
       gl.bindVertexArray(null);
+      const cb = this.onDeluxeUnavailable;
+      if (cb) cb();
       return;
     }
 
-    // Fractional scaling modes fill the viewport. With a CRT preset the
-    // scaling pass goes through the canvas-sized intermediate framebuffer
-    // first (CRT effects then land on output pixels); without a preset the
-    // scaling shader draws straight to the canvas.
-    if (crtProg && this._renderScaleToFbo(cw, ch)) {
-      gl.bindFramebuffer(gl.FRAMEBUFFER, null);
-      gl.viewport(0, 0, cw, ch);
-      gl.bindVertexArray(this.vao);
-      gl.activeTexture(gl.TEXTURE0);
-      gl.bindTexture(gl.TEXTURE_2D, this._scaleTex!);
-      gl.useProgram(crtProg);
-      gl.uniform1i(this.crtTexLocs.get(this.crtPreset)!, 0);
+    const crt = crtParams(this.crtPreset);
+    if (crt) {
+      this._drawCrt(null, cw, ch, crt);
+    } else if (this.scalingMode !== "smooth" && this._isIntegerScale(cw, ch)) {
+      // Exact integer multiple on both axes: sharp bilinear provably
+      // degenerates to NEAREST (see `_isIntegerScale`) — one tap.
+      this._bindPass(null, cw, ch, this.texture);
+      gl.useProgram(this.mainProgram);
+      gl.uniform1i(this.mainTexLoc, 0);
       gl.drawArrays(gl.TRIANGLES, 0, 6);
     } else {
-      this._drawScaleDirect(cw, ch);
+      this._drawScale(cw, ch);
     }
     gl.bindVertexArray(null);
   }
 
-  /** True when the canvas is an exact, equal integer multiple of the texture
-   *  on both axes — the case where the sharp-bilinear shader does four
-   *  texture taps to produce what one tap would.
+  /** Common per-pass state: target framebuffer + viewport, the quad, and
+   *  `tex` on unit 0. */
+  private _bindPass(fbo: WebGLFramebuffer | null, w: number, h: number, tex: WebGLTexture): void {
+    const gl = this.gl;
+    gl.bindFramebuffer(gl.FRAMEBUFFER, fbo);
+    gl.viewport(0, 0, w, h);
+    gl.bindVertexArray(this.vao);
+    gl.activeTexture(gl.TEXTURE0);
+    gl.bindTexture(gl.TEXTURE_2D, tex);
+  }
+
+  /** Texture dimensions of the frame on screen (per-GOP for multi-res). */
+  private _texSize(): [number, number] {
+    return [this._texW || this.videoW, this._texH || this.videoH];
+  }
+
+  /** True when the canvas is an exact integer multiple of the texture on
+   *  each axis (the factors may differ — a 4:3 pixel aspect at 5×/6×, or a
+   *  multi-res GOP of another aspect) — the case where the sharp-bilinear
+   *  shader does four texture taps to produce what one tap would.
    *
-   *  Why the outputs are identical, not merely similar: with `cw = texW * s`
-   *  and `ch = texH * s` for the same integer `s`, the shader's own
-   *  `s = floor(min(cw/texW, ch/texH))` recovers that `s`, so `intermediate`
-   *  equals the canvas size. The centre of output pixel *(i, j)* then maps to
+   *  Why the outputs are identical, not merely similar: with `cw = texW * sx`
+   *  and `ch = texH * sy` for integers `sx`, `sy`, the shader's per-axis
+   *  `s = floor(canvas / video)` recovers them, so `intermediate` equals the
+   *  canvas size. The centre of output pixel *(i, j)* then maps to
    *  `ipos = v_uv * intermediate - 0.5 = (i, j)` exactly, making `f` zero and
    *  `b0 == b1`; all four taps read the same texel and both `mix`es return it
    *  unchanged. That texel is `floor((i, j) / s)` — the nearest-neighbour
    *  source pixel. So this is a pure fragment-cost saving with no visual
-   *  difference (RPI.md §3.1).
-   *
-   *  Both axes are checked even though `_fitSize` scales the viewport by a
-   *  single factor: a multi-res GOP whose aspect differs from the viewport's
-   *  gets different ratios against the canvas (the canvas keeps the
-   *  *viewport's* aspect, not the texture's), and there the equality genuinely
-   *  fails. Excludes factors below 1 — a downscale is a different sampling
-   *  problem and keeps the full shader. */
+   *  difference (RPI.md §3.1). Excludes factors below 1 — a downscale is a
+   *  different sampling problem and keeps the full shader. */
   private _isIntegerScale(cw: number, ch: number): boolean {
-    const texW = this._texW || this.videoW;
-    const texH = this._texH || this.videoH;
+    const [texW, texH] = this._texSize();
     if (texW <= 0 || texH <= 0) return false;
     const sx = cw / texW;
-    return sx >= 1 && Number.isInteger(sx) && sx === ch / texH;
+    const sy = ch / texH;
+    return sx >= 1 && sy >= 1 && Number.isInteger(sx) && Number.isInteger(sy);
   }
 
-  /** Draw the video texture to the canvas with the current scaling shader
-   *  (no intermediate framebuffer). */
-  private _drawScaleDirect(cw: number, ch: number): void {
+  /** Draw the video texture to the canvas with the scaling shader. */
+  private _drawScale(cw: number, ch: number): void {
     const gl = this.gl;
-    const prog = this.scalingPrograms.get(`${this.scalingMode}:direct`)!;
-    gl.bindFramebuffer(gl.FRAMEBUFFER, null);
-    gl.viewport(0, 0, cw, ch);
-    gl.bindVertexArray(this.vao);
-    gl.activeTexture(gl.TEXTURE0);
-    gl.bindTexture(gl.TEXTURE_2D, this.texture);
-    gl.useProgram(prog);
-    gl.uniform1i(this.scalingTexLocs.get(`${this.scalingMode}:direct`)!, 0);
-    gl.uniform2f(
-      this.scalingVideoSizeLocs.get(`${this.scalingMode}:direct`)!,
-      this._texW || this.videoW,
-      this._texH || this.videoH,
-    );
-    gl.uniform2f(this.scalingCanvasSizeLocs.get(`${this.scalingMode}:direct`)!, cw, ch);
+    const [texW, texH] = this._texSize();
+    this._bindPass(null, cw, ch, this.texture);
+    gl.useProgram(this.scaleProgram);
+    gl.uniform1i(this.scaleLoc.tex, 0);
+    gl.uniform2f(this.scaleLoc.videoSize, texW, texH);
+    gl.uniform2f(this.scaleLoc.canvasSize, cw, ch);
+    gl.uniform1f(this.scaleLoc.sharp, this.scalingMode === "smooth" ? 0 : 1);
     gl.drawArrays(gl.TRIANGLES, 0, 6);
   }
 
-  /** Render the scaled video into the canvas-sized intermediate framebuffer
-   *  (CRT-on-fractional path). Returns false when the FBO could not be
-   *  created — the caller then falls back to a direct scaling draw. */
-  private _renderScaleToFbo(cw: number, ch: number): boolean {
+  /** CRT-tier pass: video texture → `fbo` (null = canvas), one draw. The
+   *  shader does its own source-space filtering, so no scaling pre-pass. */
+  private _drawCrt(fbo: WebGLFramebuffer | null, w: number, h: number, p: CrtLiteParams): void {
     const gl = this.gl;
-    if (!this._fboReady) {
-      if (this._fboAttempted) return false; // init failed before — don't retry/leak
-      if (!this._initScaleFbo()) return false;
+    const [texW, texH] = this._texSize();
+    this._bindPass(fbo, w, h, this.texture);
+    gl.useProgram(this.crtProgram);
+    const l = this.crtLoc;
+    gl.uniform1i(l.tex, 0);
+    gl.uniform2f(l.videoSize, texW, texH);
+    gl.uniform2f(l.canvasSize, w, h);
+    gl.uniform3f(l.scan, p.scanline, p.beamDark, p.beamBright);
+    gl.uniform2f(l.mask, p.maskType, p.maskStrength);
+    gl.uniform3f(l.geom, p.curvature, p.vignette, p.boost);
+    gl.drawArrays(gl.TRIANGLES, 0, 6);
+  }
+
+  // ── CRT Deluxe ─────────────────────────────────────────────────────
+
+  /** CRT-tier pass → offscreen, optional ghost accumulation, then the
+   *  Deluxe post pass → canvas. Returns false when Deluxe cannot run. */
+  private _drawDeluxe(cw: number, ch: number, s: CrtDeluxeSettings): boolean {
+    const d = this._ensureDeluxe();
+    if (!d) return false;
+    const gl = this.gl;
+
+    if (this._sizeTarget(d.lite, cw, ch)) d.accumFresh = true;
+    this._drawCrt(d.lite.fbo, cw, ch, deluxeLiteParams(s));
+
+    let src = d.lite.tex;
+    const mixFactor = ghostMix(s);
+    if (mixFactor < 0.999) {
+      const read = d.accum[d.accumRead];
+      const write = d.accum[1 - d.accumRead];
+      if (this._sizeTarget(read, cw, ch)) d.accumFresh = true;
+      this._sizeTarget(write, cw, ch);
+      this._bindPass(write.fbo, cw, ch, read.tex);
+      gl.activeTexture(gl.TEXTURE1);
+      gl.bindTexture(gl.TEXTURE_2D, d.lite.tex);
+      gl.useProgram(d.blend);
+      gl.uniform1i(d.blendLoc.accum, 0);
+      gl.uniform1i(d.blendLoc.current, 1);
+      // A stale accumulator must not bleed in: take the current frame whole.
+      gl.uniform1f(d.blendLoc.ghost, d.accumFresh ? 1 : mixFactor);
+      gl.drawArrays(gl.TRIANGLES, 0, 6);
+      d.accumFresh = false;
+      d.accumRead = 1 - d.accumRead;
+      src = write.tex;
+    } else {
+      d.accumFresh = true;
     }
-    if (this._scaleTexW !== cw || this._scaleTexH !== ch) {
-      this._scaleTexW = cw;
-      this._scaleTexH = ch;
-      gl.bindTexture(gl.TEXTURE_2D, this._scaleTex!);
-      gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA8, cw, ch, 0, gl.RGBA, gl.UNSIGNED_BYTE, null);
-    }
-    const prog = this.scalingPrograms.get(`${this.scalingMode}:fbo`)!;
-    gl.bindFramebuffer(gl.FRAMEBUFFER, this._scaleFbo);
-    gl.viewport(0, 0, cw, ch);
-    gl.bindVertexArray(this.vao);
-    gl.activeTexture(gl.TEXTURE0);
-    gl.bindTexture(gl.TEXTURE_2D, this.texture);
-    gl.useProgram(prog);
-    gl.uniform1i(this.scalingTexLocs.get(`${this.scalingMode}:fbo`)!, 0);
-    gl.uniform2f(
-      this.scalingVideoSizeLocs.get(`${this.scalingMode}:fbo`)!,
-      this._texW || this.videoW,
-      this._texH || this.videoH,
-    );
-    gl.uniform2f(this.scalingCanvasSizeLocs.get(`${this.scalingMode}:fbo`)!, cw, ch);
+
+    const u = deluxePostUniforms(s);
+    const [, texH] = this._texSize();
+    this._bindPass(null, cw, ch, src);
+    gl.useProgram(d.post);
+    const l = d.postLoc;
+    gl.uniform1i(l.tex, 0);
+    gl.uniform2f(l.resolution, cw, ch);
+    gl.uniform1f(l.time, (performance.now() - this._t0) / 1000);
+    gl.uniform1f(l.details, u.details);
+    gl.uniform1f(l.destruction, u.destruction);
+    gl.uniform4f(l.fx0, ...u.fx0);
+    gl.uniform4f(l.fx1, ...u.fx1);
+    gl.uniform1f(l.blurPx, Math.max(1, (ch / Math.max(texH, 1)) * 0.5));
+    gl.uniform1f(l.flickerHz, u.flickerHz);
     gl.drawArrays(gl.TRIANGLES, 0, 6);
     return true;
   }
 
-  /** Create the intermediate framebuffer + texture and verify it is
-   *  complete. Textures are attached with a 1×1 RGBA8 allocation and
-   *  resized to the canvas on first use. */
-  private _initScaleFbo(): boolean {
+  /** Compile the Deluxe programs and create its targets on first use. */
+  private _ensureDeluxe(): DeluxeState | null {
+    if (this._deluxe) return this._deluxe;
+    if (this._deluxeFailed) return null;
     const gl = this.gl;
-    this._fboAttempted = true;
-    this._scaleFbo = gl.createFramebuffer();
-    this._scaleTex = gl.createTexture();
-    if (!this._scaleFbo || !this._scaleTex) return false;
-    gl.bindTexture(gl.TEXTURE_2D, this._scaleTex);
+    try {
+      const post = compileProgram(gl, NOFLIP_VERTEX, CRT_DELUXE_POST_FRAGMENT);
+      const blend = compileProgram(gl, NOFLIP_VERTEX, CRT_DELUXE_BLEND_FRAGMENT);
+      const lite = this._createTarget();
+      const a0 = this._createTarget();
+      const a1 = this._createTarget();
+      if (!lite || !a0 || !a1) {
+        gl.deleteProgram(post);
+        gl.deleteProgram(blend);
+        for (const t of [lite, a0, a1]) if (t) this._deleteTarget(t);
+        this._deluxeFailed = true;
+        return null;
+      }
+      const loc = (p: WebGLProgram, n: string) => gl.getUniformLocation(p, n);
+      this._deluxe = {
+        post,
+        blend,
+        postLoc: {
+          tex: loc(post, "u_texture"),
+          resolution: loc(post, "u_resolution"),
+          time: loc(post, "u_time"),
+          details: loc(post, "u_details"),
+          destruction: loc(post, "u_destruction"),
+          fx0: loc(post, "u_fx0"),
+          fx1: loc(post, "u_fx1"),
+          blurPx: loc(post, "u_blur_px"),
+          flickerHz: loc(post, "u_flicker_hz"),
+        },
+        blendLoc: {
+          accum: loc(blend, "u_accum"),
+          current: loc(blend, "u_current"),
+          ghost: loc(blend, "u_ghost_factor"),
+        },
+        lite,
+        accum: [a0, a1],
+        accumRead: 0,
+        accumFresh: true,
+      };
+      return this._deluxe;
+    } catch (e) {
+      console.warn("Renderer: CRT Deluxe unavailable —", e);
+      this._deluxeFailed = true;
+      return null;
+    }
+  }
+
+  /** A framebuffer with a 1×1 RGBA8 colour texture (sized on first use),
+   *  or null when the framebuffer is incomplete. LINEAR filtering: the post
+   *  pass samples it at warped, sub-pixel positions. */
+  private _createTarget(): RenderTarget | null {
+    const gl = this.gl;
+    const fbo = gl.createFramebuffer();
+    const tex = gl.createTexture();
+    if (!fbo || !tex) return null;
+    gl.bindTexture(gl.TEXTURE_2D, tex);
     gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA8, 1, 1, 0, gl.RGBA, gl.UNSIGNED_BYTE, null);
-    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.NEAREST);
-    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.NEAREST);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
     gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
     gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
-    gl.bindFramebuffer(gl.FRAMEBUFFER, this._scaleFbo);
-    gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, this._scaleTex, 0);
-    const status = gl.checkFramebufferStatus(gl.FRAMEBUFFER);
+    gl.bindFramebuffer(gl.FRAMEBUFFER, fbo);
+    gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, tex, 0);
+    const ok = gl.checkFramebufferStatus(gl.FRAMEBUFFER) === gl.FRAMEBUFFER_COMPLETE;
     gl.bindFramebuffer(gl.FRAMEBUFFER, null);
-    this._fboReady = status === gl.FRAMEBUFFER_COMPLETE;
-    return this._fboReady;
+    const t = { fbo, tex, w: 1, h: 1 };
+    if (!ok) {
+      this._deleteTarget(t);
+      return null;
+    }
+    return t;
+  }
+
+  /** Resize a target's storage; returns true when it was reallocated. */
+  private _sizeTarget(t: RenderTarget, w: number, h: number): boolean {
+    if (t.w === w && t.h === h) return false;
+    const gl = this.gl;
+    gl.bindTexture(gl.TEXTURE_2D, t.tex);
+    gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA8, w, h, 0, gl.RGBA, gl.UNSIGNED_BYTE, null);
+    t.w = w;
+    t.h = h;
+    return true;
+  }
+
+  private _deleteTarget(t: RenderTarget): void {
+    this.gl.deleteFramebuffer(t.fbo);
+    this.gl.deleteTexture(t.tex);
   }
 
   /** Release all WebGL resources held by this renderer and force-lose the
@@ -697,24 +835,15 @@ export class Renderer {
     this._observedParent = null;
     this._fitCache = null;
     gl.deleteProgram(this.mainProgram);
-    for (const prog of this.crtPrograms.values()) {
-      gl.deleteProgram(prog);
+    gl.deleteProgram(this.scaleProgram);
+    gl.deleteProgram(this.crtProgram);
+    if (this._deluxe) {
+      const d = this._deluxe;
+      gl.deleteProgram(d.post);
+      gl.deleteProgram(d.blend);
+      for (const t of [d.lite, ...d.accum]) this._deleteTarget(t);
+      this._deluxe = null;
     }
-    this.crtPrograms.clear();
-    this.crtTexLocs.clear();
-    for (const prog of this.scalingPrograms.values()) {
-      gl.deleteProgram(prog);
-    }
-    this.scalingPrograms.clear();
-    this.scalingTexLocs.clear();
-    this.scalingVideoSizeLocs.clear();
-    this.scalingCanvasSizeLocs.clear();
-    if (this._scaleFbo) gl.deleteFramebuffer(this._scaleFbo);
-    if (this._scaleTex) gl.deleteTexture(this._scaleTex);
-    this._scaleFbo = null;
-    this._scaleTex = null;
-    this._fboReady = false;
-    this._fboAttempted = false;
     gl.deleteBuffer(this._posBuf);
     gl.deleteBuffer(this._texBuf);
     gl.deleteVertexArray(this.vao);

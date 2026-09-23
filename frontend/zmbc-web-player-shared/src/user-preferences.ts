@@ -84,13 +84,22 @@ export interface UserPreferences {
    *  user. Absent in older persisted data — falls back to the defaults.
    *  Stored normalized (all three fields present, in range). */
   fetchPolicy?: DecoderFetchPolicy;
+  /** Pixel aspect handling: "auto" follows the header's PAR byte (320×200
+   *  shown as 4:3), "square" shows stored pixels 1:1. Absent → "auto". */
+  playerAspect?: string;
+  /** CRT choice: "off", a CRT-tier preset id, or `deluxe:<preset id>`.
+   *  Absent → "off". Validated by the caller against the live preset list. */
+  playerCrt?: string;
+  /** CRT Deluxe slider values, keyed by nothing — one set, reseeded from a
+   *  preset when the user picks a different one. */
+  playerCrtDeluxe?: { details: number; destruction: number; curvature: number };
 }
 
 // ── Player preferences ─────────────────────────────────────────────────
 
 /** Valid viewport scaling modes (mirrors `SCALING_MODES` in shaders.ts;
  *  kept as a plain list to avoid a shader-module dependency here). */
-const VALID_SCALING_MODES = ["padding", "two-pass"];
+const VALID_SCALING_MODES = ["padding", "two-pass", "smooth"];
 const DEFAULT_SCALING_MODE = "two-pass";
 
 /** Retired modes mapped onto their closest surviving equivalent.
@@ -118,6 +127,58 @@ export function getPlayerScaling(): string {
 export function savePlayerScaling(mode: string): void {
   if (!VALID_SCALING_MODES.includes(mode)) return;
   ensurePrefs().playerScaling = mode;
+  saveToStorage();
+}
+
+/** Valid pixel-aspect modes. */
+const VALID_ASPECT_MODES = ["auto", "square"];
+
+/** Get the persisted pixel-aspect mode ("auto" | "square"). */
+export function getPlayerAspect(): "auto" | "square" {
+  const v = ensurePrefs().playerAspect;
+  return v === "square" ? "square" : "auto";
+}
+
+/** Persist the pixel-aspect mode. Invalid values are ignored. */
+export function savePlayerAspect(mode: string): void {
+  if (!VALID_ASPECT_MODES.includes(mode)) return;
+  ensurePrefs().playerAspect = mode;
+  saveToStorage();
+}
+
+/** Get the persisted CRT choice ("off" when unset). The value is only
+ *  shape-checked here; the player validates it against its preset lists
+ *  (which live in the shader modules) and falls back to "off". */
+export function getPlayerCrt(): string {
+  const v = ensurePrefs().playerCrt;
+  return typeof v === "string" && /^[a-z0-9:-]{1,40}$/.test(v) ? v : "off";
+}
+
+/** Persist the CRT choice. */
+export function savePlayerCrt(value: string): void {
+  if (!/^[a-z0-9:-]{1,40}$/.test(value)) return;
+  ensurePrefs().playerCrt = value;
+  saveToStorage();
+}
+
+/** Get the persisted CRT Deluxe sliders, or null when never adjusted. */
+export function getPlayerCrtDeluxe(): { details: number; destruction: number; curvature: number } | null {
+  const v = ensurePrefs().playerCrtDeluxe;
+  if (!v || typeof v !== "object") return null;
+  const ok = (n: unknown): n is number => typeof n === "number" && Number.isFinite(n) && n >= 0 && n <= 1;
+  return ok(v.details) && ok(v.destruction) && ok(v.curvature)
+    ? { details: v.details, destruction: v.destruction, curvature: v.curvature }
+    : null;
+}
+
+/** Persist the CRT Deluxe sliders (each clamped to 0 … 1), or clear them. */
+export function savePlayerCrtDeluxe(v: { details: number; destruction: number; curvature: number } | null): void {
+  const c = (n: number) => (Number.isFinite(n) ? Math.min(1, Math.max(0, n)) : 0);
+  if (v) {
+    ensurePrefs().playerCrtDeluxe = { details: c(v.details), destruction: c(v.destruction), curvature: c(v.curvature) };
+  } else {
+    delete ensurePrefs().playerCrtDeluxe;
+  }
   saveToStorage();
 }
 

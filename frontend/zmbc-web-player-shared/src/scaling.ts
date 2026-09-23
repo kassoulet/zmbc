@@ -17,6 +17,10 @@
  *
  * ## Sharp bilinear
  *
+ * The prescale is per axis (`sx`, `sy`): a 4:3 pixel aspect stretches rows
+ * but not columns, so the two axes land on different whole multiples. The
+ * `smooth` mode forces `sx = sy = 1`, which is plain bilinear.
+ *
  * The source is integer-scaled with nearest-neighbour sampling into an
  * `intermediate` image (crisp pixel blocks), which is then bilinear-scaled
  * to fill the viewport. Inside an integer block all four taps land on the
@@ -47,8 +51,8 @@ const mix = (a: Rgba, b: Rgba, t: number): Rgba => [
 ];
 
 /**
- * Integer prescale factor: how many whole source texels fit per axis, at
- * least 1. Mirrors the `float s = max(floor(min(...)), 1.0)` line.
+ * Integer prescale factors: how many whole source texels fit on each axis,
+ * at least 1. Mirrors `vec2 s = max(floor(u_canvasSize / u_videoSize), 1.0)`.
  *
  * The floor is what makes the mode *sharp* — the source is magnified by a
  * whole number of pixels and only the fractional remainder is smoothed.
@@ -60,9 +64,12 @@ export function integerScale(
   videoH: number,
   canvasW: number,
   canvasH: number,
-): number {
-  const s = Math.floor(Math.min(canvasW / videoW, canvasH / videoH));
-  return Number.isFinite(s) ? Math.max(s, 1) : 1;
+): [number, number] {
+  const f = (c: number, v: number): number => {
+    const s = Math.floor(c / v);
+    return Number.isFinite(s) ? Math.max(s, 1) : 1;
+  };
+  return [f(canvasW, videoW), f(canvasH, videoH)];
 }
 
 /**
@@ -82,7 +89,8 @@ export function sharpSample(
   iposY: number,
   interW: number,
   interH: number,
-  s: number,
+  sx: number,
+  sy: number = sx,
 ): Rgba {
   const px = clamp(iposX, 0, interW - 1);
   const py = clamp(iposY, 0, interH - 1);
@@ -92,10 +100,10 @@ export function sharpSample(
   const fy = py - baseY;
 
   // Source texels behind the four intermediate neighbours.
-  const b0x = Math.floor(baseX / s);
-  const b0y = Math.floor(baseY / s);
-  const b1x = Math.floor(Math.min(baseX + 1, interW - 1) / s);
-  const b1y = Math.floor(Math.min(baseY + 1, interH - 1) / s);
+  const b0x = Math.floor(baseX / sx);
+  const b0y = Math.floor(baseY / sy);
+  const b1x = Math.floor(Math.min(baseX + 1, interW - 1) / sx);
+  const b1y = Math.floor(Math.min(baseY + 1, interH - 1) / sy);
 
   const c00 = src.at(b0x, b0y);
   const c10 = src.at(b1x, b0y);
@@ -108,8 +116,9 @@ export function sharpSample(
  * Colour of output pixel (`x`, `y`) — the fragment shader's `main()`,
  * evaluated on the CPU.
  *
- * Only the `two-pass` fill mode has a scaling shader; `padding` is plain
- * NEAREST at an integer scale and is not modelled here.
+ * `sharp = false` is the `smooth` mode (`u_sharp = 0`). `padding` runs the
+ * same shader whenever its canvas is not an exact per-axis multiple (and
+ * one-tap NEAREST, which this equals, when it is).
  */
 export function scalingSamplePixel(
   src: SourceImage,
@@ -117,15 +126,18 @@ export function scalingSamplePixel(
   y: number,
   canvasW: number,
   canvasH: number,
+  sharp = true,
 ): Rgba {
-  const s = integerScale(src.width, src.height, canvasW, canvasH);
-  const interW = src.width * s;
-  const interH = src.height * s;
+  const [sx, sy] = sharp
+    ? integerScale(src.width, src.height, canvasW, canvasH)
+    : [1, 1];
+  const interW = src.width * sx;
+  const interH = src.height * sy;
 
   // v_uv at the pixel centre, then into intermediate texel space.
   const iposX = ((x + 0.5) / canvasW) * interW - 0.5;
   const iposY = ((y + 0.5) / canvasH) * interH - 0.5;
-  return sharpSample(src, iposX, iposY, interW, interH, s);
+  return sharpSample(src, iposX, iposY, interW, interH, sx, sy);
 }
 
 /** Build a `SourceImage` from a row-major array of RGBA tuples. */

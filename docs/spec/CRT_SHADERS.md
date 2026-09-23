@@ -11,7 +11,7 @@
 
 The desktop player (`zmbc-player/`) renders pixel-perfect nearest-neighbor with no post-processing. For demoscene captures that were originally displayed on retro CRT monitors, adding CRT emulation gives an authentic viewing experience — the captures look the way they did when first released.
 
-Unlike the web player's fixed CRT presets (simple scanline/shadow-mask/aperture-grille/phosphor-rgb), the desktop player needs a system organized around **the target platform** — the specific retro machine the content was created for — with two independent quality axes:
+Unlike the web player's original fixed CRT presets (since replaced — see §11), the desktop player needs a system organized around **the target platform** — the specific retro machine the content was created for — with two independent quality axes:
 
 - **Details** — how much of the CRT's fine structure is emulated (scanline precision, phosphor mask detail, convergence accuracy)
 - **Destruction** — how much wear, age, and signal degradation to simulate (bloom, noise, flicker, burn-in, ghosting, geometry distortion)
@@ -527,3 +527,52 @@ Per the F1 dashboard estimate: ~5% (low), ~10% (medium), ~15% (high) of the targ
 - **Per-channel convergence** — Fine-tune red/green/blue sub-pixel offsets independently.
 - **CRT curvature slider** — Real-time barrel distortion with configurable radius.
 - **RCA/TV composite emulation** — RF modulator noise, ghosting from impedance mismatch.
+
+---
+
+## 11. Web player port (2026-09-23)
+
+The web player (`frontend/zmbc-web-player-shared`) has two CRT tiers, chosen
+from one grouped `<select>` in `#/watch` and `#/player` (`C` cycles):
+
+| Tier | Where | Cost | What |
+|---|---|---|---|
+| **CRT** | `shaders.ts` `CRT_LITE_FRAGMENT` | 1 draw, ~4 taps/px, no FBO, compiled at startup | Scanlines, phosphor mask, optional curvature + vignette |
+| **CRT Deluxe** | `crt-deluxe.ts` | CRT-tier pass → FBO, optional ghost blend, post pass (25-tap bloom); compiled on first use | The desktop presets and post effects below |
+
+**Source space, not output space.** The desktop shader (§5) draws scanlines
+as a `sin(gl_FragCoord.y)` on output pixels, which has no relation to the
+picture's rows. The web CRT tier instead anchors every effect to the source
+grid: taps are linearised (γ 2.2); columns are sharp-bilinear; vertically
+each output pixel sits between two source rows, and each row contributes a
+Gaussian beam whose width grows with the row's brightness (bright lines
+bloom into the gap, dark lines leave it black) — exactly one scanline per
+source row at any scale. The mask (aperture grille, delta shadow mask, slot
+mask; each channel averages 1.0 across a triad) is laid out in output
+pixels, since it is a property of the glass, and fades out below 3 output
+px per source px; the scanlines fade out below ~2 px per row. A brightness
+boost compensates the removed light and fades with the effects.
+
+Five presets are uniform sets over that one program: Scanlines, Shadow
+Mask, Aperture Grille, Slot Mask, Arcade.
+
+**Deluxe = desktop §2/§3 over the CRT tier.** `CRT_DELUXE_PRESETS` carries
+the nine `crt_presets()` entries verbatim (platform, details/destruction
+factors, per-effect intensities). The platform picks the CRT-tier beam and
+mask profile (MS-DOS → shadow mask, Amiga / C64 → slot mask, widening
+beams); `CRT_DELUXE_POST_FRAGMENT` is the desktop `CRT_FRAGMENT` minus its
+scanline and phosphor layers — warp, chromatic aberration, bloom (made
+additive, so it does not grey the scanline gaps), composite artifacts
+(C64 only, as `#if PLATFORM_C64`), colour drift, noise, flicker and a
+vignette with the corrected ascending edges. Ghosting uses a ping-pong
+accumulator (`mix(prev, cur, 1 − ghosting·0.3)`); burn-in is not ported.
+The UI exposes **Details**, **Wear** (destruction) and **Curvature**
+sliders, seeded from the preset and persisted. If the framebuffers cannot be
+created, the renderer draws the preset's CRT-tier image and notifies.
+
+Tests: `shaders.test.ts` (pairings, uniforms, preset tables),
+`renderer.test.ts` (one-pass CRT, lazy Deluxe, fallback, dispose),
+`display-controls.test.ts`, and the Playwright `crt-brightness.spec.ts`
+(real WebGL2: brightness, one gap per source row, fade-out, mask tint;
+compile group tagged `@matrix`).
+

@@ -11,9 +11,9 @@ import {
  *
  *  `Renderer.resize()` applies ONE uniform scale to both axes, so the
  *  backing store always keeps the source aspect. Tests must do the same:
- *  the prescale is `floor(min(canvasW/w, canvasH/h))`, so a canvas that does
- *  not track the source aspect silently pins `s` to 1 and stops exercising
- *  the integer-block path at all. */
+ *  the prescale is per axis, `floor(canvas / source)`, so the height must
+ *  track the source aspect for a 1-row source to exercise the integer-block
+ *  path vertically as well. */
 const fitHeight = (canvasW: number, src: { width: number; height: number }) =>
   (canvasW * src.height) / src.width;
 
@@ -39,18 +39,50 @@ describe("integerScale", () => {
   it("floors to whole source pixels — the 'sharp' in sharp bilinear", () => {
     // 320×240 into 1440×1080 is a 4.5× fit; the prescale takes 4 and leaves
     // the 0.5 remainder to the bilinear pass.
-    expect(integerScale(320, 240, 1440, 1080)).toBe(4);
-    expect(integerScale(320, 240, 1280, 960)).toBe(4);
+    expect(integerScale(320, 240, 1440, 1080)).toEqual([4, 4]);
+    expect(integerScale(320, 240, 1280, 960)).toEqual([4, 4]);
   });
 
   it("never drops below 1, even when the canvas is smaller than the source", () => {
     // Guards against a zero/negative scale making `intermediate` collapse.
-    expect(integerScale(640, 480, 320, 240)).toBe(1);
-    expect(integerScale(640, 480, 0, 0)).toBe(1);
+    expect(integerScale(640, 480, 320, 240)).toEqual([1, 1]);
+    expect(integerScale(640, 480, 0, 0)).toEqual([1, 1]);
   });
 
-  it("is limited by the tighter axis", () => {
-    expect(integerScale(320, 240, 3200, 480)).toBe(2);
+  it("is per axis — a 4:3 pixel aspect prescales rows further than columns", () => {
+    // 320×200 shown at 4:3 in 1440×1080: 4.5× across, 5.4× down.
+    expect(integerScale(320, 200, 1440, 1080)).toEqual([4, 5]);
+    expect(integerScale(320, 240, 3200, 480)).toEqual([10, 2]);
+  });
+});
+
+describe("pixel aspect (per-axis prescale)", () => {
+  it("an exact 5×/6× canvas reproduces nearest neighbour on both axes", () => {
+    // 320×200 at PAR 4:3, integer 5×: 1600×1200 — every block 5 wide, 6 tall.
+    const w = 4, h = 3;
+    const texels: Rgba[] = Array.from({ length: w * h }, (_, i) => [i / 12, i / 12, i / 12, 1]);
+    const src = imageFrom(w, h, texels);
+    for (let y = 0; y < h * 6; y++) {
+      for (let x = 0; x < w * 5; x++) {
+        const px = scalingSamplePixel(src, x, y, w * 5, h * 6);
+        const want = texels[Math.floor(y / 6) * w + Math.floor(x / 5)];
+        expect(px[1]).toBeCloseTo(want[1], 10);
+      }
+    }
+  });
+});
+
+describe("smooth (plain bilinear)", () => {
+  it("ramps inside a source pixel where sharp bilinear stays flat", () => {
+    const src = grayRow([0, 1]);
+    const smooth = Array.from({ length: 8 }, (_, x) => scalingSamplePixel(src, x, 0, 8, 4, false)[1]);
+    const sharp = Array.from({ length: 8 }, (_, x) => scalingSamplePixel(src, x, 0, 8, 4, true)[1]);
+    // Bilinear: strictly increasing across the middle of the image.
+    expect(smooth[2]).toBeGreaterThan(smooth[1]);
+    expect(smooth[3]).toBeGreaterThan(smooth[2]);
+    // Sharp: flat blocks (exact 4× → nearest).
+    expect(sharp.slice(0, 4)).toEqual([0, 0, 0, 0]);
+    expect(sharp.slice(4)).toEqual([1, 1, 1, 1]);
   });
 });
 

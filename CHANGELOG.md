@@ -17,6 +17,23 @@ at the same version.
 
 ### Added
 
+- **Web player: pixel-aspect correction, per-axis sharp scaling and a
+  two-tier CRT emulation (2026-09-23).** The header's `PAR_4_3` byte is now
+  honoured — 320×200 plays at 4:3 instead of 16:10 — with a persisted
+  **4:3 / 1:1** toggle. Sharp bilinear prescales each axis separately, a new
+  **Smooth** scaling mode is available, and integer scaling keeps an exact
+  width under a 4:3 aspect. The **CRT** tier is rewritten as one
+  source-space shader: scanlines follow the picture's own rows (a
+  luminance-dependent beam per source row, in linear light), masks are
+  brightness-neutral and fade out at small scales, and the five presets
+  (Scanlines, Shadow Mask, Aperture Grille, Slot Mask, Arcade) render in a
+  single pass. The new **CRT Deluxe** tier ports the desktop player's nine
+  platform presets and post effects (warp, chromatic aberration, bloom,
+  composite artifacts, noise, flicker, ghosting) with Details / Wear /
+  Curvature sliders, compiled only when selected. Scaling, aspect and CRT
+  choices are remembered; `S`, `A` and `C` cycle them on `#/watch` and
+  `#/player`.
+
 - **Web-player render/presentation instrumentation and console profiling
   (2026-09-15).** `Renderer.timing` exposes per-frame `uploadMs`
   (`texImage2D`) and `drawMs`; both players measure presentation latency
@@ -113,6 +130,12 @@ at the same version.
 ### Deprecated
 
 ### Removed
+
+- **Web player: the four output-space CRT fragment shaders** (`CRT_SCANLINE`,
+  `CRT_SHADOW_MASK`, `CRT_APERTURE_GRILLE`, `CRT_PHOSPHOR_RGB`) and the
+  `phosphor-rgb` preset id, replaced by the source-space CRT tier (the
+  closest successor is `slot-mask`). The CRT choice was never persisted, so
+  no stored value needs migrating.
 
 ### Fixed
 

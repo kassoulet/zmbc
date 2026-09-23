@@ -41,6 +41,8 @@ function createMockGL() {
     COLOR_ATTACHMENT0: 0x8CE0,
     FRAMEBUFFER_COMPLETE: 0x8CD5,
     TEXTURE0: 0x84C0,
+    TEXTURE1: 0x84C1,
+    LINEAR: 0x2601,
 
     // ── Shader / program methods ──
     createShader: vi.fn(() => ({})),
@@ -77,6 +79,9 @@ function createMockGL() {
     texImage2D: vi.fn(), texSubImage2D: vi.fn(),
     uniform1i: vi.fn(),
     uniform2f: vi.fn(),
+    uniform1f: vi.fn(),
+    uniform3f: vi.fn(),
+    uniform4f: vi.fn(),
 
     // ── Framebuffer methods (scaling + CRT intermediate pass) ──
     createFramebuffer: vi.fn(() => ({})),
@@ -531,33 +536,190 @@ describe("Renderer", () => {
     expect(mockGL.uniform2f).toHaveBeenCalledTimes(2);
   });
 
-  it("a multi-res GOP whose aspect differs from the viewport keeps the shader", () => {
-    // `_fitSize` scales the VIEWPORT by one factor, so the canvas always keeps
-    // the viewport's aspect. A GOP texture with a different aspect therefore
-    // scales by different factors on the two axes (here 1280/160 = 8 across
-    // but 960/240 = 4 down), and the shader's single `s` cannot satisfy both —
-    // the degeneracy argument does not hold and the full path must run.
+  it("different whole factors per axis still take the one-tap path", () => {
+    // The prescale is per axis, so a GOP whose aspect differs from the
+    // viewport (1280/160 = 8 across, 960/240 = 4 down) is still an exact
+    // nearest-neighbour case on each axis.
     stubParent(canvas, 1280, 960);
     const renderer = new Renderer(canvas);
     renderer.scalingMode = "two-pass";
     renderer.setViewport(320, 240);
     mockGL.uniform2f.mockClear();
     renderer.uploadFrame(makePixels(160, 240), 160, 240);
-    expect(mockGL.uniform2f).toHaveBeenCalledTimes(2);
+    expect(mockGL.uniform2f).not.toHaveBeenCalled();
   });
 
-  it("an integer scale with a CRT preset still renders through the framebuffer", () => {
-    // The fast path is excluded under CRT: the preset needs its canvas-sized
-    // intermediate, which only the FBO path produces.
+  it("a multi-res GOP with a fractional factor keeps the shader", () => {
     stubParent(canvas, 1280, 960);
     const renderer = new Renderer(canvas);
     renderer.scalingMode = "two-pass";
-    renderer.crtPreset = "scanline";
     renderer.setViewport(320, 240);
+    mockGL.uniform2f.mockClear();
+    renderer.uploadFrame(makePixels(150, 240), 150, 240); // 1280/150 ≈ 8.53
+    expect(mockGL.uniform2f).toHaveBeenCalledTimes(2);
+  });
+
+  it("padding mode with a non-dividing GOP uses the shader, not a skewed nearest", () => {
+    stubParent(canvas, 1280, 960);
+    const renderer = new Renderer(canvas);
+    renderer.scalingMode = "padding";
+    renderer.setViewport(320, 240);
+    mockGL.uniform2f.mockClear();
+    renderer.uploadFrame(makePixels(300, 240), 300, 240);
+    expect(mockGL.uniform2f).toHaveBeenCalledTimes(2);
+  });
+
+  it("smooth mode never takes the one-tap path and clears u_sharp", () => {
+    stubParent(canvas, 1280, 960);
+    const renderer = new Renderer(canvas);
+    renderer.scalingMode = "smooth";
+    renderer.setViewport(320, 240);
+    mockGL.uniform1f.mockClear();
+    renderer.uploadFrame(makePixels(320, 240), 320, 240);
+    expect(mockGL.uniform1f).toHaveBeenCalledWith(expect.anything(), 0);
+  });
+
+  it("a CRT preset draws in ONE pass straight from the video texture", () => {
+    // The CRT tier filters in source space itself: no scaling pre-pass and
+    // no intermediate framebuffer, at integer and fractional scales alike.
+    for (const [w, h] of [[1280, 960], [1920, 1080]]) {
+      stubParent(canvas, w, h);
+      const renderer = new Renderer(canvas);
+      renderer.crtPreset = "shadow-mask";
+      renderer.setViewport(320, 240);
+      mockGL.drawArrays.mockClear();
+      mockGL.uniform3f.mockClear();
+      renderer.uploadFrame(makePixels(320, 240), 320, 240);
+      expect(mockGL.drawArrays).toHaveBeenCalledTimes(1);
+      expect(mockGL.uniform3f).toHaveBeenCalledTimes(2); // u_scan + u_geom
+      expect(mockGL.createFramebuffer).not.toHaveBeenCalled();
+      renderer.dispose();
+    }
+  });
+
+  // ── CRT Deluxe ─────────────────────────────────────────────────────
+
+  it("Deluxe compiles lazily — nothing extra until it is selected", () => {
+    const renderer = new Renderer(canvas);
+    renderer.setViewport(320, 240);
+    const programs = mockGL.createProgram.mock.calls.length;
+    renderer.uploadFrame(makePixels(320, 240), 320, 240);
+    expect(mockGL.createProgram.mock.calls.length).toBe(programs);
+    expect(mockGL.createFramebuffer).not.toHaveBeenCalled();
+
+    renderer.crtDeluxe = { preset: "crt-26", details: 0.6, destruction: 0.5, curvature: 0.1 };
     mockGL.drawArrays.mockClear();
     renderer.uploadFrame(makePixels(320, 240), 320, 240);
-    expect(mockGL.drawArrays).toHaveBeenCalledTimes(2);
-    expect(mockGL.framebufferTexture2D).toHaveBeenCalled();
+    expect(mockGL.createProgram.mock.calls.length).toBe(programs + 2); // post + blend
+    expect(mockGL.createFramebuffer).toHaveBeenCalledTimes(3); // lite + 2 accum
+    expect(mockGL.drawArrays).toHaveBeenCalledTimes(2); // CRT pass → FBO, post → canvas
+
+    // Second frame reuses everything.
+    renderer.uploadFrame(makePixels(320, 240), 320, 240);
+    expect(mockGL.createProgram.mock.calls.length).toBe(programs + 2);
+  });
+
+  it("a ghosting preset adds the accumulator pass", () => {
+    const renderer = new Renderer(canvas);
+    renderer.setViewport(320, 240);
+    renderer.crtDeluxe = { preset: "crt-50", details: 0.3, destruction: 1, curvature: 1 };
+    mockGL.drawArrays.mockClear();
+    renderer.uploadFrame(makePixels(320, 240), 320, 240);
+    expect(mockGL.drawArrays).toHaveBeenCalledTimes(3);
+  });
+
+  it("falls back to the CRT tier and reports it when Deluxe cannot run", () => {
+    const renderer = new Renderer(canvas);
+    renderer.setViewport(320, 240);
+    mockGL.checkFramebufferStatus.mockReturnValue(0);
+    const onUnavailable = vi.fn();
+    renderer.onDeluxeUnavailable = onUnavailable;
+    renderer.crtDeluxe = { preset: "crt-26", details: 0.6, destruction: 0.5, curvature: 0.1 };
+    mockGL.drawArrays.mockClear();
+    renderer.uploadFrame(makePixels(320, 240), 320, 240);
+    expect(onUnavailable).toHaveBeenCalledTimes(1);
+    expect(renderer.crtDeluxe).toBeNull();
+    expect(mockGL.drawArrays).toHaveBeenCalledTimes(1);
+  });
+
+  it("dispose releases the Deluxe programs and targets", () => {
+    const renderer = new Renderer(canvas);
+    renderer.setViewport(320, 240);
+    renderer.crtDeluxe = { preset: "crt-26", details: 0.6, destruction: 0.5, curvature: 0.1 };
+    renderer.uploadFrame(makePixels(320, 240), 320, 240);
+    renderer.dispose();
+    expect(mockGL.deleteProgram).toHaveBeenCalledTimes(5);
+    expect(mockGL.deleteFramebuffer).toHaveBeenCalledTimes(3);
+    expect(mockGL.deleteTexture).toHaveBeenCalledTimes(4); // video + 3 targets
+  });
+
+  // ── Pixel aspect (PAR_4_3) ─────────────────────────────────────────
+
+  it("PAR 4:3 fits 320×200 into a 4:3 box in fill modes", () => {
+    const renderer = new Renderer(canvas);
+    renderer.scalingMode = "two-pass";
+    renderer.setPixelAspect(1.2);
+    renderer.setViewport(320, 200);
+    expect(canvas.width).toBe(1440);
+    expect(canvas.height).toBe(1080);
+  });
+
+  it("square pixels keep the stored 16:10 aspect", () => {
+    const renderer = new Renderer(canvas);
+    renderer.scalingMode = "two-pass";
+    renderer.setViewport(320, 200);
+    expect(canvas.width).toBe(1728);
+    expect(canvas.height).toBe(1080);
+  });
+
+  it("integer mode with PAR keeps a whole width and a height of round(H·1.2·n)", () => {
+    // 1920×1080 parent → 0.75 cap = 810 px tall; 240·n ≤ 810 → n = 3.
+    const renderer = new Renderer(canvas);
+    renderer.scalingMode = "padding";
+    renderer.setPixelAspect(1.2);
+    renderer.setViewport(320, 200);
+    expect(canvas.width).toBe(960);
+    expect(canvas.height).toBe(720);
+    // 720 / 200 = 3.6: rows are sharp-bilinear, not the one-tap path.
+    mockGL.uniform2f.mockClear();
+    renderer.uploadFrame(makePixels(320, 200), 320, 200);
+    expect(mockGL.uniform2f).toHaveBeenCalledTimes(2);
+  });
+
+  it("integer mode with PAR at 5× is exact on both axes and takes one tap", () => {
+    stubParent(canvas, 1600, 1600);
+    vi.stubGlobal("innerHeight", 1600);
+    const renderer = new Renderer(canvas);
+    renderer.scalingMode = "padding";
+    renderer.setPixelAspect(1.2);
+    renderer.setViewport(320, 200);
+    expect(canvas.width).toBe(1600);
+    expect(canvas.height).toBe(1200);
+    mockGL.uniform2f.mockClear();
+    renderer.uploadFrame(makePixels(320, 200), 320, 200);
+    expect(mockGL.uniform2f).not.toHaveBeenCalled();
+  });
+
+  it("PAR also holds at DPR 2", () => {
+    vi.stubGlobal("devicePixelRatio", 2);
+    stubParent(canvas, 800, 600);
+    const renderer = new Renderer(canvas);
+    renderer.scalingMode = "two-pass";
+    renderer.setPixelAspect(1.2);
+    renderer.setViewport(320, 200);
+    expect(canvas.width / canvas.height).toBeCloseTo(4 / 3, 2);
+    expect(parseFloat(canvas.style.width) * 2).toBe(canvas.width);
+  });
+
+  it("changing the pixel aspect re-fits the canvas", () => {
+    const renderer = new Renderer(canvas);
+    renderer.setViewport(320, 200);
+    expect(canvas.height).toBe(1080);
+    const w = canvas.width;
+    renderer.setPixelAspect(1.2);
+    expect(canvas.width).toBeLessThan(w);
+    renderer.setPixelAspect(1);
+    expect(canvas.width).toBe(w);
   });
 
   // ── RPI.md §3.3 — texture respecify vs overwrite ───────────────────
@@ -600,20 +762,6 @@ describe("Renderer", () => {
     renderer.uploadFrame(makePixels(160, 120), 160, 120);
     expect(mockGL.texSubImage2D).not.toHaveBeenCalled();
     expect(mockGL.texImage2D).toHaveBeenCalledTimes(1);
-  });
-
-  it("fractional + CRT renders through the intermediate framebuffer", () => {
-    const renderer = new Renderer(canvas);
-    renderer.scalingMode = "two-pass";
-    renderer.crtPreset = "scanline";
-    renderer.setViewport(320, 240);
-    // setViewport → resize() → draw() already renders (scaling → FBO, CRT →
-    // canvas), so clear the spy before the upload we want to assert on.
-    mockGL.drawArrays.mockClear();
-    renderer.uploadFrame(makePixels(320, 240), 320, 240);
-    // Scaling pass → FBO, then CRT pass → canvas: two draws.
-    expect(mockGL.drawArrays).toHaveBeenCalledTimes(2);
-    expect(mockGL.framebufferTexture2D).toHaveBeenCalled();
   });
 
   // ── uploadFrame with setViewport ───────────────────────────────────
@@ -807,9 +955,7 @@ describe("Renderer", () => {
 
   it("caches u_texture uniform locations once at construction (not per draw)", () => {
     const renderer = new Renderer(canvas);
-    // Constructor: main program + 4 CRT presets + 2 scaling programs
-    // (1 mode × direct/fbo), each scaling program fetching u_texture,
-    // u_videoSize and u_canvasSize = 1 + 4 + 2×3 = 11 calls.
+    // Constructor: main (u_texture) + scaling (4 uniforms) + CRT (6) = 11.
     expect(mockGL.getUniformLocation).toHaveBeenCalledTimes(11);
     renderer.setViewport(320, 200);
     // A subsequent draw must not re-fetch uniform locations.
@@ -823,8 +969,8 @@ describe("Renderer", () => {
     const renderer = new Renderer(canvas);
     renderer.dispose();
 
-    // 1 main + 4 CRT + 2 scaling programs.
-    expect(mockGL.deleteProgram).toHaveBeenCalledTimes(7);
+    // main + scaling + CRT.
+    expect(mockGL.deleteProgram).toHaveBeenCalledTimes(3);
     expect(mockGL.deleteBuffer).toHaveBeenCalledTimes(2); // pos + tex
     expect(mockGL.deleteVertexArray).toHaveBeenCalledTimes(1);
     expect(mockGL.deleteTexture).toHaveBeenCalledTimes(1);
@@ -842,7 +988,7 @@ describe("Renderer", () => {
   it("compileProgram releases shaders after linking", () => {
     const renderer = new Renderer(canvas);
     expect(renderer).toBeInstanceOf(Renderer);
-    // 14 shaders: 2 per program × 7 programs (main + 4 CRT + 2 scaling).
-    expect(mockGL.deleteShader).toHaveBeenCalledTimes(14);
+    // 2 per program × 3 programs (main + scaling + CRT).
+    expect(mockGL.deleteShader).toHaveBeenCalledTimes(6);
   });
 });

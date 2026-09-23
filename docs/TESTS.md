@@ -661,6 +661,31 @@ cd zmbc-web-platform && npx vitest run
 cd zmbc-web-platform && npx playwright test tests/upload-thumbgrid-preview.spec.ts tests/upload-direct-thumbgrid.spec.ts tests/encode-thumbgrid-preview.spec.ts
 ```
 
+#### Player scaling / pixel aspect / CRT
+- `zmbc-web-player-shared/src/renderer.test.ts` (mock WebGL2) — PAR 4:3 fit
+  (fill and integer modes, DPR 2), per-axis one-tap fast path, `padding`
+  shader fallback on non-dividing GOPs, Smooth mode, one-pass CRT tier (no
+  FBO), lazy CRT Deluxe + ghost pass + fallback + dispose.
+- `scaling.test.ts` — CPU mirror of the sharp/smooth shader: per-axis
+  prescale, exact 5×/6× nearest, bilinear ramp.
+- `shaders.test.ts` — vertex/fragment varying pairings for every program,
+  uniforms the renderer sets, CRT-tier and Deluxe preset tables.
+- `display-controls.test.ts` — aspect toggle, CRT persistence, Deluxe
+  sliders, GPU fallback, `C`/`A`/`S` shortcuts.
+- `zmbc-web-platform/tests/crt-brightness.spec.ts` (Playwright, real WebGL2)
+  — per CRT preset: white stays bright, vignette on corners only, one
+  scanline per **source** row (36 and 45 rows), no scanlines below 1.5 px
+  per row, mask tint; the compile group is tagged `@matrix` (Firefox/WebKit).
+- `zmbc-web-platform/tests/aspect.spec.ts` (Playwright) — a fixture patched
+  to `PAR_4_3` plays 4:3 in `#/player`, toggles to 1:1 (button and `A`),
+  persists across reload; `C` cycles the CRT and persists.
+
+**Run:**
+```bash
+cd zmbc-web-player-shared && npx vitest run src/renderer.test.ts src/scaling.test.ts src/shaders.test.ts src/display-controls.test.ts
+cd zmbc-web-platform && npx playwright test tests/crt-brightness.spec.ts tests/aspect.spec.ts
+```
+
 ### Bash script tests (bats)
 
 Located in `tests/`. Pin the pure-bash helpers used by

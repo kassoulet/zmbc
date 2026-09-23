@@ -9,7 +9,7 @@
 import { Decoder, HeaderInfo } from "zmbc-web-player-shared/decoder";
 import { resolveFetchPolicy } from "zmbc-web-player-shared/fetch-policy";
 import { Renderer } from "zmbc-web-player-shared/renderer";
-import { CRTPreset, ScalingMode, SCALING_MODES, scalingModeLabel } from "zmbc-web-player-shared/shaders";
+import { DisplayControls, crtOptionsHtml, scaleOptionsHtml } from "zmbc-web-player-shared/display-controls";
 import { installAudioTraceHook } from "zmbc-web-player-shared/audio";
 import { installFetchTraceHook, traceFetch } from "zmbc-web-player-shared/fetch-trace";
 import { installGopTraceHook, gopTraceStats } from "zmbc-web-player-shared/gop-trace";
@@ -29,7 +29,7 @@ import { pixelFormatLabel, audioLabel, compressionLabel } from "zmbc-web-player-
 import { navigate } from "./router";
 import { loadManifest } from "./manifest";
 import { getGridCell, loadServerThumbgrid, type ThumbnailGrid } from "zmbc-web-player-shared/thumbnail-grid";
-import { markWatched, getPlayerScaling, savePlayerScaling } from "zmbc-web-player-shared/user-preferences";
+import { markWatched } from "zmbc-web-player-shared/user-preferences";
 import { TIMEOUT_META_SIDECAR } from "zmbc-web-player-shared/timeouts";
 import { isCrtEnabled, isStudioEnabled } from "./features";
 
@@ -246,16 +246,15 @@ export function renderWatch(container: HTMLElement, url: string, query?: URLSear
         <input type="range" id="volume" class="volume-slider" min="0" max="1" step="0.05" value="1" title="Volume">
         <!-- Scale method sits right before the CRT options (display-affect
              settings grouped together), then fullscreen at the far right. -->
-        <select id="scale" class="control-select" title="How the low-res frame is upscaled to the viewport">
-          ${SCALING_MODES.map((m) => `<option value="${m}">${scalingModeLabel(m)}</option>`).join("")}
+        <select id="scale" class="control-select" title="How the low-res frame is upscaled to the viewport (S)">
+          ${scaleOptionsHtml()}
         </select>
-        ${isCrtEnabled() ? `<select id="crt" class="control-select">
-          <option value="off">No CRT</option>
-          <option value="scanline">Scanline</option>
-          <option value="shadow-mask">Shadow Mask</option>
-          <option value="aperture-grille">Aperture Grille</option>
-          <option value="phosphor-rgb">Phosphor RGB</option>
-        </select>` : ""}
+        <button id="aspect" class="control-btn aspect-btn" hidden></button>
+        ${isCrtEnabled() ? `<select id="crt" class="control-select" title="CRT emulation (C)">
+          ${crtOptionsHtml()}
+        </select>
+        <button id="crt-settings" class="control-btn" title="CRT Deluxe settings" aria-label="CRT Deluxe settings" hidden>⚙</button>
+        <div id="crt-panel" class="crt-panel" hidden></div>` : ""}
         <button id="fullscreen" class="control-btn" title="Toggle Fullscreen (F)" aria-label="Toggle Fullscreen">⛶</button>
       </div>
       <div id="details-overlay" class="details-overlay" style="display:none"></div>
@@ -437,6 +436,8 @@ class WatchApp {
         e.preventDefault();
         this.overlay.toggle();
         break;
+      default:
+        if (this.display?.handleKey(e)) e.preventDefault();
     }
   };
 
@@ -473,6 +474,8 @@ class WatchApp {
    *  overlay on purpose: on a slow device the overlay competes for the very
    *  budget it reports, and a console line can be pasted into a bug report. */
   private _perfConsole: PerfConsole;
+  /** Scale / aspect / CRT controls; created in `bindEvents`. */
+  private display: DisplayControls | null = null;
 
   constructor(
     private decoder: Decoder,
@@ -541,11 +544,6 @@ class WatchApp {
     // Pin viewport to the header's max dimensions so multi-res files
     // don't cause the canvas to resize between GOPs of different sizes.
     this.renderer.setViewport(this.header.width, this.header.height);
-    // Restore the user's persisted scaling mode (the canvas re-fits on the
-    // next draw — the select defaults to the current renderer mode).
-    this.renderer.scalingMode = getPlayerScaling() as ScalingMode;
-    const selScale = document.getElementById("scale") as HTMLSelectElement | null;
-    if (selScale) selScale.value = this.renderer.scalingMode;
     const fc = this.decoder.frameCount;
     const scrubber = getEl<HTMLInputElement>("scrubber");
     scrubber.max = String(fc > 0 ? fc - 1 : 0);
@@ -700,13 +698,25 @@ class WatchApp {
       this.seekTo(parseInt(scrubber.value, 10));
     });
 
-    // CRT preset selector
-    const selCrt = document.getElementById("crt") as HTMLSelectElement | null;
-    if (selCrt) {
-      selCrt.addEventListener("change", () => {
-        this.renderer.crtPreset = selCrt.value as CRTPreset;
-        this.showFrame(this.currentFrame);
-      });
+    // Scale / aspect / CRT controls (shared with the simple player):
+    // persisted, keyboard S / A / C, each change redraws the current frame.
+    this.display = new DisplayControls({
+      renderer: this.renderer,
+      scaleSelect: document.getElementById("scale") as HTMLSelectElement | null,
+      crtSelect: document.getElementById("crt") as HTMLSelectElement | null,
+      aspectButton: document.getElementById("aspect") as HTMLButtonElement | null,
+      crtSettingsButton: document.getElementById("crt-settings") as HTMLButtonElement | null,
+      crtPanel: document.getElementById("crt-panel"),
+      crtEnabled: isCrtEnabled(),
+      redraw: () => {
+        this.showFrame(this.currentFrame).catch((e) => showError(`Decode error: ${e.message}`));
+      },
+      notify: (msg) => console.warn(msg),
+    });
+    // Pixel aspect from the header (PAR_4_3 → 320×200 shown as 4:3), unless
+    // the user chose square pixels.
+    if (this.header) {
+      this.display.setVideo(this.header.width, this.header.height, this.header.display_aspect_ratio);
     }
 
     // Fullscreen toggle — enters fullscreen on the whole app so the header
@@ -721,19 +731,6 @@ class WatchApp {
       this.audio.volume = v;
       volumeLabel.textContent = v < 0.01 ? "🔇" : v < 0.4 ? "🔉" : "🔊";
     });
-
-    // Scaling mode select — same dropdown as the CRT selector; changing the
-    // mode re-fits the canvas, redraws the current frame and persists the
-    // choice.
-    const selScale = document.getElementById("scale") as HTMLSelectElement | null;
-    if (selScale) {
-      selScale.addEventListener("change", () => {
-        this.renderer.scalingMode = selScale.value as ScalingMode;
-        savePlayerScaling(selScale.value as ScalingMode);
-        this.renderer.resize();
-        this.showFrame(this.currentFrame).catch((e) => showError(`Decode error: ${e.message}`));
-      });
-    }
 
     // Scrubber preview — thumbnail clipped from the server thumbgrid
     const scrubberWrapper = document.getElementById("scrubber-wrapper");
@@ -1383,6 +1380,8 @@ class WatchApp {
     document.removeEventListener("visibilitychange", this._onVisibilityChange);
     document.removeEventListener("keydown", this._onKeydown);
     document.removeEventListener("fullscreenchange", this._onFullscreenChange);
+    this.display?.destroy();
+    this.display = null;
     if (this._hintsShow) document.removeEventListener("mousemove", this._hintsShow);
     if (this._hintsIdleTimer) this._hintsIdleTimer();
     if (this._perfPlotTimer !== null) {
@@ -1483,7 +1482,8 @@ class WatchApp {
       streaming: this.decoder.streaming,
       audioBackend: this.decoder.audioBackend,
       scalingMode: this.renderer.scalingMode,
-      crtPreset: this.renderer.crtPreset,
+      crtPreset: this.renderer.crtDeluxe ? `deluxe:${this.renderer.crtDeluxe.preset}` : this.renderer.crtPreset,
+      pixelAspect: this.renderer.pixelAspectRatio,
       canvasW: store.w,
       canvasH: store.h,
       devicePixelRatio: typeof window === "undefined" ? 1 : window.devicePixelRatio,

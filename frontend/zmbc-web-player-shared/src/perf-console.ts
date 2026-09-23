@@ -61,6 +61,8 @@ export interface PerfProfileInfo {
   audioBackend?: string;
   scalingMode: string;
   crtPreset: string;
+  /** Displayed pixel height / width (1 square, 1.2 for PAR 4:3). */
+  pixelAspect?: number;
   /** Output geometry — the canvas backing store, in device pixels. */
   canvasW: number;
   canvasH: number;
@@ -81,7 +83,7 @@ export function formatPerfProfile(p: PerfProfileInfo): string[] {
     `Video        ${p.videoW}×${p.videoH} @ ${p.fps.toFixed(3)} fps · ${p.pixelFormat} · ${p.compression}`,
     `Audio        ${p.audio}${p.audioBackend ? ` · ${p.audioBackend}` : ""}`,
     `Decoder      ${p.decoderLabel} · ${p.streaming ? "streaming (range-request)" : "full-file"}`,
-    `Output       ${p.canvasW}×${p.canvasH} device px @ DPR ${p.devicePixelRatio} · ${scale}× · ${p.scalingMode}${p.crtPreset !== "off" ? ` · CRT ${p.crtPreset}` : ""}`,
+    `Output       ${p.canvasW}×${p.canvasH} device px @ DPR ${p.devicePixelRatio} · ${scale}× · ${p.scalingMode}${p.pixelAspect && p.pixelAspect !== 1 ? " · PAR 4:3" : ""}${p.crtPreset !== "off" ? ` · CRT ${p.crtPreset}` : ""}`,
   ];
 }
 
