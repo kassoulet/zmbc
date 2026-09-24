@@ -40,5 +40,138 @@ class TestZmbcHeaderParsingSecurity(unittest.TestCase):
         self.assertIsNone(parse_zmbc_header_from_bytes(data))
 
 
+# ── Object policy (OPUS.md 2026-09-24, S3 / M4) ───────────────────────────────
+# The upload token is public (compiled into the bundle), so these guard what
+# a token holder can and cannot write. Route coroutines are called directly
+# with a stub S3 client — no HTTP client dependency.
+
+import asyncio
+import io
+import os
+
+os.environ.setdefault("PRESIGN_API_TOKEN", "test-token")
+
+import app as relay  # noqa: E402
+from fastapi import HTTPException, UploadFile  # noqa: E402
+
+relay.PRESIGN_API_TOKEN = "test-token"
+relay.VALIDATE_UPLOADS = False
+relay.GENERATE_THUMBGRID = False
+relay.UPLOAD_MANIFEST = False
+relay.STAMP_META = False
+P = relay.OBJECT_KEY_PREFIX
+
+
+class _NotFound(Exception):
+    response = {"Error": {"Code": "404"}}
+
+
+class StubS3:
+    def __init__(self, existing=()):
+        self.objects = {k: b"" for k in existing}
+        self.puts = []
+
+    def head_object(self, Bucket, Key):
+        if Key not in self.objects:
+            raise _NotFound()
+        return {}
+
+    def put_object(self, Bucket, Key, Body, ContentType, CacheControl):
+        self.objects[Key] = Body
+        self.puts.append((Key, ContentType, CacheControl))
+
+    def upload_file(self, path, bucket, key, ExtraArgs):
+        with open(path, "rb") as f:
+            self.objects[key] = f.read()
+        self.puts.append((key, ExtraArgs["ContentType"], ExtraArgs["CacheControl"]))
+
+
+class FakeRequest:
+    headers = {"authorization": "Bearer test-token"}
+
+
+def _upload(stub, key, body=b"x", grant=""):
+    relay._s3_client = stub
+    f = UploadFile(file=io.BytesIO(body), filename=key.rsplit("/", 1)[-1])
+    return asyncio.run(relay.upload_file(FakeRequest(), key=key, grant=grant, file=f))
+
+
+class TestObjectPolicy(unittest.TestCase):
+    def _status(self, fn):
+        try:
+            fn()
+        except HTTPException as e:
+            return e.status_code
+        return 200
+
+    def test_manifest_and_arbitrary_names_are_refused(self):
+        for name in ("manifest.json", "x.html", "x.json", "x.avif", "x.zmbc.html", "a b.zmbc", "x\n.zmbc"):
+            self.assertEqual(self._status(lambda: _upload(StubS3(), P + name)), 400, name)
+
+    def test_a_new_video_is_stored_with_server_headers_and_returns_a_grant(self):
+        stub = StubS3()
+        res = _upload(stub, P + "demo.zmbc", b"zmbc-bytes")
+        self.assertEqual(stub.puts, [(P + "demo.zmbc", "application/octet-stream", "public, max-age=31536000, immutable")])
+        self.assertTrue(relay._grant_valid(P + "demo.zmbc", res["grant"]))
+
+    def test_an_existing_video_is_never_overwritten(self):
+        stub = StubS3(existing=[P + "demo.zmbc"])
+        self.assertEqual(self._status(lambda: _upload(stub, P + "demo.zmbc")), 409)
+        self.assertEqual(stub.puts, [])
+
+    def test_a_thumbgrid_needs_the_grant_of_its_own_video(self):
+        stub = StubS3(existing=[P + "victim.zmbc"])
+        self.assertEqual(self._status(lambda: _upload(stub, P + "victim-thumbgrid.avif")), 403)
+        other = relay._make_grant(P + "mine.zmbc")
+        self.assertEqual(self._status(lambda: _upload(stub, P + "victim-thumbgrid.avif", grant=other)), 403)
+        ok = relay._make_grant(P + "victim.zmbc")
+        _upload(stub, P + "victim-thumbgrid.avif", b"avif", grant=ok)
+        self.assertEqual(stub.puts[-1][1], "image/avif")
+
+    def test_expired_or_forged_grants_fail(self):
+        key = P + "v.zmbc"
+        old = relay._make_grant(key, now=0)
+        self.assertFalse(relay._grant_valid(key, old))
+        self.assertFalse(relay._grant_valid(key, "9999999999.deadbeef"))
+        self.assertFalse(relay._grant_valid(key, "garbage"))
+
+    def test_metadata_must_be_a_small_json_object(self):
+        stub = StubS3()
+        self.assertEqual(self._status(lambda: _upload(stub, P + "v.meta.json", b"not json")), 422)
+        self.assertEqual(self._status(lambda: _upload(stub, P + "v.meta.json", b"[1,2]")), 422)
+        self.assertEqual(self._status(lambda: _upload(stub, P + "v.meta.json", b"{}" + b" " * (300 * 1024))), 413)
+        _upload(stub, P + "v.meta.json", b'{"title": "ok"}')
+        self.assertEqual(stub.puts[-1][1:], ("application/json", "public, max-age=86400, stale-while-revalidate=3600"))
+
+    def test_client_content_type_is_ignored(self):
+        # The route no longer accepts Content-Type / Cache-Control at all.
+        import inspect
+        params = inspect.signature(relay.upload_file).parameters
+        self.assertNotIn("content_type", params)
+        self.assertNotIn("cache_control", params)
+
+    def test_sidecar_manifest_fields_are_type_checked(self):
+        got = relay._sidecar_manifest_fields({
+            "title": {"x": 1}, "pouet_id": "12a", "ranked": True, "popularity": "hi",
+            "tags": "not-a-list", "groups": ["A", 3, " B ", ""], "visibility": "everyone",
+            "description": "d" * 5000, "platform": "DOS",
+        })
+        self.assertEqual(got, {"groups": ["A", "B"], "description": "d" * 2000, "platform": "DOS"})
+        self.assertEqual(relay._sidecar_manifest_fields({"pouet_id": "42", "visibility": "unlisted"}),
+                         {"pouet_id": 42, "visibility": "unlisted"})
+
+    def test_oversized_upload_is_refused_from_content_length(self):
+        async def run():
+            class R:
+                method = "POST"
+                class url:
+                    path = "/upload"
+                headers = {"content-length": str(relay.MAX_UPLOAD_BYTES + 10 * 1024 * 1024)}
+            async def never(_):
+                raise AssertionError("body must not be read")
+            return await relay._limit_upload_body(R(), never)
+        self.assertEqual(asyncio.run(run()).status_code, 413)
+
+
 if __name__ == "__main__":
     unittest.main()

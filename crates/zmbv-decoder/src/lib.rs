@@ -215,7 +215,12 @@ impl Decoder {
         let data = if self.comp == 0 {
             compressed.to_vec()
         } else {
-            inflate_sync(&mut self.inflater, compressed)?
+            // Output cap: palette + motion vectors + XOR data can never
+            // exceed ~10 bytes per pixel (worst case 1×1 blocks at 32 bpp:
+            // 2-byte vector + 4-byte diff, plus a 4-byte keyframe pixel).
+            // Without it, a small crafted chunk inflates without bound.
+            let max_out = 1024 + self.width as usize * self.height as usize * 10;
+            inflate_sync(&mut self.inflater, compressed, max_out)?
         };
 
         let bpp_bytes = bytes_per_pixel(self.bpp);
@@ -334,9 +339,9 @@ impl Decoder {
                     has_diff,
                 });
                 block_idx += 1;
-                x += self.bw;
+                x = x.saturating_add(self.bw);
             }
-            y += self.bh;
+            y = y.saturating_add(self.bh);
         }
 
         self.prev_frame = new_frame;
@@ -353,7 +358,7 @@ impl Decoder {
 
 /// Feed `input` through a persistent zlib inflate stream using Z_SYNC_FLUSH
 /// semantics (mirrors DOSBox/FFmpeg's ZMBV decoder).
-fn inflate_sync(inflater: &mut Decompress, input: &[u8]) -> Result<Vec<u8>, Error> {
+fn inflate_sync(inflater: &mut Decompress, input: &[u8], max_out: usize) -> Result<Vec<u8>, Error> {
     let mut produced = Vec::new();
     let mut scratch = vec![0u8; 1 << 20];
     let mut consumed = 0usize;
@@ -367,6 +372,11 @@ fn inflate_sync(inflater: &mut Decompress, input: &[u8]) -> Result<Vec<u8>, Erro
         let in_used = (inflater.total_in() - in_before) as usize;
         let out_used = (inflater.total_out() - out_before) as usize;
         produced.extend_from_slice(&scratch[..out_used]);
+        if produced.len() > max_out {
+            return Err(Error::Inflate(format!(
+                "inflated frame exceeds {max_out}-byte limit"
+            )));
+        }
         consumed += in_used;
 
         match status {
@@ -551,6 +561,19 @@ mod tests {
         let mut chunk = vec![0x01u8, 0, 1, 1, 4, bw, bh]; // keyframe, v0.1, comp=1, fmt=4 (8bpp)
         chunk.extend_from_slice(&compressed);
         chunk
+    }
+
+    #[test]
+    fn an_inflate_bomb_is_capped_at_the_frame_bound() {
+        // 4×4 8 bpp frame: the bound is 1024 + 16×10 bytes. A keyframe whose
+        // zlib stream inflates to 1 MiB must be refused, not buffered.
+        let mut enc = TestEncoder::new();
+        let chunk = keyframe_chunk(&mut enc, 4, 4, Some(&[0u8; 768]), &vec![0u8; 1 << 20]);
+        let mut dec = Decoder::new(4, 4);
+        match dec.decode(&chunk) {
+            Err(Error::Inflate(msg)) => assert!(msg.contains("limit"), "{msg}"),
+            other => panic!("expected an inflate-limit error, got {other:?}"),
+        }
     }
 
     /// Build a delta chunk in the real DOSBox/FFmpeg wire layout: when the

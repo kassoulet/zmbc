@@ -33,7 +33,9 @@ object store via `put_object` with SigV4.
 | `PORT`                 | `8001`                  | HTTP listen port                                       |
 | `PRESIGN_API_TOKEN`    | — (required)            | Bearer token required on both POST routes; unset = write routes 503 |
 | `CORS_ALLOW_ORIGINS`   | `http://localhost:5173` | Comma-separated origins allowed to call the relay       |
-| `MAX_UPLOAD_BYTES`     | `8589934592` (8 GiB)    | Max payload the relay will spool/relay (413 beyond)     |
+| `MAX_UPLOAD_BYTES`     | `8589934592` (8 GiB)    | Max `.zmbc` payload; checked from `Content-Length` before the body is read (411 / 413) |
+| `RELAY_PUBLIC_URL`     | derived from `Host`     | Public URL of `POST /upload` returned by `POST /` — set it in production |
+| `MAX_CONCURRENT_ZMBC`  | `2`                     | `.zmbc` uploads validated / thumbnailed at once        |
 | `MANIFEST_KEY`         | `{OBJECT_KEY_PREFIX}manifest.json` | S3 key of the global catalog manifest (see below) |
 | `UPLOAD_MANIFEST`      | `1`                     | `0` disables the post-upload manifest update           |
 | `ZMBC_INSPECT_BIN`     | `zmbc-inspect`          | Path to the `zmbc-inspect` binary used for validation  |
@@ -43,6 +45,30 @@ object store via `put_object` with SigV4.
 | `STAMP_TIMEOUT_S`      | `60`                    | Per-file META-stamp timeout (seconds)                 |
 | `GENERATE_THUMBGRID`   | `1`                     | `0` skips thumbnail grid generation                    |
 | `THUMBGRID_TIMEOUT_S` | 120 | Per-file thumbgrid timeout (grid is always 8 cols × N rows of 160×120 cells, at most 64 — every GOP up to 64, else every Nth keyframe) |
+
+## Object policy
+
+The upload token ships in the public frontend bundle (the upload page is
+anonymous), so the relay itself limits what a token holder can write:
+
+| Object | Content-Type (set by the relay) | Size cap | Overwrite |
+|---|---|---|---|
+| `<name>.zmbc` | `application/octet-stream` | `MAX_UPLOAD_BYTES` | never — an existing key is `409` |
+| `<name>-thumbgrid.avif` | `image/avif` | 32 MiB | only with the `grant` returned by `<name>.zmbc`'s upload (`403` otherwise) |
+| `<name>.meta.json` | `application/json` | 256 KiB, must be a JSON object | allowed (studio edits) |
+
+- Any other name — `manifest.json`, `.html`, … — is `400`. File names are
+  `[A-Za-z0-9._-]`, starting with a letter or digit, ≤ 160 characters.
+- The client's `Content-Type` / `Cache-Control` form fields are ignored.
+- A successful `.zmbc` upload returns `{"grant": "<expiry>.<hmac>"}`
+  (HMAC-SHA256 keyed on `PRESIGN_API_TOKEN`, valid 1 h); the upload page
+  sends it as the `grant` form field with the client-rendered thumbgrid.
+- Sidecar values merged into the manifest are type-checked (strings ≤ 2000
+  chars, lists ≤ 64 strings, numeric `pouet_id` / `ranked` / `popularity`,
+  `visibility` ∈ public / unlisted / private).
+
+Residual risk, pending per-user auth: anyone with the public token can
+upload new videos and edit any video's `.meta.json`.
 
 ## Catalog manifest location
 

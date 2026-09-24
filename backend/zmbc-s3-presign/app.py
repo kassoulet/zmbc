@@ -25,7 +25,17 @@ Environment variables:
   PRESIGN_API_TOKEN   — bearer token required on POST / and POST /upload
                         (required — no default; unset = write routes 503)
   CORS_ALLOW_ORIGINS  — comma-separated allowed origins     [default: http://localhost:5173]
-  MAX_UPLOAD_BYTES    — max payload the relay will spool    [default: 8 GiB]
+  MAX_UPLOAD_BYTES    — max `.zmbc` payload the relay accepts [default: 8 GiB]
+  RELAY_PUBLIC_URL    — public URL of POST /upload returned by POST /
+                        [default: derived from the request's Host header]
+  MAX_CONCURRENT_ZMBC — `.zmbc` uploads validated at once    [default: 2]
+
+Object policy: the relay writes exactly three kinds of object under the
+prefix — `<stem>.zmbc`, `<stem>-thumbgrid.avif`, `<stem>.meta.json` —
+with server-chosen Content-Type / Cache-Control (client values are
+ignored). An existing `.zmbc` is never overwritten (409). A thumbgrid is
+only accepted with the upload grant returned by that stem's `.zmbc`
+upload, so a token holder cannot replace another video's grid.
 
 Usage:
   python app.py
@@ -36,6 +46,7 @@ Usage:
 import os
 import asyncio
 import hashlib
+import hmac
 import json as json_lib
 import re
 import secrets
@@ -43,6 +54,7 @@ import shutil
 import struct
 import subprocess
 import tempfile
+import time
 import logging
 from typing import BinaryIO
 
@@ -50,6 +62,7 @@ import boto3
 from botocore.config import Config
 from fastapi import FastAPI, HTTPException, UploadFile, File, Form, Request
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(message)s")
@@ -90,6 +103,44 @@ except ValueError:
                 os.environ.get("MAX_UPLOAD_BYTES"))
     MAX_UPLOAD_BYTES = 8 * 1024 * 1024 * 1024
 MAX_UPLOAD_BYTES = max(MAX_UPLOAD_BYTES, 1)
+
+# Public URL of `POST /upload`, returned by `POST /`. Derived from the Host
+# header when unset, which only reflects back to the caller but is wrong
+# behind a shared cache — set it in production.
+RELAY_PUBLIC_URL = os.environ.get("RELAY_PUBLIC_URL", "").strip()
+
+try:
+    MAX_CONCURRENT_ZMBC = max(int(os.environ.get("MAX_CONCURRENT_ZMBC", "2")), 1)
+except ValueError:
+    MAX_CONCURRENT_ZMBC = 2
+
+# ── Object policy ────────────────────────────────────────────────────────────
+# The upload token ships in the public JS bundle (the upload page is
+# anonymous), so the token alone must not be enough to damage the catalog.
+# The relay therefore writes only these three kinds of object, sets their
+# headers itself, never overwrites a video, and requires a per-upload grant
+# (below) to replace a thumbgrid. `manifest.json`, `.html` or any other
+# name is refused: a client-chosen key + Content-Type used to let a token
+# holder replace the public catalog or plant `text/html` on the site origin
+# (media is proxied same-origin).
+_FILENAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,159}$")
+
+# suffix → (kind, Content-Type, Cache-Control, max bytes)
+_OBJECT_KINDS: tuple[tuple[str, str, str, str, int], ...] = (
+    (".zmbc", "zmbc", "application/octet-stream",
+     "public, max-age=31536000, immutable", MAX_UPLOAD_BYTES),
+    ("-thumbgrid.avif", "thumbgrid", "image/avif",
+     "public, max-age=31536000, immutable", 32 * 1024 * 1024),
+    (".meta.json", "meta", "application/json",
+     "public, max-age=86400, stale-while-revalidate=3600", 256 * 1024),
+)
+
+# Multipart envelope allowance on top of the payload when checking
+# Content-Length before the body is read.
+_FORM_OVERHEAD_BYTES = 64 * 1024
+
+# Lifetime of the grant a `.zmbc` upload returns for its own sidecars.
+GRANT_TTL_S = 3600
 
 # ── server-side upload validation + thumbnails ───────────────────────
 # Before relaying a `.zmbc` upload to S3, the relay runs the fast
@@ -161,6 +212,30 @@ THUMBGRID_TIMEOUT_S = max(THUMBGRID_TIMEOUT_S, 1.0)
 # ── FastAPI app ───────────────────────────────────────────────────────────────
 
 app = FastAPI(title="ZMBC S3 Presign/Relay")
+
+
+@app.middleware("http")
+async def _limit_upload_body(request: Request, call_next):
+    """Refuse an oversized `POST /upload` from its Content-Length, before
+    Starlette spools the multipart body to disk. Checking the size inside
+    the handler came too late: the whole body (up to anything) had already
+    been received and written to a temp file. Registered before the CORS
+    middleware so the 411/413 still carries CORS headers."""
+    if request.method == "POST" and request.url.path == "/upload":
+        raw = request.headers.get("content-length")
+        if raw is None:
+            return JSONResponse({"detail": "Content-Length required"}, status_code=411)
+        try:
+            length = int(raw)
+        except ValueError:
+            return JSONResponse({"detail": "invalid Content-Length"}, status_code=400)
+        if length > MAX_UPLOAD_BYTES + _FORM_OVERHEAD_BYTES:
+            return JSONResponse(
+                {"detail": f"upload exceeds MAX_UPLOAD_BYTES ({MAX_UPLOAD_BYTES})"},
+                status_code=413,
+            )
+    return await call_next(request)
+
 
 app.add_middleware(
     CORSMiddleware,
@@ -556,6 +631,12 @@ def parse_zmbc_header_from_bytes(data: bytes) -> dict | None:
     }
 
 
+# Serialises the manifest read-modify-write. Two concurrent uploads each
+# read the old manifest and the last write won, dropping the other entry.
+# (One relay process; a second writer such as catalog-sync is not covered.)
+_manifest_lock = asyncio.Lock()
+
+
 async def update_manifest_in_s3(
     client,
     bucket: str,
@@ -566,6 +647,13 @@ async def update_manifest_in_s3(
     """Read the bucket's manifest.json, upsert an entry for the new .zmbc,
     and write it back. Best-effort: failures are logged but never fail the
     upload (the file is already in the bucket)."""
+    async with _manifest_lock:
+        await _update_manifest_in_s3_locked(client, bucket, object_key, header_info, thumbgrid_key)
+
+
+async def _update_manifest_in_s3_locked(
+    client, bucket: str, object_key: str, header_info: dict, thumbgrid_key: str | None
+) -> None:
     try:
         # 1. Read current manifest from S3 (or start fresh).
         manifest: dict
@@ -655,21 +743,63 @@ _SIDECAR_MANIFEST_FIELDS = (
 )
 
 
-def _sidecar_manifest_fields(sidecar: dict) -> dict:
-    """Whitelist the sidecar keys that belong in a manifest entry.
+_SIDECAR_LIST_FIELDS = {"tags", "groups", "platforms"}
+_SIDECAR_INT_FIELDS = {"pouet_id", "ranked"}
+_SIDECAR_FLOAT_FIELDS = {"popularity"}
+_SIDECAR_VISIBILITY = {"public", "unlisted", "private"}
+_SIDECAR_MAX_STR = 2000
+_SIDECAR_MAX_LIST = 64
 
-    Empty values are dropped (absent field). Lists keep their full contents
-    — the entry's `groups` / `platforms` arrays are what the browse filter
-    menus are built from.
+
+def _sidecar_field_value(field: str, value):
+    """Type-check one sidecar value; `None` drops it.
+
+    The sidecar is untrusted JSON: a dict, a huge string or a
+    non-numeric `pouet_id` used to be copied into the public manifest
+    as-is, where the browse page renders it and catalog tooling
+    coerces it with `int()`.
+    """
+    if field in _SIDECAR_LIST_FIELDS:
+        if not isinstance(value, list):
+            return None
+        items = [v.strip()[:200] for v in value if isinstance(v, str) and v.strip()]
+        return items[:_SIDECAR_MAX_LIST] or None
+    if field in _SIDECAR_INT_FIELDS:
+        if isinstance(value, bool):
+            return None
+        if isinstance(value, int):
+            return value
+        if isinstance(value, str) and value.strip().isdigit():
+            return int(value.strip())
+        return None
+    if field in _SIDECAR_FLOAT_FIELDS:
+        return float(value) if isinstance(value, (int, float)) and not isinstance(value, bool) else None
+    if field == "visibility":
+        return value if value in _SIDECAR_VISIBILITY else None
+    if isinstance(value, str):
+        v = value.strip()
+        return v[:_SIDECAR_MAX_STR] or None
+    return None
+
+
+def _sidecar_manifest_fields(sidecar: dict) -> dict:
+    """Whitelist and type-check the sidecar keys that belong in a manifest
+    entry.
+
+    Empty or ill-typed values are dropped (absent field). Lists keep up to
+    64 string items — the entry's `groups` / `platforms` arrays are what the
+    browse filter menus are built from.
     """
     out: dict = {}
+    if not isinstance(sidecar, dict):
+        return out
     for field in _SIDECAR_MANIFEST_FIELDS:
         value = sidecar.get(field)
         if value is None:
             continue
-        if isinstance(value, str) and not value.strip():
-            continue
-        out[field] = value
+        clean = _sidecar_field_value(field, value)
+        if clean is not None:
+            out[field] = clean
     return out
 
 
@@ -685,6 +815,13 @@ async def update_manifest_metadata_in_s3(
     studio-edited) video immediately filterable on the browse page. Best-
     effort: failures are logged but never fail the sidecar upload.
     """
+    async with _manifest_lock:
+        await _update_manifest_metadata_locked(client, bucket, zmbc_key, metadata)
+
+
+async def _update_manifest_metadata_locked(
+    client, bucket: str, zmbc_key: str, metadata: dict
+) -> None:
     try:
         manifest: dict
         try:
@@ -790,7 +927,83 @@ def _validate_object_key(key: str) -> str:
             status_code=400,
             detail="object key must be a bare filename inside the prefix",
         )
+    # Letters, digits, `.`, `_`, `-` only: no control characters (log
+    # injection), no spaces or quotes in public URLs.
+    if not _FILENAME_RE.match(rest):
+        raise HTTPException(
+            status_code=400,
+            detail="object filename may only contain letters, digits, '.', '_' and '-'",
+        )
     return key
+
+
+def _object_kind(key: str) -> tuple[str, str, str, int]:
+    """`(kind, content_type, cache_control, max_bytes)` for an allowed key,
+    else 400. The suffix alone decides the headers — never the client."""
+    lower = key.lower()
+    for suffix, kind, ctype, cache, max_bytes in _OBJECT_KINDS:
+        if lower.endswith(suffix) and len(key) > len(OBJECT_KEY_PREFIX) + len(suffix):
+            return kind, ctype, cache, max_bytes
+    raise HTTPException(
+        status_code=400,
+        detail="only <name>.zmbc, <name>-thumbgrid.avif and <name>.meta.json can be uploaded",
+    )
+
+
+def _zmbc_key_for(key: str, kind: str) -> str:
+    """The `.zmbc` key a sidecar belongs to (the key itself for a video)."""
+    if kind == "thumbgrid":
+        return key[: -len("-thumbgrid.avif")] + ".zmbc"
+    if kind == "meta":
+        return key[: -len(".meta.json")] + ".zmbc"
+    return key
+
+
+def _make_grant(zmbc_key: str, now: float | None = None) -> str:
+    """HMAC grant for the sidecars of a `.zmbc` this relay just stored:
+    `<expiry>.<hex mac>`, keyed on the relay token (server-side secret —
+    the grant cannot be forged from the public bundle, only obtained by
+    uploading a NEW video)."""
+    exp = int((now if now is not None else time.time()) + GRANT_TTL_S)
+    mac = hmac.new(PRESIGN_API_TOKEN.encode(), f"{zmbc_key}\n{exp}".encode(), hashlib.sha256)
+    return f"{exp}.{mac.hexdigest()}"
+
+
+def _grant_valid(zmbc_key: str, grant: str, now: float | None = None) -> bool:
+    try:
+        exp_s, mac = grant.split(".", 1)
+        exp = int(exp_s)
+    except ValueError:
+        return False
+    if exp < (now if now is not None else time.time()):
+        return False
+    want = hmac.new(PRESIGN_API_TOKEN.encode(), f"{zmbc_key}\n{exp}".encode(), hashlib.sha256)
+    return hmac.compare_digest(mac, want.hexdigest())
+
+
+def _object_exists(client, key: str) -> bool:
+    """HEAD the key; False only on a definite 404."""
+    try:
+        client.head_object(Bucket=UPLOAD_BUCKET, Key=key)
+        return True
+    except Exception as exc:  # noqa: BLE001 - botocore ClientError or transport
+        code = str(getattr(exc, "response", {}).get("Error", {}).get("Code", ""))
+        if code in ("404", "NoSuchKey", "NotFound"):
+            return False
+        raise
+
+
+def _upload_size(file: UploadFile) -> int:
+    """Size of the (already spooled) upload without reading it."""
+    f = file.file
+    pos = f.tell()
+    f.seek(0, os.SEEK_END)
+    size = f.tell()
+    f.seek(pos)
+    return size
+
+
+_zmbc_slots = asyncio.Semaphore(MAX_CONCURRENT_ZMBC)
 
 
 # ── Routes ────────────────────────────────────────────────────────────────────
@@ -817,12 +1030,16 @@ async def create_presigned_post(req: PresignRequest, request: Request):
     """
     _require_token(request)
     object_key = _validate_object_key(f"{OBJECT_KEY_PREFIX}{req.filename}")
+    _object_kind(object_key)  # refuse disallowed names up front
 
-    # Derive relay URL from the incoming request so it works regardless
-    # of port, TLS termination, or reverse-proxy setup.
-    scheme = request.url.scheme
-    host = request.headers.get("host", f"localhost:{PORT}")
-    relay_url = f"{scheme}://{host}/upload"
+    # Prefer the configured public URL; otherwise derive it from the
+    # request so dev works regardless of port or proxy.
+    if RELAY_PUBLIC_URL:
+        relay_url = RELAY_PUBLIC_URL
+    else:
+        scheme = request.url.scheme
+        host = request.headers.get("host", f"localhost:{PORT}")
+        relay_url = f"{scheme}://{host}/upload"
 
     log.info("Presign request: filename=%s size=%s → key=%s relay=%s",
              req.filename, req.fileSize, object_key, relay_url)
@@ -839,16 +1056,40 @@ async def create_presigned_post(req: PresignRequest, request: Request):
 async def upload_file(
     request: Request,
     key: str = Form(...),
-    content_type: str = Form("application/octet-stream", alias="Content-Type"),
-    cache_control: str = Form("public, max-age=31536000, immutable", alias="Cache-Control"),
+    grant: str = Form(""),
     file: UploadFile = File(...),
 ):
-    """Receive a multipart file upload from the browser and relay it to S3."""
+    """Receive a multipart file upload from the browser and relay it to S3.
+
+    The client's `Content-Type` / `Cache-Control` form fields are ignored:
+    headers come from the object kind (see `_OBJECT_KINDS`)."""
     _require_token(request)
     key = _validate_object_key(key)
+    kind, content_type, cache_control, max_bytes = _object_kind(key)
     client = get_s3_client()
 
-    is_zmbc = key.lower().endswith(".zmbc")
+    is_zmbc = kind == "zmbc"
+
+    # Per-kind size cap, checked on the spooled upload before anything is
+    # read into memory (sidecars used to be read whole, up to 8 GiB).
+    declared_size = _upload_size(file)
+    if declared_size > max_bytes:
+        raise HTTPException(
+            status_code=413,
+            detail=f"{kind} upload exceeds {max_bytes} bytes",
+        )
+
+    # Never overwrite a video; replacing a thumbgrid needs this stem's grant.
+    zmbc_key = _zmbc_key_for(key, kind)
+    if is_zmbc:
+        if await asyncio.to_thread(_object_exists, client, key):
+            raise HTTPException(status_code=409, detail="a video with this name already exists")
+    elif kind == "thumbgrid":
+        if not _grant_valid(zmbc_key, grant):
+            raise HTTPException(
+                status_code=403,
+                detail="thumbgrid uploads need the grant returned by the video upload",
+            )
 
     # `.zmbc` payloads are spooled to disk and never held in memory: they are the
     # large ones (the upload page streams multi-gigabyte files straight off disk),
@@ -858,17 +1099,33 @@ async def upload_file(
     tmp_path = None
     body = b""
     if is_zmbc:
-        tmp_path, size = await asyncio.to_thread(spool_temp_zmbc, file.file)
+        # Bounded concurrency: validation + thumbgrid run up to 60 + 120 s
+        # each in the thread pool; unbounded parallel uploads starved it.
+        await _zmbc_slots.acquire()
+        try:
+            tmp_path, size = await asyncio.to_thread(spool_temp_zmbc, file.file)
+        except BaseException:
+            _zmbc_slots.release()
+            raise
     else:
         body = await file.read()
         size = len(body)
+        if kind == "meta":
+            try:
+                parsed = json_lib.loads(body.decode("utf-8"))
+            except (ValueError, UnicodeDecodeError):
+                raise HTTPException(status_code=422, detail="metadata sidecar is not valid JSON")
+            if not isinstance(parsed, dict):
+                raise HTTPException(status_code=422, detail="metadata sidecar must be a JSON object")
 
     # ── Size cap: never spool/relay more than MAX_UPLOAD_BYTES ──
     # An anonymous caller must not be able to exhaust the relay's disk via
     # attacker-sized payloads (the `.zmbc` path streams to a temp file
     # before this check — the cap bounds how far that can go).
-    if size > MAX_UPLOAD_BYTES:
+    if size > max_bytes:
         _unlink_quietly(tmp_path)
+        if is_zmbc:
+            _zmbc_slots.release()
         log.warning("Upload rejected: too large key=%s size=%d > %d",
                     key, size, MAX_UPLOAD_BYTES)
         raise HTTPException(
@@ -876,11 +1133,12 @@ async def upload_file(
             detail=f"upload exceeds MAX_UPLOAD_BYTES ({MAX_UPLOAD_BYTES})",
         )
 
-    log.info("Relay upload: key=%s filename=%s content-type=%s size=%.1f KB",
-             key, file.filename or "?", content_type, size / 1024)
+    log.info("Relay upload: key=%s filename=%r content-type=%s size=%.1f KB",
+             key, (file.filename or "?")[:200], content_type, size / 1024)
 
     if is_zmbc and size == 0:
         _unlink_quietly(tmp_path)
+        _zmbc_slots.release()
         raise HTTPException(status_code=422, detail="empty upload")
     thumb_key: str | None = None
     try:
@@ -925,8 +1183,9 @@ async def upload_file(
                     CacheControl=cache_control,
                 )
         except Exception as exc:
+            # Details (endpoint, bucket) go to the log, not to the client.
             log.error("S3 upload failed: key=%s error=%s", key, exc)
-            raise HTTPException(status_code=500, detail=f"S3 upload failed: {exc}")
+            raise HTTPException(status_code=500, detail="S3 upload failed")
 
         # ── stamp .meta.json metadata into the sibling .zmbc ──
         # Metadata edits land as `.meta.json` sidecars. When one arrives,
@@ -940,7 +1199,6 @@ async def upload_file(
                 sidecar = {}
             fields = _sidecar_const_fields(sidecar)
             if fields:
-                zmbc_key = key[: -len(".meta.json")] + ".zmbc"
                 stamp_tmp = None
                 try:
                     # Round-trip the sibling through disk, never memory: it can
@@ -1003,7 +1261,6 @@ async def upload_file(
                 sidecar = {}
             meta_fields = _sidecar_manifest_fields(sidecar)
             if meta_fields:
-                zmbc_key = key[: -len(".meta.json")] + ".zmbc"
                 await update_manifest_metadata_in_s3(
                     client, UPLOAD_BUCKET, zmbc_key, meta_fields
                 )
@@ -1051,9 +1308,15 @@ async def upload_file(
                 )
     finally:
         _unlink_quietly(tmp_path)
+        if is_zmbc:
+            _zmbc_slots.release()
 
     log.info("S3 upload complete: key=%s size=%.1f KB", key, size / 1024)
-    return {"status": "ok", "key": key, "size": size}
+    result: dict = {"status": "ok", "key": key, "size": size}
+    if is_zmbc:
+        # Lets the uploader replace this video's thumbgrid (client render).
+        result["grant"] = _make_grant(key)
+    return result
 
 
 # ── Main ──────────────────────────────────────────────────────────────────────

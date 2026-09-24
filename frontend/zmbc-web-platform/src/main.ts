@@ -214,7 +214,7 @@ router.onRoute((path, query) => {
   } else if (path === "/encode") {
     root.classList.add("encode-page");
     renderEncode(root).catch((e) => {
-      root.innerHTML = `<div class="encode-page"><div class="encode-status error">Error: ${e.message}</div></div>`;
+      root.innerHTML = `<div class="encode-page"><div class="encode-status error">Error: ${escapeHtml(String(e?.message ?? e))}</div></div>`;
     });
   } else if (path === "/studio") {
     if (!isStudioEnabled()) {
@@ -231,7 +231,7 @@ router.onRoute((path, query) => {
     root.classList.add("studio-page");
     if (url) {
       renderStudio(root, url).catch((e) => {
-        root.innerHTML = `<div class="studio-page"><div class="studio-status error">Error: ${e.message}</div></div>`;
+        root.innerHTML = `<div class="studio-page"><div class="studio-status error">Error: ${escapeHtml(String(e?.message ?? e))}</div></div>`;
       });
     } else {
       // Route by stable video id: resolve through the catalog manifest.
@@ -240,7 +240,7 @@ router.onRoute((path, query) => {
           if (!root.classList.contains("studio-page")) return;
           if (entry) {
             renderStudio(root, entry.url).catch((e) => {
-              root.innerHTML = `<div class="studio-page"><div class="studio-status error">Error: ${e.message}</div></div>`;
+              root.innerHTML = `<div class="studio-page"><div class="studio-status error">Error: ${escapeHtml(String(e?.message ?? e))}</div></div>`;
             });
           } else {
             root.innerHTML = "";
@@ -263,12 +263,12 @@ router.onRoute((path, query) => {
     }
     root.classList.add("upload-page");
     renderUpload(root).catch((e) => {
-      root.innerHTML = `<div class="upload-page"><div class="upload-status error">Error: ${e.message}</div></div>`;
+      root.innerHTML = `<div class="upload-page"><div class="upload-status error">Error: ${escapeHtml(String(e?.message ?? e))}</div></div>`;
     });
   } else if (path === "/stress") {
     root.classList.add("stress");
     renderStress(root).catch((e) => {
-      root.innerHTML = `<div class="stress"><div class="stress-error">Error: ${e.message}</div></div>`;
+      root.innerHTML = `<div class="stress"><div class="stress-error">Error: ${escapeHtml(String(e?.message ?? e))}</div></div>`;
     });
   } else if (path === "/about") {
     root.classList.add("about");

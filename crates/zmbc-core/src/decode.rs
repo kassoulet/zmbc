@@ -663,12 +663,11 @@ impl ZmbzDecoder {
         n_minus_one: u32,
     ) -> Result<Vec<DecodedFrame>, ZmbzError> {
         // Validate uncompressed size does not exceed the absolute physical limit for the frame count
-        let max_possible_gop_uncompressed = (n_minus_one as u64 + 1).saturating_mul(
-            (self.width as u64)
-                .saturating_mul(self.height as u64)
-                .saturating_mul(self.bppb as u64)
-                .saturating_mul(4)
-                .saturating_add(769),
+        let max_possible_gop_uncompressed = max_gop_video_uncompressed(
+            self.width,
+            self.height,
+            self.bppb,
+            n_minus_one.saturating_add(1),
         );
         if gop_video_uncompressed as u64 > max_possible_gop_uncompressed {
             return Err(ZmbzError::GopInnerByteRangeInvalid {
@@ -1263,6 +1262,27 @@ pub fn bpp_bytes(bpp: u8) -> usize {
 /// zlib/zstd-compressed FLAC stream) before feeding to
 /// `claxon::FlacReader`. Centralising the codec dispatch here
 /// keeps the player and encoder in lockstep with the video path.
+/// Largest decompressed GOP video stream a GOP of `frame_count` frames at
+/// `width`×`height`, `bytes_per_pixel` can legitimately declare — the §3.2
+/// bomb bound [`ZmbzDecoder::decode_gop_atomic`] enforces, exposed so other
+/// decode paths (the wasm decoder) apply the same check before
+/// decompressing. Per frame: 4× the raw frame (worst-case XOR/RAW block
+/// records) plus the 769-byte palette/header allowance.
+pub fn max_gop_video_uncompressed(
+    width: u16,
+    height: u16,
+    bytes_per_pixel: usize,
+    frame_count: u32,
+) -> u64 {
+    u64::from(frame_count).saturating_mul(
+        u64::from(width)
+            .saturating_mul(u64::from(height))
+            .saturating_mul(bytes_per_pixel as u64)
+            .saturating_mul(4)
+            .saturating_add(769),
+    )
+}
+
 pub fn decompress(
     data: &[u8],
     compression: CompressionType,

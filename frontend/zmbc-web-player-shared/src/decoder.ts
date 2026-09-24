@@ -168,6 +168,10 @@ export interface FooterIndexEntry {
  *  is the absolute (0-indexed) frame number of the GOP's first frame,
  *  used by the player for A/V offset derivation. */
 export interface DecodedFrameAt {
+  /** RGBA of the frame. Owned by the decoder and REUSED: it is only valid
+   *  until the next `decodeFrameAt()` call on the same decoder — consume
+   *  or copy it synchronously (every player path uploads / resamples it
+   *  right after the `await`). */
   pixels: Uint8Array;
   width: number;
   height: number;
@@ -1056,6 +1060,11 @@ export class Decoder {
   private _cachedFrameIndex: number = -1;
   /** @private */
   private _cachedFramePixels: Uint8Array | null = null;
+  /** Backing store `decodeFrameAt` copies each frame into, reused across
+   *  frames of the same size. A fresh `new Uint8Array(pixels)` per frame
+   *  was ~85 MB/s of garbage at 640×480 × 70 fps — GC pauses show up as
+   *  dropped frames. */
+  private _frameBuf: Uint8Array | null = null;
   /** GOP width at the time `_cachedFramePixels` was produced. Stored
    *  alongside the cached pixels so the cache hit path can return the
    *  correct GOP dimensions even when `_currentGopWidth` is 0 (e.g.
@@ -2274,6 +2283,7 @@ export class Decoder {
 
     this._cachedFrameIndex = -1;
     this._cachedFramePixels = null;
+    this._frameBuf = null;
     this._cachedFrameAudio = null;
 
     this._currentGopWidth = 0;
@@ -2618,11 +2628,16 @@ export class Decoder {
 
     const pixels = await this.decodeFrame(index);
 
-    // update the JS-side cache. Clone the Uint8Array so the cache
-    // holds a stable copy independent of future WASM memory operations —
+    // update the JS-side cache. Copy into the decoder-owned buffer so
+    // the cache holds data independent of future WASM memory operations —
     // and, in streaming mode, independent of `_window` eviction/reuse too
-    //. This same copy is what gets returned below.
-    const ownedPixels = new Uint8Array(pixels);
+    //. The buffer is reused across frames (see
+    // `_frameBuf`); this same copy is what gets returned below.
+    if (!this._frameBuf || this._frameBuf.length !== pixels.length) {
+      this._frameBuf = new Uint8Array(pixels.length);
+    }
+    this._frameBuf.set(pixels);
+    const ownedPixels = this._frameBuf;
     this._cachedFrameIndex = index;
     this._cachedFramePixels = ownedPixels;
     // One assignment: the tuple cannot be partially captured.

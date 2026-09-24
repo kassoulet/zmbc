@@ -388,18 +388,90 @@ pub struct ZmbcWasmDecoder {
     stream_batch_frames: u32,
 }
 
-/// If `bytes` begins with a fourcc `GOP\0` chunk header, return the raw
-/// payload inside the chunk. Otherwise return the bytes unchanged, which
-/// supports the raw-block API used by existing unit tests.
-fn block_payload_from_bytes(bytes: &[u8]) -> &[u8] {
-    if !bytes.starts_with(b"GOP\0") || bytes.len() < 12 {
-        return bytes;
+/// If `bytes` begins with a fourcc `GOP\0` chunk header, return the
+/// payload inside the chunk after checking its length and CRC-32C.
+/// Bytes without the `GOP\0` name are returned unchanged (the raw-block API
+/// used by existing unit tests).
+///
+/// A chunk whose declared length does not match the bytes handed in, or
+/// whose CRC fails, is an error. The old fallback returned the bytes
+/// unchanged, so a short or corrupt chunk had its 12-byte envelope parsed
+/// as a GOP lead-in.
+fn block_payload_from_bytes(bytes: &[u8]) -> Result<&[u8], String> {
+    if !bytes.starts_with(b"GOP\0") {
+        return Ok(bytes);
+    }
+    if bytes.len() < zmbc_core::CHUNK_HEADER_SIZE {
+        return Err(format!("GOP chunk truncated: {} bytes", bytes.len()));
     }
     let chunk_len = u32::from_le_bytes([bytes[4], bytes[5], bytes[6], bytes[7]]) as usize;
-    if bytes.len() < 12 + chunk_len {
-        return bytes;
+    let crc = u32::from_le_bytes([bytes[8], bytes[9], bytes[10], bytes[11]]);
+    let payload = &bytes[zmbc_core::CHUNK_HEADER_SIZE..];
+    if payload.len() != chunk_len {
+        return Err(format!(
+            "GOP chunk length mismatch: declared {chunk_len}, got {}",
+            payload.len()
+        ));
     }
-    &bytes[12..12 + chunk_len]
+    if zmbc_core::compute_chunk_crc(payload) != crc {
+        return Err("GOP chunk CRC-32C mismatch".to_string());
+    }
+    Ok(payload)
+}
+
+/// Browser ceiling on one GOP's decompressed video stream and on its
+/// accumulated RGBA. The file-declared sizes are u32 / u16 × dims, i.e. up
+/// to several GiB, which a wasm32 heap cannot hold: without a ceiling a
+/// few-KB zstd bomb or a GOP claiming 65 535 frames aborts the decode
+/// worker. 1 GiB is ~13× a 255-frame 640×480 GOP's RGBA.
+const MAX_GOP_BYTES: u64 = 1 << 30;
+
+/// Decompress a GOP's video stream, refusing a declared size above both
+/// the physical bound for its dims/frame count (as `decode_gop_atomic`
+/// enforces natively) and [`MAX_GOP_BYTES`].
+fn decompress_gop_video(
+    g: &zmbc_core::GopBlock,
+    compression: zmbc_core::CompressionType,
+) -> Result<Vec<u8>, String> {
+    let declared = u64::from(g.video.gop_video_uncompressed);
+    // 4 bytes/pixel: the widest pixel format, so this never rejects a
+    // legitimate GOP of any format.
+    let bound = zmbc_core::max_gop_video_uncompressed(
+        g.gop_width,
+        g.gop_height,
+        4,
+        u32::from(g.frame_count),
+    )
+    .min(MAX_GOP_BYTES);
+    if declared > bound {
+        return Err(format!(
+            "GOP declares {declared} uncompressed video bytes, above the {bound}-byte limit"
+        ));
+    }
+    let out = zmbc_core::decompress(&g.video.gop_video_payload, compression, declared as usize)
+        .map_err(|e| e.to_string())?;
+    if out.len() as u64 != declared {
+        return Err(format!(
+            "GOP video decompressed to {} bytes, header declares {declared}",
+            out.len()
+        ));
+    }
+    Ok(out)
+}
+
+/// RGBA bytes for all frames of `g`, or an error above [`MAX_GOP_BYTES`].
+fn gop_rgba_bytes(g: &zmbc_core::GopBlock) -> Result<usize, String> {
+    let n = u64::from(g.gop_width)
+        .saturating_mul(u64::from(g.gop_height))
+        .saturating_mul(4)
+        .saturating_mul(u64::from(g.frame_count));
+    if n > MAX_GOP_BYTES {
+        return Err(format!(
+            "GOP of {} frames at {}×{} needs {n} bytes of RGBA, above the {MAX_GOP_BYTES}-byte limit",
+            g.frame_count, g.gop_width, g.gop_height
+        ));
+    }
+    Ok(n as usize)
 }
 
 /// Read the next data block from a (possibly fourcc-chunked) stream.
@@ -766,7 +838,8 @@ impl ZmbcWasmDecoder {
         // That made the audio-only prefetch miss on every real file and left
         // every boundary to decode the GOP's Opus inline — the glitch this
         // prefetch exists to hide.
-        let block_payload = block_payload_from_bytes(block_bytes);
+        let block_payload =
+            block_payload_from_bytes(block_bytes).map_err(|e| JsValue::from_str(&e))?;
         let expect_time_audio = self.header.flags.has_per_gop_time_audio_block();
         let block = zmbc_core::read_container_block(
             Cursor::new(block_payload),
@@ -976,7 +1049,8 @@ impl ZmbcWasmDecoder {
         // full fourcc chunk (`GOP\0` header + payload + CRC). Strip the
         // chunk envelope if present; leave raw blocks untouched for backward
         // compatibility with existing unit tests.
-        let block_payload = block_payload_from_bytes(block_bytes);
+        let block_payload =
+            block_payload_from_bytes(block_bytes).map_err(|e| JsValue::from_str(&e))?;
         let mut cursor = Cursor::new(block_payload);
         let block = zmbc_core::read_container_block(
             &mut cursor,
@@ -1019,12 +1093,7 @@ impl ZmbcWasmDecoder {
                 // container decompress, the per-frame ZMBV loop, and the
                 // accumulation of the frames into one buffer.
                 let _t_decompress = diag::now_ms();
-                let decompressed = zmbc_core::decompress(
-                    &g.video.gop_video_payload,
-                    self.header.compression,
-                    g.video.gop_video_uncompressed as usize,
-                )
-                .map_err(|e| e.to_string())?;
+                let decompressed = decompress_gop_video(&g, self.header.compression)?;
                 let _ms_decompress = diag::now_ms() - _t_decompress;
 
                 let _t_frames = diag::now_ms();
@@ -1040,12 +1109,7 @@ impl ZmbcWasmDecoder {
                 // whole buffer ~27 times. `gop_video_uncompressed` is the
                 // decoder's own figure for the decoded size, so this is exact
                 // rather than a guess.
-                let mut pixels: Vec<u8> = Vec::with_capacity(
-                    (g.gop_width as usize)
-                        .saturating_mul(g.gop_height as usize)
-                        .saturating_mul(4)
-                        .saturating_mul(g.frame_count as usize),
-                );
+                let mut pixels: Vec<u8> = Vec::with_capacity(gop_rgba_bytes(&g)?);
                 let mut _ms_copy = 0.0f64;
                 while let Some(df) = stream.try_next().map_err(|e| e.to_string())? {
                     let _t_c = diag::now_ms();
@@ -1165,7 +1229,7 @@ impl ZmbcWasmDecoder {
         gop_start_frame: u32,
         skip_audio: bool,
     ) -> Result<GopStreamInfo, String> {
-        let block_payload = block_payload_from_bytes(block_bytes);
+        let block_payload = block_payload_from_bytes(block_bytes)?;
         let mut cursor = Cursor::new(block_payload);
         let block = zmbc_core::read_container_block(
             &mut cursor,
@@ -1202,12 +1266,7 @@ impl ZmbcWasmDecoder {
         // costing one re-decode.
         self.cache_seq += 1;
 
-        let decompressed = zmbc_core::decompress(
-            &g.video.gop_video_payload,
-            self.header.compression,
-            g.video.gop_video_uncompressed as usize,
-        )
-        .map_err(|e| e.to_string())?;
+        let decompressed = decompress_gop_video(&g, self.header.compression)?;
 
         // Skip the audio decode when the player already has this GOP's PCM
         // from the audio-only prefetch (see the doc on [`Self::open_gop_stream`]
@@ -1319,6 +1378,19 @@ pub(crate) fn buffer_is_chunked(buffer: &[u8]) -> bool {
 ///
 /// Delegates to [`zmbc_core::ZmbcHeader::read_auto`].
 pub(crate) fn read_header_from_buffer(buffer: &[u8]) -> Result<zmbc_core::ZmbcHeader, String> {
+    // `read_auto` does not verify the chunk CRC (it documents that); the
+    // player must, or a corrupt header byte decodes every GOP with wrong
+    // dims / flags.
+    if buffer_is_chunked(buffer) {
+        let end = zmbc_core::CHUNK_HEADER_SIZE + (zmbc_core::HEADER_SIZE - 4);
+        if buffer.len() < end {
+            return Err(format!("header chunk truncated: {} bytes", buffer.len()));
+        }
+        let crc = u32::from_le_bytes([buffer[8], buffer[9], buffer[10], buffer[11]]);
+        if zmbc_core::compute_chunk_crc(&buffer[zmbc_core::CHUNK_HEADER_SIZE..end]) != crc {
+            return Err("header chunk CRC-32C mismatch".to_string());
+        }
+    }
     zmbc_core::ZmbcHeader::read_auto(buffer).map_err(|e| e.to_string())
 }
 
@@ -1541,12 +1613,7 @@ impl ZmbcWasmDecoder {
                         self.last_raw_opus = RawOpusInfo::default();
                     }
                 }
-                let decompressed = zmbc_core::decompress(
-                    &g.video.gop_video_payload,
-                    self.header.compression,
-                    g.video.gop_video_uncompressed as usize,
-                )
-                .map_err(|e| e.to_string())?;
+                let decompressed = decompress_gop_video(&g, self.header.compression)?;
                 let mut stream = zmbc_core::GopStreamDecoder::new(
                     &mut self.decoder,
                     &decompressed,
@@ -1655,12 +1722,7 @@ impl ZmbcWasmDecoder {
                 let n_minus_one = (g.frame_count as u32).saturating_sub(1);
                 let end_frame = current_frame.saturating_add(advance);
                 let is_target_gop = target >= current_frame && target < end_frame;
-                let decompressed = zmbc_core::decompress(
-                    &g.video.gop_video_payload,
-                    header.compression,
-                    g.video.gop_video_uncompressed as usize,
-                )
-                .map_err(|e| e.to_string())?;
+                let decompressed = decompress_gop_video(&g, header.compression)?;
                 let mut stream = zmbc_core::GopStreamDecoder::new(
                     &mut decoder,
                     &decompressed,
@@ -2499,5 +2561,101 @@ mod stream_tests {
                  {res:?}"
             );
         }
+    }
+}
+
+/// Untrusted-input hardening (OPUS.md 2026-09-24, S9 / M5): chunk CRCs,
+/// length mismatches and file-declared sizes must be clean errors, never
+/// a mis-parse or a multi-GiB allocation.
+#[cfg(test)]
+mod hardening_tests {
+    use super::{
+        block_payload_from_bytes, decompress_gop_video, gop_rgba_bytes, read_header_from_buffer,
+        MAX_GOP_BYTES,
+    };
+    use std::io::Cursor;
+
+    /// A real chunked file: 12-byte `ZMBC` chunk header + 32-byte header body.
+    const FIXTURE: &[u8] =
+        include_bytes!("../../../frontend/zmbc-web-platform/tests/fixtures/gop_3frames.zmbc");
+
+    fn gop_chunk(payload: &[u8]) -> Vec<u8> {
+        let mut out = Vec::new();
+        zmbc_core::write_chunk(&mut out, b"GOP\0", payload).expect("write chunk");
+        out
+    }
+
+    fn parsed_block() -> zmbc_core::GopBlock {
+        let (bytes, ..) = super::stream_tests_fixture::block();
+        zmbc_core::read_gop_block(Cursor::new(bytes), 0, false, false)
+            .expect("parse")
+            .expect("one block")
+    }
+
+    #[test]
+    fn a_valid_gop_chunk_unwraps_to_its_payload() {
+        let chunk = gop_chunk(b"payload");
+        assert_eq!(block_payload_from_bytes(&chunk).unwrap(), b"payload");
+    }
+
+    #[test]
+    fn raw_block_bytes_pass_through() {
+        assert_eq!(block_payload_from_bytes(b"\x01raw").unwrap(), b"\x01raw");
+    }
+
+    #[test]
+    fn a_gop_chunk_with_a_bad_crc_is_rejected() {
+        let mut chunk = gop_chunk(b"payload");
+        let last = chunk.len() - 1;
+        chunk[last] ^= 0xFF;
+        assert!(block_payload_from_bytes(&chunk)
+            .unwrap_err()
+            .contains("CRC"));
+    }
+
+    #[test]
+    fn a_short_gop_chunk_is_rejected_not_parsed_as_a_block() {
+        let mut chunk = gop_chunk(b"payload");
+        chunk.truncate(chunk.len() - 2);
+        assert!(block_payload_from_bytes(&chunk)
+            .unwrap_err()
+            .contains("length mismatch"));
+    }
+
+    #[test]
+    fn the_fixture_header_passes_and_a_patched_byte_fails_the_crc() {
+        assert!(read_header_from_buffer(FIXTURE).is_ok());
+        let mut patched = FIXTURE[..64].to_vec();
+        patched[40] ^= 0x01; // display_aspect_ratio — the aspect.spec.ts patch
+        assert!(read_header_from_buffer(&patched)
+            .unwrap_err()
+            .contains("CRC"));
+    }
+
+    #[test]
+    fn a_decompression_bomb_declaration_is_refused_before_decompressing() {
+        let mut g = parsed_block();
+        g.video.gop_video_uncompressed = u32::MAX;
+        let err = decompress_gop_video(&g, zmbc_core::CompressionType::Zlib).unwrap_err();
+        assert!(err.contains("limit"), "{err}");
+    }
+
+    #[test]
+    fn the_real_gop_still_decompresses() {
+        let g = parsed_block();
+        let out = decompress_gop_video(&g, zmbc_core::CompressionType::Zlib).unwrap();
+        assert_eq!(out.len() as u32, g.video.gop_video_uncompressed);
+    }
+
+    #[test]
+    fn a_gop_claiming_65535_frames_cannot_reserve_its_rgba() {
+        let mut g = parsed_block();
+        g.gop_width = 640;
+        g.gop_height = 480;
+        g.frame_count = u16::MAX;
+        assert!(gop_rgba_bytes(&g).is_err());
+        g.frame_count = 255;
+        assert_eq!(gop_rgba_bytes(&g).unwrap() as u64, 640 * 480 * 4 * 255);
+        const { assert!((640 * 480 * 4 * 255) < MAX_GOP_BYTES) };
     }
 }

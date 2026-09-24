@@ -132,13 +132,31 @@ pub fn read_chunk_header(mut reader: impl Read) -> Result<ChunkHeader, ZmbzError
     ChunkHeader::read(&mut reader)
 }
 
+/// Up-front allocation for [`read_chunk_payload`]. Larger payloads grow the
+/// buffer as bytes actually arrive.
+const PAYLOAD_PREALLOC_CAP: usize = 1 << 20;
+
 /// Low-level: read exactly `length` bytes of chunk content from `reader`.
+///
+/// `length` comes from the (untrusted) chunk header, so it is never used
+/// as an allocation size on its own: at most [`PAYLOAD_PREALLOC_CAP`] is
+/// reserved up front and the buffer grows only with bytes the reader really
+/// delivers. A few-byte file declaring a 4 GiB chunk therefore fails with
+/// `UnexpectedEof` after reading what exists, instead of aborting on a
+/// 4 GiB allocation.
 ///
 /// Does NOT verify the CRC — callers who need integrity checking should
 /// call [`verify_chunk_crc`] after reading.
-pub fn read_chunk_payload(mut reader: impl Read, length: u32) -> Result<Vec<u8>, ZmbzError> {
-    let mut buf = vec![0u8; length as usize];
-    reader.read_exact(&mut buf)?;
+pub fn read_chunk_payload(reader: impl Read, length: u32) -> Result<Vec<u8>, ZmbzError> {
+    let want = length as usize;
+    let mut buf = Vec::with_capacity(want.min(PAYLOAD_PREALLOC_CAP));
+    reader.take(u64::from(length)).read_to_end(&mut buf)?;
+    if buf.len() != want {
+        return Err(ZmbzError::Io(std::io::Error::new(
+            std::io::ErrorKind::UnexpectedEof,
+            format!("chunk payload truncated: {} of {want} bytes", buf.len()),
+        )));
+    }
     Ok(buf)
 }
 
@@ -339,6 +357,24 @@ mod tests {
             matches!(err, ZmbzError::Io(_)),
             "expected Io error for truncated input, got {err:?}"
         );
+    }
+
+    #[test]
+    fn read_chunk_payload_huge_declared_length_does_not_preallocate() {
+        // A 12-byte header claiming ~4 GiB followed by 5 real bytes: must be
+        // a clean truncation error, never a 4 GiB allocation.
+        let mut buf = Vec::new();
+        buf.extend_from_slice(b"GOP\0");
+        buf.extend_from_slice(&0xFFFF_FFF0u32.to_le_bytes());
+        buf.extend_from_slice(&0u32.to_le_bytes());
+        buf.extend_from_slice(b"short");
+        let mut cursor = Cursor::new(&buf);
+        let hdr = read_chunk_header(&mut cursor).unwrap();
+        let err = read_chunk_payload(&mut cursor, hdr.length).unwrap_err();
+        match err {
+            ZmbzError::Io(e) => assert_eq!(e.kind(), std::io::ErrorKind::UnexpectedEof),
+            other => panic!("expected UnexpectedEof, got {other:?}"),
+        }
     }
 
     #[test]

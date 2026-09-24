@@ -1188,6 +1188,22 @@ describe("decodeFrameAt pixel ownership", () => {
 
     expect(result.pixels[0]).toBe(0);
   });
+
+  it("reuses one owned buffer across frames instead of allocating per frame", async () => {
+    // P3 (OPUS.md 2026-09-24): `new Uint8Array(pixels)` per frame was a
+    // steady stream of garbage. The copy now lands in one decoder-owned
+    // buffer — still never a window view, and holding the right frame.
+    const d = makeStreamingDecoder();
+    const first = await d.decodeFrameAt(0);
+    const buf = first.pixels;
+    for (let f = 1; f < 4; f++) {
+      const r = await d.decodeFrameAt(f);
+      expect(r.pixels).toBe(buf);
+      const windowFrame = (d as any)._window[f - (d as any)._windowStartFrame];
+      expect(r.pixels.buffer).not.toBe(windowFrame.buffer);
+      expect(Array.from(r.pixels.subarray(0, 8))).toEqual(Array.from(windowFrame.subarray(0, 8)));
+    }
+  });
 });
 
 // ═══════════════════════════════════════════════════════════════════════

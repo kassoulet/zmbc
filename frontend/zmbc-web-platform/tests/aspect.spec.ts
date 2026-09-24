@@ -18,6 +18,7 @@ import { test, expect, type Page } from "@playwright/test";
 import { readFileSync } from "fs";
 import { resolve } from "path";
 import { fileURLToPath } from "url";
+import { fixHeaderCrc } from "./e2e-helpers";
 
 const __dirname = fileURLToPath(new URL(".", import.meta.url));
 const FIXTURE = readFileSync(resolve(__dirname, "fixtures", "gop_3frames.zmbc"));
@@ -26,9 +27,10 @@ const FIXTURE = readFileSync(resolve(__dirname, "fixtures", "gop_3frames.zmbc"))
 function withPar43(src: Buffer): Buffer {
   const b = Buffer.from(src);
   // Chunked layout: 12-byte chunk header ("ZMBC", len, CRC-32C), then the
-  // flat header minus its magic — flat offset 32 is file offset 40.
+  // flat header minus its magic — flat offset 32 is file offset 40. The
+  // player verifies the header CRC, so it is recomputed over bytes 12..44.
   b[40] = 0x01;
-  return b;
+  return fixHeaderCrc(b);
 }
 
 async function serve(page: Page, body: Buffer): Promise<void> {

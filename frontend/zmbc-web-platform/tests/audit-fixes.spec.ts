@@ -28,6 +28,7 @@ import { test, expect } from "@playwright/test";
 import { readFileSync } from "fs";
 import { resolve } from "path";
 import { fileURLToPath } from "url";
+import { fixHeaderCrc } from "./e2e-helpers";
 
 const __dirname = fileURLToPath(new URL(".", import.meta.url));
 
@@ -68,7 +69,8 @@ const ZMBC_AUDIO_BODY_SLOW = (() => {
   }
   buf.writeUInt32LE(6, 27);
   buf.writeUInt32LE(1, 31);
-  return buf;
+  // The player verifies the header chunk CRC — keep it valid after the patch.
+  return fixHeaderCrc(buf);
 })();
 
 // The audio pause/resume test needs the AudioContext to actually run in

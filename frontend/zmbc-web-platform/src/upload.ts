@@ -93,6 +93,9 @@ interface UploadState {
   /** Blob URL of `thumbgridAvif` kept alive for the on-page transcode
    *  preview (revoked on reset / route teardown). */
   thumbgridPreviewUrl: string | null;
+  /** Grant returned by the relay for the `.zmbc` just uploaded; required
+   *  to replace that video's thumbgrid (the relay refuses it otherwise). */
+  uploadGrant: string;
   worker: Worker | null;
   /** Compression mode: 0 = zlib, 1 = zstd. */
   compressionMode: number;
@@ -149,6 +152,7 @@ const DEFAULT_STATE: UploadState = {
   encodedZmbcBytes: null,
   thumbgridAvif: null,
   thumbgridPreviewUrl: null,
+  uploadGrant: "",
   worker: null,
   compressionMode: 1,
   zstdLevel: 1,
@@ -378,7 +382,7 @@ export async function renderUpload(container: HTMLElement): Promise<void> {
       navigate(`/studio?url=${encodeURIComponent(url)}`);
     } else if (state.file) {
       navigate(
-        `/studio?url=${encodeURIComponent(resolveMediaUrl("/lowres-stream/" + state.file.name))}`,
+        `/studio?url=${encodeURIComponent(resolveMediaUrl("/lowres-stream/" + sanitizeFilename(state.file.name)))}`,
       );
     }
   });
@@ -1662,7 +1666,9 @@ async function uploadToS3(): Promise<void> {
     const xhr = new XMLHttpRequest();
     xhr.open("POST", presignedUrl, true);
     const token = uploadToken();
-    if (token) xhr.setRequestHeader("Authorization", `Bearer ${token}`);
+    if (token && sameOrigin(presignedUrl, uploadUrl)) {
+      xhr.setRequestHeader("Authorization", `Bearer ${token}`);
+    }
 
     let lastLoggedPct = -1;
     let avifRampTimer: ReturnType<typeof setInterval> | null = null;
@@ -1766,13 +1772,22 @@ async function uploadToS3(): Promise<void> {
         // thumbgrid render when the client had none) — snap the band to its
         // end (90%) and hand over to the thumbgrid/metadata steps.
         dbg("[upload] XHR upload complete — relay accepted the .zmbc");
+        try {
+          const res = JSON.parse(xhr.responseText);
+          state.uploadGrant = typeof res.grant === "string" ? res.grant : "";
+        } catch {
+          state.uploadGrant = "";
+        }
         updateProgress(0.9, "Upload complete — uploading thumbnails…");
         resolve();
       } else {
         let msg = `Upload failed (HTTP ${xhr.status})`;
         try {
           const body = JSON.parse(xhr.responseText);
+          // FastAPI errors carry `detail` (e.g. 409 "a video with this name
+          // already exists").
           if (body.message) msg = body.message;
+          else if (typeof body.detail === "string") msg = body.detail;
         } catch {}
         console.error("[upload] Upload HTTP error:", xhr.status, msg);
         reject(new Error(msg));
@@ -1821,10 +1836,11 @@ async function uploadToS3(): Promise<void> {
     );
     try {
       await uploadSidecarPresigned(
-        (state.file?.name || "video.zmbc").replace(/\.zmbc$/i, "-thumbgrid.avif"),
+        sanitizeFilename(state.file?.name || "video.zmbc").replace(/\.zmbc$/i, "-thumbgrid.avif"),
         clientGrid,
         "image/avif",
         "public, max-age=31536000, immutable",
+        state.uploadGrant,
       );
       dbg("[upload] Client thumbgrid uploaded");
     } catch (thumbErr: any) {
@@ -2109,6 +2125,7 @@ async function uploadSidecarPresigned(
   blob: Blob,
   contentType: string,
   cacheControl: string,
+  grant = "",
 ): Promise<void> {
   const uploadUrl = uploadEndpoint();
   if (!uploadUrl) {
@@ -2144,13 +2161,16 @@ async function uploadSidecarPresigned(
   }
   formData.append("Content-Type", contentType);
   formData.append("Cache-Control", cacheControl);
+  if (grant) formData.append("grant", grant);
   formData.append("file", blob, filename);
 
   await new Promise<void>((resolve, reject) => {
     const xhr = new XMLHttpRequest();
     xhr.open("POST", presignedUrl, true);
     const token = uploadToken();
-    if (token) xhr.setRequestHeader("Authorization", `Bearer ${token}`);
+    if (token && sameOrigin(presignedUrl, uploadUrl)) {
+      xhr.setRequestHeader("Authorization", `Bearer ${token}`);
+    }
     xhr.onload = () => {
       if (xhr.status >= 200 && xhr.status < 300) resolve();
       else reject(new Error(`${filename} upload failed (HTTP ${xhr.status})`));
@@ -2167,7 +2187,7 @@ async function uploadMetaSidecar(): Promise<void> {
   const payload = buildMetaPayload();
   const json = JSON.stringify(payload, null, 2);
   const blob = new Blob([json], { type: "application/json" });
-  const metaFilename = (state.file?.name || "video.zmbc").replace(/\.zmbc$/i, ".meta.json");
+  const metaFilename = sanitizeFilename(state.file?.name || "video.zmbc").replace(/\.zmbc$/i, ".meta.json");
   await uploadSidecarPresigned(
     metaFilename,
     blob,
@@ -2475,7 +2495,27 @@ function sanitizeFilename(name: string): string {
 
   // Reject hidden files or empty names
   if (!safe || safe.startsWith(".")) return "uploaded_file.zmbc";
-  return safe;
+  // The relay accepts letters, digits, `.`, `_`, `-` only (starting with a
+  // letter or digit, ≤ 160 chars): map everything else to `_` so
+  // "Second Reality.zmbc" uploads as "Second_Reality.zmbc" instead of being
+  // refused — and so the `.zmbc`, `-thumbgrid.avif` and `.meta.json` keys,
+  // all derived from this, agree.
+  let clean = safe.replace(/[^A-Za-z0-9._-]+/g, "_").replace(/^[^A-Za-z0-9]+/, "");
+  const ext = clean.match(/\.[A-Za-z0-9]+$/)?.[0] ?? "";
+  if (clean.length > 140) clean = clean.slice(0, 140 - ext.length) + ext;
+  if (!clean || clean === ext) return "uploaded_file.zmbc";
+  return clean;
+}
+
+/** True when `a` and `b` resolve to the same origin. The relay bearer token
+ *  is only ever sent to the relay itself — never to a presigned URL on
+ *  another origin (a real S3 endpoint) that the negotiation might return. */
+function sameOrigin(a: string, b: string): boolean {
+  try {
+    return new URL(a, window.location.href).origin === new URL(b, window.location.href).origin;
+  } catch {
+    return false;
+  }
 }
 
 

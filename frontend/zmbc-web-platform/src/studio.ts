@@ -22,7 +22,7 @@ import { Decoder, HeaderInfo } from "zmbc-web-player-shared/decoder";
 import { pixelFormatLabel, audioLabel, compressionLabel } from "zmbc-web-player-shared/format-helpers";
 import { navigate } from "./router";
 import { autoLoginStudioEditor, configuredStudioEditor, isMockAuthEnabled, requireAuth } from "./auth";
-import { uploadEndpoint, uploadToken } from "./media-base";
+import { linkBase, mediaBase, uploadEndpoint, uploadToken } from "./media-base";
 import { PouetSearch, type PouetCandidate } from "zmbc-web-player-shared/pouet";
 import {
   loadServerThumbgrid,
@@ -192,6 +192,54 @@ function gopForFrame(frame: number): number {
   return gopCount - 1;
 }
 
+// ── Save-target trust ──────────────────────────────────────────────────
+
+/** Origins the studio may load a video from: the site itself and the
+ *  configured media / link bases. */
+function trustedMediaOrigins(): Set<string> {
+  const origins = new Set<string>([window.location.origin]);
+  for (const base of [mediaBase(), linkBase()]) {
+    if (!base) continue;
+    try {
+      origins.add(new URL(base, window.location.href).origin);
+    } catch {
+      /* malformed base — ignore */
+    }
+  }
+  return origins;
+}
+
+/** The `.meta.json` file name Save writes for `url`, or null when `url` is
+ *  not a `.zmbc` served from a trusted origin.
+ *
+ *  Save uploads `<stem>.meta.json` by file name, so the studio must only
+ *  ever edit the video it actually loaded from the catalog's own storage.
+ *  A crafted `#/studio?url=https://evil.example/<victim>.zmbc` used to load
+ *  the attacker's video and sidecar (prefilling the form with the
+ *  attacker's metadata) while Save targeted the victim's `.meta.json`. */
+export function studioMetaFilename(url: string): string | null {
+  let u: URL;
+  try {
+    u = new URL(url, window.location.href);
+  } catch {
+    return null;
+  }
+  if (u.protocol !== "https:" && u.protocol !== "http:") return null;
+  if (!trustedMediaOrigins().has(u.origin)) return null;
+  const file = decodeURIComponent(u.pathname.split("/").pop() || "");
+  if (!/^[A-Za-z0-9][A-Za-z0-9._-]*\.zmbc$/i.test(file)) return null;
+  return file.replace(/\.zmbc$/i, ".meta.json");
+}
+
+/** Same-origin check for the relay bearer token (never sent elsewhere). */
+function sameOrigin(a: string, b: string): boolean {
+  try {
+    return new URL(a, window.location.href).origin === new URL(b, window.location.href).origin;
+  } catch {
+    return false;
+  }
+}
+
 // ── Render entry point ─────────────────────────────────────────────────
 
 export async function renderStudio(container: HTMLElement, url: string): Promise<void> {
@@ -222,6 +270,13 @@ export async function renderStudio(container: HTMLElement, url: string): Promise
       });
       return;
     }
+  }
+
+  // Only videos hosted by this deployment can be edited (see
+  // `studioMetaFilename`) — refuse before loading anything.
+  if (!studioMetaFilename(url)) {
+    container.innerHTML = `<div class="studio-page"><div class="studio-status error">The studio only edits videos hosted on this site.</div></div>`;
+    return;
   }
 
   // Register cleanup so main.ts can free WASM memory on route change
@@ -1079,8 +1134,11 @@ async function saveMeta(): Promise<void> {
     const json = JSON.stringify(payload, null, 2);
     const blob = new Blob([json], { type: "application/json" });
 
-    // Derive the .meta.json filename from the .zmbc URL
-    const metaFilename = (state.url.split("/").pop() || "video.zmbc").replace(/\.zmbc$/i, ".meta.json");
+    // Derive the .meta.json filename from the loaded, trusted .zmbc URL.
+    const metaFilename = studioMetaFilename(state.url);
+    if (!metaFilename) {
+      throw new Error("The studio only edits videos hosted on this site.");
+    }
 
     // Upload to lowres via the presign relay
     const uploadUrl = uploadEndpoint();
@@ -1133,7 +1191,9 @@ async function saveMeta(): Promise<void> {
     await new Promise<void>((resolve, reject) => {
       const xhr = new XMLHttpRequest();
       xhr.open("POST", presignedUrl, true);
-      if (token) xhr.setRequestHeader("Authorization", `Bearer ${token}`);
+      if (token && sameOrigin(presignedUrl, uploadUrl)) {
+        xhr.setRequestHeader("Authorization", `Bearer ${token}`);
+      }
       xhr.onload = () => {
         if (xhr.status >= 200 && xhr.status < 300) resolve();
         else reject(new Error(`Upload failed (HTTP ${xhr.status})`));

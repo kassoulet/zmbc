@@ -16,6 +16,24 @@ import { expect } from "@playwright/test";
 
 const __dirname = fileURLToPath(new URL(".", import.meta.url));
 
+/** CRC-32C (Castagnoli), bitwise — the `.zmbc` chunk checksum. */
+export function crc32c(bytes: Uint8Array): number {
+  let crc = 0xffffffff;
+  for (const byte of bytes) {
+    crc ^= byte;
+    for (let k = 0; k < 8; k++) crc = crc & 1 ? (crc >>> 1) ^ 0x82f63b78 : crc >>> 1;
+  }
+  return (crc ^ 0xffffffff) >>> 0;
+}
+
+/** Recompute the header chunk CRC (bytes 8..12, over bytes 12..44) after a
+ *  test patches header fields of a chunked `.zmbc` in place. The player
+ *  verifies it and rejects a patched header whose CRC was left stale. */
+export function fixHeaderCrc(buf: Buffer): Buffer {
+  buf.writeUInt32LE(crc32c(buf.subarray(12, 44)), 8);
+  return buf;
+}
+
 /** Absolute path of a fixture in the catalog media dir (gitignored). */
 function mediaFixturePath(name: string): string {
   return resolve(__dirname, "../../../../lowres-platform/catalog-sync/data/media", name);

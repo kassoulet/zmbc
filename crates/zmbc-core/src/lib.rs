@@ -34,13 +34,13 @@ pub mod seekable;
 
 pub use chunk::{
     compute_chunk_crc, read_chunk, read_chunk_header, read_chunk_payload, verify_chunk_crc,
-    write_chunk, ChunkHeader,
+    write_chunk, ChunkHeader, CHUNK_HEADER_SIZE,
 };
 pub use container_block::{read_container_block, ContainerBlock};
 pub use decode::{
     apply_xor_record, block_dims_for_bpp, block_pixel_index, bpp_bytes, copy_block_raw,
-    copy_motion_block, decompress, decompress_audio, decompress_prefix, raw_to_rgba,
-    raw_to_rgba_into, DecodedFrame, FrameType, GopStreamDecoder, ZmbzDecoder,
+    copy_motion_block, decompress, decompress_audio, decompress_prefix, max_gop_video_uncompressed,
+    raw_to_rgba, raw_to_rgba_into, DecodedFrame, FrameType, GopStreamDecoder, ZmbzDecoder,
 };
 pub use encode::ZmbzEncoder;
 pub use error::ZmbzError;

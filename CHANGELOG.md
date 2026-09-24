@@ -17,6 +17,11 @@ at the same version.
 
 ### Added
 
+- **Web player: one reused frame buffer (2026-09-24).** `decodeFrameAt`
+  copies each frame into a decoder-owned buffer instead of allocating a new
+  `Uint8Array` per frame (~85 MB/s of garbage at 640×480 × 70 fps). The
+  returned `pixels` is valid until the next call.
+
 - **Web player: pixel-aspect correction, per-axis sharp scaling and a
   two-tier CRT emulation (2026-09-23).** The header's `PAR_4_3` byte is now
   honoured — 320×200 plays at 4:3 instead of 16:10 — with a persisted
@@ -128,6 +133,28 @@ at the same version.
   artefact-free at 2× DPI while remaining a fraction of the PNG size.
 
 ### Deprecated
+
+### Security
+
+- **Presign relay object policy (2026-09-24).** The relay writes only
+  `<name>.zmbc`, `<name>-thumbgrid.avif` and `<name>.meta.json`, with
+  server-chosen Content-Type / Cache-Control; `manifest.json`, HTML and any
+  other name are refused. Existing videos are never overwritten, a
+  thumbgrid needs the grant returned by its own video's upload, oversized
+  bodies are refused from `Content-Length` before being read, sidecars are
+  size-capped and type-checked, manifest updates are serialised. Before,
+  anyone holding the (public) upload token could replace the catalog, other
+  users' videos, or plant `text/html` on the site origin.
+- **Decoder hardening against crafted `.zmbc` / AVI input (2026-09-24).**
+  Chunk lengths are no longer allocated before reading; the web player
+  verifies header and GOP chunk CRC-32C; wasm decompression and RGBA
+  buffers are bounded (physical size and 1 GiB); AVI header sub-chunks and
+  frame dimensions and ZMBV inflate output are capped. Each previously let
+  a few-byte file abort the decode worker or the encoder.
+- **Studio save target (2026-09-24).** The studio only edits a `.zmbc`
+  hosted on the site or its configured media origins; a crafted
+  `#/studio?url=` could previously make Save overwrite another video's
+  metadata. The relay token is no longer sent to non-relay origins.
 
 ### Removed
 

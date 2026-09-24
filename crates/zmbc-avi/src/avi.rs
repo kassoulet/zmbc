@@ -11,6 +11,31 @@ use std::io::{Read, Seek, SeekFrom};
 /// `size` fields before allocating.
 const MAX_CHUNK_BYTES: usize = 1 << 30;
 
+/// Cap for `hdrl` / `strl` header sub-chunks (`avih`, `strh`, `strf`). Their
+/// real sizes are 56 / 56 / 40 bytes (+ a 1 KiB palette at most); the u32
+/// size comes from the file, and allocating it directly let a crafted
+/// header request 4 GiB before a single payload byte was read.
+const MAX_HEADER_SUBCHUNK_BYTES: u32 = 64 * 1024;
+
+/// Largest frame dimension accepted from `BITMAPINFOHEADER` — the
+/// container's own limit (`zmbc_core::MAX_DIMENSION`).
+const MAX_DIMENSION: u32 = 8192;
+
+/// Read a header sub-chunk body of `size` bytes, refusing sizes above
+/// [`MAX_HEADER_SUBCHUNK_BYTES`].
+fn read_header_subchunk<R: Read>(inner: &mut R, size: u32, what: &str) -> Result<Vec<u8>, String> {
+    if size > MAX_HEADER_SUBCHUNK_BYTES {
+        return Err(format!(
+            "AVI: {what} size {size} exceeds {MAX_HEADER_SUBCHUNK_BYTES}-byte header cap (likely malformed)"
+        ));
+    }
+    let mut buf = vec![0u8; size as usize];
+    inner
+        .read_exact(&mut buf)
+        .map_err(|e| format!("AVI: read {what}: {e}"))?;
+    Ok(buf)
+}
+
 #[derive(Debug, Clone)]
 pub struct AviInfo {
     pub width: u16,
@@ -241,10 +266,7 @@ fn parse_hdrl<R: Read + Seek>(
         consumed += 8 + padded;
 
         if &tag == b"avih" {
-            let mut buf = vec![0u8; size as usize];
-            inner
-                .read_exact(&mut buf)
-                .map_err(|e| format!("AVI: read avih: {e}"))?;
+            let buf = read_header_subchunk(inner, size, "avih")?;
             if buf.len() >= 4 {
                 *microsec_per_frame = u32::from_le_bytes(buf[0..4].try_into().unwrap());
             }
@@ -320,10 +342,7 @@ fn parse_strl<R: Read + Seek>(
         consumed += 8 + padded;
 
         if &tag == b"strh" {
-            let mut buf = vec![0u8; size as usize];
-            inner
-                .read_exact(&mut buf)
-                .map_err(|e| format!("AVI: read strh: {e}"))?;
+            let buf = read_header_subchunk(inner, size, "strh")?;
             if buf.len() >= 28 {
                 fcc_type.copy_from_slice(&buf[0..4]);
                 fcc_handler.copy_from_slice(&buf[4..8]);
@@ -337,15 +356,22 @@ fn parse_strl<R: Read + Seek>(
                 let _ = inner.read_exact(&mut pad);
             }
         } else if &tag == b"strf" {
-            let mut buf = vec![0u8; size as usize];
-            inner
-                .read_exact(&mut buf)
-                .map_err(|e| format!("AVI: read strf: {e}"))?;
+            let buf = read_header_subchunk(inner, size, "strf")?;
             if is_video && buf.len() >= 20 {
                 // BITMAPINFOHEADER for video
-                let width = i32::from_le_bytes(buf[4..8].try_into().unwrap()) as u16;
-                let height =
-                    i32::from_le_bytes(buf[8..12].try_into().unwrap()).unsigned_abs() as u16;
+                // biWidth is signed and biHeight negative for top-down
+                // bitmaps; `as u16` used to truncate either silently
+                // (70000 → 4464), so reject out-of-range values instead.
+                let raw_w = i32::from_le_bytes(buf[4..8].try_into().unwrap());
+                let raw_h = i32::from_le_bytes(buf[8..12].try_into().unwrap()).unsigned_abs();
+                if raw_w <= 0 || raw_w as u32 > MAX_DIMENSION || raw_h == 0 || raw_h > MAX_DIMENSION
+                {
+                    return Err(format!(
+                        "AVI: frame size {raw_w}×{raw_h} outside 1..={MAX_DIMENSION}"
+                    ));
+                }
+                let width = raw_w as u16;
+                let height = raw_h as u16;
                 let mut compression = [0u8; 4];
                 compression.copy_from_slice(&buf[16..20]);
 
@@ -582,6 +608,29 @@ mod tests {
         let avi = build_avi(320, -200, 6000, 100, &[]);
         let (_reader, info, _audio) = AviReader::open(Cursor::new(avi)).unwrap();
         assert_eq!(info.height, 200);
+    }
+
+    #[test]
+    fn rejects_out_of_range_frame_dimensions_instead_of_truncating() {
+        // 70000 used to wrap to 4464 via `as u16`.
+        for (w, h) in [(70_000, 200), (0, 200), (-320, 200), (320, 0), (320, 9000)] {
+            match AviReader::open(Cursor::new(build_avi(w, h, 6000, 100, &[]))) {
+                Err(e) => assert!(e.contains("frame size"), "{w}×{h}: {e}"),
+                Ok(_) => panic!("{w}×{h} accepted"),
+            }
+        }
+    }
+
+    #[test]
+    fn a_header_subchunk_declaring_4_gib_is_refused_not_allocated() {
+        let mut avi = build_avi(320, 200, 6000, 100, &[]);
+        // Rewrite the `avih` size field (right after its tag) to ~4 GiB.
+        let at = avi.windows(4).position(|w| w == b"avih").unwrap() + 4;
+        avi[at..at + 4].copy_from_slice(&0xFFFF_FFF0u32.to_le_bytes());
+        match AviReader::open(Cursor::new(avi)) {
+            Err(e) => assert!(e.contains("header cap"), "{e}"),
+            Ok(_) => panic!("oversized avih accepted"),
+        }
     }
 
     #[test]
