@@ -2,15 +2,14 @@
 //! the presign relay's validate + thumbgrid-at-upload path.
 //!
 //! One Worker, one runtime: it is the **sole** data API
-//! and the upload-processing path. `POST /api/process` performs the whole
-//! pipeline on an already-uploaded R2 object:
+//! and the upload-processing path.
 //!
-//! 1. `zmbc_worker_sheet::validate_zmbc` — fast accept/reject.
-//! 2. `extract_keyframe_cells` — keyframe early-stop, one cell per GOP.
-//! 3. `generate_sheets` — fixed-64-cell sharding, WebP q75 / PNG8 min-wins.
-//! 4. Sheets + per-sheet layout descriptors written to R2
-//!    (`<stem>-thumbgrid-<i>.<webp|png>` + `<...>.layout.json`).
-//! 5. Catalog row upserted into D1 (`moderated = 1`: server-verified).
+//! Endpoints:
+//! - GET  /api/catalog       — paginated catalog list (public)
+//! - POST /api/presign-upload — issue presigned upload URLs (JWT-gated)
+//! - POST /api/upload-complete — validate + write catalog row + generate thumbnails
+//! - PATCH /api/catalog/:key — update catalog metadata
+//! - POST /api/process       — legacy full processing pipeline (R2 → validate → sheets → D1)
 //!
 //! The heavy logic lives in `zmbc-worker-sheet` (workspace member, natively
 //! unit-tested); this crate is thin glue over R2/D1.
@@ -23,6 +22,12 @@
 #![forbid(unsafe_code)]
 
 mod process;
+mod catalog;
+mod presign;
+mod upload_complete;
+mod update_metadata;
+mod auth;
+mod login;
 
 use worker::*;
 
@@ -31,6 +36,13 @@ pub async fn main(req: Request, env: Env, _ctx: Context) -> Result<Response> {
     Router::new()
         .get("/", |_, _| Response::ok("zmbc-worker up"))
         .get("/health", |_, _| Response::ok("ok"))
+        .get_async("/api/catalog", catalog::get_catalog)
+        .post_async("/api/auth/register", login::register)
+        .post_async("/api/auth/login", login::login)
+        .post_async("/api/auth/logout", login::logout)
+        .post_async("/api/presign-upload", presign::presign_upload)
+        .post_async("/api/upload-complete", upload_complete::upload_complete)
+        .patch_async("/api/catalog/:key", update_metadata::update_metadata)
         .post_async("/api/process", process::process_upload)
         .run(req, env)
         .await

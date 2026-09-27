@@ -41,6 +41,13 @@ declare global {
     ZMBC_S3_UPLOAD_TOKEN?: string;
     ZMBC_CDN_BASE_URL?: string;
     ZMBC_MEDIA_BASE_URL?: string;
+    ZMBC_API_BASE_URL?: string;
+    ZMBC_SCENEID_CLIENT_ID?: string;
+    ZMBC_SCENEID_REDIRECT_URI?: string;
+    ZMBC_SCENEID_AUTH_URL?: string;
+    ZMBC_SCENEID_TOKEN_URL?: string;
+    ZMBC_SCENEID_USERINFO_URL?: string;
+    ZMBC_SCENEID_SCOPES?: string;
   }
 }
 
@@ -53,6 +60,7 @@ declare const __ZMBC_CDN_BASE_URL__: string;
 declare const __ZMBC_S3_UPLOAD_URL__: string;
 declare const __ZMBC_S3_UPLOAD_BUCKET__: string;
 declare const __ZMBC_S3_UPLOAD_TOKEN__: string;
+declare const __ZMBC_API_BASE_URL__: string;
 
 /** Runtime `window` value if set, otherwise the build-time default. */
 function setting(runtime: string | undefined, buildTime: string): string {
@@ -138,6 +146,17 @@ export function uploadToken(): string {
   const buildTime =
     typeof __ZMBC_S3_UPLOAD_TOKEN__ === "string" ? __ZMBC_S3_UPLOAD_TOKEN__ : "";
   return setting(window.ZMBC_S3_UPLOAD_TOKEN, buildTime);
+}
+
+/**
+ * Base URL for the Worker API (catalog, presign, upload-complete).
+ * 
+ * @returns The configured base, or `""` when not configured (local dev).
+ */
+export function apiBase(): string {
+  const buildTime =
+    typeof __ZMBC_API_BASE_URL__ === "string" ? __ZMBC_API_BASE_URL__ : "";
+  return normalise(setting(window.ZMBC_API_BASE_URL, buildTime));
 }
 
 /**

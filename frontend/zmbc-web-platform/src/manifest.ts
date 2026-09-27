@@ -36,7 +36,7 @@
 
 import { TIMEOUT_CATALOG } from "zmbc-web-player-shared/timeouts";
 import { traceFetch } from "zmbc-web-player-shared/fetch-trace";
-import { mediaBase, MANIFEST_PATH, join } from "./media-base";
+import { mediaBase, MANIFEST_PATH, join, apiBase } from "./media-base";
 
 /** Current manifest wire version. */
 export const MANIFEST_VERSION = 1;
@@ -135,6 +135,8 @@ export interface Manifest {
   baseUrl?: string;
   /** Available captures. */
   entries: ManifestEntry[];
+  /** Catalog content version for change detection. */
+  catalogVersion?: number;
 }
 
 /**
@@ -211,6 +213,143 @@ export async function loadEntryById(
 }
 
 /**
+ * Worker API catalog response format.
+ */
+interface WorkerCatalogResponse {
+  entries: WorkerCatalogEntry[];
+  total: number;
+  limit: number;
+  offset: number;
+  catalog_version: number;
+}
+
+interface WorkerCatalogEntry {
+  object_key: string;
+  status: string;
+  size: number;
+  etag?: string;
+  last_modified?: string;
+  first_seen?: string;
+  removed_at?: string;
+  frame_count?: number;
+  gop_count?: number;
+  moderated: boolean;
+  catalog_version: number;
+  id?: string;
+  title: string;
+  description?: string;
+  tags?: string[];
+  group_name?: string;
+  groups?: string[];
+  pouet_id?: number;
+  platform?: string;
+  platforms?: string[];
+  type_: string;
+  release_date?: string;
+  release_party?: string;
+  compo?: string;
+  ranked?: number;
+  rank_status?: string;
+  popularity?: number;
+  featured: boolean;
+  visibility: string;
+  uploader?: string;
+  thumbnail_gop?: number;
+  thumbnail_keyframe?: number;
+  thumbnail?: string;
+}
+
+/**
+ * Resolve the Worker API base URL.
+ */
+function resolveApiBase(): string {
+  const base = apiBase();
+  if (base) {
+    return base;
+  }
+  // Same-origin fallback
+  return "";
+}
+
+/**
+ * Load catalog from Worker API (paginated, fetches all pages).
+ * This replaces the static manifest.json for production deployments.
+ */
+async function fetchWorkerCatalog(): Promise<Manifest> {
+  const apiBase = resolveApiBase();
+  const catalogUrl = `${apiBase}/api/catalog`;
+  
+  const allEntries: ManifestEntry[] = [];
+  let offset = 0;
+  const limit = 200;
+  let total = 0;
+  let catalogVersion = 1;
+  
+  do {
+    const url = `${catalogUrl}?limit=${limit}&offset=${offset}`;
+    const resp = await fetch(url, { signal: AbortSignal.timeout(TIMEOUT_CATALOG) });
+    traceFetch({ kind: "catalog", url, status: resp.status });
+    if (!resp.ok) {
+      throw new Error(`Failed to load catalog: HTTP ${resp.status}`);
+    }
+    
+    const data = (await resp.json()) as WorkerCatalogResponse;
+    total = data.total;
+    catalogVersion = data.catalog_version;
+    
+    for (const entry of data.entries) {
+      // Only include public/unlisted entries
+      if (entry.visibility !== "public" && entry.visibility !== "unlisted") {
+        continue;
+      }
+      
+      // Convert Worker entry to ManifestEntry
+      const manifestEntry: ManifestEntry = {
+        url: entry.object_key,
+        id: entry.id,
+        title: entry.title,
+        description: entry.description,
+        thumbnail: entry.thumbnail,
+        thumbnailGop: entry.thumbnail_gop,
+        thumbnailKeyframe: entry.thumbnail_keyframe,
+        tags: entry.tags,
+        width: entry.object_key.includes(".zmbc") ? undefined : undefined, // Will be loaded from video if needed
+        height: undefined,
+        frameCount: entry.frame_count,
+        gopCount: entry.gop_count,
+        pouet_id: entry.pouet_id,
+        platform: entry.platform,
+        platforms: entry.platforms,
+        type: entry.type_,
+        releaseDate: entry.release_date,
+        releaseParty: entry.release_party,
+        compo: entry.compo,
+        ranked: entry.ranked,
+        rankStatus: entry.rank_status as "disqualified" | "n/a" | "not shown" | undefined,
+        popularity: entry.popularity,
+        featured: entry.featured,
+        visibility: entry.visibility as "public" | "private" | "unlisted",
+        uploader: entry.uploader,
+        uploadedAt: entry.last_modified,
+      };
+      allEntries.push(manifestEntry);
+    }
+    
+    offset += limit;
+  } while (offset < total);
+  
+  // Use the first entry's base URL or derive from media base
+  const base = mediaBase() || window.location.origin;
+  
+  return {
+    version: MANIFEST_VERSION,
+    baseUrl: base,
+    entries: allEntries,
+    catalogVersion,
+  };
+}
+
+/**
  * Resolve the URL a manifest call fetches when none is passed: the media
  * base (static host + object store), the server root for /player/
  * deployments, or the same-origin catalog key. Kept separate from
@@ -265,7 +404,23 @@ export async function loadManifest(url?: string): Promise<Manifest> {
   const cached = _manifestCache.get(resolved);
   if (cached) return cached;
 
-  const pending = fetchManifest(resolved);
+  // Try Worker API first (production), fall back to static manifest.json (dev/local)
+  const pending = (async () => {
+    // Check if we have an API base configured (production deployment)
+    const apiBaseUrl = apiBase();
+    if (apiBaseUrl) {
+      try {
+        return await fetchWorkerCatalog();
+      } catch (err) {
+        console.warn("Worker catalog API failed, falling back to static manifest:", err);
+        // Fall through to static manifest
+      }
+    }
+    
+    // Fallback to static manifest.json (local dev, legacy)
+    return fetchManifest(resolved);
+  })();
+  
   // Store the promise BEFORE awaiting so a second concurrent call shares
   // this in-flight fetch instead of starting its own.
   _manifestCache.set(resolved, pending);

@@ -21,8 +21,8 @@ import { formatSize } from "zmbc-web-player-shared/dom-helpers";
 import { Decoder, HeaderInfo } from "zmbc-web-player-shared/decoder";
 import { pixelFormatLabel, audioLabel, compressionLabel } from "zmbc-web-player-shared/format-helpers";
 import { navigate } from "./router";
-import { autoLoginStudioEditor, configuredStudioEditor, isMockAuthEnabled, requireAuth } from "./auth";
-import { linkBase, mediaBase, uploadEndpoint, uploadToken } from "./media-base";
+import { autoLoginStudioEditor, configuredStudioEditor, isMockAuthEnabled, requireAuth, getCurrentUser } from "./auth";
+import { linkBase, mediaBase, uploadEndpoint, uploadToken, apiBase } from "./media-base";
 import { PouetSearch, type PouetCandidate } from "zmbc-web-player-shared/pouet";
 import {
   loadServerThumbgrid,
@@ -261,8 +261,8 @@ export async function renderStudio(container: HTMLElement, url: string): Promise
         navigate("/");
       });
       document.getElementById("studio-guest-signin")?.addEventListener("click", async () => {
-        const { showMockLoginModal } = await import("./auth");
-        const user = await showMockLoginModal(container);
+        const { showAuthModal } = await import("./auth");
+        const user = await showAuthModal(container);
         if (user) {
           // Re-render with full studio
           renderStudio(container, url);
@@ -299,8 +299,8 @@ export async function renderStudio(container: HTMLElement, url: string): Promise
     await decoder.initWasm();
     state.header = await decoder.loadStreaming(url);
 
-    // 2. Load existing .meta.json if it exists
-    await loadMetaSidecar();
+    // 2. Load existing metadata from catalog API (or sidecar fallback)
+    await loadMetaFromCatalog();
 
     // 3. Populate the form
     populateForm();
@@ -614,23 +614,67 @@ const TEMPLATE = `
 </div>
 `;
 
-// ── Meta sidecar loading ────────────────────────────────────────────────
+// ── Meta loading via Worker API ────────────────────────────────────────
 
-async function loadMetaSidecar(): Promise<void> {
-  // Derive .meta.json URL from the .zmbc URL
+async function loadMetaFromCatalog(): Promise<void> {
+  // Extract object key from the .zmbc URL
+  const objectKey = state.url.split("/").pop()?.replace(/\.zmbc$/i, "") || "";
+  const fullKey = `lowres-stream/${objectKey}.zmbc`;
+  
+  const api = apiBase();
+  if (api) {
+    try {
+      // Fetch from Worker catalog API
+      const resp = await fetch(`${api}/api/catalog?q=${encodeURIComponent(fullKey)}&limit=1`, {
+        signal: AbortSignal.timeout(TIMEOUT_META_SIDECAR),
+      });
+      if (resp.ok) {
+        const data = await resp.json();
+        if (data.entries && data.entries.length > 0) {
+          const entry = data.entries[0];
+          // Convert Worker catalog entry to VideoMeta
+          state.originalMeta = {
+            title: entry.title,
+            description: entry.description,
+            tags: entry.tags,
+            group: entry.group_name,
+            groups: entry.groups,
+            platform: entry.platform,
+            platforms: entry.platforms,
+            type: entry.type_,
+            releaseDate: entry.release_date,
+            releaseParty: entry.release_party,
+            compo: entry.compo,
+            ranked: entry.ranked,
+            rankStatus: entry.rank_status as "disqualified" | "n/a" | "not shown" | undefined,
+            popularity: entry.popularity,
+            visibility: entry.visibility as "public" | "private" | "unlisted",
+            pouet_id: entry.pouet_id,
+            uploader: entry.uploader,
+            thumbnail_gop: entry.thumbnail_gop,
+            thumbnail_keyframe: entry.thumbnail_keyframe,
+            thumbnail: entry.thumbnail,
+          };
+          state.meta = JSON.parse(JSON.stringify(state.originalMeta));
+          return;
+        }
+      }
+    } catch (err) {
+      console.warn("Worker catalog API failed, falling back to sidecar:", err);
+    }
+  }
+  
+  // Fallback to .meta.json sidecar (local dev, legacy)
   const metaUrl = state.url.replace(/\.zmbc(?:\?.*)?$/, ".meta.json");
   try {
     const resp = await fetch(metaUrl, { signal: AbortSignal.timeout(TIMEOUT_META_SIDECAR) });
     if (resp.ok) {
       state.originalMeta = (await resp.json()) as VideoMeta;
-      // Deep-clone for editing
       state.meta = JSON.parse(JSON.stringify(state.originalMeta));
     } else {
-      // No sidecar exists — start with empty metadata
       state.meta = { title: extractTitle(state.url) };
     }
   } catch {
-    // Network error or no sidecar — start fresh
     state.meta = { title: extractTitle(state.url) };
   }
 }
@@ -1131,96 +1175,75 @@ async function saveMeta(): Promise<void> {
 
   try {
     const payload = buildMetaPayload();
-    const json = JSON.stringify(payload, null, 2);
-    const blob = new Blob([json], { type: "application/json" });
-
-    // Derive the .meta.json filename from the loaded, trusted .zmbc URL.
-    const metaFilename = studioMetaFilename(state.url);
-    if (!metaFilename) {
-      throw new Error("The studio only edits videos hosted on this site.");
+    
+    // Get the object key from the URL
+    const objectKey = state.url.split("/").pop()?.replace(/\.zmbc$/i, "") || "";
+    const fullKey = `lowres-stream/${objectKey}.zmbc`;
+    
+    const api = apiBase();
+    if (!api) {
+      throw new Error("Worker API not configured (ZMBC_API_BASE_URL)");
     }
-
-    // Upload to lowres via the presign relay
-    const uploadUrl = uploadEndpoint();
-    if (!uploadUrl) {
-      throw new Error("S3 upload URL not configured (ZMBC_S3_UPLOAD_URL)");
-    }
-
-    statusEl.textContent = "Requesting upload token…";
-
-    // 1. Fetch presigned POST details
-    let presignedUrl: string;
-    let presignedFields: Record<string, string> = {};
-
-    const token = uploadToken();
-    const resp = await fetch(uploadUrl, {
-      method: "POST",
+    
+    statusEl.textContent = "Saving metadata to catalog…";
+    
+    const user = await getCurrentUser();
+    const authHeader = user ? `Bearer ${sessionStorage.getItem("zmbc-auth-token")}` : "";
+    
+    // Prepare the update payload for Worker API
+    const updatePayload: Record<string, unknown> = {};
+    if (payload.title !== undefined) updatePayload.title = payload.title;
+    if (payload.description !== undefined) updatePayload.description = payload.description;
+    if (payload.tags !== undefined) updatePayload.tags = payload.tags;
+    if (payload.group !== undefined) updatePayload.group = payload.group;
+    if (payload.groups !== undefined) updatePayload.groups = payload.groups;
+    if (payload.platform !== undefined) updatePayload.platform = payload.platform;
+    if (payload.platforms !== undefined) updatePayload.platforms = payload.platforms;
+    if (payload.type !== undefined) updatePayload.type_ = payload.type; // Worker expects type_
+    if (payload.releaseDate !== undefined) updatePayload.release_date = payload.releaseDate;
+    if (payload.releaseParty !== undefined) updatePayload.release_party = payload.releaseParty;
+    if (payload.compo !== undefined) updatePayload.compo = payload.compo;
+    if (payload.ranked !== undefined) updatePayload.ranked = payload.ranked;
+    if (payload.rankStatus !== undefined) updatePayload.rank_status = payload.rankStatus;
+    if (payload.popularity !== undefined) updatePayload.popularity = payload.popularity;
+    if (payload.featured !== undefined) updatePayload.featured = payload.featured;
+    if (payload.visibility !== undefined) updatePayload.visibility = payload.visibility;
+    if (payload.uploader !== undefined) updatePayload.uploader = payload.uploader;
+    if (payload.thumbnail_gop !== undefined) updatePayload.thumbnail_gop = payload.thumbnail_gop;
+    if (payload.thumbnail_keyframe !== undefined) updatePayload.thumbnail_keyframe = payload.thumbnail_keyframe;
+    if (payload.thumbnail !== undefined) updatePayload.thumbnail = payload.thumbnail;
+    if (payload.pouet_id !== undefined) updatePayload.pouet_id = payload.pouet_id;
+    
+    const resp = await fetch(`${api}/api/catalog/${encodeURIComponent(fullKey)}`, {
+      method: "PATCH",
       headers: {
         "Content-Type": "application/json",
-        ...(token ? { Authorization: `Bearer ${token}` } : {}),
+        ...(authHeader ? { Authorization: authHeader } : {}),
       },
-      body: JSON.stringify({
-        filename: metaFilename,
-        fileSize: blob.size,
-        contentType: "application/json",
-        cacheControl: "public, max-age=86400, stale-while-revalidate=3600",
-      }),
+      body: JSON.stringify(updatePayload),
       signal: AbortSignal.timeout(TIMEOUT_S3_PRESIGNED),
     });
-
+    
     if (!resp.ok) {
       const text = await resp.text().catch(() => "");
-      throw new Error(`Presigned POST request failed (HTTP ${resp.status}): ${text}`);
+      throw new Error(`Catalog update failed (HTTP ${resp.status}): ${text}`);
     }
-
-    const data = await resp.json();
-    presignedUrl = data.url || data.presigned_url || uploadUrl;
-    presignedFields = data.fields || {};
-
-    statusEl.textContent = "Uploading metadata to media server…";
-
-    // 2. Upload via XMLHttpRequest
-    const formData = new FormData();
-    for (const [key, value] of Object.entries(presignedFields)) {
-      formData.append(key, value);
-    }
-    formData.append("Content-Type", "application/json");
-    formData.append("Cache-Control", "public, max-age=86400, stale-while-revalidate=3600");
-    formData.append("file", blob, metaFilename);
-
-    await new Promise<void>((resolve, reject) => {
-      const xhr = new XMLHttpRequest();
-      xhr.open("POST", presignedUrl, true);
-      if (token && sameOrigin(presignedUrl, uploadUrl)) {
-        xhr.setRequestHeader("Authorization", `Bearer ${token}`);
-      }
-      xhr.onload = () => {
-        if (xhr.status >= 200 && xhr.status < 300) resolve();
-        else reject(new Error(`Upload failed (HTTP ${xhr.status})`));
-      };
-      xhr.onerror = () => reject(new Error("Network error during upload"));
-      xhr.ontimeout = () => reject(new Error("Upload timed out"));
-      xhr.timeout = 60000;
-      xhr.send(formData);
-    });
-
+    
     state.saved = true;
     // Update originalMeta so the reset button references the saved version
-    state.originalMeta = JSON.parse(json);
-    statusEl.textContent = `✅ Metadata uploaded: ${metaFilename}`;
+    state.originalMeta = JSON.parse(JSON.stringify(payload));
+    statusEl.textContent = `✅ Metadata saved to catalog`;
     statusEl.className = "studio-save-status success";
-
+    
     // "Watch now" is already visible from load; the save path re-runs this
     // after a re-save so the button tracks the (possibly new) media URL.
     updateWatchButton();
-
+    
     // Show a temporary toast notification
-    showNotification(`✅ Metadata saved — ${metaFilename} uploaded to media server`);
-
-    // The next loadMetaSidecar() call will fetch the freshly-uploaded .meta.json
-    // from the same URL path, so subsequent edits start from the server version.
+    showNotification(`✅ Metadata saved to catalog`);
+    
   } catch (e: any) {
-    statusEl.textContent = `❌ Upload failed: ${e.message}`;
+    statusEl.textContent = `❌ Save failed: ${e.message}`;
     statusEl.className = "studio-save-status error";
   } finally {
     state.saving = false;

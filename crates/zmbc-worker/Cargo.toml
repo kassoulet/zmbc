@@ -32,3 +32,13 @@ zmbc-worker-sheet = { path = "../zmbc-worker-sheet" }
 worker = { version = "0.8.5", default-features = false, features = ["d1"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+serde_qs = "0.10"
+base64 = "0.22"
+chrono = { version = "0.4", features = ["serde", "clock"] }
+uuid = { version = "1", features = ["v4", "serde", "js"] }
+hex = "0.4"
+argon2 = { version = "0.5", features = ["std", "rand"] }
+getrandom = { version = "0.2", features = ["js"] }
+web-sys = { version = "0.3", features = ["Window", "Crypto", "SubtleCrypto", "HmacImportParams", "HmacKeyGenParams", "CryptoKey", "Algorithm", "Url"] }
+js-sys = "0.3"
+wasm-bindgen-futures = "0.4"
