@@ -22,7 +22,7 @@ import { renderLanding } from "./landing";
 import { toggleTheme, getCurrentTheme } from "zmbc-web-player-shared/theme";
 import { resolveFetchPolicy } from "zmbc-web-player-shared/fetch-policy";
 import { initColour, getCurrentColour, setColour, VALID_PRESETS, PRESET_LABELS, PRESET_SWATCH } from "zmbc-web-player-shared/colour";
-import { isMockAuthEnabled, renderAuthButton } from "./auth";
+import { renderAuthButton } from "./auth";
 import { isCrtEnabled, isUploadEnabled, isStudioEnabled, isLandingMode } from "./features";
 import { crtOptionsHtml, scaleOptionsHtml } from "zmbc-web-player-shared/display-controls";
 import { escapeHtml } from "zmbc-web-player-shared/dom";
@@ -488,12 +488,6 @@ function renderSettingsPopup(): void {
   });
 }
 
-// Auth button (sign-in / user dropdown) — rendered as a fixed-position
-// element when mock auth is enabled (localhost or VITE_MOCK_AUTH=true).
-if (isMockAuthEnabled()) {
-  renderAuthOnRoute();
-}
-
 // Render the auth button ONCE at startup into a body-level container.
 // This is deliberately NOT wired to route changes: the container lives
 // outside #app so it survives navigation, and renderAuthButton adds a
@@ -512,6 +506,8 @@ function renderAuthOnRoute(): void {
 
   renderAuthButton(headerRoot);
 }
+
+renderAuthOnRoute();
 
 // Global keyboard shortcuts
 window.addEventListener("keydown", (e) => {
