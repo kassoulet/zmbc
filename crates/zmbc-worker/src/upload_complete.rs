@@ -62,12 +62,10 @@ use serde::{Deserialize, Serialize};
 use serde_json::json;
 use worker::{D1Type, Request, Response, Result, RouteContext};
 
-use zmbc_worker_sheet::{
-    extract_keyframe_cells, validate_zmbc, ExtractOptions,
-};
+use zmbc_worker_sheet::{extract_keyframe_cells, validate_zmbc, ExtractOptions};
 
+use crate::auth::{verify_csrf, verify_jwt};
 use crate::json_response;
-use crate::auth::{verify_jwt, verify_csrf};
 
 /// Whole-object in-memory envelope. A `bucket.get().execute()` loads the
 /// object body fully into the Worker's memory, so this guards the 128 MB
@@ -180,46 +178,59 @@ pub async fn upload_complete(mut req: Request, ctx: RouteContext<()>) -> Result<
         Ok(h) => h,
         Err(_) => return json_response(401, json!({ "error": "header error" })),
     };
-    
+
     let token = match auth_header {
         Some(h) => h.strip_prefix("Bearer ").map(|s| s.to_string()),
         None => None,
     };
-    
+
     let token = match token {
         Some(t) => t,
         None => return json_response(401, json!({ "error": "missing bearer token" })),
     };
-    
+
     let payload = match verify_jwt(&ctx.env, &token).await {
         Some(p) => p,
         None => return json_response(401, json!({ "error": "invalid or expired token" })),
     };
 
-    let user_id = payload.get("sub").and_then(|v| v.as_str()).unwrap_or("unknown");
+    let user_id = payload
+        .get("sub")
+        .and_then(|v| v.as_str())
+        .unwrap_or("unknown");
 
     // ── Verify CSRF ───────────────────────────────────────────────────
     if let Err(e) = verify_csrf(&ctx.env, &req) {
-        return json_response(403, json!({ "error": "CSRF verification failed", "detail": e }));
+        return json_response(
+            403,
+            json!({ "error": "CSRF verification failed", "detail": e }),
+        );
     }
 
     let bucket = match ctx.env.bucket("ZMBC_BUCKET") {
         Ok(b) => b,
-        Err(e) => return json_response(500, json!({ "error": "r2 binding missing", "detail": e.to_string() })),
+        Err(e) => {
+            return json_response(
+                500,
+                json!({ "error": "r2 binding missing", "detail": e.to_string() }),
+            )
+        }
     };
     let db = match ctx.env.d1("ZMBC_D1") {
         Ok(db) => db,
-        Err(e) => return json_response(500, json!({ "error": "d1 binding missing", "detail": e.to_string() })),
+        Err(e) => {
+            return json_response(
+                500,
+                json!({ "error": "d1 binding missing", "detail": e.to_string() }),
+            )
+        }
     };
 
     // ── 1. Read the uploaded object from R2 ─────────────────────────
     let object = match bucket.get(&body.key).execute().await {
         Ok(Some(object)) => object,
         Ok(None) => {
-            return json_response(
-                404,
-                json!({ "error": "object not found", "key": body.key }),
-            )
+            return json_response(404, json!({ "error": "object not found", "key": body.key }))
         }
         Err(e) => {
             return json_response(
@@ -288,7 +299,7 @@ pub async fn upload_complete(mut req: Request, ctx: RouteContext<()>) -> Result<
     let _platform = body.platform.as_deref().unwrap_or("");
     let _compo = body.compo.as_deref().unwrap_or("");
     let now = now_secs();
-    
+
     // Upsert catalog row
     let insert = db
         .prepare(
@@ -324,12 +335,18 @@ pub async fn upload_complete(mut req: Request, ctx: RouteContext<()>) -> Result<
     let pouet_id_str = body.pouet_id.map(|v| v.to_string()).unwrap_or_default();
     let ranked_str = body.ranked.map(|v| v.to_string()).unwrap_or_default();
     let popularity_str = body.popularity.map(|v| v.to_string()).unwrap_or_default();
-    let thumbnail_gop_str = body.thumbnail_gop.map(|v| v.to_string()).unwrap_or_default();
-    let thumbnail_keyframe_str = body.thumbnail_keyframe.map(|v| v.to_string()).unwrap_or_default();
+    let thumbnail_gop_str = body
+        .thumbnail_gop
+        .map(|v| v.to_string())
+        .unwrap_or_default();
+    let thumbnail_keyframe_str = body
+        .thumbnail_keyframe
+        .map(|v| v.to_string())
+        .unwrap_or_default();
     let tags_json = serde_json::to_string(&body.tags).unwrap_or_default();
     let groups_json = serde_json::to_string(&body.groups).unwrap_or_default();
     let platforms_json = serde_json::to_string(&body.platforms).unwrap_or_default();
-    
+
     let meta_insert = db
         .prepare(
             "INSERT INTO catalog_meta

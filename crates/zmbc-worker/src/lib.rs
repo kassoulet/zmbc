@@ -21,13 +21,14 @@
 
 #![forbid(unsafe_code)]
 
-mod process;
-mod catalog;
-mod presign;
-mod upload_complete;
-mod update_metadata;
+mod admin;
 mod auth;
+mod catalog;
 mod login;
+mod presign;
+mod process;
+mod update_metadata;
+mod upload_complete;
 
 use worker::*;
 
@@ -44,6 +45,16 @@ pub async fn main(req: Request, env: Env, _ctx: Context) -> Result<Response> {
         .post_async("/api/upload-complete", upload_complete::upload_complete)
         .patch_async("/api/catalog/:key", update_metadata::update_metadata)
         .post_async("/api/process", process::process_upload)
+        .get_async("/api/admin/check", admin::admin_check)
+        .get_async("/api/admin/users", admin::list_users)
+        .patch_async("/api/admin/users/:id", admin::toggle_admin)
+        .get_async("/api/admin/videos", admin::list_videos)
+        .patch_async(
+            "/api/admin/videos/:key/visibility",
+            admin::update_video_visibility,
+        )
+        .delete_async("/api/admin/videos/:key", admin::delete_video)
+        .get_async("/api/admin/stats", admin::admin_stats)
         .run(req, env)
         .await
 }
