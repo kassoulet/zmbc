@@ -67,6 +67,21 @@ impl GopStream {
         self.frames_remaining
     }
 
+    /// P2: bytes of the most recent batch. The sequential-replay path in
+    /// `decoder.rs` copies exactly one frame from here per `decode_frame`
+    /// call (`batch_bytes(1)` after a `next_batch(decoder, 1)`).
+    pub(crate) fn last_batch_bytes(&self) -> &[u8] {
+        self.batch_bytes(1)
+    }
+
+    pub(crate) fn width(&self) -> u16 {
+        self.width
+    }
+
+    pub(crate) fn height(&self) -> u16 {
+        self.height
+    }
+
     pub(crate) fn frame_size(&self) -> usize {
         (self.width as usize) * (self.height as usize) * 4
     }

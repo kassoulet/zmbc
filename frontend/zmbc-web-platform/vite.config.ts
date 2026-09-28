@@ -1,4 +1,5 @@
 import fs from    "fs";
+import { buildCsp, cspFromEnv } from "./scripts/csp.mjs";
 import path from "path";
 import { execSync } from "child_process";
 import { fileURLToPath } from "url";
@@ -162,6 +163,30 @@ export const gitCommitUrl = ${JSON.stringify(gitCommitUrl)};
 // from the env vars present when the dev server starts. Only vars that
 // are actually set are injected (ZMBC_MEDIA_BASE_URL stays unset in dev:
 // media is same-origin through the proxy below).
+/**
+ * F3 (OPUS.md 2026-09-28): inject a `<meta http-equiv="Content-Security-Policy">`
+ * into index.html at build time. The policy string comes from
+ * scripts/csp.mjs (single source of truth, shared with `_headers` and the
+ * nginx config); deployment-specific media/API origins come in through
+ * ZMBC_CSP_EXTRA_SOURCES. A meta CSP applies to documents served from hosts
+ * that cannot set headers; where a real header is also sent the header wins
+ * (browsers enforce the stricter intersection... actually the meta is
+ * ignored when a header exists, so keep the two in sync — see _headers).
+ */
+function cspMetaTag(): Plugin {
+  return {
+    name: "zmbc-csp-meta",
+    transformIndexHtml: {
+      order: "pre",
+      handler(html) {
+        const policy = cspFromEnv();
+        const tag = `<meta http-equiv="Content-Security-Policy" content="${policy.replace(/"/g, "&quot;")}">`;
+        return html.replace("<head>", "<head>\n    " + tag);
+      },
+    },
+  };
+}
+
 function devWindowInjection(): Plugin {
   const assigns: string[] = [];
   for (const key of [
@@ -256,7 +281,7 @@ export default defineConfig({
     __ZMBC_LANDING__:
       JSON.stringify(process.env.ZMBC_LANDING || ""),
   },
-  plugins: [versionsPlugin(), devWindowInjection()],
+  plugins: [versionsPlugin(), cspMetaTag(), devWindowInjection()],
   base: "./",
   build: {
     target: "es2022",

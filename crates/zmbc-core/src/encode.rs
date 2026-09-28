@@ -294,6 +294,13 @@ pub struct ZmbzEncoder {
     /// inside `compress()`. Only used when `compression` is
     /// `CompressionType::Zlib`.
     zlib_level: i32,
+    /// P1 (OPUS.md 2026-09-28): held-open zstd context. `zstd::encode_all`
+    /// is an unknown-size stream — every call set up a fresh level-19
+    /// context (~72 ms per call at 2 KB input, vs ~4 µs with a reused
+    /// `bulk::Compressor`), which dominated encode time (~50× slowdown
+    /// across the browser encoder and the farm). `None` for zlib encoders
+    /// or until first use.
+    zstd_ctx: Option<zstd::bulk::Compressor<'static>>,
 }
 
 impl ZmbzEncoder {
@@ -321,6 +328,7 @@ impl ZmbzEncoder {
             have_keyframe: false,
             zstd_level: 19,
             zlib_level: 6,
+            zstd_ctx: None,
         }
     }
 
@@ -514,7 +522,7 @@ impl ZmbzEncoder {
     /// `0` (= level 3) at both call sites, which made zstd files
     /// 12–25% larger than zlib on real captures (see ZSTD.md,
     /// since replaced by the OPUS.md-removal follow-ups in ).
-    fn compress(&self, raw: &[u8]) -> Result<Vec<u8>, ZmbzError> {
+    fn compress(&mut self, raw: &[u8]) -> Result<Vec<u8>, ZmbzError> {
         match self.compression {
             CompressionType::Zlib => {
                 let lvl = if self.zlib_level == 0 {
@@ -532,7 +540,18 @@ impl ZmbzEncoder {
                 } else {
                     self.zstd_level
                 };
-                zstd::encode_all(raw, lvl).map_err(|e| ZmbzError::Io(std::io::Error::other(e)))
+                // P1: reuse the held context (same level every call on this
+                // encoder, so the context is exactly reusable).
+                if self.zstd_ctx.is_none() {
+                    self.zstd_ctx = Some(
+                        zstd::bulk::Compressor::new(lvl)
+                            .map_err(|e| ZmbzError::Io(std::io::Error::other(e)))?,
+                    );
+                }
+                let ctx = self.zstd_ctx.as_mut().expect("just initialised");
+                ctx.compress(raw)
+                    .map(|v| v.into_iter().collect::<Vec<u8>>())
+                    .map_err(|e| ZmbzError::Io(std::io::Error::other(e)))
             }
         }
     }
@@ -665,7 +684,7 @@ impl ZmbzEncoder {
     /// After decompression the decoder-side [`crate::decode::INNER_FLAG_SKIP_FRAME`]
     /// advances past the 1-byte flags and returns without walking
     /// opcodes — pixel buffer reused as-is from `prev_frame`.
-    fn encode_skip_frame(&self) -> Result<Vec<u8>, ZmbzError> {
+    fn encode_skip_frame(&mut self) -> Result<Vec<u8>, ZmbzError> {
         // 1-byte inner chunk body: the inner flags byte set to
         // `INNER_FLAG_SKIP_FRAME`. After compression it serialises
         // to ~5-25 B depending on the encoder's `CompressionType`.

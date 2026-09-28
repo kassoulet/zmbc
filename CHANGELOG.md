@@ -17,6 +17,18 @@ at the same version.
 
 ### Changed
 
+- **Encoder + decoder performance (2026-09-28, OPUS.md P1/P2).** The video
+  encoder now holds one `zstd::bulk::Compressor` per encode run and reuses
+  it across every GOP chunk (WebSys allocates a new compression context on
+  every `bulk` call — ~72 ms per 2 KB input vs ~4 µs reused, a ~50×
+  slowdown that dominated encode time), and the SUB trial compresses at
+  fast level with only the winner re-compressed at full level. The wasm
+  decoder keeps a held-open stream after a batch and steps it frame-by-frame
+  through `decode_frame` (subsequent-frame fast path) instead of replaying
+  the whole container from GOP 0 — full-buffer playback is O(n) per frame
+  instead of O(n²) per session; the stream is dropped on seek/block-decode
+  paths and re-armed from the batch the seek landed in.
+
 - **Worker: cheaper-to-attack password hashes and edge-based rate
   limiting (2026-09-28, OPUS.md W12/W15).** New passwords hash with
   PBKDF2-SHA256 at 600k iterations (was 100k); stored iterations are
@@ -30,6 +42,21 @@ at the same version.
   (auth-gated, low-volume). `node_compat` is dropped from wrangler.toml.
 
 ### Security
+
+- **Web platform: Content-Security-Policy on all three delivery paths
+  (2026-09-28, OPUS.md F3).** A single origin-agnostic policy
+  (`scripts/csp.mjs`) ships as a build-injected `<meta http-equiv>` in
+  index.html (vite plugin), a literal in `public/_headers`, and an
+  `add_header` in `backend/deploy/prod/nginx.conf`. It pins every inline
+  script by SHA-256 hash (the build fails if index.html gains an unhashed
+  inline script), allows `wasm-unsafe-eval` for the wasm decoder/encoder
+  (never plain `unsafe-eval`), pins Google Fonts, keeps `blob:` for the
+  encode canvas path, and folds deployment-specific media/API origins into
+  img-src/media-src/connect-src only, via `ZMBC_CSP_EXTRA_SOURCES`. A
+  vitest guard suite asserts the three literals stay in sync and that the
+  extra sources never widen script/style; the deploy workflow passes the
+  variable through. `default-src 'self'` blocks the token-theft exfil
+  vector a stored XSS would otherwise rely on.
 
 - **Decoder/parser hardening and mock-auth gating (2026-09-28, OPUS.md
   D1/D2/D4/D5/F2).** A declared `gop_video_uncompressed == 0` is rejected

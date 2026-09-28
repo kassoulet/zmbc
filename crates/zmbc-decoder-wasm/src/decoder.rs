@@ -386,6 +386,16 @@ pub struct ZmbcWasmDecoder {
     open_gop: Option<crate::gop_stream::GopStream>,
     /// Frames produced by the most recent `stream_next_batch`.
     stream_batch_frames: u32,
+    /// P2 (OPUS.md 2026-09-28): replay stream for sequential full-buffer
+    /// playback. `decode_frame(n)` used to route every non-cached frame to
+    /// `seek_and_replay`, which restarts at GOP 0 and fully decodes every
+    /// earlier GOP — O(n²) across a sequential walk (the PNG-export loop in
+    /// `simple-player.ts` was the worst case: Σ GOP² frame decodes for n
+    /// frames). Instead the decoder holds the target GOP open (decompressed
+    /// body + frame cursor) and steps through it one frame per call. The
+    /// tuple is `(absolute frame the stream's NEXT frame maps to, stream)`;
+    /// `None` when no replay is in progress.
+    replay: Option<(u32, crate::gop_stream::GopStream)>,
 }
 
 /// If `bytes` begins with a fourcc `GOP\0` chunk header, return the
@@ -757,6 +767,62 @@ impl ZmbcWasmDecoder {
                 self.frame_count()
             )
             .into());
+        }
+
+        // P2 (OPUS.md 2026-09-28): sequential-forward fast path. When a
+        // replay stream is held open and `target` is its next frame (the
+        // common playback / PNG-export pattern: 0, 1, 2, …), decode exactly
+        // ONE frame from the already-decompressed GOP body instead of
+        // restarting at GOP 0 and re-decoding every earlier GOP — that was
+        // O(n²) across a sequential walk. Any other target (backward step,
+        // jump) falls through to `seek_and_replay` below, which is still
+        // correct; the replay stream is then dropped and re-established on
+        // the new GOP.
+        if self.replay.is_some() {
+            let (next_frame, width, height, frame) = {
+                // Destructure to split the borrow of `decoder` (fed to
+                // `next_batch`) from `replay` (the stream being stepped).
+                let Self {
+                    decoder, replay, ..
+                } = self;
+                let (next_frame, stream) = replay.as_mut().expect("checked above");
+                if target != *next_frame || stream.frames_remaining() == 0 {
+                    // Not a sequential step — caller falls through to the
+                    // seek path. Signal via sentinel values.
+                    drop(std::mem::take(replay));
+                    (u32::MAX, 0u16, 0u16, Vec::new())
+                } else {
+                    let w = stream.width();
+                    let h = stream.height();
+                    // `next_batch` with max_frames = 1 decodes one frame into
+                    // the stream's scratch buffer and advances the cursor.
+                    let n = stream
+                        .next_batch(decoder, 1)
+                        .map_err(|e| JsValue::from_str(&e))?;
+                    if n != 1 {
+                        return Err(JsValue::from_str("replay stream produced no frame"));
+                    }
+                    let frame = stream.last_batch_bytes().to_vec();
+                    (*next_frame, w, h, frame)
+                }
+            };
+            if next_frame != u32::MAX {
+                // Publish through the same cache contract the seek path
+                // uses (copy into decoder-owned storage, bump the epoch).
+                self.cache_seq += 1;
+                self.cached_target = target;
+                self.cached_seq = self.cache_seq;
+                self.cached_pixels = frame;
+                self.current_frame = Some(target);
+                self.last_gop_width = width;
+                self.last_gop_height = height;
+                self.replay.as_mut().expect("held").0 = target + 1;
+                // SAFETY: same contract as the cache-hit path below — the
+                // view points into decoder-owned memory and is consumed
+                // synchronously by the JS caller.
+                return Ok(unsafe { Uint8Array::view(&self.cached_pixels) });
+            }
+            // `replay` was taken above; the seek path re-establishes it.
         }
 
         // cached path: return the RGBA from a prior decode via a
@@ -1451,7 +1517,81 @@ impl ZmbcWasmDecoder {
             cache_seq: 0,
             open_gop: None,
             stream_batch_frames: 0,
+            replay: None,
         })
+    }
+
+    /// P2: after `seek_and_replay` lands on `target` inside GOP `gop_idx`,
+    /// build a replay stream from that GOP so the next sequential
+    /// `decode_frame(target + 1 …)` steps through the already-open GOP
+    /// instead of replaying from GOP 0. Returns `None` when there is no
+    /// next frame in this GOP, no index (GOP offsets unknown), or the GOP
+    /// bytes cannot be sliced out.
+    fn hold_replay_after_seek(
+        &mut self,
+        target: u32,
+    ) -> Option<(u32, crate::gop_stream::GopStream)> {
+        // Which GOP holds `target`?
+        let gop_idx = {
+            let mut acc: u64 = 0;
+            let mut found = None;
+            for (i, e) in self.index_entries.iter().enumerate() {
+                let prev = acc;
+                acc += u64::from(e.frame_count);
+                if u64::from(target) < acc {
+                    found = Some((i, prev as u32));
+                    break;
+                }
+            }
+            found? // index empty or target beyond the last entry
+        };
+        let (idx, gop_start) = gop_idx;
+        let gop_len = self.index_entries[idx].keyframe_block_size as usize;
+        let offset = self.gop_base as usize
+            + self.index_entries[..idx]
+                .iter()
+                .map(|e| e.keyframe_block_size as usize)
+                .sum::<usize>();
+        let buffer = self.buffer.as_ref()?;
+        if offset + gop_len > buffer.len() {
+            return None;
+        }
+        let block = &buffer[offset..offset + gop_len];
+        let payload = block_payload_from_bytes(block).ok()?;
+        let mut cursor = Cursor::new(payload);
+        let block = zmbc_core::read_container_block(
+            &mut cursor,
+            gop_start as u64,
+            self.header.flags.has_per_gop_pixel_format(),
+            self.header.flags.has_per_gop_time_audio_block(),
+        )
+        .ok()??;
+        let zmbc_core::ContainerBlock::Gop(g) = block;
+        // Position inside the GOP: `target - gop_start` frames are already
+        // played; the stream resumes after them.
+        let played_in_gop = target.saturating_sub(gop_start);
+        let total = u32::from(g.frame_count);
+        if played_in_gop + 1 >= total {
+            // `target` is the GOP's last frame — nothing to hold open.
+            return None;
+        }
+        let decompressed = decompress_gop_video(&g, self.header.compression).ok()?;
+        let stream = crate::gop_stream::GopStream::new(
+            decompressed,
+            g.video.keyframe_decompressed,
+            total,
+            g.gop_width,
+            g.gop_height,
+            1, // batch_max = 1: replay yields exactly one frame per call
+        );
+        // Skip the frames before `target`. Each `next_batch` decodes one
+        // frame into scratch (discarded); `at_start` handles frame 0.
+        let mut stream = stream;
+        for _ in 0..played_in_gop + 1 {
+            let n = stream.next_batch(&mut self.decoder, 1).ok()?;
+            debug_assert_eq!(n, 1);
+        }
+        Some((target + 1, stream))
     }
 
     /// Seek to `target`: find nearest keyframe, rebuild decoder, replay forward.
@@ -1663,6 +1803,13 @@ impl ZmbcWasmDecoder {
 
         let rgba = last_rgba.ok_or_else(|| "no frames decoded during seek".to_string())?;
         self.current_frame = Some(target);
+        // P2: after a completed seek, hold the target GOP open (from its
+        // own decompressed body) so subsequent sequential `decode_frame`
+        // calls step through it without replaying from GOP 0 again.
+        // `seek_and_replay` walks GOP-by-GOP; the target GOP's decompressed
+        // body and remaining frame count are exactly what `GopStream::resume`
+        // needs. The stream starts at the frame AFTER `target`.
+        self.replay = self.hold_replay_after_seek(target);
         // update cache with fresh epoch.
         self.cache_seq += 1;
         self.cached_target = target;

@@ -1,0 +1,74 @@
+/**
+ * F3 guard suite (OPUS.md 2026-09-28): the Content-Security-Policy built by
+ * `scripts/csp.mjs` must stay consistent across its three delivery
+ * mechanisms, and every inline `<script>` in index.html must be covered by a
+ * hash pin — a build of the SPA fails otherwise (buildCsp recomputes the
+ * hashes), but these tests keep the static literals in `_headers` and the
+ * prod nginx config honest.
+ */
+import { readFileSync } from "node:fs";
+import { dirname, join } from "node:path";
+import { fileURLToPath } from "node:url";
+import { describe, expect, it } from "vitest";
+
+import { buildCsp, cspFromEnv, inlineScriptHashes } from "../scripts/csp.mjs";
+
+const pkgRoot = join(dirname(fileURLToPath(import.meta.url)), "..");
+
+describe("CSP construction (F3)", () => {
+  it("pins every inline script in index.html by SHA-256 hash", () => {
+    const html = readFileSync(join(pkgRoot, "index.html"), "utf8");
+    const inlineBodies = [...html.matchAll(/<script>([\s\S]*?)<\/script>/g)].map(
+      (m) => m[1],
+    );
+    const hashes = inlineScriptHashes();
+    expect(hashes.length).toBe(inlineBodies.length);
+    for (const hash of hashes) {
+      expect(hash).toMatch(/^'sha256-[A-Za-z0-9+/]{43}='$/);
+    }
+  });
+
+  it("keeps the hardening directives that matter", () => {
+    const policy = buildCsp([]);
+    for (const directive of [
+      "default-src 'self'",
+      "object-src 'none'",
+      "base-uri 'none'",
+      "frame-ancestors 'self'",
+    ]) {
+      expect(policy).toContain(directive);
+    }
+    // wasm-unsafe-eval, never plain unsafe-eval for scripts.
+    expect(policy).toContain("script-src 'self' 'wasm-unsafe-eval'");
+    expect(policy).not.toMatch(/script-src[^;]*'unsafe-eval'/);
+  });
+
+  it("routes ZMBC_CSP_EXTRA_SOURCES into img/media/connect only", () => {
+    const policy = cspFromEnv({
+      ZMBC_CSP_EXTRA_SOURCES: "https://media.example.com  https://api.example.com",
+    });
+    expect(policy).toContain("img-src 'self' data: blob: https://media.example.com https://api.example.com");
+    expect(policy).toContain("media-src 'self' blob: https://media.example.com https://api.example.com");
+    expect(policy).toContain("connect-src 'self' blob: wasm: https://media.example.com https://api.example.com");
+    // Must NOT widen script/style.
+    expect(policy).not.toMatch(/script-src[^;]*example\.com/);
+    expect(policy).not.toMatch(/style-src[^;]*example\.com/);
+  });
+
+  it("matches the literal policy shipped in public/_headers", () => {
+    const headers = readFileSync(join(pkgRoot, "public/_headers"), "utf8");
+    const shipped = headers.match(/^  Content-Security-Policy: (.+)$/m)?.[1];
+    expect(shipped).toBeDefined();
+    expect(shipped?.trim()).toBe(buildCsp([]));
+  });
+
+  it("matches the literal policy in the prod nginx config", () => {
+    const nginx = readFileSync(
+      join(pkgRoot, "..", "..", "backend/deploy/prod/nginx.conf"),
+      "utf8",
+    );
+    const shipped = nginx.match(/add_header Content-Security-Policy "([^"]+)"/)?.[1];
+    expect(shipped).toBeDefined();
+    expect(shipped).toBe(buildCsp([]));
+  });
+});
