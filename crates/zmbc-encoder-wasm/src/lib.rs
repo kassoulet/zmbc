@@ -489,7 +489,14 @@ fn encode_avi_impl(
         _ => Vec::new(),
     };
 
-    let gop_size = if gop_size == 0 { 255 } else { gop_size };
+    // D4 (OPUS.md 2026-09-28): the §E.7 index stores frame_count as u8 —
+    // a GOP size above 255 silently saturated the index, corrupting seek
+    // targets and audio placement. Clamp to the representable range.
+    let gop_size = if gop_size == 0 {
+        255
+    } else {
+        gop_size.min(255)
+    };
     let audio_codec = audio_codec_from_mode(audio_codec)?;
     let options = encoder::EncodeOptions {
         compression,

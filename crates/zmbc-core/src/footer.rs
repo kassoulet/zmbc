@@ -84,10 +84,22 @@ pub struct IndexEntry {
 
 impl IndexEntry {
     /// Write the §E.7 5-byte wire form: `u32 keyframe_block_size` +
-    /// `u8 frame_count` (frame count clamped to `u8::MAX` = 255).
+    /// `u8 frame_count`. D4 (OPUS.md 2026-09-28): a frame count above 255
+    /// used to SILENTLY SATURATE, so the on-disk index disagreed with the
+    /// real GOP (wrong seeks, misplaced audio). It is now a hard error —
+    /// the format simply cannot represent it.
     pub fn write(&self, mut writer: impl Write) -> Result<(), ZmbzError> {
+        if self.frame_count > u16::from(u8::MAX) {
+            return Err(ZmbzError::Io(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                format!(
+                    "GOP frame_count {} exceeds the §E.7 index u8 maximum of 255",
+                    self.frame_count
+                ),
+            )));
+        }
         writer.write_u32::<LittleEndian>(self.keyframe_block_size)?;
-        writer.write_u8(self.frame_count.min(u8::MAX as u16) as u8)?;
+        writer.write_u8(self.frame_count as u8)?;
         Ok(())
     }
     /// Read the §E.7 5-byte wire form.

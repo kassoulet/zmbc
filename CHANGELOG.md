@@ -17,6 +17,18 @@ at the same version.
 
 ### Security
 
+- **Decoder/parser hardening and mock-auth gating (2026-09-28, OPUS.md
+  D1/D2/D4/D5/F2).** A declared `gop_video_uncompressed == 0` is rejected
+  and the decompressors no longer treat a zero cap as "unlimited" (a 16 KB
+  payload was reproduced inflating to 512 MiB). Audio decompression caps
+  now derive from the GOP's §R.8 sample span instead of the file's
+  untrusted u32. The §E.7 index write errors on GOPs above 255 frames
+  instead of silently saturating (wrong seeks, misplaced audio), the wasm
+  encoder clamps `gop_size` to 1..=255, and the upload UI matches. AVI
+  `movi` chunk allocations are bounded by the bytes actually remaining.
+  The mock-auth machinery — including the bundled JWT signing secret — is
+  compiled only into dev builds with `VITE_MOCK_AUTH=true`.
+
 - **Workers: upload-flow hardening per the 2026-09-28 review (W3, W4, W5,
   W6, W7, W9, W10, W13, W14, W19); frontend featured-carousel XSS (F1).**
   upload-complete requires a per-user `pending_uploads` grant and rejects

@@ -864,11 +864,17 @@ impl ZmbcWasmDecoder {
             return Ok(JsValue::NULL);
         }
 
-        let cap = if g.audio.gop_audio_uncompressed > 0 {
+        // D2 (OPUS.md 2026-09-28): the declared u32 is untrusted — cap at
+        // the physical bound derived from this GOP's R.8 sample span, then
+        // .min() the declared value into it (0 falls back to the bound).
+        let physical_cap = self
+            .header
+            .max_gop_audio_payload_bytes(gop_start_frame, g.frame_count);
+        let cap = physical_cap.min(if g.audio.gop_audio_uncompressed > 0 {
             g.audio.gop_audio_uncompressed as usize
         } else {
-            self.header.max_audio_payload_bytes()
-        };
+            usize::MAX
+        });
         let payload = zmbc_core::decompress_audio(
             &g.audio.gop_audio_payload,
             self.header.compression,
@@ -936,22 +942,23 @@ impl ZmbcWasmDecoder {
         // Decompress audio payload (zlib/zstd-compressed FLAC)
         // to raw FLAC bytes for Web Audio API decoding.
         //
-        // The cap is the GOP's own recorded uncompressed audio
-        // size, not `max_audio_payload_bytes()`: that header-derived
-        // bound is one second of PCM (channels × bytes × rate, e.g.
-        // 192 KiB at 48 kHz stereo), which multi-second GOPs exceed
-        // (256 frames @ 70 fps ≈ 3.65 s ≈ 701 KiB of FLAC — the
-        // exact value the encoder records in the lead-in). Mirrors
-        // the video path, which sizes its decompression from the
-        // lead-in's uncompressed size. Falls back to the header
-        // bound only when the lead-in value is 0 (defensive).
+        // The cap is the physical bound from the GOP's R.8 sample span,
+        // NOT the raw declared lead-in u32 (which is untrusted up to
+        // 4 GiB). The physical bound still covers multi-second GOPs
+        // (256 frames @ 70 fps ≈ 701 KiB FLAC), unlike the old
+        // one-second header bound.
         self.last_audio_start_frame = gop_start_frame;
         if !g.audio.gop_audio_payload.is_empty() {
-            let cap = if g.audio.gop_audio_uncompressed > 0 {
+            // D2: physical cap from the GOP's R.8 sample span (see
+            // decode_gop_audio_only) — the declared u32 is untrusted.
+            let physical_cap = self
+                .header
+                .max_gop_audio_payload_bytes(gop_start_frame, g.frame_count);
+            let cap = physical_cap.min(if g.audio.gop_audio_uncompressed > 0 {
                 g.audio.gop_audio_uncompressed as usize
             } else {
-                self.header.max_audio_payload_bytes()
-            };
+                usize::MAX
+            });
             // §R.9: raw-audio files (FLAG_AUDIO_PAYLOAD_RAW) carry
             // the native FLAC/Opus stream verbatim — no zlib/zstd
             // decompress. Legacy files decompress as before.
@@ -1510,15 +1517,19 @@ impl ZmbcWasmDecoder {
                     // Prepare audio for the target GOP.
                     self.last_audio_start_frame = current_frame;
                     if !g.audio.gop_audio_payload.is_empty() {
-                        // Cap from the lead-in's recorded uncompressed size
-                        // (see decode_frame_block) — the header-derived
-                        // one-second bound is too small for multi-second
-                        // GOPs (256 frames @ 70 fps ≈ 701 KiB FLAC).
-                        let cap = if g.audio.gop_audio_uncompressed > 0 {
+                        // D2: physical cap from the GOP's R.8 sample span
+                        // (see decode_gop_audio_only) — the declared u32 is
+                        // untrusted. Sized for multi-second GOPs (256 frames
+                        // @ 70 fps ≈ 701 KiB FLAC), unlike the old
+                        // one-second header bound.
+                        let physical_cap = self
+                            .header
+                            .max_gop_audio_payload_bytes(current_frame, g.frame_count);
+                        let cap = physical_cap.min(if g.audio.gop_audio_uncompressed > 0 {
                             g.audio.gop_audio_uncompressed as usize
                         } else {
-                            self.header.max_audio_payload_bytes()
-                        };
+                            usize::MAX
+                        });
                         // §R.9: raw-audio files carry the native FLAC/Opus
                         // stream verbatim; legacy files are zlib/zstd-wrapped.
                         match zmbc_core::decompress_audio(

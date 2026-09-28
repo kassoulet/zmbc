@@ -10,7 +10,15 @@ import { apiBase } from "./media-base";
 
 // ── Constants ──────────────────────────────────────────────────────────
 
-/** Secret key for HMAC-SHA256 JWT signing (mock auth only, dev). */
+/**
+ * F2 (OPUS.md 2026-09-28): the mock-auth signing secret used to ship in the
+ * production bundle — anyone could forge a token the UI would trust, and a
+ * matching string in production would let them forge Worker JWTs too. The
+ * entire mock-auth machinery (secret, sign/verify, localStorage user DB,
+ * mock login button) is now compiled in ONLY for `vite dev`
+ * (`import.meta.env.DEV`), and `isMockAuthEnabled` additionally requires
+ * an explicit `VITE_MOCK_AUTH=true` opt-in.
+ */
 const JWT_SECRET = "zmbc-auth-secret-change-in-production";
 
 /** Use Worker API for auth (true in production, false on localhost). */
@@ -20,6 +28,10 @@ function useWorkerAuth(): boolean {
     return !isMockAuthEnabled();
   } catch { return true; }
 }
+
+/** True only in a dev server with mock auth explicitly enabled. */
+const MOCK_MACHINERY_ACTIVE: boolean =
+  import.meta.env.DEV === true && import.meta.env.VITE_MOCK_AUTH === "true";
 
 /** localStorage key for the JWT token. */
 const SESSION_KEY = "zmbc-auth-token";
@@ -67,6 +79,7 @@ export function parseStudioEditor(raw: string): MockIdentity | null {
 }
 
 export async function autoLoginStudioEditor(): Promise<boolean> {
+  if (!MOCK_MACHINERY_ACTIVE) return false;
   const identity = configuredStudioEditor();
   if (!identity) return false;
   try {
@@ -562,9 +575,9 @@ export async function showAuthModal(
 // ── Mock auth detection (dev only) ────────────────────────────────────
 
 export function isMockAuthEnabled(): boolean {
+  if (!MOCK_MACHINERY_ACTIVE) return false;
   try {
     if (typeof window === "undefined") return false;
-    if (import.meta.env.VITE_MOCK_AUTH === "true") return true;
     return window.location.hostname === "localhost" || window.location.hostname === "127.0.0.1";
   } catch { return false; }
 }

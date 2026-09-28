@@ -5,6 +5,8 @@ use byteorder::{LittleEndian, ReadBytesExt, WriteBytesExt};
 use std::io::{Cursor, Read, Write};
 
 use crate::error::ZmbzError;
+#[allow(unused_imports)]
+use crate::opus::gop_sample_span;
 
 // ── Constants ─────────────────────────────────────────────────────────────
 
@@ -665,6 +667,37 @@ impl ZmbcHeader {
         // for a single FLAC stream (even a multi-GOP-second GOP won't
         // produce a larger compressed payload than its raw PCM input).
         channels * bytes_per_sample * sample_rate
+    }
+
+    /// Physical upper bound for ONE GOP's uncompressed audio payload: the
+    /// GOP's §R.8 sample span × channels × bytes/sample, plus a FLAC
+    /// framing allowance. D2 (OPUS.md 2026-09-28): the lead-in's declared
+    /// `gop_audio_uncompressed` is untrusted u32 — up to 4 GiB — so the cap
+    /// for a GOP must come from the timeline math, not the file.
+    ///
+    /// `gop_start_frame` / `frame_count` place the GOP on the timeline; the
+    /// span derives from the header's exact rational framerate, matching the
+    /// writer's own slot math.
+    pub fn max_gop_audio_payload_bytes(&self, gop_start_frame: u32, frame_count: u16) -> usize {
+        if self.audio_codec == AudioCodec::None {
+            return 0;
+        }
+        let bytes_per_sample = (self.audio_bits_per_sample as usize).div_ceil(8);
+        let channels = self.audio_channels.max(1) as usize;
+        let samples = gop_sample_span(
+            u64::from(gop_start_frame),
+            frame_count,
+            self.framerate,
+            self.audio_sample_rate.max(1),
+        );
+        // FLAC framing overhead (~42 B/GOP STREAMINFO + frame headers) plus
+        // a small slack factor so legitimately dense streams are not
+        // rejected; the result stays orders of magnitude below the u32 the
+        // lead-in could declare.
+        let pcm = samples
+            .saturating_mul(channels)
+            .saturating_mul(bytes_per_sample);
+        pcm.saturating_mul(2).saturating_add(64 * 1024)
     }
 
     pub fn write(&self, mut writer: impl Write) -> Result<(), ZmbzError> {

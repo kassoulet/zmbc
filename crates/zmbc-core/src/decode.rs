@@ -669,6 +669,16 @@ impl ZmbzDecoder {
             self.bppb,
             n_minus_one.saturating_add(1),
         );
+        // D1 (OPUS.md 2026-09-28): 0 is not a valid declaration — a real
+        // GOP always decompresses to at least one frame's bytes, and the
+        // decompressors would have treated 0 as "uncapped" (a 16 KB payload
+        // was reproduced inflating to 512 MiB). Reject it outright.
+        if gop_video_uncompressed == 0 {
+            return Err(ZmbzError::GopInnerByteRangeInvalid {
+                keyframe_decompressed,
+                gop_video_uncompressed,
+            });
+        }
         if gop_video_uncompressed as u64 > max_possible_gop_uncompressed {
             return Err(ZmbzError::GopInnerByteRangeInvalid {
                 keyframe_decompressed,
@@ -1308,7 +1318,10 @@ pub fn decompress(
 /// `max_output` keeps the same §3.2 decompression-bomb meaning as
 /// [`decompress`]: for raw payloads it bounds the passthrough length
 /// (the payload is already on disk, so this is defense in depth against
-/// a crafted lead-in `gop_audio_compressed`); pass `0` to disable.
+/// a crafted lead-in `gop_audio_compressed`); for wrapped payloads it caps
+/// the decompression. 0 is refused (D1) — callers derive the cap from
+/// [`ZmbcHeader::max_gop_audio_payload_bytes`], never trust the file's
+/// declared u32 alone.
 pub fn decompress_audio(
     payload: &[u8],
     compression: CompressionType,
@@ -1378,11 +1391,14 @@ pub fn decompress_prefix(
 }
 
 fn zlib_decompress(data: &[u8], max_output: usize) -> Result<Vec<u8>, ZmbzError> {
+    // D1 (OPUS.md 2026-09-28): 0 used to mean "uncapped" — a crafted payload
+    // could inflate without bound. A decompression with no cap is now an
+    // internal invariant violation: callers must always pass a real bound.
     if max_output == 0 {
-        let mut decoder = ZlibDecoder::new(data);
-        let mut out = Vec::new();
-        decoder.read_to_end(&mut out).map_err(ZmbzError::Io)?;
-        return Ok(out);
+        return Err(ZmbzError::Io(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "decompress called with max_output == 0 (no cap — refusing)",
+        )));
     }
     // Read at most max_output+1 bytes — if we get more than max_output,
     // the decompressed stream exceeds the cap.
@@ -1402,12 +1418,12 @@ fn zlib_decompress(data: &[u8], max_output: usize) -> Result<Vec<u8>, ZmbzError>
 }
 
 fn zstd_decompress(data: &[u8], max_output: usize) -> Result<Vec<u8>, ZmbzError> {
+    // D1: same as zlib — 0 is no longer "uncapped", it is an error.
     if max_output == 0 {
-        let mut decoder = ZstdDecoder::new(data)
-            .map_err(|e| ZmbzError::Io(std::io::Error::new(std::io::ErrorKind::InvalidData, e)))?;
-        let mut out = Vec::new();
-        decoder.read_to_end(&mut out).map_err(ZmbzError::Io)?;
-        return Ok(out);
+        return Err(ZmbzError::Io(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "decompress called with max_output == 0 (no cap — refusing)",
+        )));
     }
     let decoder = ZstdDecoder::new(data)
         .map_err(|e| ZmbzError::Io(std::io::Error::new(std::io::ErrorKind::InvalidData, e)))?;
@@ -1565,6 +1581,18 @@ pub fn raw_to_rgba(raw: &[u8], bpp: u8, palette: &[u8; 768]) -> Vec<u8> {
 
 #[cfg(test)]
 mod tests {
+    /// D1 (OPUS.md 2026-09-28): a GOP declaring `gop_video_uncompressed == 0`
+    /// must be rejected — 0 previously flowed into the decompressor as the
+    /// "uncapped" sentinel (reproduced: 16 KB payload → 512 MiB inflate).
+    #[test]
+    fn decode_gop_atomic_rejects_declared_zero_uncompressed() {
+        let mut dec = ZmbzDecoder::new(64, 64, 8);
+        let err = dec
+            .decode_gop_atomic(&[0u8; 16], CompressionType::Zlib, 0, 0, 0)
+            .unwrap_err();
+        assert!(matches!(err, ZmbzError::GopInnerByteRangeInvalid { .. }));
+    }
+
     use super::*;
     use crate::encode::{DELTA_MARKER, OP_SKIP};
     use flate2::write::ZlibEncoder;
@@ -1604,8 +1632,8 @@ mod tests {
     fn decompress_zlib_round_trip_recovers_original_bytes() {
         let original: Vec<u8> = (0..4096u32).map(|i| (i & 0xFF) as u8).collect();
         let compressed = zlib_compress(&original);
-        let decompressed =
-            decompress(&compressed, CompressionType::Zlib, 0).expect("zlib decompress");
+        let decompressed = decompress(&compressed, CompressionType::Zlib, original.len())
+            .expect("zlib decompress");
         assert_eq!(decompressed, original, "zlib round-trip must be byte-exact");
     }
 
@@ -1613,8 +1641,8 @@ mod tests {
     fn decompress_zstd_round_trip_recovers_original_bytes() {
         let original: Vec<u8> = (0..4096u32).map(|i| (i & 0xFF) as u8).collect();
         let compressed = zstd_compress(&original);
-        let decompressed =
-            decompress(&compressed, CompressionType::Zstd, 0).expect("zstd decompress");
+        let decompressed = decompress(&compressed, CompressionType::Zstd, original.len())
+            .expect("zstd decompress");
         assert_eq!(decompressed, original, "zstd round-trip must be byte-exact");
     }
 
@@ -1634,14 +1662,14 @@ mod tests {
     }
 
     #[test]
-    fn decompress_max_output_zero_disables_cap() {
-        // max_output=0 is the "I know the size, no cap needed" sentinel
-        // used by the GOP-atomic video path. It must NOT reject any
-        // payload regardless of size.
-        let original = vec![0xAAu8; 64 * 1024];
-        let compressed = zlib_compress(&original);
-        let decompressed = decompress(&compressed, CompressionType::Zlib, 0).expect("no cap");
-        assert_eq!(decompressed.len(), original.len());
+    fn decompress_max_output_zero_is_an_error_not_uncapped() {
+        // D1 (OPUS.md 2026-09-28): max_output=0 used to mean "uncapped" —
+        // the vector behind the reproduced 16 KB → 512 MiB bomb. It must now
+        // fail closed instead of reading the stream to end.
+        let compressed = zlib_compress(&[0xAAu8; 64 * 1024]);
+        assert!(decompress(&compressed, CompressionType::Zlib, 0).is_err());
+        let compressed = zstd_compress(&[0xAAu8; 64 * 1024]);
+        assert!(decompress(&compressed, CompressionType::Zstd, 0).is_err());
     }
 
     #[test]
@@ -1649,7 +1677,7 @@ mod tests {
         // Empty zlib/zstd streams are valid (decompress to 0 bytes).
         // The player should not panic on an audio-less GopBlock.
         let compressed = zlib_compress(&[]);
-        let decompressed = decompress(&compressed, CompressionType::Zlib, 0).expect("empty ok");
+        let decompressed = decompress(&compressed, CompressionType::Zlib, 16).expect("empty ok");
         assert!(decompressed.is_empty());
     }
 
@@ -2543,8 +2571,9 @@ mod tests {
 
         // Decompress encoder output to raw inner bytes so we can
         // splice in a handcrafted HAS_PALETTE mid-delta at frame 2.
-        let kf_inner = decompress(&kf_chunk, CompressionType::Zlib, 0).unwrap();
-        let d1_inner = decompress(&d1_chunk, CompressionType::Zlib, 0).unwrap();
+        // (Caps are generous test bounds — the payloads are known-good.)
+        let kf_inner = decompress(&kf_chunk, CompressionType::Zlib, 1 << 20).unwrap();
+        let d1_inner = decompress(&d1_chunk, CompressionType::Zlib, 1 << 20).unwrap();
 
         // Handcraft frame 2's inner bytes:
         //   [flags = 0x02 (HAS_PALETTE only — no KEYFRAME, no SUB, no SKIP)]
@@ -2580,7 +2609,12 @@ mod tests {
             .expect("decode_gop_atomic");
 
         // ── Path B: GopStreamDecoder::try_next loop on a fresh decoder ─
-        let decompressed = decompress(&compressed_gop, CompressionType::Zlib, 0).unwrap();
+        let decompressed = decompress(
+            &compressed_gop,
+            CompressionType::Zlib,
+            gop_video_uncompressed as usize,
+        )
+        .unwrap();
         assert_eq!(decompressed.len(), gop_video_uncompressed as usize);
         let mut dec_b = ZmbzDecoder::new(w, h, 8);
         let mut stream =

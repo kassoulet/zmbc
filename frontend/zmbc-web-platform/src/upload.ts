@@ -492,7 +492,7 @@ const TEMPLATE = `
         <div class="setting-row">
           <label class="setting-label" for="upload-gop-size">GOP size</label>
           <div class="input-group">
-            <input type="number" id="upload-gop-size" class="setting-input" min="1" max="4096" value="255" />
+            <input type="number" id="upload-gop-size" class="setting-input" min="1" max="255" value="255" />
             <span class="input-suffix">frames</span>
           </div>
         </div>
