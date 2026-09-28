@@ -221,7 +221,7 @@ export default defineConfig({
     __ZMBC_CDN_BASE_URL__:
       JSON.stringify(process.env.ZMBC_CDN_BASE_URL || ""),
     __ZMBC_API_BASE_URL__:
-      JSON.stringify(process.env.ZMBC_API_BASE_URL || "https://lowres-stream.example.workers.dev"),
+      JSON.stringify(process.env.ZMBC_API_BASE_URL || ""),
     __ZMBC_MEDIA_BASE_URL__:
       JSON.stringify(process.env.ZMBC_MEDIA_BASE_URL || ""),
     // Default/forced transcode settings, read through src/transcode-config.ts.
