@@ -1,0 +1,28 @@
+name = "lowres-stream"
+main = "src/index.ts"
+compatibility_date = "2024-11-01"
+node_compat = true
+
+# Build step: TypeScript compiled by wrangler automatically
+# No custom build command needed
+
+# R2: read the uploaded .zmbc + write sheets and layout descriptors
+[[r2_buckets]]
+binding = "ZMBC_BUCKET"
+bucket_name = "zmbc-media"
+
+# D1: catalog write-through
+[[d1_databases]]
+binding = "ZMBC_D1"
+database_name = "zmbc-catalog"
+database_id = "ecaf75b8-76c9-46da-8623-8fc52115c75d"
+
+[observability]
+enabled = true
+
+# Environment variables (can be overridden by secrets)
+[vars]
+R2_PREFIX = "lowres-stream/"
+R2_REGION = "auto"
+R2_ENDPOINT = "https://zmbc-media.r2.cloudflarestorage.com"
+DEV_ORIGIN = "http://localhost:5173"
