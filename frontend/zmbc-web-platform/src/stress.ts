@@ -68,6 +68,8 @@ export async function renderStress(container: HTMLElement): Promise<void> {
         <button id="stress-back" class="back-btn" aria-label="Back">←</button>
         <span class="logo-3d">lowres</span>
         <span id="stress-title" class="stress-title">Stress Test — All Videos Simultaneously</span>
+        <span class="watch-header-spacer" aria-hidden="true"></span>
+        <div id="settings-slot"></div>
       </header>
       <div class="stress-controls">
         <button id="stress-play-all" class="control-btn stress-btn" disabled>▶ Play All</button>

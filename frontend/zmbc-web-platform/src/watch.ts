@@ -218,6 +218,7 @@ export function renderWatch(container: HTMLElement, url: string, query?: URLSear
         <a id="watch-pouet" class="pouet-link-header" target="_blank" rel="noopener noreferrer" hidden title="Comment on this production on Pouët" aria-label="Comment on Pouët">💬</a>
         ${isStudioEnabled() ? `<a href="#/studio?url=${encodeURIComponent(url)}" class="studio-btn-header" title="Edit video metadata" aria-label="Edit video metadata">✏️</a>` : ""}
         <div id="watch-auth-btn"></div>
+        <div id="settings-slot"></div>
       </header>
       <div class="viewport" id="viewport">
         <canvas id="canvas" tabindex="0" role="button" aria-label="Play video"></canvas>

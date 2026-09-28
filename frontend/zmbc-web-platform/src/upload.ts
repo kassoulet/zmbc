@@ -418,8 +418,9 @@ const TEMPLATE = `
     <button id="upload-back" class="back-btn" aria-label="Back">←</button>
     <span class="logo-3d">lowres</span>
     <span class="watch-title">Upload Portal</span>
-    <a href="#/about" class="nav-link" style="margin-left:auto">ℹ️ About</a>
+    <span class="watch-header-spacer" aria-hidden="true"></span>
     <div id="upload-auth-btn"></div>
+    <div id="settings-slot"></div>
   </header>
 
   <div class="upload-content" id="upload-content">

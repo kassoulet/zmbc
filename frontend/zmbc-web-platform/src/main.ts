@@ -299,9 +299,66 @@ router.onRoute((path, query) => {
 // Initialise accent colour from stored preference (or gold default).
 initColour();
 
-/** Render the settings gear button and popup. The button lives outside #app
- *  in index.html so it survives route changes. */
-renderSettingsPopup();
+/**
+ * Settings gear — one instance, re-parented into each view's #settings-slot
+ * after every route render. Views provide <div id="settings-slot"></div> at
+ * the end of their header so the gear sits inline with the other header
+ * buttons (auth button, back button) instead of floating in the body corner.
+ */
+const SETTINGS_BTN_ID = "settings-btn";
+
+function createSettingsButton(): HTMLElement {
+  const btn = document.createElement("button");
+  btn.id = SETTINGS_BTN_ID;
+  btn.className = "settings-btn";
+  btn.title = "Settings";
+  btn.setAttribute("aria-label", "Open settings");
+  btn.textContent = "⚙";
+  btn.addEventListener("click", toggleSettingsPopup);
+  return btn;
+}
+
+/** Move the gear into the current view's #settings-slot. Views render
+ *  asynchronously (renderEncode etc. are async, and #/watch resolves its
+ *  catalog id via a promise), so poll briefly instead of failing when the
+ *  slot has not appeared yet. */
+export function mountSettingsButton(): void {
+  const mount = (): boolean => {
+    const slot = document.getElementById("settings-slot");
+    if (!slot) return false;
+    let btn = document.getElementById(SETTINGS_BTN_ID);
+    if (!btn) {
+      btn = createSettingsButton();
+    }
+    if (btn.parentElement !== slot) slot.appendChild(btn);
+    return true;
+  };
+
+  if (mount()) return;
+  let tries = 0;
+  const timer = setInterval(() => {
+    if (mount() || ++tries >= 20) {
+      clearInterval(timer);
+      // Headerless view: keep the gear reachable as a fixed body child
+      // (top-right corner, as before the slot layout existed).
+      if (!mount() && !document.getElementById(SETTINGS_BTN_ID)) {
+        const btn = createSettingsButton();
+        btn.classList.add("settings-btn-float");
+        document.body.appendChild(btn);
+      }
+    }
+  }, 100);
+}
+
+// Re-parent the gear after the initial route render.
+
+// Module-level popup state (one popup at a time; closed on route change,
+// Escape, and outside clicks).
+let popup: HTMLElement | null = null;mountSettingsButton();
+router.onRoute(() => {
+  closeSettingsPopup();
+  mountSettingsButton();
+});
 
 /** Populate the footer's version + commit line. The commit hash is baked in
  *  at build time (virtual:zmbc-versions) and linked to its commit page when
@@ -319,191 +376,204 @@ function renderFooterBuildInfo(): void {
   el.innerHTML = `Version 1 WIP${commitHtml ? ` · commit ${commitHtml}` : ""}`;
 }
 
-function renderSettingsPopup(): void {
-  const btn = document.getElementById("settings-btn");
-  if (!btn) return;
-
-  let popup: HTMLElement | null = null;
-
-  const closePopup = (): void => {
-    if (popup) {
-      popup.remove();
-      popup = null;
-      btn.classList.remove("active");
-    }
-  };
-
-  const openPopup = (): void => {
-    closePopup(); // remove any existing first
-
-    popup = document.createElement("div");
-    popup.className = "settings-popup";
-    popup.setAttribute("role", "dialog");
-    popup.setAttribute("aria-label", "Settings");
-
-    const content = document.createElement("div");
-    content.className = "settings-popup-content";
-
-    // ── Header ────────────────────────────────────────────────────────
-    const header = document.createElement("div");
-    header.className = "settings-popup-header";
-
-    const title = document.createElement("span");
-    title.className = "settings-popup-title";
-    title.textContent = "Settings";
-
-    const closeBtn = document.createElement("button");
-    closeBtn.className = "settings-popup-close";
-    closeBtn.textContent = "✕";
-    closeBtn.setAttribute("aria-label", "Close settings");
-    closeBtn.addEventListener("click", closePopup);
-
-    header.appendChild(title);
-    header.appendChild(closeBtn);
-    content.appendChild(header);
-
-    // ── Theme section ──────────────────────────────────────────────────
-    const themeSection = document.createElement("div");
-    themeSection.className = "settings-popup-section";
-
-    const themeLabel = document.createElement("span");
-    themeLabel.className = "settings-popup-label";
-    themeLabel.textContent = "Theme";
-    themeSection.appendChild(themeLabel);
-
-    const themeRow = document.createElement("div");
-    themeRow.className = "settings-popup-theme-row";
-
-    const lightBtn = document.createElement("button");
-    lightBtn.className = "settings-popup-theme-btn";
-    lightBtn.textContent = "☀ Light";
-    lightBtn.setAttribute("data-theme", "light");
-
-    const darkBtn = document.createElement("button");
-    darkBtn.className = "settings-popup-theme-btn";
-    darkBtn.textContent = "🌙 Dark";
-    darkBtn.setAttribute("data-theme", "dark");
-
-    const updateThemeBtns = (t: "light" | "dark"): void => {
-      lightBtn.classList.toggle("active", t === "light");
-      darkBtn.classList.toggle("active", t === "dark");
-    };
-    updateThemeBtns(getCurrentTheme());
-
-    lightBtn.addEventListener("click", () => {
-      if (getCurrentTheme() !== "light") {
-        toggleTheme();
-        updateThemeBtns("light");
-      }
-    });
-    darkBtn.addEventListener("click", () => {
-      if (getCurrentTheme() !== "dark") {
-        toggleTheme();
-        updateThemeBtns("dark");
-      }
-    });
-
-    themeRow.appendChild(lightBtn);
-    themeRow.appendChild(darkBtn);
-    themeSection.appendChild(themeRow);
-    content.appendChild(themeSection);
-
-    // ── Accent colour section ──────────────────────────────────────────
-    const colourSection = document.createElement("div");
-    colourSection.className = "settings-popup-section";
-
-    const colourLabel = document.createElement("span");
-    colourLabel.className = "settings-popup-label";
-    colourLabel.textContent = "Accent";
-    colourSection.appendChild(colourLabel);
-
-    const swatchRow = document.createElement("div");
-    swatchRow.className = "settings-popup-swatch-row";
-
-    const current = getCurrentColour();
-
-    for (const preset of VALID_PRESETS) {
-      const swatch = document.createElement("button");
-      swatch.className = "colour-swatch";
-      if (preset === current) swatch.classList.add("active");
-      swatch.setAttribute("data-preset", preset);
-      swatch.setAttribute("aria-label", PRESET_LABELS[preset]);
-      swatch.setAttribute("title", PRESET_LABELS[preset]);
-
-      if (preset === "rainbow") {
-        swatch.style.background = "conic-gradient(red, yellow, lime, cyan, blue, magenta, red)";
-      } else {
-        swatch.style.background = PRESET_SWATCH[preset];
-      }
-
-      swatch.addEventListener("click", () => {
-        setColour(preset);
-        swatchRow.querySelectorAll(".colour-swatch").forEach((el) => {
-          el.classList.toggle("active", el.getAttribute("data-preset") === preset);
-        });
-      });
-
-      swatchRow.appendChild(swatch);
-    }
-
-    colourSection.appendChild(swatchRow);
-    content.appendChild(colourSection);
-
-    // ── Admin link ──────────────────────────────────────────────────
-    const adminSection = document.createElement("div");
-    adminSection.className = "settings-popup-section";
-
-    const adminLink = document.createElement("a");
-    adminLink.className = "settings-popup-admin";
-    adminLink.href = "#/admin";
-    adminLink.textContent = "⚙️ Admin";
-    adminLink.addEventListener("click", closePopup);
-
-    adminSection.appendChild(adminLink);
-    content.appendChild(adminSection);
-
-    // ── About link ──────────────────────────────────────────────────
-    const aboutSection = document.createElement("div");
-    aboutSection.className = "settings-popup-section";
-
-    const aboutLink = document.createElement("a");
-    aboutLink.className = "settings-popup-about";
-    aboutLink.href = "#/about";
-    aboutLink.textContent = "ℹ️ About";
-    aboutLink.addEventListener("click", closePopup);
-
-    aboutSection.appendChild(aboutLink);
-    content.appendChild(aboutSection);
-
-    popup.appendChild(content);
-    document.body.appendChild(popup);
-    btn.classList.add("active");
-  };
-
-  // Toggle on gear button click
-  btn.addEventListener("click", () => {
-    if (popup) {
-      closePopup();
-    } else {
-      openPopup();
-    }
-  });
-
-  // Close on Escape
-  document.addEventListener("keydown", (e) => {
-    if (e.key === "Escape" && popup) {
-      closePopup();
-    }
-  });
-
-  // Close on click outside
-  document.addEventListener("click", (e) => {
-    if (!popup) return;
-    const target = e.target as Node;
-    if (popup.contains(target) || btn.contains(target)) return;
-    closePopup();
-  });
+function toggleSettingsPopup(): void {
+  if (popup) {
+    closeSettingsPopup();
+  } else {
+    openSettingsPopup();
+  }
 }
+function closeSettingsPopup(): void {
+  if (popup) {
+    popup.remove();
+    popup = null;
+    document.getElementById(SETTINGS_BTN_ID)?.classList.remove("active");
+  }
+}
+
+/** Open the settings popup, anchored under the gear button wherever it
+ *  currently lives in the DOM (it is re-parented per view, so the popup
+ *  must follow it). Appends to document.body with position:fixed so the
+ *  popup is not clipped by header overflow/fullscreen-stacking contexts. */
+function openSettingsPopup(): void {
+  const btn = document.getElementById(SETTINGS_BTN_ID);
+  if (!btn) return;
+  closeSettingsPopup();
+
+  popup = document.createElement("div");
+  popup.className = "settings-popup";
+  popup.setAttribute("role", "dialog");
+  popup.setAttribute("aria-label", "Settings");
+
+  const content = document.createElement("div");
+  content.className = "settings-popup-content";
+
+  // ── Header ────────────────────────────────────────────────────────
+  const header = document.createElement("div");
+  header.className = "settings-popup-header";
+
+  const title = document.createElement("span");
+  title.className = "settings-popup-title";
+  title.textContent = "Settings";
+
+  const closeBtn = document.createElement("button");
+  closeBtn.className = "settings-popup-close";
+  closeBtn.textContent = "✕";
+  closeBtn.setAttribute("aria-label", "Close settings");
+  closeBtn.addEventListener("click", closeSettingsPopup);
+
+  header.appendChild(title);
+  header.appendChild(closeBtn);
+  content.appendChild(header);
+
+  // ── Navigate section (moved out of the per-view headers) ────────────
+  const NAV_LINKS: Array<{ href: string; label: string }> = [
+    { href: "#/player", label: "▶ Player" },
+    { href: "#/encode", label: "⚡ Encode" },
+    ...(isStudioEnabled() ? [{ href: "#/studio", label: "✏️ Studio" }] : []),
+    ...(isUploadEnabled() ? [{ href: "#/upload", label: "⬆ Upload" }] : []),
+    { href: "#/about", label: "ℹ️ About" },
+  ];
+
+  const navSection = document.createElement("div");
+  navSection.className = "settings-popup-section settings-popup-nav";
+  for (const link of NAV_LINKS) {
+    const a = document.createElement("a");
+    a.className = "settings-popup-link";
+    a.href = link.href;
+    a.textContent = link.label;
+    a.addEventListener("click", closeSettingsPopup);
+    navSection.appendChild(a);
+  }
+  content.appendChild(navSection);
+
+  // ── Theme section ──────────────────────────────────────────────
+  const themeSection = document.createElement("div");
+  themeSection.className = "settings-popup-section";
+
+  const themeLabel = document.createElement("span");
+  themeLabel.className = "settings-popup-label";
+  themeLabel.textContent = "Theme";
+  themeSection.appendChild(themeLabel);
+
+  const themeRow = document.createElement("div");
+  themeRow.className = "settings-popup-theme-row";
+
+  const lightBtn = document.createElement("button");
+  lightBtn.className = "settings-popup-theme-btn";
+  lightBtn.textContent = "☀ Light";
+  lightBtn.setAttribute("data-theme", "light");
+
+  const darkBtn = document.createElement("button");
+  darkBtn.className = "settings-popup-theme-btn";
+  darkBtn.textContent = "🌙 Dark";
+  darkBtn.setAttribute("data-theme", "dark");
+
+  const updateThemeBtns = (t: "light" | "dark"): void => {
+    lightBtn.classList.toggle("active", t === "light");
+    darkBtn.classList.toggle("active", t === "dark");
+  };
+  updateThemeBtns(getCurrentTheme());
+
+  lightBtn.addEventListener("click", () => {
+    if (getCurrentTheme() !== "light") {
+      toggleTheme();
+      updateThemeBtns("light");
+    }
+  });
+  darkBtn.addEventListener("click", () => {
+    if (getCurrentTheme() !== "dark") {
+      toggleTheme();
+      updateThemeBtns("dark");
+    }
+  });
+
+  themeRow.appendChild(lightBtn);
+  themeRow.appendChild(darkBtn);
+  themeSection.appendChild(themeRow);
+  content.appendChild(themeSection);
+
+  // ── Accent colour section ──────────────────────────────────────
+  const colourSection = document.createElement("div");
+  colourSection.className = "settings-popup-section";
+
+  const colourLabel = document.createElement("span");
+  colourLabel.className = "settings-popup-label";
+  colourLabel.textContent = "Accent";
+  colourSection.appendChild(colourLabel);
+
+  const swatchRow = document.createElement("div");
+  swatchRow.className = "settings-popup-swatch-row";
+
+  const current = getCurrentColour();
+
+  for (const preset of VALID_PRESETS) {
+    const swatch = document.createElement("button");
+    swatch.className = "colour-swatch";
+    if (preset === current) swatch.classList.add("active");
+    swatch.setAttribute("data-preset", preset);
+    swatch.setAttribute("aria-label", PRESET_LABELS[preset]);
+    swatch.setAttribute("title", PRESET_LABELS[preset]);
+
+    if (preset === "rainbow") {
+      swatch.style.background = "conic-gradient(red, yellow, lime, cyan, blue, magenta, red)";
+    } else {
+      swatch.style.background = PRESET_SWATCH[preset];
+    }
+
+    swatch.addEventListener("click", () => {
+      setColour(preset);
+      swatchRow.querySelectorAll(".colour-swatch").forEach((el) => {
+        el.classList.toggle("active", el.getAttribute("data-preset") === preset);
+      });
+    });
+
+    swatchRow.appendChild(swatch);
+  }
+
+  colourSection.appendChild(swatchRow);
+  content.appendChild(colourSection);
+
+  // ── Admin link ─────────────────────────────────────────────────
+  const adminSection = document.createElement("div");
+  adminSection.className = "settings-popup-section";
+
+  const adminLink = document.createElement("a");
+  adminLink.className = "settings-popup-admin";
+  adminLink.href = "#/admin";
+  adminLink.textContent = "⚙️ Admin";
+  adminLink.addEventListener("click", closeSettingsPopup);
+
+  adminSection.appendChild(adminLink);
+  content.appendChild(adminSection);
+
+  popup.appendChild(content);
+  document.body.appendChild(popup);
+
+  // Anchor directly beneath the gear button (fixed position, derived from
+  // the button's current viewport rect, so it follows the re-parented gear).
+  const rect = btn.getBoundingClientRect();
+  popup.style.top = `${Math.round(rect.bottom + 8)}px`;
+  popup.style.right = `${Math.max(8, Math.round(window.innerWidth - rect.right))}px`;
+  btn.classList.add("active");
+}
+
+// Close on Escape
+document.addEventListener("keydown", (e) => {
+  if (e.key === "Escape") {
+    closeSettingsPopup();
+  }
+});
+
+// Close on click outside
+document.addEventListener("click", (e) => {
+  if (!popup) return;
+  const target = e.target as Node;
+  if (popup.contains(target)) return;
+  const btn = document.getElementById(SETTINGS_BTN_ID);
+  if (btn && btn.contains(target)) return;
+  closeSettingsPopup();
+});
 
 // Global keyboard shortcuts
 window.addEventListener("keydown", (e) => {

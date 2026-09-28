@@ -412,12 +412,8 @@ export function renderBrowse(
             <span class="logo-3d">lowres</span>
           </h1>
           <nav class="browse-nav">
-            <a href="#/player" class="nav-link">▶ Player</a>
-            <a href="#/encode" class="nav-link">⚡ Encode</a>
-            ${isStudioEnabled() ? `<a href="#/studio" class="nav-link">✏️ Studio</a>` : ""}
-            ${isUploadEnabled() ? `<a href="#/upload" class="nav-link nav-link-accent">⬆ Upload</a>` : ""}
-            <a href="#/about" class="nav-link">ℹ️ About</a>
             <div id="browse-auth-btn"></div>
+            <div id="settings-slot"></div>
           </nav>
         </div>
         <p class="tagline">Pixel-perfect demoscene captures</p>
@@ -1444,11 +1440,7 @@ function renderOfflinePage(container: HTMLElement): void {
             <span class="logo-3d">lowres</span>
           </h1>
           <nav class="browse-nav">
-            <a href="#/player" class="nav-link">▶ Player</a>
-            <a href="#/encode" class="nav-link">⚡ Encode</a>
-            ${isStudioEnabled() ? `<a href="#/studio" class="nav-link">✏️ Studio</a>` : ""}
-            ${isUploadEnabled() ? `<a href="#/upload" class="nav-link nav-link-accent">⬆ Upload</a>` : ""}
-            <a href="#/about" class="nav-link">ℹ️ About</a>
+            <div id="settings-slot"></div>
           </nav>
         </div>
       </header>

@@ -46,6 +46,7 @@ export function renderAdmin(container: HTMLElement): void {
           <div class="admin-topbar">
             <a href="#/" class="back-btn" aria-label="Back to Browse">←</a>
             <div id="admin-auth-btn"></div>
+            <div id="settings-slot"></div>
           </div>
           <div class="admin-body">
             <div class="admin-card">
@@ -71,6 +72,7 @@ export function renderAdmin(container: HTMLElement): void {
         <div class="admin-topbar">
           <a href="#/" class="back-btn" aria-label="Back to Browse">←</a>
           <div id="admin-auth-btn"></div>
+          <div id="settings-slot"></div>
         </div>
 
         <div class="admin-body">

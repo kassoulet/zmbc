@@ -15,6 +15,16 @@ at the same version.
 
 ## [Unreleased]
 
+### Changed
+
+- **Web platform: settings gear inline in every view header; navigation
+  moved into the settings popup (2026-09-28).** The gear is re-parented into
+  a per-view `#settings-slot` (same size/shape as the auth/back buttons;
+  fixed top-right fallback for headerless views) instead of floating in the
+  body corner, and the Player/Encode/Studio/Upload/About links live in a new
+  Navigate section of the settings popup, which now anchors fixed beneath
+  the gear. The `.watch-header` 58px right-padding reservation is gone.
+
 ### Added
 
 - **Web platform: auth button on all routed views and a `#/admin` operator

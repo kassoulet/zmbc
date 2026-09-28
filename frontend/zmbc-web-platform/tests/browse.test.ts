@@ -120,8 +120,11 @@ describe("renderBrowse DOM structure", () => {
     const c = makeContainer();
     renderBrowse(c);
     expect(c.querySelector("h1")?.textContent).toContain("lowres");
-    expect(c.querySelector(".browse-nav")?.textContent).toContain("Player");
-    expect(c.querySelector(".browse-nav")?.textContent).toContain("Encode");
+    // Navigation (Player/Encode/About) moved into the settings popup; the
+    // header keeps only the auth button and the gear mount point.
+    expect(c.querySelector(".browse-nav")?.textContent).not.toContain("Player");
+    expect(c.querySelector(".browse-nav")?.textContent).not.toContain("Encode");
+    expect(c.querySelector(".browse-nav #settings-slot")).not.toBeNull();
     expect(c.querySelector("#grid")).not.toBeNull();
     expect(c.querySelector("#featured-section")).not.toBeNull();
   });

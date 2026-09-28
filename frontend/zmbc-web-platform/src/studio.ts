@@ -364,8 +364,7 @@ const GUEST_TEMPLATE = `
     <span class="studio-title">Studio</span>
     <span class="studio-status">Sign in required</span>
     <nav class="studio-nav">
-      <a href="#/upload" class="nav-link nav-link-accent">⬆ Upload</a>
-      <a href="#/about" class="nav-link">ℹ️ About</a>
+      <div id="settings-slot"></div>
     </nav>
   </header>
   <div class="studio-content">
@@ -389,9 +388,8 @@ const TEMPLATE = `
     <span class="studio-title">Studio</span>
     <span id="studio-status" class="studio-status">Loading…</span>
     <nav class="studio-nav">
-      <a href="#/upload" class="nav-link nav-link-accent">⬆ Upload</a>
-      <a href="#/about" class="nav-link">ℹ️ About</a>
       <div id="studio-auth-btn"></div>
+      <div id="settings-slot"></div>
     </nav>
   </header>
 

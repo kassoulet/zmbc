@@ -252,8 +252,9 @@ const TEMPLATE = `
   <header class="watch-header">
     <button id="encode-back" class="back-btn" aria-label="Back">←</button>
     <span class="logo-3d">lowres</span>
-    <a href="#/about" class="nav-link" style="margin-left:auto">ℹ️ About</a>
+    <span class="watch-header-spacer" aria-hidden="true"></span>
     <div id="encode-auth-btn"></div>
+    <div id="settings-slot"></div>
   </header>
 
   <div class="encode-content">

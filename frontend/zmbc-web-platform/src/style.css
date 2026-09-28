@@ -27,18 +27,13 @@
 }
 
 /* ── Settings gear button ──────────────────────────────────────────── */
-/* Absolute (not fixed) so the gear scrolls with the page like the other
-   header buttons. As a direct <body> child (no positioned ancestor) it
-   anchors to the document top-right and scrolls away with the content;
-   it still lives outside #app so it survives route changes. */
+/* Inline in each view's header (#settings-slot), same size/shape as the
+   other header buttons (auth button, back button). .settings-btn-float is
+   the fallback for headerless views (fixed, top-right corner). */
 .settings-btn {
-  position: absolute;
-  top: 12px;
-  right: 12px;
-  z-index: 1000;
   width: 34px;
   height: 34px;
-  display: flex;
+  display: inline-flex;
   align-items: center;
   justify-content: center;
   background: var(--bg-card);
@@ -50,6 +45,7 @@
   font-family: inherit;
   transition: all 0.2s ease;
   line-height: 1;
+  flex-shrink: 0;
 }
 
 .settings-btn:hover,
@@ -63,14 +59,26 @@
   box-shadow: 0 0 0 1px rgba(212, 148, 58, 0.15);
 }
 
-/* ── Settings popup overlay ────────────────────────────────────────── */
-/* Absolute like the gear, so the popup stays anchored just below it even
-   after the page scrolls. */
-.settings-popup {
-  position: absolute;
-  top: 54px;
+.settings-btn-float {
+  position: fixed;
+  top: 12px;
   right: 12px;
-  z-index: 1001;
+  z-index: 1000;
+}
+
+/* ── Settings gear mount point ───────────────────────────────────── */
+#settings-slot {
+  display: inline-flex;
+  align-items: center;
+}
+
+/* ── Settings popup ─────────────────────────────────────────────── */
+/* Fixed to the viewport, anchored beneath the gear at open time (top/right
+   set inline in openSettingsPopup()) so it is never clipped by header
+   overflow or fullscreen stacking contexts. */
+.settings-popup {
+  position: fixed;
+  z-index: 10001;
   animation: settingsPopupIn 0.18s ease;
 }
 
@@ -231,26 +239,29 @@
   background-size: cover;
 }
 
-/* ── Settings popup About link ──────────────────────────────────── */
-.settings-popup-about {
+/* ── Settings popup navigate links ────────────────────────────────── */
+/* Player/Encode/Studio/Upload/About moved here from the per-view headers. */
+.settings-popup-nav {
   display: flex;
-  align-items: center;
-  gap: 6px;
-  padding: 8px 12px;
-  background: var(--bg);
-  border: 1px solid var(--border);
-  border-radius: 5px;
-  color: var(--text-muted);
-  text-decoration: none;
-  font-family: inherit;
-  font-size: 12px;
-  transition: all 0.15s ease;
+  flex-direction: column;
+  gap: 2px;
 }
 
-.settings-popup-about:hover {
-  border-color: var(--accent);
-  color: var(--accent);
+.settings-popup-link {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 8px 12px;
+  color: var(--text);
+  font-size: 13px;
+  text-decoration: none;
+  border-radius: 6px;
+  transition: background 0.15s ease;
+}
+
+.settings-popup-link:hover {
   background: var(--bg-elevated);
+  color: var(--accent);
 }
 
 * {
@@ -1118,16 +1129,14 @@ html.colour-rainbow {
   display: flex;
   /* flex-start (not center): when metadata tags wrap onto extra lines the
      header grows taller, and centering would push the 💬/✏️ buttons below
-     the gear. Pinning to the top keeps the whole first row (back · logo ·
-     title · buttons) on the ⚙ settings button's span (top:12px, 34px tall
-     → centre ~29px) — the tag rows extend downward underneath. */
+     the header row. Pinning to the top keeps the whole first row (back ·
+     logo · title · buttons) aligned — the tag rows extend downward
+     underneath. */
   align-items: flex-start;
   gap: 12px;
-  /* Right padding reserves room for the ⚙ settings button (absolute,
-     right:12px, 34px wide). 58px = 12px gear offset + 34px gear + 12px
-     gap, so the ✏️→⚙ spacing matches the 12px flex gap between the 💬/✏️
-     buttons. */
-  padding: 12px 58px 9px 16px;
+  /* The ⚙ settings gear is a regular inline header child (#settings-slot)
+     now, so no right padding reservation is needed. */
+  padding: 12px 16px 9px 16px;
   background: var(--bg-elevated);
   border-bottom: 1px solid var(--border);
 }
@@ -2910,9 +2919,7 @@ html.colour-rainbow {
   }
 
   .watch-header {
-    /* 58px right padding keeps the ✏️→⚙ gap equal to the 12px flex gap
-       between the header buttons (same as the desktop rule). */
-    padding: 12px 58px 9px 12px;
+    padding: 12px 12px 9px 12px;
   }
 
   /* Drop zone */
@@ -6619,12 +6626,19 @@ html.colour-rainbow {
 .auth-btn-primary {
   background: var(--accent);
   color: #0a0a0a;
-  border: 1px solid var(--accent);
+  border: none;
   font-weight: bold;
 }
 
 .auth-btn-primary:hover {
   background: var(--accent-hover);
+  box-shadow: 0 2px 8px rgba(212, 148, 58, 0.2);
+}
+
+.auth-btn-primary:disabled {
+  opacity: 0.4;
+  cursor: not-allowed;
+  box-shadow: none;
 }
 
 .auth-btn-outline {
@@ -6641,6 +6655,60 @@ html.colour-rainbow {
 .auth-btn-lg {
   padding: 12px 24px;
   font-size: 15px;
+}
+
+/* ── Login / signup form (matches studio-field/studio-input) ──── */
+.auth-form {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.auth-field {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.auth-label {
+  font-size: 11px;
+  color: var(--text-muted);
+  letter-spacing: 0.5px;
+}
+
+.auth-input::placeholder {
+  color: var(--text-muted);
+  opacity: 0.5;
+}
+
+.auth-error {
+  background: rgba(204, 68, 68, 0.1);
+  border: 1px solid var(--error);
+  border-radius: 4px;
+  color: var(--error);
+  font-size: 12px;
+  padding: 8px 10px;
+  line-height: 1.4;
+}
+
+.auth-submit-btn {
+  margin-top: 4px;
+}
+
+.auth-btn-full {
+  width: 100%;
+}
+
+.auth-btn-ghost {
+  background: transparent;
+  border: 1px dashed var(--border);
+  color: var(--text-muted);
+  font-size: 11px;
+}
+
+.auth-btn-ghost:hover {
+  border-color: var(--accent);
+  color: var(--accent);
 }
 
 /* ── Modal footer ─────────────────────────────────────────────── */

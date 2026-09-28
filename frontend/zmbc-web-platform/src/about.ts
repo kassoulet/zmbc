@@ -232,7 +232,9 @@ export function renderAbout(container: HTMLElement): void {
     <div class="about-page">
       <div class="about-topbar">
         <a href="#/" class="back-btn" aria-label="Back to Browse">←</a>
+        <span class="watch-header-spacer" aria-hidden="true"></span>
         <div id="about-auth-btn"></div>
+        <div id="settings-slot"></div>
       </div>
 
       <div class="about-hero">

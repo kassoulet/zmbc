@@ -62,8 +62,9 @@ export function renderLanding(container: HTMLElement): void {
   container.innerHTML = `
     <div class="landing">
 
-      <!-- Auth button in top right -->
+      <!-- Auth button + settings gear in top right -->
       <div class="landing-auth-btn" id="landing-auth-btn"></div>
+      <div id="settings-slot"></div>
 
       <!-- ── Hero ─────────────────────────────────────────────────── -->
       <section class="landing-hero">
