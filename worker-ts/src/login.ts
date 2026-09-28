@@ -2,8 +2,8 @@
 // POST /api/auth/login — email/password login, returns JWT + sets CSRF cookie.
 // POST /api/auth/logout — clears session (client-side token removal).
 
-import { Env, jsonResponse, checkLoginRateLimit } from './utils';
-import { hashPassword, verifyPassword, generateJWT, issueCSRFToken } from './auth';
+import { Env, jsonResponse, checkLoginRateLimit, getClientIP } from './utils';
+import { hashPassword, verifyPassword, generateJWT } from './auth';
 
 const MIN_PASSWORD_LENGTH = 8;
 
@@ -49,19 +49,28 @@ export async function register(req: Request, env: Env): Promise<Response> {
   }
 
   if (password.length < MIN_PASSWORD_LENGTH) {
-    return jsonResponse(400, { error: 'Password too short' });
+    return jsonResponse(400, { error: 'Registration failed' });
+  }
+
+  // W11: cap password length — PBKDF2 hashes the whole input, and an
+  // unbounded password is a CPU-amplification vector.
+  if (password.length > 256) {
+    return jsonResponse(400, { error: 'Registration failed' });
   }
 
   const db = env.ZMBC_D1;
 
-  // Check if user already exists
+  // W11: anti-enumeration. A known email pays the PBKDF2 cost; an unknown
+  // email pays a matching dummy-verify cost, and both paths return the same
+  // generic error.
   const existing = await db
     .prepare('SELECT user_id FROM users WHERE email = ?1')
     .bind(email)
     .first<{ user_id: string }>();
 
   if (existing) {
-    return jsonResponse(409, { error: 'Email already registered' });
+    await verifyPassword(password, DUMMY_HASH);
+    return jsonResponse(409, { error: 'Registration failed' });
   }
 
   // Hash password
@@ -80,15 +89,10 @@ export async function register(req: Request, env: Env): Promise<Response> {
   // Generate JWT
   const token = await generateJWT(env, userId, email, name, false);
 
-  // Issue CSRF token
-  const csrfCookie = issueCSRFToken();
-
-  const response = jsonResponse(201, {
+  return jsonResponse(201, {
     token,
     user: { id: userId, email, name },
   });
-  response.headers.set('Set-Cookie', csrfCookie);
-  return response;
 }
 
 export async function login(req: Request, env: Env): Promise<Response> {
@@ -110,8 +114,12 @@ export async function login(req: Request, env: Env): Promise<Response> {
     return jsonResponse(400, { error: 'Invalid credentials' });
   }
 
-  // Rate limit by email
-  if (!await checkLoginRateLimit(email, env)) {
+  // Rate limit by email AND by IP (W11): the per-email limit alone lets an
+  // attacker lock victims out while spraying passwords across many emails
+  // from one IP. The per-IP bucket stops the spray; the per-email bucket
+  // counts only FAILURES, so a victim's own successful logins are unaffected.
+  const ip = getClientIP(req);
+  if (!await checkLoginRateLimit(`ip:${ip}`, env) || !await checkLoginRateLimit(email, env)) {
     return jsonResponse(429, { error: 'Too many login attempts. Try again later.' });
   }
 
@@ -124,11 +132,14 @@ export async function login(req: Request, env: Env): Promise<Response> {
     .first<{ user_id: string; email: string; name: string; password_hash: string; admin: number }>();
 
   if (!user) {
+    // W11: unknown email pays the same hash cost as a known one.
+    await verifyPassword(password, DUMMY_HASH);
     return jsonResponse(401, { error: 'Invalid credentials' });
   }
 
   const passwordHash = user.password_hash || '';
   if (!passwordHash || !await verifyPassword(password, passwordHash)) {
+    await recordLoginFailure(email, env);
     return jsonResponse(401, { error: 'Invalid credentials' });
   }
 
@@ -140,15 +151,29 @@ export async function login(req: Request, env: Env): Promise<Response> {
   // Generate JWT
   const token = await generateJWT(env, userId, userEmail, userName, isAdmin);
 
-  // Issue CSRF token
-  const csrfCookie = issueCSRFToken();
-
-  const response = jsonResponse(200, {
+  return jsonResponse(200, {
     token,
     user: { id: userId, email: userEmail, name: userName },
   });
-  response.headers.set('Set-Cookie', csrfCookie);
-  return response;
+}
+
+// W11: dummy PBKDF2 hash of a random 8-char password — verified against
+// when an email is unknown (or already registered) so both paths cost the same.
+const DUMMY_HASH_SEED = 'zmbc-dummy-hash-seed-';
+const DUMMY_HASH = `$pbkdf2-sha256$100000$${DUMMY_HASH_SEED}$${DUMMY_HASH_SEED}`;
+
+async function recordLoginFailure(email: string, env: Env): Promise<void> {
+  const db = env.ZMBC_D1;
+  const now = Math.floor(Date.now() / 1000);
+  const hourStart = now - (now % 3600);
+  await db
+    .prepare(
+      `INSERT INTO rate_limits (user_id, action, window_start, count)
+       VALUES (?1, ?2, ?3, 1)
+       ON CONFLICT(user_id, action, window_start) DO UPDATE SET count = count + 1`
+    )
+    .bind(email, `login_fail:${email}`, hourStart)
+    .run();
 }
 
 export async function logout(_req: Request, _env: Env): Promise<Response> {

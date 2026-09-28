@@ -4104,6 +4104,13 @@ html.colour-rainbow {
   transition: transform 1.5s cubic-bezier(0.25, 0.1, 0.15, 1);
 }
 
+/* F1: the background-image itself is assigned via the CSSOM (setProperty)
+   after mount — never interpolated into the HTML — so a crafted thumbnail
+   value cannot break out of an attribute. */
+.featured-slide-bg-img {
+  background-color: transparent;
+}
+
 .featured-slide:hover .featured-slide-bg {
   transform: scale(1.05);
 }

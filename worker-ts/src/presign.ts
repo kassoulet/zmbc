@@ -1,173 +1,261 @@
-// POST /api/presign-upload — issue presigned upload URLs (JWT-gated, ).
+// POST /api/presign-upload — issue a presigned upload URL (JWT-gated, ).
 //
-// This endpoint verifies the caller's JWT, checks rate limits, and returns
-// a presigned POST policy for direct browser-to-R2 upload. The policy enforces:
-// - Size constraints: 1–500 MB
-// - Strict MIME restriction: exact-match Content-Type conditions
-// - Short TTL: 300 s expiry
-// - Object key pattern: `{prefix}{sanitized_name}.zmbc` (no path traversal)
+// Fixes the 2026-09-28 review findings:
+// - W6: issues a presigned **PUT** (R2 does not implement S3 POST Object),
+//   with a correct SigV4 query-string signature. Accepts camelCase or
+//   snake_case request fields.
+// - W5: the signature covers the **exact key** (no `starts-with $key`
+//   prefix policy), keys are namespaced per user, and the size is bound to
+//   the declared file size (capped at MAX_UPLOAD_BYTES so upload-complete
+//   can always validate what presign allowed).
+// - W3: every grant is recorded in `pending_uploads`; upload-complete
+//   requires an unexpired matching row, so an upload can only ever be
+//   finalised for the key this endpoint actually granted.
+//
+// The policy allows one content-type (application/octet-stream for .zmbc);
+// thumbgrids are requested with their own presign call (image/avif).
 
-import { Env, jsonResponse, sanitizeStem, checkUploadRateLimit, ALLOWED_CONTENT_TYPES, PRESIGN_TTL_SECS, MAX_FILE_SIZE, MIN_FILE_SIZE } from './utils';
+import { Env, jsonResponse, sanitizeStem, checkUploadRateLimit, PRESIGN_TTL_SECS, MAX_UPLOAD_BYTES, MIN_FILE_SIZE } from './utils';
 import { verifyJWT, verifyCSRF } from './auth';
 
 interface PresignRequest {
-  filename: string;
-  file_size: number;
-  content_type: string;
+  filename?: string;
+  file_size?: number;
+  fileSize?: number;
+  content_type?: string;
+  contentType?: string;
 }
 
 interface PresignResponse {
   url: string;
-  fields: Record<string, string>;
+  method: 'PUT';
   key: string;
+  headers: Record<string, string>;
   expires: number;
   thumbgrid_key: string;
 }
 
-async function hmacSHA256Worker(key: Uint8Array, data: Uint8Array): Promise<Uint8Array> {
-  const algorithm = { name: 'HMAC', hash: 'SHA-256' };
+const ALLOWED_EXACT_CONTENT_TYPES = ['application/octet-stream', 'image/avif'];
+
+
+async function hmacSHA256(key: Uint8Array, data: Uint8Array): Promise<Uint8Array> {
   const cryptoKey = await crypto.subtle.importKey(
     'raw',
-    key,
-    algorithm,
+    key as unknown as ArrayBuffer,
+    { name: 'HMAC', hash: 'SHA-256' },
     false,
     ['sign']
   );
-  const sig = await crypto.subtle.sign('HMAC', cryptoKey, data);
+  const sig = await crypto.subtle.sign('HMAC', cryptoKey, data as unknown as ArrayBuffer);
   return new Uint8Array(sig);
-}
-
-async function sha256Hash(data: Uint8Array): Promise<Uint8Array> {
-  const digest = await crypto.subtle.digest('SHA-256', data);
-  return new Uint8Array(digest);
 }
 
 function hexEncode(bytes: Uint8Array): string {
   return Array.from(bytes).map(b => b.toString(16).padStart(2, '0')).join('');
 }
 
+/**
+ * Build a SigV4 presigned PUT URL (query-string auth, UNSIGNED-PAYLOAD).
+ * The signed headers list is exactly `host`, so the client must not send a
+ * body-hash and the URL is stable.
+ */
+async function presignPut(
+  secretKey: string,
+  accessKey: string,
+  region: string,
+  endpointHost: string,
+  bucket: string,
+  key: string,
+  expiresSecs: number
+): Promise<string> {
+  const now = new Date();
+  const date = now.toISOString().slice(0, 10).replace(/-/g, '');
+  const datetime = now.toISOString().replace(/[-:]/g, '').slice(0, 15) + 'Z';
+  const scope = `${date}/${region}/s3/aws4_request`;
+
+  const enc = encodeURIComponent;
+  // Canonical query string: sorted by key name.
+  const credential = enc(`${accessKey}/${scope}`);
+  const query = [
+    `X-Amz-Algorithm=AWS4-HMAC-SHA256`,
+    `X-Amz-Credential=${credential}`,
+    `X-Amz-Date=${datetime}`,
+    `X-Amz-Expires=${expiresSecs}`,
+    `X-Amz-SignedHeaders=host`,
+  ].join('&');
+
+  // Path-style canonical URI: /{bucket}/{key}, each segment encoded.
+  const canonicalUri = `/${bucket}/${key.split('/').map(enc).join('/')}`;
+
+  const canonicalRequest = [
+    'PUT',
+    canonicalUri,
+    query,
+    `host:${endpointHost}`,
+    '',
+    'host',
+    'UNSIGNED-PAYLOAD',
+  ].join('\n');
+
+  const te = new TextEncoder();
+  const canonicalHash = await crypto.subtle.digest('SHA-256', te.encode(canonicalRequest));
+  const stringToSign = [
+    'AWS4-HMAC-SHA256',
+    datetime,
+    scope,
+    hexEncode(new Uint8Array(canonicalHash)),
+  ].join('\n');
+
+  const kDate = await hmacSHA256(te.encode(`AWS4${secretKey}`), te.encode(date));
+  const kRegion = await hmacSHA256(kDate, te.encode(region));
+  const kService = await hmacSHA256(kRegion, te.encode('s3'));
+  const kSigning = await hmacSHA256(kService, te.encode('aws4_request'));
+  const signature = hexEncode(await hmacSHA256(kSigning, te.encode(stringToSign)));
+
+  return `https://${endpointHost}${canonicalUri}?${query}&X-Amz-Signature=${signature}`;
+}
+
+function badRequest(error: string, extra: Record<string, unknown> = {}): Response {
+  return jsonResponse(400, { error, ...extra });
+}
+
 export async function presignUpload(req: Request, env: Env): Promise<Response> {
   // ── 1. Verify JWT ──────────────────────────────────────────────────
   const authHeader = req.headers.get('Authorization');
   if (!authHeader) {
-    return jsonResponse(401, { error: 'header error' });
+    return jsonResponse(401, { error: 'missing bearer token' });
   }
-  
+
   const token = authHeader.startsWith('Bearer ') ? authHeader.slice(7) : null;
   if (!token) {
     return jsonResponse(401, { error: 'missing bearer token' });
   }
-  
+
   const payload = await verifyJWT(env, token);
   if (!payload) {
     return jsonResponse(401, { error: 'invalid or expired token' });
   }
 
-  // ── Verify CSRF ───────────────────────────────────────────────────
+  // ── Origin check (W14 — Bearer auth is not CSRF-prone, but a confused
+  //    deputy post from an attacker page must not carry our token). ──────
   try {
     verifyCSRF(env, req);
-  } catch (e) {
-    return jsonResponse(403, { error: 'CSRF verification failed', detail: String(e) });
+  } catch {
+    return jsonResponse(403, { error: 'origin verification failed' });
   }
 
   const userId = payload.sub;
 
-  // ── 2. Check rate limits ──────────────────────────────────────────
+  // ── 2. Rate limit (per user) ───────────────────────────────────────
   if (!await checkUploadRateLimit(userId, env)) {
     return jsonResponse(429, { error: 'rate limit exceeded', retry_after: 3600 });
   }
-  
-  // ── 3. Parse and validate request ──────────────────────────────────
+
+  // ── 3. Parse and validate request (accepts camelCase or snake_case) ─
   let body: PresignRequest;
   try {
     body = await req.json();
   } catch {
-    return jsonResponse(400, { error: 'bad request body' });
+    return badRequest('bad request body');
   }
-  
-  if (body.file_size < MIN_FILE_SIZE || body.file_size > MAX_FILE_SIZE) {
-    return jsonResponse(400, {
-      error: 'file size out of range',
+
+  const fileSize = Number(body.file_size ?? body.fileSize);
+  const contentType = String(body.content_type ?? body.contentType ?? '');
+
+  if (!Number.isFinite(fileSize) || fileSize < MIN_FILE_SIZE || fileSize > MAX_UPLOAD_BYTES) {
+    return badRequest('file size out of range', {
       min: MIN_FILE_SIZE,
-      max: MAX_FILE_SIZE
+      max: MAX_UPLOAD_BYTES,
     });
   }
-  
-  if (!ALLOWED_CONTENT_TYPES.includes(body.content_type)) {
-    return jsonResponse(400, {
-      error: 'content type not allowed',
-      allowed: ALLOWED_CONTENT_TYPES
-    });
+
+  if (!ALLOWED_EXACT_CONTENT_TYPES.includes(contentType)) {
+    return badRequest('content type not allowed', { allowed: ALLOWED_EXACT_CONTENT_TYPES });
   }
-  
-  // ── 4. Generate object key ─────────────────────────────────────────
-  const stem = sanitizeStem(body.filename);
-  if (!stem) {
-    return jsonResponse(400, { error: 'invalid filename' });
-  }
-  
+
+  const isThumbgrid = contentType === 'image/avif';
+
+  // ── 4. Build the object key: per-user namespace (W5) ────────────────
   const prefix = env.R2_PREFIX || 'lowres-stream/';
-  const key = `${prefix}${stem}.zmbc`;
-  const thumbgridKey = `${prefix}${stem}-thumbgrid.avif`;
-  
-  // ── 5. Generate presigned POST policy ─────────────────────────────
-  const expiration = new Date(Date.now() + PRESIGN_TTL_SECS * 1000);
-  const expirationStr = expiration.toISOString().replace(/\.\d{3}Z$/, 'Z');
-  
-  const policyDoc = {
-    expiration: expirationStr,
-    conditions: [
-      ['eq', '$bucket', 'zmbc-media'],
-      ['starts-with', '$key', prefix],
-      ['content-length-range', MIN_FILE_SIZE, MAX_FILE_SIZE],
-      ['eq', '$Content-Type', body.content_type],
-    ]
-  };
-  
-  const policyStr = JSON.stringify(policyDoc);
-  const policyB64 = btoa(policyStr);
-  
-  // Get R2 credentials from env
-  const accessKey = env.R2_ACCESS_KEY_ID || '';
+  // The binding does not expose the bucket name; keep it configurable and
+  // default to the deployment's real bucket.
+  const bucket = env.R2_BUCKET_NAME || 'zmbc-media';
+
+  if (isThumbgrid) {
+    // Thumbgrids must name the .zmbc they belong to, and the caller must
+    // own a pending grant for that video key.
+    const videoKey = String(body.filename || '');
+    const expectedPrefix = `${prefix}u/${userId}/`;
+    if (!videoKey.startsWith(expectedPrefix) || !videoKey.endsWith('.zmbc')) {
+      return badRequest('invalid thumbgrid target');
+    }
+    const granted = await env.ZMBC_D1
+      .prepare('SELECT 1 FROM pending_uploads WHERE key = ?1 AND user_id = ?2 AND expires_at > ?3')
+      .bind(videoKey, userId, Math.floor(Date.now() / 1000))
+      .first();
+    if (!granted) {
+      return jsonResponse(403, { error: 'no pending upload for this key' });
+    }
+    const thumbgridKey = `${videoKey.slice(0, -'.zmbc'.length)}-thumbgrid.avif`;
+    return jsonResponse(200, await grant(env, bucket, thumbgridKey, userId, contentType));
+  }
+
+  const stem = sanitizeStem(String(body.filename || ''));
+  if (!stem) {
+    return badRequest('invalid filename');
+  }
+
+  const key = `${prefix}u/${userId}/${crypto.randomUUID()}-${stem}.zmbc`;
+
+  return jsonResponse(200, await grant(env, bucket, key, userId, contentType, stem));
+}
+
+/** Sign a presigned PUT for `key`, record the pending_uploads grant, and
+ *  return the client response. */
+async function grant(
+  env: Env,
+  bucket: string,
+  key: string,
+  userId: string,
+  contentType: string,
+  stem?: string
+): Promise<PresignResponse> {
   const secretKey = env.R2_SECRET_ACCESS_KEY || '';
+  const accessKey = env.R2_ACCESS_KEY_ID || '';
+  if (!secretKey || !accessKey) {
+    // W6: fail closed — never sign with empty credentials.
+    throw new Error('R2 credentials not configured');
+  }
   const region = env.R2_REGION || 'auto';
-  const endpoint = env.R2_ENDPOINT || 'https://zmbc-media.r2.cloudflarestorage.com';
-  
-  const now = new Date();
-  const date = now.toISOString().slice(0, 10).replace(/-/g, '');
-  const datetime = now.toISOString().replace(/[-:]/g, '').slice(0, 15) + 'Z';
-  
-  // Compute signature
-  const policyHash = await sha256Hash(new TextEncoder().encode(policyB64));
-  const credentialScope = `${date}/${region}/s3/aws4_request`;
-  const stringToSign = `AWS4-HMAC-SHA256\n${datetime}\n${credentialScope}\n${hexEncode(policyHash)}`;
-  
-  // Signing key derivation
-  const kSecret = `AWS4${secretKey}`;
-  const kDate = await hmacSHA256Worker(new TextEncoder().encode(kSecret), new TextEncoder().encode(date));
-  const kRegion = await hmacSHA256Worker(kDate, new TextEncoder().encode(region));
-  const kService = await hmacSHA256Worker(kRegion, new TextEncoder().encode('s3'));
-  const kSigning = await hmacSHA256Worker(kService, new TextEncoder().encode('aws4_request'));
-  
-  const signatureBytes = await hmacSHA256Worker(kSigning as Uint8Array, new TextEncoder().encode(stringToSign));
-  const signature = hexEncode(signatureBytes);
-  
-  const credential = `${accessKey}/${credentialScope}`;
-  
-  const response: PresignResponse = {
-    url: endpoint,
-    fields: {
-      key,
-      policy: policyB64,
-      signature,
-      'x-amz-credential': credential,
-      'x-amz-algorithm': 'AWS4-HMAC-SHA256',
-      'x-amz-date': datetime,
-    },
+  const endpoint = env.R2_ENDPOINT || '';
+  const endpointHost = endpoint ? new URL(endpoint).host : `${bucket}.r2.cloudflarestorage.com`;
+
+  const url = await presignPut(
+    secretKey, accessKey, region, endpointHost, bucket, key, PRESIGN_TTL_SECS
+  );
+
+  // W3: record the grant upload-complete will require.
+  const expiresAt = Math.floor(Date.now() / 1000) + PRESIGN_TTL_SECS;
+  await env.ZMBC_D1
+    .prepare(
+      `INSERT INTO pending_uploads (key, user_id, created_at, expires_at, consumed)
+       VALUES (?1, ?2, ?3, ?4, 0)
+       ON CONFLICT(key) DO UPDATE SET
+         user_id = excluded.user_id, expires_at = excluded.expires_at, consumed = 0`
+    )
+    .bind(key, userId, Math.floor(Date.now() / 1000), expiresAt)
+    .run();
+
+  return {
+    url,
+    method: 'PUT',
     key,
+    headers: {
+      'Content-Type': contentType,
+    },
     expires: PRESIGN_TTL_SECS,
-    thumbgrid_key: thumbgridKey,
+    thumbgrid_key: stem
+      ? `${key.slice(0, -'.zmbc'.length)}-thumbgrid.avif`
+      : `${key.slice(0, -'.avif'.length)}`,
   };
-  
-  return jsonResponse(200, response);
 }

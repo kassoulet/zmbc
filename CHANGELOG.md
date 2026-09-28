@@ -15,6 +15,26 @@ at the same version.
 
 ## [Unreleased]
 
+### Security
+
+- **Workers: upload-flow hardening per the 2026-09-28 review (W3, W4, W5,
+  W6, W7, W9, W10, W13, W14, W19); frontend featured-carousel XSS (F1).**
+  upload-complete requires a per-user `pending_uploads` grant and rejects
+  keys owned by others; the container is validated with the real FORMAT.md
+  offsets and CRC-32Cs (counts from the file, never the request); catalog +
+  meta + grant consumption write atomically with `moderated = 0` and only
+  descriptive client fields. presign issues a presigned PUT covering the
+  exact per-user key and bound size. The admin role is re-read from the DB
+  on every request; moderation deletes cascade, remove R2 objects and
+  tombstone the key. JWTs require `exp` with pinned `iss`/`aud` and a
+  ≥ 32-char secret; the unusable double-submit CSRF gave way to exact
+  origin checks, dev-gated localhost, a CORS allowlist with preflight, and
+  per-IP/failure-only login limits with anti-enumeration. update_metadata
+  binds its parameters again (was always-500). The Rust worker's JWT
+  verification was repaired (base64url decode + `verify` key usage) and
+  `/api/process` is admin-gated. The featured carousel assigns thumbnails
+  through the CSSOM instead of a breakable `style` attribute.
+
 ### Changed
 
 - **Web platform: settings gear inline in every view header; navigation

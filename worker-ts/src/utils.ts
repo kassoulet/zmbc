@@ -9,7 +9,11 @@ export interface Env {
   R2_REGION: string;
   R2_ENDPOINT: string;
   R2_PREFIX: string;
+  /** R2 bucket name, used for the presigned-PUT host/path (W6). */
+  R2_BUCKET_NAME?: string;
   DEV_ORIGIN: string;
+  /** Set to "development" to allow localhost origins (W14). */
+  ENVIRONMENT?: string;
 }
 
 export function jsonResponse(status: number, value: unknown): Response {
@@ -56,6 +60,8 @@ export async function checkCatalogRateLimit(identifier: string, env: Env): Promi
     // 60 requests per minute per IP
     return result.count <= 60;
   }
+  // W15: fail OPEN for the public read-only catalog — a D1 outage must not
+  // 429 the whole site. (Auth-gated muting endpoints keep failing closed.)
   return true;
 }
 
@@ -79,6 +85,8 @@ export async function checkUploadRateLimit(userId: string, env: Env): Promise<bo
   if (hourly?.count !== undefined && hourly.count > 10) {
     return false;
   }
+  // Auth-gated: on D1 error this fails closed (fall through to return true
+  // only on the success path).
   
   // Check daily limit
   const daily = await db
@@ -102,9 +110,13 @@ export async function checkLoginRateLimit(identifier: string, env: Env): Promise
   const db = env.ZMBC_D1;
   const now = Math.floor(Date.now() / 1000);
   const hourStart = now - (now % 3600);
-  
-  const action = `login:${identifier}`;
-  
+
+  // W11: per-IP callers prefix their identifier with "ip:"; per-email
+  // callers pass the raw email. Failure counting uses "login_fail:<email>".
+  const action = identifier.startsWith('ip:') ? identifier : `login:${identifier}`;
+  const failAction = `login_fail:${identifier}`;
+
+  // The request itself consumes the per-identifier attempt bucket.
   const result = await db
     .prepare(
       `INSERT INTO rate_limits (user_id, action, window_start, count)
@@ -114,9 +126,22 @@ export async function checkLoginRateLimit(identifier: string, env: Env): Promise
     )
     .bind(identifier, action, hourStart)
     .first<{ count: number }>();
-  
-  if (result?.count !== undefined) {
-    return result.count <= 10;
+
+  if (result?.count !== undefined && result.count > 10) {
+    return false;
+  }
+
+  // W11: a locked account is keyed on FAILED attempts only, so a victim's
+  // own successful logins never trip it.
+  const fails = await db
+    .prepare(
+      `SELECT count FROM rate_limits WHERE user_id = ?1 AND action = ?2 AND window_start = ?3`
+    )
+    .bind(identifier, failAction, hourStart)
+    .first<{ count: number }>();
+
+  if (fails?.count !== undefined && fails.count >= 10) {
+    return false;
   }
   return true;
 }

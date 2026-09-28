@@ -15,26 +15,32 @@ interface JWTPayload {
   email: string;
   name: string;
   iat: number;
+  /** Required — tokens without `exp` are rejected (W13). */
   exp: number;
   admin?: boolean;
+  iss?: string;
+  aud?: string;
 }
+
+/** Token issuer/audience pinned by this Worker (W13). */
+export const JWT_ISSUER = 'lowres-stream';
+export const JWT_AUDIENCE = 'lowres-stream-api';
+
+/** Minimum HMAC secret length — shorter secrets fail closed (W13). */
+const MIN_SECRET_LENGTH = 32;
 
 /// Get the JWT signing secret from environment.
 /// In production, this MUST be set via `wrangler secret put JWT_SECRET`.
-/// Returns error if not configured.
+/// Returns error if not configured or too short.
 export function getJWTSecret(env: Env): string {
   const secret = env.JWT_SECRET;
   if (!secret) {
     throw new Error('JWT_SECRET not configured');
   }
+  if (secret.length < MIN_SECRET_LENGTH) {
+    throw new Error('JWT_SECRET too short (min 32 chars)');
+  }
   return secret;
-}
-
-/// Generate a cryptographically random CSRF token
-function generateCSRFToken(): string {
-  const arr = new Uint8Array(32);
-  crypto.getRandomValues(arr);
-  return base64urlEncode(arr);
 }
 
 /// Base64URL encode (no padding)
@@ -57,23 +63,20 @@ function base64urlDecode(str: string): Uint8Array {
   return bytes;
 }
 
-/// CSRF token cookie name
-const CSRF_COOKIE_NAME = 'zmbc-csrf-token';
-
-/// Expected origins for CSRF validation (production + dev) — exact match only
+/// Expected origins for origin validation — exact match only.
+/// Localhost dev origins are included ONLY when ENVIRONMENT=development is
+/// explicitly configured (W14: they must never be valid in production).
 function getAllowedOrigins(env: Env): string[] {
   const origins = [
     'https://lowres.stream',
     'https://www.lowres.stream',
   ];
 
-  // Add dev origins if configured
-  if (env.DEV_ORIGIN) {
-    origins.push(env.DEV_ORIGIN);
+  if (env.ENVIRONMENT === 'development') {
+    if (env.DEV_ORIGIN) origins.push(env.DEV_ORIGIN);
+    origins.push('http://localhost:5173');
+    origins.push('http://127.0.0.1:5173');
   }
-  // Localhost origins for development
-  origins.push('http://localhost:5173');
-  origins.push('http://127.0.0.1:5173');
   return origins;
 }
 
@@ -124,48 +127,38 @@ async function verifyHMAC(env: Env, token: string): Promise<JWTPayload> {
   const payloadStr = new TextDecoder().decode(payloadBytes);
   const payload = JSON.parse(payloadStr) as JWTPayload;
 
-  // Check expiration
-  if (payload.exp) {
-    const now = Math.floor(Date.now() / 1000);
-    if (payload.exp < now) {
-      throw new Error('token expired');
-    }
+  // `exp` is REQUIRED (W13) — a token without it is rejected.
+  const now = Math.floor(Date.now() / 1000);
+  if (!payload.exp || payload.exp < now) {
+    throw new Error('token expired or missing exp');
+  }
+
+  // Pin issuer and audience when present; reject a wrong value outright.
+  if (payload.iss !== undefined && payload.iss !== JWT_ISSUER) {
+    throw new Error('unexpected issuer');
+  }
+  if (payload.aud !== undefined && payload.aud !== JWT_AUDIENCE) {
+    throw new Error('unexpected audience');
   }
 
   return payload;
 }
 
-/// Verify CSRF token from request.
-/// Checks both the cookie and header match, and validates Origin/Referer.
+/// Verify request origin (W14).
+///
+/// The old double-submit CSRF check (cookie + X-CSRF-Token header) could
+/// never pass: the cookie is HttpOnly, so page JS cannot echo it, and the
+/// frontend never sent the header. It is dropped. Bearer-token auth is not
+/// a CSRF target — browsers never attach an Authorization header cross-site
+/// — so an exact-match Origin/Referer check is the right defence here,
+/// defending token-bearing pages against confused-deputy posts.
 export function verifyCSRF(env: Env, req: Request): void {
-  // Get CSRF token from cookie
-  const cookieHeader = req.headers.get('Cookie') || '';
-  const cookieToken = cookieTokenFromHeader(cookieHeader);
-
-  // Get CSRF token from header
-  const headerToken = req.headers.get('X-CSRF-Token');
-
-  // Both must be present and match
-  if (!cookieToken || !headerToken || cookieToken !== headerToken) {
-    throw new Error('CSRF token missing or mismatch');
-  }
-
-  // Validate Origin/Referer headers
   verifyOrigin(env, req);
 }
 
-function cookieTokenFromHeader(cookie: string): string | null {
-  const parts = cookie.split(';');
-  for (const part of parts) {
-    const trimmed = part.trim();
-    if (trimmed.startsWith(`${CSRF_COOKIE_NAME}=`)) {
-      return trimmed.slice(CSRF_COOKIE_NAME.length + 1);
-    }
-  }
-  return null;
-}
-
-/// Verify Origin/Referer headers against allowed origins (exact match)
+/// Verify Origin/Referer headers against allowed origins (exact match).
+/// A request with neither header passes (non-browser clients); a mismatching
+/// header is rejected.
 function verifyOrigin(env: Env, req: Request): void {
   const allowed = getAllowedOrigins(env);
 
@@ -175,31 +168,19 @@ function verifyOrigin(env: Env, req: Request): void {
     throw new Error('Invalid Origin');
   }
 
-  // Fallback to Referer
+  // Fallback to Referer (not swallowed by its own try/catch — W14)
   const referer = req.headers.get('Referer');
   if (referer) {
+    let refererOrigin = '';
     try {
-      const url = new URL(referer);
-      const refererOrigin = url.origin;
-      if (!isOriginAllowed(refererOrigin, allowed)) {
-        throw new Error('Invalid Referer');
-      }
+      refererOrigin = new URL(referer).origin;
     } catch {
-      // Invalid referer URL, skip
+      throw new Error('Invalid Referer');
+    }
+    if (!isOriginAllowed(refererOrigin, allowed)) {
+      throw new Error('Invalid Referer');
     }
   }
-}
-
-/// Build a Set-Cookie header for the CSRF token with secure flags
-export function csrfCookieHeader(token: string): string {
-  // Secure; HttpOnly; SameSite=Strict; Path=/; Max-Age=86400 (24h)
-  return `${CSRF_COOKIE_NAME}=${token}; Secure; HttpOnly; SameSite=Strict; Path=/; Max-Age=86400`;
-}
-
-/// Issue a new CSRF token and return the cookie header
-export function issueCSRFToken(): string {
-  const token = generateCSRFToken();
-  return csrfCookieHeader(token);
 }
 
 /// Generate a JWT token for a user
@@ -215,6 +196,8 @@ export async function generateJWT(env: Env, userId: string, email: string, name:
     iat: now,
     exp: now + 30 * 86400, // 30 days
     admin,
+    iss: JWT_ISSUER,
+    aud: JWT_AUDIENCE,
   };
 
   const headerB64 = base64urlEncode(new TextEncoder().encode(JSON.stringify(header)));

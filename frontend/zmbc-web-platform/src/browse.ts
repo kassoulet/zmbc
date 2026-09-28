@@ -577,10 +577,14 @@ function renderFeaturedSection(
   container.style.display = "block";
 
   // Build track HTML: each featured entry is a slide.
+  // F1 (OPUS.md 2026-09-28): the thumbnail value used to be interpolated into
+  // a style="${thumbStyle}" attribute — a `"` in the value closed the
+  // attribute and any following text became attributes (onmouseover=…).
+  // The stylesheet now consumes a CSS custom property set from JS, and the
+  // value is only ever assigned via the CSSOM (el.style.setProperty), which
+  // cannot break out of a declaration. Entries without a thumbnail fall back
+  // to the overlay gradient.
   const slidesHtml = entries.map((entry, idx) => {
-    const thumbStyle = entry.thumbnail
-      ? `background-image: url("${encodeURI(entry.thumbnail)}");`
-      : "";
     const badges: string[] = [];
     badges.push(...new Set(entryPlatforms(entry)));
     badges.push(...new Set(entryGroups(entry)));
@@ -594,7 +598,7 @@ function renderFeaturedSection(
       : "";
     const watchUrl = `#/watch?id=${encodeURIComponent(entryId(entry))}`;
     return `<a class="featured-slide" href="${watchUrl}" data-id="${escapeHtml(entryId(entry))}" data-index="${idx}" tabindex="0">
-      <div class="featured-slide-bg" style="${thumbStyle}"></div>
+      <div class="featured-slide-bg${entry.thumbnail ? " featured-slide-bg-img" : ""}"></div>
       <div class="featured-slide-overlay">
         <div class="featured-slide-content">
           ${badgesHtml}
@@ -630,6 +634,19 @@ function renderFeaturedSection(
       </div>
     </div>
   `;
+
+  // F1: assign each slide's background via the CSSOM — a style attribute
+  // can be broken out of; setProperty cannot inject selectors or markup.
+  entries.forEach((entry, idx) => {
+    if (!entry.thumbnail) return;
+    const bg = track.querySelector<HTMLElement>(`.featured-slide[data-index="${idx}"] .featured-slide-bg`);
+    if (!bg) return;
+    try {
+      bg.style.setProperty("background-image", `url("${encodeURI(entry.thumbnail)}")`);
+    } catch {
+      // Unparseable URL — leave the gradient fallback in place.
+    }
+  });
 
   // Bind navigation.
   const track = container.querySelector(".featured-track") as HTMLElement;

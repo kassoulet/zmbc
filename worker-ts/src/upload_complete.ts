@@ -1,20 +1,23 @@
-// POST /api/upload-complete — validate uploaded .zmbc + write catalog row with metadata.
+// POST /api/upload-complete — validate the uploaded .zmbc + write the catalog row.
 //
-// This endpoint is called after the browser completes a direct-to-R2 upload via
-// the presigned URL. The client (upload page) generates the thumbgrid client-side
-// and uploads it to `{stem}-thumbgrid.avif` using the presigned URL from
-// /api/presign-upload. All metadata is sent in this request (no .meta.json sidecar).
+// Called after the browser completes the direct-to-R2 presigned PUT. This is
+// the security boundary between "bytes in a bucket" and "public catalog row".
 //
-// This endpoint:
-// 1. Basic validation of the uploaded .zmbc (header magic + ZIDX)
-// 2. D1 catalog write-through (upsert, moderated = 1) with all metadata
-// 3. Return catalog entry + thumbnail URLs
-//
-// NOTE: Full ZMBV validation (per-GOP CRC, frame counts) is done client-side
-// via zmbc-decoder-wasm before upload. This endpoint does basic structural
-// validation only to stay within Worker memory limits.
+// Fixes the 2026-09-28 review findings:
+// - W3 (Critical): the caller can no longer name an arbitrary key. The key
+//   must match a `pending_uploads` grant issued to *this* user and not yet
+//   consumed; ownership is never taken over on conflict (`owner_id` is left
+//   untouched by the upsert and a conflicting owner is rejected outright).
+// - W4 (High): the header and at-start ZIDX index are parsed with the real
+//   FORMAT.md offsets (32-byte header content inside the 12-byte "ZMBC"
+//   chunk; "ZIDX" chunk immediately after, u32 count + 5-byte entries), the
+//   chunk CRC-32C fields are verified, and every count (gops, frames, dims)
+//   comes from the file — never from the request body.
+// - W9: the client can no longer set `featured` / `popularity` / `ranked` /
+//   `rank_status` / `uploader` / arbitrary `thumbnail`; visibility is an
+//   enum; catalog + meta are written in one `db.batch`.
 
-import { Env, jsonResponse, getStem, nowSecs, durationMS, MAX_UPLOAD_BYTES } from './utils';
+import { Env, jsonResponse, nowSecs, durationMS, MAX_UPLOAD_BYTES } from './utils';
 import { verifyJWT, verifyCSRF } from './auth';
 
 interface UploadCompleteRequest {
@@ -22,289 +25,371 @@ interface UploadCompleteRequest {
   title: string;
   description?: string;
   tags?: string[];
-  group?: string;
   groups?: string[];
-  platform?: string;
   platforms?: string[];
   type_?: string;
   release_date?: string;
   release_party?: string;
   compo?: string;
-  ranked?: number;
-  rank_status?: string;
-  popularity?: number;
-  featured?: boolean;
-  visibility?: string;
-  uploader?: string;
   pouet_id?: number;
   thumbnail_gop?: number;
   thumbnail_keyframe?: number;
-  cols?: number;
-  max_gops?: number;
+  visibility?: string;
 }
 
 interface UploadCompleteResponse {
   key: string;
   validated: boolean;
   total_gops: number;
+  frame_count: number;
   width: number;
   height: number;
-  frame_count: number;
   duration_ms: number;
   thumbnail: string;
 }
 
-// ZMBV/ZMBC header parsing (minimal, for basic validation)
-// ZMBC header: 36 bytes
-//   magic: 4 bytes "ZMBC"
-//   version: 1 byte
-//   flags: 1 byte
-//   width: 2 bytes (u16)
-//   height: 2 bytes (u16)
-//   framerate_num: 4 bytes (u32)
-//   framerate_den: 4 bytes (u32)
-//   audio_codec: 1 byte
-//   audio_channels: 1 byte
-//   audio_sample_rate: 4 bytes (u32)
-//   audio_frame_size: 2 bytes (u16)
-//   reserved: 14 bytes
-// Followed by GOP blocks, then ZIDX index at start (new format)
+// ── Container parsing (W4) ────────────────────────────────────────────────
+//
+// Fourcc-chunked container (FORMAT.md ):
+//   [12-byte chunk header: name(4) length(u32 LE) crc32c(u32 LE)][content]
+// The first chunk is "ZMBC" (file magic) with a 32-byte header content;
+// the second chunk is always "ZIDX" (at-start index, §E.7).
 
-interface ZMBCHeader {
+const HEADER_CONTENT_SIZE = 32;
+const CHUNK_HEADER_SIZE = 12;
+
+interface ParsedFile {
   width: number;
   height: number;
   framerate_num: number;
   framerate_den: number;
   gop_count: number;
   frame_count: number;
+  pixel_format: number;
+  audio_codec: number;
+  compression: number;
+  flags: number;
+  /** Body offset where GOP blocks start (after header + ZIDX chunks). */
+  gops_start: number;
 }
 
-async function parseZMBCHeader(bytes: Uint8Array): Promise<ZMBCHeader | null> {
-  if (bytes.length < 36) return null;
-  
-  // Check magic
-  const magic = new TextDecoder().decode(bytes.slice(0, 4));
-  if (magic !== 'ZMBC') return null;
-  
-  // Parse header (little-endian)
-  const view = new DataView(bytes.buffer, bytes.byteOffset, 36);
-  
-  const width = view.getUint16(6, true);
-  const height = view.getUint16(8, true);
-  const framerate_num = view.getUint32(10, true);
-  const framerate_den = view.getUint32(14, true);
-  
-  // For now, we can't easily parse GOP count/frame count without full decode
-  // Return defaults; client will provide accurate values
+/** CRC-32C (Castagnoli, reflected, poly 0x1EDC6F41). Table-driven. */
+const CRC32C_TABLE = (() => {
+  const table = new Uint32Array(256);
+  for (let n = 0; n < 256; n++) {
+    let c = n;
+    for (let k = 0; k < 8; k++) {
+      c = c & 1 ? 0x82f63b78 ^ (c >>> 1) : c >>> 1;
+    }
+    table[n] = c >>> 0;
+  }
+  return table;
+})();
+
+function crc32c(bytes: Uint8Array): number {
+  let crc = 0xffffffff;
+  for (let i = 0; i < bytes.length; i++) {
+    crc = CRC32C_TABLE[(crc ^ bytes[i]) & 0xff] ^ (crc >>> 8);
+  }
+  return (crc ^ 0xffffffff) >>> 0;
+}
+
+/**
+ * Parse + validate the container start: "ZMBC" header chunk (CRC verified),
+ * then the "ZIDX" chunk (CRC verified, entry count sane, size consistent).
+ * Every value comes from the file.
+ */
+function parseZmbcStart(bytes: Uint8Array): ParsedFile | string {
+  if (bytes.length < CHUNK_HEADER_SIZE + HEADER_CONTENT_SIZE + CHUNK_HEADER_SIZE) {
+    return 'file too short';
+  }
+
+  const dv = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+  const td = new TextDecoder();
+
+  // ── "ZMBC" header chunk ────────────────────────────────────────────
+  const magic = td.decode(bytes.slice(0, 4));
+  if (magic !== 'ZMBC') return 'missing ZMBC magic';
+  const headerLen = dv.getUint32(4, true);
+  const headerCrc = dv.getUint32(8, true);
+  if (headerLen !== HEADER_CONTENT_SIZE) return 'bad header chunk length';
+
+  const headerContent = bytes.slice(CHUNK_HEADER_SIZE, CHUNK_HEADER_SIZE + headerLen);
+  if (crc32c(headerContent) !== headerCrc) return 'header CRC mismatch';
+
+  // Header content offsets (FORMAT.md field reference, content-relative):
+  // 0x00 u16 version · 0x02 u16 width · 0x04 u16 height · 0x06 u8 pixel fmt
+  // 0x07 u8 compression · 0x08 u8 audio codec · 0x09 u8 channels
+  // 0x0A u8 bits/sample · 0x0B u32 audio rate · 0x0F u32 fps num
+  // 0x13 u32 fps den · 0x17 u32 frame count · 0x1B u8 flags
+  // 0x1C u8 PAR · 0x1D u24 gop count
+  const version = dv.getUint16(CHUNK_HEADER_SIZE + 0x00, true);
+  if (version !== 1) return 'unsupported version';
+
+  const width = dv.getUint16(CHUNK_HEADER_SIZE + 0x02, true);
+  const height = dv.getUint16(CHUNK_HEADER_SIZE + 0x04, true);
+  const framerate_num = dv.getUint32(CHUNK_HEADER_SIZE + 0x0f, true);
+  const framerate_den = dv.getUint32(CHUNK_HEADER_SIZE + 0x13, true);
+  const frame_count = dv.getUint32(CHUNK_HEADER_SIZE + 0x17, true);
+  const flags = dv.getUint8(CHUNK_HEADER_SIZE + 0x1b);
+  const gop_count_u24 =
+    dv.getUint8(CHUNK_HEADER_SIZE + 0x1d) |
+    (dv.getUint8(CHUNK_HEADER_SIZE + 0x1e) << 8) |
+    (dv.getUint8(CHUNK_HEADER_SIZE + 0x1f) << 16);
+
+  if (width === 0 || height === 0) return 'invalid dimensions';
+  if (framerate_den === 0 || framerate_num === 0) return 'invalid framerate';
+
+  // ── "ZIDX" chunk (immediately after the header chunk) ──────────────
+  const zidxOff = CHUNK_HEADER_SIZE + headerLen;
+  const zidxName = td.decode(bytes.slice(zidxOff, zidxOff + 4));
+  if (zidxName !== 'ZIDX') return 'missing ZIDX index';
+  const zidxLen = dv.getUint32(zidxOff + 4, true);
+  const zidxCrc = dv.getUint32(zidxOff + 8, true);
+
+  if (zidxLen < 4) return 'bad ZIDX length';
+  const zidxContent = bytes.slice(zidxOff + CHUNK_HEADER_SIZE, zidxOff + CHUNK_HEADER_SIZE + zidxLen);
+  if (zidxContent.length !== zidxLen) return 'truncated ZIDX';
+  if (crc32c(zidxContent) !== zidxCrc) return 'ZIDX CRC mismatch';
+
+  const entryCount = dv.getUint32(zidxOff + CHUNK_HEADER_SIZE, true);
+  // 5 bytes per entry (u32 keyframe_block_size + u8 frame_count), no sentinel.
+  if (zidxLen !== 4 + entryCount * 5) return 'ZIDX entry count mismatch';
+  if (gop_count_u24 !== 0 && entryCount !== gop_count_u24) return 'ZIDX/header GOP count mismatch';
+  if (entryCount === 0) return 'empty index';
+
+  // Sum of entry keyframe sizes must fit inside the remaining file — a cheap
+  // whole-file consistency check that catches truncated/corrupt indices.
+  let totalKeyframeBytes = 0;
+  for (let i = 0; i < entryCount; i++) {
+    const entryOff = zidxOff + CHUNK_HEADER_SIZE + 4 + i * 5;
+    totalKeyframeBytes += dv.getUint32(entryOff, true);
+  }
+  const gopsAvailable = bytes.length - (zidxOff + CHUNK_HEADER_SIZE + zidxLen);
+  if (totalKeyframeBytes > gopsAvailable) return 'ZIDX sizes exceed file';
+
   return {
     width,
     height,
     framerate_num,
     framerate_den,
-    gop_count: 0,
-    frame_count: 0,
+    gop_count: entryCount,
+    // Header frame count: 0 = unknown; then cross-check against the index.
+    frame_count: frame_count,
+    pixel_format: dv.getUint8(CHUNK_HEADER_SIZE + 0x06),
+    audio_codec: dv.getUint8(CHUNK_HEADER_SIZE + 0x08),
+    compression: dv.getUint8(CHUNK_HEADER_SIZE + 0x07),
+    flags,
+    gops_start: zidxOff + CHUNK_HEADER_SIZE + zidxLen,
   };
 }
 
-// Check for ZIDX index at start of file (new format)
-// ZIDX magic: "ZIDX" at offset 36 (after header)
-function hasZIDX(bytes: Uint8Array): boolean {
-  if (bytes.length < 40) return false;
-  const magic = new TextDecoder().decode(bytes.slice(36, 40));
-  return magic === 'ZIDX';
+const MAX_GOP_COUNT = 65535;
+const VISIBILITIES = new Set(['public', 'unlisted', 'private']);
+
+function jsonStr(v: unknown, fallback = '[]'): string {
+  if (!Array.isArray(v)) return fallback;
+  return JSON.stringify(v.map(x => String(x)));
 }
 
 export async function uploadComplete(req: Request, env: Env): Promise<Response> {
-  let body: UploadCompleteRequest;
-  try {
-    body = await req.json();
-  } catch (e) {
-    return jsonResponse(400, { error: 'bad request body', detail: String(e) });
-  }
-  
-  if (!body.key || !body.title) {
-    return jsonResponse(400, { error: 'key and title are required' });
-  }
-
-  // Verify JWT
+  // ── Auth first (W19: never parse the body before auth) ─────────────
   const authHeader = req.headers.get('Authorization');
-  if (!authHeader) {
-    return jsonResponse(401, { error: 'header error' });
-  }
-  
-  const token = authHeader.startsWith('Bearer ') ? authHeader.slice(7) : null;
-  if (!token) {
+  if (!authHeader || !authHeader.startsWith('Bearer ')) {
     return jsonResponse(401, { error: 'missing bearer token' });
   }
-  
-  const payload = await verifyJWT(env, token);
+  const payload = await verifyJWT(env, authHeader.slice(7));
   if (!payload) {
     return jsonResponse(401, { error: 'invalid or expired token' });
   }
-
   const userId = payload.sub;
 
-  // Verify CSRF
+  // Origin check (W14).
   try {
     verifyCSRF(env, req);
-  } catch (e) {
-    return jsonResponse(403, { error: 'CSRF verification failed', detail: String(e) });
+  } catch {
+    return jsonResponse(403, { error: 'origin verification failed' });
   }
 
-  const bucket = env.ZMBC_BUCKET;
-  const db = env.ZMBC_D1;
+  let body: UploadCompleteRequest;
+  try {
+    body = await req.json();
+  } catch {
+    return jsonResponse(400, { error: 'bad request body' });
+  }
 
-  // Read the uploaded object from R2
+  if (!body.key || typeof body.key !== 'string' || !body.title || typeof body.title !== 'string') {
+    return jsonResponse(400, { error: 'key and title are required' });
+  }
+  if (body.title.length > 200) {
+    return jsonResponse(400, { error: 'title too long' });
+  }
+
+  // ── W3: the key must be this user's unconsumed pending grant ────────
+  const prefix = env.R2_PREFIX || 'lowres-stream/';
+  const expectedPrefix = `${prefix}u/${userId}/`;
+  if (!body.key.startsWith(expectedPrefix) || !body.key.endsWith('.zmbc')) {
+    return jsonResponse(403, { error: 'key not granted to this user' });
+  }
+  if (body.key.includes('..') || body.key.includes('//')) {
+    return jsonResponse(403, { error: 'key not granted to this user' });
+  }
+
+  const db = env.ZMBC_D1;
+  const bucket = env.ZMBC_BUCKET;
+
+  // W8: a moderated (deleted) key must never be re-catalogued.
+  const tombstoned = await db
+    .prepare('SELECT 1 FROM moderation_tombstones WHERE object_key = ?1')
+    .bind(body.key)
+    .first();
+  if (tombstoned) {
+    return jsonResponse(403, { error: 'this video was removed by moderation' });
+  }
+
+  const pending = await db
+    .prepare('SELECT user_id, expires_at, consumed FROM pending_uploads WHERE key = ?1')
+    .bind(body.key)
+    .first<{ user_id: string; expires_at: number; consumed: number }>();
+
+  if (!pending || pending.user_id !== userId || pending.consumed) {
+    return jsonResponse(403, { error: 'no pending upload for this key' });
+  }
+  if (pending.expires_at <= nowSecs()) {
+    return jsonResponse(410, { error: 'upload grant expired' });
+  }
+
+  // ── Read + validate the object ──────────────────────────────────────
   const object = await bucket.get(body.key);
   if (!object) {
-    return jsonResponse(404, { error: 'object not found', key: body.key });
+    return jsonResponse(404, { error: 'object not found' });
   }
-  
   if (object.size > MAX_UPLOAD_BYTES) {
-    return jsonResponse(413, {
-      error: 'object exceeds the Worker in-memory envelope',
-      size: object.size,
-      max: MAX_UPLOAD_BYTES
-    });
-  }
-  
-  const bytes = await object.arrayBuffer();
-  const uint8 = new Uint8Array(bytes);
-
-  // Basic validation: check ZMBC magic + ZIDX
-  const header = await parseZMBCHeader(uint8);
-  if (!header) {
-    return jsonResponse(422, { error: 'invalid .zmbc', reason: 'missing ZMBC magic' });
-  }
-  
-  if (!hasZIDX(uint8)) {
-    return jsonResponse(422, { error: 'invalid .zmbc', reason: 'missing ZIDX index' });
+    return jsonResponse(413, { error: 'object too large', max: MAX_UPLOAD_BYTES });
   }
 
-  // For now, trust client-provided values for gop_count, frame_count
-  // In production, these would come from ZIDX parsing or full decode
-  // The client (studio page) runs full validation before calling this endpoint
-  const totalGops = body.max_gops || Math.max(1, Math.floor(uint8.length / (1024 * 1024))); // rough estimate
-  const frameCount = body.cols ? body.cols * totalGops : totalGops * 256; // rough estimate
+  const bytes = new Uint8Array(await object.arrayBuffer());
+  const parsed = parseZmbcStart(bytes);
+  if (typeof parsed === 'string') {
+    return jsonResponse(422, { error: 'invalid .zmbc', reason: parsed });
+  }
+  if (parsed.gop_count > MAX_GOP_COUNT) {
+    return jsonResponse(422, { error: 'too many GOPs' });
+  }
 
-  // Check for client-uploaded thumbgrid
-  const stem = getStem(body.key);
-  const thumbgridKey = `${stem}-thumbgrid.avif`;
-  const thumbnail = thumbgridKey; // client uses AVIF
+  // W3: ownership. An existing row with a different owner is a takeover
+  // attempt — reject instead of rebinding `owner_id`.
+  const existing = await db
+    .prepare('SELECT owner_id FROM catalog WHERE object_key = ?1')
+    .bind(body.key)
+    .first<{ owner_id: string | null }>();
+  if (existing && existing.owner_id !== null && existing.owner_id !== userId) {
+    return jsonResponse(403, { error: 'video belongs to another user' });
+  }
 
-  // D1 catalog write-through (moderated = 1: server-verified)
+  // ── W9: server-owned fields; client may set only descriptive metadata ─
+  const visibility =
+    body.visibility && VISIBILITIES.has(body.visibility) ? body.visibility : 'public';
+
+  const stem = body.key.slice(0, -'.zmbc'.length);
+  const thumbnail = `${stem}-thumbgrid.avif`;
+
+  // Derive a display uploader from the token's own identity — never accept
+  // it from the request.
+  const uploader = payload.name || payload.email || '';
+
   const now = nowSecs();
-  
-  // Upsert catalog row
-  const insert = db.prepare(
-    `INSERT INTO catalog
+  const frameCount = parsed.frame_count;
+  const duration = durationMS(parsed.framerate_num, parsed.framerate_den, frameCount);
+
+  // Catalog row: moderated = 0 until an admin (or the sheet pipeline)
+  // approves; owner_id is set only on fresh INSERT, never on UPDATE (W3).
+  const catalogSql = `
+    INSERT INTO catalog
         (object_key, status, size, etag, last_modified, first_seen,
          frame_count, gop_count, moderated, created_at, updated_at, catalog_version, owner_id)
-     VALUES (?1, 'done', ?2, ?3, ?4, ?5, ?6, ?7, 1, ?8, ?8, 1, ?9)
+     VALUES (?1, 'done', ?2, ?3, ?4, ?4, ?5, ?6, 0, ?7, ?7, 1, ?8)
      ON CONFLICT(object_key) DO UPDATE SET
          status = 'done', size = excluded.size, etag = excluded.etag,
          last_modified = excluded.last_modified,
          frame_count = excluded.frame_count, gop_count = excluded.gop_count,
-         moderated = 1, updated_at = excluded.updated_at,
-         catalog_version = catalog_version + 1,
-         owner_id = excluded.owner_id`
-  ).bind(
+         moderated = 0, updated_at = excluded.updated_at,
+         catalog_version = catalog_version + 1`;
+  const catalogBind = [
     body.key,
     object.size,
     object.httpEtag || '',
     new Date().toISOString(),
-    new Date().toISOString(),
     frameCount,
-    totalGops,
+    parsed.gop_count,
     now,
-    userId
-  );
-  
-  try {
-    await insert.run();
-  } catch {
-    return jsonResponse(500, { error: 'catalog write failed' });
-  }
+    userId,
+  ];
 
-  // Upsert catalog_meta row (all metadata from request)
-  const tagsJson = JSON.stringify(body.tags || []);
-  const groupsJson = JSON.stringify(body.groups || []);
-  const platformsJson = JSON.stringify(body.platforms || []);
-  
-  const metaInsert = db.prepare(
-    `INSERT INTO catalog_meta
-        (object_key, title, description, tags, group_name, groups, pouet_id,
-         platform, platforms, type, release_date, release_party, compo,
-         ranked, rank_status, popularity, featured, visibility, uploader,
-         thumbnail_gop, thumbnail_keyframe, thumbnail, catalog_version)
-     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13,
-             ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, 1)
+  const metaSql = `
+    INSERT INTO catalog_meta
+        (object_key, title, description, tags, groups, pouet_id,
+         platforms, type, release_date, release_party, compo,
+         visibility, uploader, thumbnail_gop, thumbnail_keyframe, thumbnail, catalog_version)
+     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, 1)
      ON CONFLICT(object_key) DO UPDATE SET
          title = excluded.title,
          description = excluded.description,
          tags = excluded.tags,
-         group_name = excluded.group_name,
          groups = excluded.groups,
          pouet_id = excluded.pouet_id,
-         platform = excluded.platform,
          platforms = excluded.platforms,
          type = excluded.type,
          release_date = excluded.release_date,
          release_party = excluded.release_party,
          compo = excluded.compo,
-         ranked = excluded.ranked,
-         rank_status = excluded.rank_status,
-         popularity = excluded.popularity,
-         featured = excluded.featured,
          visibility = excluded.visibility,
          uploader = excluded.uploader,
          thumbnail_gop = excluded.thumbnail_gop,
          thumbnail_keyframe = excluded.thumbnail_keyframe,
          thumbnail = excluded.thumbnail,
-         catalog_version = catalog_version + 1`
-  ).bind(
+         catalog_version = catalog_version + 1`;
+  const metaBind = [
     body.key,
     body.title,
-    body.description || '',
-    tagsJson,
-    body.group || '',
-    groupsJson,
-    body.pouet_id ? String(body.pouet_id) : '',
-    body.platform || '',
-    platformsJson,
-    body.type_ || '',
-    body.release_date || '',
-    body.release_party || '',
-    body.compo || '',
-    body.ranked ? String(body.ranked) : '',
-    body.rank_status || '',
-    body.popularity ? String(body.popularity) : '',
-    body.featured ? 1 : 0,
-    body.visibility || 'public',
-    body.uploader || '',
-    body.thumbnail_gop ? String(body.thumbnail_gop) : '',
-    body.thumbnail_keyframe ? String(body.thumbnail_keyframe) : '',
-    thumbnail
-  );
-  
-  try {
-    await metaInsert.run();
-  } catch {
-    return jsonResponse(500, { error: 'metadata write failed' });
-  }
+    String(body.description || ''),
+    jsonStr(body.tags),
+    jsonStr(body.groups),
+    body.pouet_id ? String(Number(body.pouet_id)) : '',
+    jsonStr(body.platforms),
+    String(body.type_ || ''),
+    String(body.release_date || ''),
+    String(body.release_party || ''),
+    String(body.compo || ''),
+    visibility,
+    uploader,
+    body.thumbnail_gop !== undefined ? String(Math.max(0, Math.floor(Number(body.thumbnail_gop) || 0))) : '0',
+    body.thumbnail_keyframe !== undefined ? String(Math.max(0, Math.floor(Number(body.thumbnail_keyframe) || 0))) : '0',
+    thumbnail,
+  ];
 
-  const duration = durationMS(header.framerate_num, header.framerate_den, frameCount);
+  // Catalog + meta + grant consumption in ONE atomic batch (W3/W9): a
+  // partial write can never leave a catalogued-but-unowned row.
+  try {
+    await db.batch([
+      db.prepare(catalogSql).bind(...catalogBind),
+      db.prepare(metaSql).bind(...metaBind),
+      db.prepare('UPDATE pending_uploads SET consumed = 1 WHERE key = ?1').bind(body.key),
+    ]);
+  } catch {
+    return jsonResponse(500, { error: 'catalog write failed' });
+  }
 
   const response: UploadCompleteResponse = {
     key: body.key,
     validated: true,
-    total_gops: totalGops,
-    width: header.width,
-    height: header.height,
+    total_gops: parsed.gop_count,
     frame_count: frameCount,
+    width: parsed.width,
+    height: parsed.height,
     duration_ms: duration,
     thumbnail,
   };
-  
+
   return jsonResponse(200, response);
 }

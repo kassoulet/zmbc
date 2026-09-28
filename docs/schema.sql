@@ -1,6 +1,7 @@
 -- D1 schema for zmbc catalog
 -- Mirrors the local SQLite schema from catalog-sync/db.py
--- Run with: wrangler d1 execute zmbc-catalog --file docs/schema.sql
+-- Apply to an EXISTING database with wrangler d1 MIGRATIONS (new tables only;
+-- CREATE TABLE IF NOT EXISTS never alters an existing table — W18):
 
 -- Users table for authentication
 CREATE TABLE IF NOT EXISTS users (
@@ -98,6 +99,26 @@ CREATE TABLE IF NOT EXISTS rate_limits (
     window_start INTEGER NOT NULL,  -- unix timestamp of window start (hour/day)
     count        INTEGER NOT NULL DEFAULT 1,
     PRIMARY KEY (user_id, action, window_start)
+);
+
+-- Pending upload grants (W3/W5, 2026-09-28): one row per presign issued by
+-- /api/presign-upload. upload-complete requires an unconsumed, unexpired
+-- grant for the exact key before it will catalogue anything, so an upload
+-- can only ever be finalised for a key the granter issued to that user.
+CREATE TABLE IF NOT EXISTS pending_uploads (
+    key        TEXT PRIMARY KEY,
+    user_id    TEXT NOT NULL REFERENCES users(user_id),
+    created_at INTEGER NOT NULL,
+    expires_at INTEGER NOT NULL,
+    consumed   INTEGER NOT NULL DEFAULT 0
+);
+CREATE INDEX IF NOT EXISTS idx_pending_uploads_expiry ON pending_uploads(expires_at);
+
+-- Moderation tombstones (W8, 2026-09-28): deleted keys are recorded here so
+-- upload-complete can refuse to re-catalogue removed content.
+CREATE TABLE IF NOT EXISTS moderation_tombstones (
+    object_key TEXT PRIMARY KEY,
+    created_at INTEGER NOT NULL
 );
 
 -- View for the public catalog API (joins catalog + catalog_meta)

@@ -13,11 +13,16 @@ use worker::{Env, Request, Result};
 
 /// Get the JWT signing secret from environment.
 /// In production, this MUST be set via `wrangler secret put JWT_SECRET`.
-/// Returns error if not configured.
+/// Fails closed when missing or shorter than 32 chars (W13).
 fn get_jwt_secret(env: &Env) -> Result<String> {
-    env.secret("JWT_SECRET")
+    let secret = env
+        .secret("JWT_SECRET")
         .map(|s| s.to_string())
-        .map_err(|e| worker::Error::from(format!("JWT_SECRET not configured: {}", e)))
+        .map_err(|e| worker::Error::from(format!("JWT_SECRET not configured: {}", e)))?;
+    if secret.chars().count() < 32 {
+        return Err(worker::Error::from("JWT_SECRET too short (min 32 chars)"));
+    }
+    Ok(secret)
 }
 
 /// Generate a cryptographically random CSRF token
@@ -44,13 +49,17 @@ fn get_allowed_origins(env: &Env) -> Vec<String> {
         "https://www.lowres.stream".to_string(),
     ];
 
-    // Add dev origins if configured
-    if let Ok(dev_origin) = env.var("DEV_ORIGIN") {
-        origins.push(dev_origin.to_string());
+    // Add dev origins only when ENVIRONMENT=development is explicitly
+    // configured (W14: localhost must never be valid in production).
+    if let Ok(environment) = env.var("ENVIRONMENT") {
+        if environment.to_string() == "development" {
+            if let Ok(dev_origin) = env.var("DEV_ORIGIN") {
+                origins.push(dev_origin.to_string());
+            }
+            origins.push("http://localhost:5173".to_string());
+            origins.push("http://127.0.0.1:5173".to_string());
+        }
     }
-    // Localhost origins for development
-    origins.push("http://localhost:5173".to_string());
-    origins.push("http://127.0.0.1:5173".to_string());
     origins
 }
 
@@ -89,6 +98,12 @@ async fn verify_hmac(env: &Env, token: &str) -> Result<serde_json::Value, String
         .map_err(|_| "not crypto".to_string())?;
     let subtle = crypto.subtle();
 
+    let signing_input = format!("{}.{}", header_b64, payload_b64);
+    let data = worker::js_sys::Uint8Array::from(signing_input.as_bytes());
+
+    // W1: the verify path needs a key imported with the "verify" usage —
+    // WebCrypto rejects verify() on a sign-only key (every JWT route
+    // returned 401 because of this).
     let key_data = worker::js_sys::Uint8Array::from(secret.as_bytes());
     let crypto_key_promise = subtle
         .import_key_with_str(
@@ -96,7 +111,7 @@ async fn verify_hmac(env: &Env, token: &str) -> Result<serde_json::Value, String
             &key_data,
             "HMAC",
             false,
-            &worker::js_sys::Array::of1(&"sign".into()),
+            &worker::js_sys::Array::of1(&"verify".into()),
         )
         .map_err(|e| format!("import key error: {:?}", e))?;
     let crypto_key = worker::wasm_bindgen_futures::JsFuture::from(crypto_key_promise)
@@ -105,9 +120,6 @@ async fn verify_hmac(env: &Env, token: &str) -> Result<serde_json::Value, String
     let crypto_key: worker::web_sys::CryptoKey = crypto_key
         .dyn_into()
         .map_err(|_| "not crypto key".to_string())?;
-
-    let signing_input = format!("{}.{}", header_b64, payload_b64);
-    let data = worker::js_sys::Uint8Array::from(signing_input.as_bytes());
 
     let sig_bytes = base64url_decode(sig_b64)?;
     let sig_array = worker::js_sys::Uint8Array::from(sig_bytes.as_slice());
@@ -129,23 +141,43 @@ async fn verify_hmac(env: &Env, token: &str) -> Result<serde_json::Value, String
     let payload: serde_json::Value =
         serde_json::from_str(&payload_str).map_err(|_| "invalid json".to_string())?;
 
-    if let Some(exp) = payload.get("exp").and_then(|v| v.as_i64()) {
-        let now = (worker::js_sys::Date::now() / 1000.0) as i64;
-        if exp < now {
-            return Err("token expired".to_string());
+    // W13: `exp` is REQUIRED.
+    let exp = payload
+        .get("exp")
+        .and_then(|v| v.as_i64())
+        .ok_or_else(|| "missing exp".to_string())?;
+    let now = (worker::js_sys::Date::now() / 1000.0) as i64;
+    if exp < now {
+        return Err("token expired".to_string());
+    }
+
+    // W13: pin issuer/audience when present.
+    if let Some(iss) = payload.get("iss").and_then(|v| v.as_str()) {
+        if iss != JWT_ISSUER {
+            return Err("unexpected issuer".to_string());
+        }
+    }
+    if let Some(aud) = payload.get("aud").and_then(|v| v.as_str()) {
+        if aud != JWT_AUDIENCE {
+            return Err("unexpected audience".to_string());
         }
     }
 
     Ok(payload)
 }
 
+/// Issuer/audience pinned by this Worker (W13). Mirrors worker-ts.
+const JWT_ISSUER: &str = "lowres-stream";
+const JWT_AUDIENCE: &str = "lowres-stream-api";
+
+/// W1: decode base64url WITHOUT rewriting the alphabet or padding —
+/// `URL_SAFE_NO_PAD` accepts the standard `-`/`_` alphabet directly; the old
+/// rewrite to `+`/`/` plus manual `=` padding made every decode fail.
 fn base64url_decode(s: &str) -> Result<Vec<u8>, String> {
     use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
-    let mut s = s.replace('-', "+").replace('_', "/");
-    while !s.len().is_multiple_of(4) {
-        s.push('=');
-    }
-    URL_SAFE_NO_PAD.decode(s).map_err(|e| e.to_string())
+    URL_SAFE_NO_PAD
+        .decode(s.as_bytes())
+        .map_err(|e| e.to_string())
 }
 
 /// Verify CSRF token from request.
