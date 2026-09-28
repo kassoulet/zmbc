@@ -17,6 +17,14 @@ at the same version.
 
 ### Added
 
+- **Web platform: auth button on all routed views and a `#/admin` operator
+  route (2026-09-28).** `renderAuthButton` is wired into the nav of every
+  routed view (browse, watch, encode, upload, studio, about), the nav's
+  "About lowres" link is renamed "About", and a new `#/admin` route renders
+  an operator panel (users / videos / stats tabs backed by the Worker's
+  `/api/admin/*`) with its own `__adminCleanup` registration. The demo
+  capture assets for the landing/about demo are bundled.
+
 - **Web player: one reused frame buffer (2026-09-24).** `decodeFrameAt`
   copies each frame into a decoder-owned buffer instead of allocating a new
   `Uint8Array` per frame (~85 MB/s of garbage at 640×480 × 70 fps). The
@@ -165,6 +173,17 @@ at the same version.
   no stored value needs migrating.
 
 ### Fixed
+
+- **Worker API base defaulted to the prod workers.dev URL — broke vitest and
+  would ping prod from dev (2026-09-28).** The restored frontend batch added
+  `__ZMBC_API_BASE_URL__` to `vite.config.ts` with a hardcoded
+  `https://lowres-stream.example.workers.dev` fallback. `loadManifest()`
+  tries the Worker catalog API first whenever a base is configured, so every
+  vitest run consumed the stubbed fetch against an unexpected prod call (9
+  `manifest.test.ts` failures) and dev builds would contact production before
+  falling back. It now defaults to `""` like the sibling `__ZMBC_*__` vars;
+  prod opts in via the new `ZMBC_API_BASE_URL` repo variable in the deploy
+  workflow (the read-only public site stays static-manifest-only).
 
 - **`encode --from-zmbc --audio-codec opus` silently skipped the resampler;
   any non-48 kHz source played ~8.8% fast (2026-09-16, ).** The header's
