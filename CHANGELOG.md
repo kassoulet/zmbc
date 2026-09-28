@@ -15,6 +15,20 @@ at the same version.
 
 ## [Unreleased]
 
+### Changed
+
+- **Worker: cheaper-to-attack password hashes and edge-based rate
+  limiting (2026-09-28, OPUS.md W12/W15).** New passwords hash with
+  PBKDF2-SHA256 at 600k iterations (was 100k); stored iterations are
+  honoured per-hash so existing users verify unchanged, and verification
+  rejects out-of-range counts so a malicious stored hash cannot weaponise
+  our own Worker CPU. The public catalog GET, login bursts and upload
+  bursts are rate-limited by the Workers Rate Limiting binding (edge
+  counters) instead of a D1 write per request — a viral link can no longer
+  exhaust the D1 write quota or 429 the catalog via a limiter error.
+  Hourly/daily upload quotas and login-failure locks stay in D1
+  (auth-gated, low-volume). `node_compat` is dropped from wrangler.toml.
+
 ### Security
 
 - **Decoder/parser hardening and mock-auth gating (2026-09-28, OPUS.md

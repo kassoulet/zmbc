@@ -3,7 +3,7 @@
 // POST /api/auth/logout — clears session (client-side token removal).
 
 import { Env, jsonResponse, checkLoginRateLimit, getClientIP } from './utils';
-import { hashPassword, verifyPassword, generateJWT } from './auth';
+import { hashPassword, verifyPassword, generateJWT, PBKDF2_ITERATIONS } from './auth';
 
 const MIN_PASSWORD_LENGTH = 8;
 
@@ -157,10 +157,15 @@ export async function login(req: Request, env: Env): Promise<Response> {
   });
 }
 
-// W11: dummy PBKDF2 hash of a random 8-char password — verified against
-// when an email is unknown (or already registered) so both paths cost the same.
+// W11: dummy PBKDF2 hash — verified against when an email is unknown (or
+// already registered) so both paths cost the same. Uses the CURRENT default
+// iteration count (600k) so the dummy verify matches a modern real hash's
+// cost; pre-existing 100k user hashes verify cheaper, which is fine (the
+// dummy only needs to be ≥ the real cost, never an under-estimate of it).
+// The salt/hash segments are constant base64url — verifyPassword rejects
+// via constant-time compare before an attacker learns anything.
 const DUMMY_HASH_SEED = 'zmbc-dummy-hash-seed-';
-const DUMMY_HASH = `$pbkdf2-sha256$100000$${DUMMY_HASH_SEED}$${DUMMY_HASH_SEED}`;
+const DUMMY_HASH = `$pbkdf2-sha256$${PBKDF2_ITERATIONS}$${DUMMY_HASH_SEED}$${DUMMY_HASH_SEED}`;
 
 async function recordLoginFailure(email: string, env: Env): Promise<void> {
   const db = env.ZMBC_D1;

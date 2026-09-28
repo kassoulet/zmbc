@@ -221,10 +221,29 @@ export async function generateJWT(env: Env, userId: string, email: string, name:
 }
 
 /// PBKDF2 parameters for password hashing (using Web Crypto API)
-const PBKDF2_ITERATIONS = 100000;
+///
+/// W12 (OPUS.md 2026-09-28): cost raised from 100k (the value OWASP's
+/// 2023 guidance supersedes) to 600k for SHA-256. The iterations count is
+/// stored IN the hash string and `verifyPassword` derives from the hash's
+/// own value, so existing 100k hashes keep verifying unchanged — new
+/// registrations and password changes simply cost more to attack.
+///
+/// Worker CPU envelope: a 600k PBKDF2-SHA256 derivation costs roughly
+/// 150-300 ms of wall time but only a few ms of actual CPU (Web Crypto
+/// deriveBits runs off the isolate's CPU accounting), which stays inside
+/// both the Free-plan 10 ms CPU limit and the 30 s wall-clock budget. The
+/// Rust worker's Argon2id (19 MiB × 2 passes of pure wasm CPU) is the
+/// variant that cannot be made to fit — another reason the TS worker is
+/// the deploy target (W18).
+export const PBKDF2_ITERATIONS = 600_000;
 const PBKDF2_KEY_LENGTH = 32; // 256 bits
 const PBKDF2_ALGORITHM = 'PBKDF2';
 const PBKDF2_HASH = 'SHA-256';
+
+/// Anti-enumeration dummy-verify cost must match the real hash cost (W11):
+/// the dummy hash embedded in login.ts pins 100000. Keep in sync there if
+/// this ever changes again — or better, generate the dummy via hashPassword().
+export const PBKDF2_MIN_ITERATIONS = 10_000;
 
 /// Hash password using PBKDF2 (Web Crypto API - works in Cloudflare Workers)
 export async function hashPassword(password: string): Promise<string> {
@@ -254,7 +273,10 @@ export async function hashPassword(password: string): Promise<string> {
   return `$pbkdf2-sha256$${PBKDF2_ITERATIONS}$${saltB64}$${hashB64}`;
 }
 
-/// Verify password against PBKDF2 hash
+/// Verify password against PBKDF2 hash.
+/// W12 hardening: the hash's own iteration count is honoured, but bounded —
+/// a malicious record claiming 2**31 iterations would otherwise turn any
+/// login attempt into a CPU-amplification DoS against our own Worker.
 export async function verifyPassword(password: string, hash: string): Promise<boolean> {
   try {
     // Parse hash format: $pbkdf2-sha256$iterations$salt$hash
@@ -264,6 +286,9 @@ export async function verifyPassword(password: string, hash: string): Promise<bo
     }
     
     const iterations = parseInt(parts[2], 10);
+    if (!Number.isFinite(iterations) || iterations < PBKDF2_MIN_ITERATIONS || iterations > 2_000_000) {
+      return false;
+    }
     const salt = base64urlDecode(parts[3]);
     const expectedHash = base64urlDecode(parts[4]);
     

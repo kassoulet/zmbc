@@ -1,10 +1,24 @@
 name = "lowres-stream"
 main = "src/index.ts"
 compatibility_date = "2024-11-01"
-node_compat = true
+
+# W18: node_compat was removed in wrangler v4 and the code uses no node
+# built-ins (verified — WebCrypto + Uint8Array only).
 
 # Build step: TypeScript compiled by wrangler automatically
 # No custom build command needed
+
+# W15: edge rate limiting — the public catalog GET and login bursts used to
+# cost a D1 WRITE per request (100k rows/day cap on Free; a D1 error 429'd
+# the whole site). Counters now live at the edge; period must be 10 or 60.
+# Requires wrangler >= 4.36.0. No binding in local dev — ratelimit.ts falls
+# back to in-isolate windows there.
+[[ratelimits]]
+name = "RATE_LIMITER"
+namespace_id = "1001"
+[ratelimits.simple]
+limit = 60
+period = 60
 
 # R2: read the uploaded .zmbc + write sheets and layout descriptors
 [[r2_buckets]]
