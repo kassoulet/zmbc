@@ -32,6 +32,7 @@ import { getGridCell, loadServerThumbgrid, type ThumbnailGrid } from "zmbc-web-p
 import { markWatched } from "zmbc-web-player-shared/user-preferences";
 import { TIMEOUT_META_SIDECAR } from "zmbc-web-player-shared/timeouts";
 import { isCrtEnabled, isStudioEnabled } from "./features";
+import { renderAuthButton } from "./auth";
 
 /** How many decode-time samples to keep for the rolling FPS estimate. */
 const TIMING_WINDOW = 120;
@@ -216,6 +217,7 @@ export function renderWatch(container: HTMLElement, url: string, query?: URLSear
              an anchor without href is not clickable, so a bug can never scroll-to-top) -->
         <a id="watch-pouet" class="pouet-link-header" target="_blank" rel="noopener noreferrer" hidden title="Comment on this production on Pouët" aria-label="Comment on Pouët">💬</a>
         ${isStudioEnabled() ? `<a href="#/studio?url=${encodeURIComponent(url)}" class="studio-btn-header" title="Edit video metadata" aria-label="Edit video metadata">✏️</a>` : ""}
+        <div id="watch-auth-btn"></div>
       </header>
       <div class="viewport" id="viewport">
         <canvas id="canvas" tabindex="0" role="button" aria-label="Play video"></canvas>
@@ -260,6 +262,12 @@ export function renderWatch(container: HTMLElement, url: string, query?: URLSear
       <div id="details-overlay" class="details-overlay" style="display:none"></div>
     </div>
   `;
+
+  // Render auth button in header
+  const authBtnContainer = document.getElementById("watch-auth-btn");
+  if (authBtnContainer) {
+    renderAuthButton(authBtnContainer);
+  }
 
   document.getElementById("back")!.addEventListener("click", () => navigate("/"));
 

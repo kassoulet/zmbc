@@ -16,6 +16,7 @@
  */
 
 import "./landing.css";
+import { renderAuthButton } from "./auth";
 
 const FEATURES = [
   {
@@ -60,6 +61,9 @@ export function renderLanding(container: HTMLElement): void {
 
   container.innerHTML = `
     <div class="landing">
+
+      <!-- Auth button in top right -->
+      <div class="landing-auth-btn" id="landing-auth-btn"></div>
 
       <!-- ── Hero ─────────────────────────────────────────────────── -->
       <section class="landing-hero">
@@ -154,4 +158,10 @@ zmbc-inspect zmbc capture.zmbc --summary</pre>
       </footer>
     </div>
   `;
+
+  // Render auth button in header
+  const authBtnContainer = document.getElementById("landing-auth-btn");
+  if (authBtnContainer) {
+    renderAuthButton(authBtnContainer);
+  }
 }

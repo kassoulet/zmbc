@@ -50,6 +50,7 @@ describe("view-teardown convention (lint)", () => {
     // per-view tests below then enforce its __<view>Cleanup automatically.
     expect(views).toEqual([
       "About",
+      "Admin",
       "Browse",
       "Encode",
       "Landing",

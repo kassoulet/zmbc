@@ -1,0 +1,389 @@
+/**
+ * Admin view — user management and video moderation.
+ */
+
+import { escapeHtml } from "zmbc-web-player-shared/dom";
+import { getCurrentUser, requireAuth } from "./auth";
+import { apiBase } from "./media-base";
+
+// Types
+interface AdminUser {
+  user_id: string;
+  email: string;
+  name: string;
+  is_admin: boolean;
+  created_at: number;
+}
+
+interface AdminVideo {
+  object_key: string;
+  title: string;
+  status: string;
+  size: number;
+  frame_count: number | null;
+  gop_count: number | null;
+  owner_id: string | null;
+  created_at: number;
+  moderated: boolean;
+  visibility: string;
+}
+
+let _cleanup: (() => void) | null = null;
+
+export function renderAdmin(container: HTMLElement): void {
+  // Check auth first
+  requireAuth(container, "access admin panel").then(async (allowed) => {
+    if (!allowed) return;
+
+    const user = await getCurrentUser();
+    if (!user || !user.id) return;
+
+    // Check if user is admin (for now, first user is admin)
+    const isAdmin = await checkAdminStatus(user.id);
+    if (!isAdmin) {
+      container.innerHTML = `
+        <div class="admin-page">
+          <div class="admin-topbar">
+            <a href="#/" class="back-btn" aria-label="Back to Browse">←</a>
+            <div id="admin-auth-btn"></div>
+          </div>
+          <div class="admin-body">
+            <div class="admin-card">
+              <h2>Access Denied</h2>
+              <p>You need administrator privileges to access this page.</p>
+            </div>
+          </div>
+        </div>
+      `;
+      const { renderAuthButton } = await import("./auth");
+      const authBtnContainer = document.getElementById("admin-auth-btn");
+      if (authBtnContainer) {
+        renderAuthButton(authBtnContainer);
+      }
+      return;
+    }
+
+    // Register cleanup
+    (container as any).__adminCleanup = () => {};
+
+    container.innerHTML = `
+      <div class="admin-page">
+        <div class="admin-topbar">
+          <a href="#/" class="back-btn" aria-label="Back to Browse">←</a>
+          <div id="admin-auth-btn"></div>
+        </div>
+
+        <div class="admin-body">
+          <h1 class="admin-title">Admin Panel</h1>
+
+          <div class="admin-tabs">
+            <button class="admin-tab active" data-tab="users">👥 Users</button>
+            <button class="admin-tab" data-tab="videos">🎬 Videos</button>
+            <button class="admin-tab" data-tab="stats">📊 Stats</button>
+          </div>
+
+          <div class="admin-tab-content">
+            <div id="tab-users" class="admin-tab-panel active">
+              <div class="admin-panel-header">
+                <h2>User Management</h2>
+                <button id="admin-refresh-users" class="admin-btn admin-btn-secondary">↻ Refresh</button>
+              </div>
+              <div id="users-table-container" class="admin-table-container">
+                <p class="admin-loading">Loading users…</p>
+              </div>
+            </div>
+
+            <div id="tab-videos" class="admin-tab-panel">
+              <div class="admin-panel-header">
+                <h2>Video Management</h2>
+                <button id="admin-refresh-videos" class="admin-btn admin-btn-secondary">↻ Refresh</button>
+              </div>
+              <div id="videos-table-container" class="admin-table-container">
+                <p class="admin-loading">Loading videos…</p>
+              </div>
+            </div>
+
+            <div id="tab-stats" class="admin-tab-panel">
+              <div class="admin-panel-header">
+                <h2>Platform Statistics</h2>
+              </div>
+              <div id="stats-content" class="admin-stats">
+                <p class="admin-loading">Loading stats…</p>
+              </div>
+            </div>
+          </div>
+        </div>
+      </div>
+    `;
+
+    // Render auth button
+    const { renderAuthButton } = await import("./auth");
+    const authBtnContainer = document.getElementById("admin-auth-btn");
+    if (authBtnContainer) {
+      renderAuthButton(authBtnContainer);
+    }
+
+    // Tab switching
+    const tabs = container.querySelectorAll(".admin-tab");
+    const panels = container.querySelectorAll(".admin-tab-panel");
+    tabs.forEach((tab) => {
+      tab.addEventListener("click", () => {
+        const target = tab.getAttribute("data-tab");
+        tabs.forEach((t) => t.classList.remove("active"));
+        panels.forEach((p) => p.classList.remove("active"));
+        tab.classList.add("active");
+        container.querySelector(`#tab-${target}`)?.classList.add("active");
+      });
+    });
+
+    // Load initial data
+    await loadUsers(container);
+    await loadVideos(container);
+    await loadStats(container);
+
+    // Refresh buttons
+    container.querySelector("#admin-refresh-users")?.addEventListener("click", () => loadUsers(container));
+    container.querySelector("#admin-refresh-videos")?.addEventListener("click", () => loadVideos(container));
+  });
+}
+
+async function checkAdminStatus(userId: string): Promise<boolean> {
+  try {
+    const base = apiBase();
+    if (!base) return false;
+    const response = await fetch(`${base}/api/admin/check`, {
+      headers: { Authorization: `Bearer ${localStorage.getItem("zmbc-auth-token")}` },
+    });
+    return response.ok;
+  } catch {
+    return false;
+  }
+}
+
+async function loadUsers(container: HTMLElement): Promise<void> {
+  const containerEl = container.querySelector("#users-table-container");
+  if (!containerEl) return;
+  containerEl.innerHTML = '<p class="admin-loading">Loading users…</p>';
+
+  try {
+    const base = apiBase();
+    if (!base) throw new Error("API base not configured");
+
+    const response = await fetch(`${base}/api/admin/users`, {
+      headers: { Authorization: `Bearer ${localStorage.getItem("zmbc-auth-token")}` },
+    });
+
+    if (!response.ok) throw new Error("Failed to load users");
+
+    const users: AdminUser[] = await response.json();
+
+    containerEl.innerHTML = `
+      <table class="admin-table">
+        <thead>
+          <tr>
+            <th>ID</th>
+            <th>Email</th>
+            <th>Name</th>
+            <th>Admin</th>
+            <th>Created</th>
+            <th>Actions</th>
+          </tr>
+        </thead>
+        <tbody>
+          ${users.map((u) => `
+            <tr>
+              <td><code>${escapeHtml(u.user_id)}</code></td>
+              <td>${escapeHtml(u.email)}</td>
+              <td>${escapeHtml(u.name)}</td>
+              <td><span class="admin-badge ${u.is_admin ? "badge-admin" : "badge-user"}">${u.is_admin ? "Admin" : "User"}</span></td>
+              <td>${new Date(u.created_at * 1000).toLocaleDateString()}</td>
+              <td>
+                <button class="admin-btn admin-btn-sm admin-btn-toggle-admin" data-user-id="${escapeHtml(u.user_id)}" data-current="${u.is_admin}">
+                  ${u.is_admin ? "Revoke Admin" : "Make Admin"}
+                </button>
+              </td>
+            </tr>
+          `).join("")}
+        </tbody>
+      </table>
+    `;
+
+    // Add event listeners for admin toggle buttons
+    containerEl.querySelectorAll(".admin-btn-toggle-admin").forEach((btn) => {
+      btn.addEventListener("click", async () => {
+        const userId = btn.getAttribute("data-user-id");
+        const current = btn.getAttribute("data-current") === "true";
+        await toggleAdmin(userId!, !current);
+        await loadUsers(container);
+      });
+    });
+
+  } catch (err: any) {
+    containerEl.innerHTML = `<p class="admin-error">Failed to load users: ${escapeHtml(err.message)}</p>`;
+  }
+}
+
+async function loadVideos(container: HTMLElement): Promise<void> {
+  const containerEl = container.querySelector("#videos-table-container");
+  if (!containerEl) return;
+  containerEl.innerHTML = '<p class="admin-loading">Loading videos…</p>';
+
+  try {
+    const base = apiBase();
+    if (!base) throw new Error("API base not configured");
+
+    const response = await fetch(`${base}/api/admin/videos`, {
+      headers: { Authorization: `Bearer ${localStorage.getItem("zmbc-auth-token")}` },
+    });
+
+    if (!response.ok) throw new Error("Failed to load videos");
+
+    const videos: AdminVideo[] = await response.json();
+
+    containerEl.innerHTML = `
+      <table class="admin-table">
+        <thead>
+          <tr>
+            <th>Title</th>
+            <th>Key</th>
+            <th>Status</th>
+            <th>Size</th>
+            <th>Frames</th>
+            <th>GOPs</th>
+            <th>Owner</th>
+            <th>Moderated</th>
+            <th>Visibility</th>
+            <th>Actions</th>
+          </tr>
+        </thead>
+        <tbody>
+          ${videos.map((v) => `
+            <tr>
+              <td>${escapeHtml(v.title || "—")}</td>
+              <td><code>${escapeHtml(v.object_key)}</code></td>
+              <td><span class="admin-badge badge-status-${escapeHtml(v.status)}">${escapeHtml(v.status)}</span></td>
+              <td>${formatBytes(v.size)}</td>
+              <td>${v.frame_count ?? "—"}</td>
+              <td>${v.gop_count ?? "—"}</td>
+              <td><code>${escapeHtml(v.owner_id || "—")}</code></td>
+              <td><span class="admin-badge ${v.moderated ? "badge-yes" : "badge-no"}">${v.moderated ? "Yes" : "No"}</span></td>
+              <td><span class="admin-badge badge-vis-${escapeHtml(v.visibility)}">${escapeHtml(v.visibility)}</span></td>
+              <td>
+                <button class="admin-btn admin-btn-sm admin-btn-toggle-vis" data-key="${escapeHtml(v.object_key)}" data-vis="${escapeHtml(v.visibility)}">
+                  ${v.visibility === "public" ? "Make Private" : "Make Public"}
+                </button>
+                <button class="admin-btn admin-btn-sm admin-btn-delete-video" data-key="${escapeHtml(v.object_key)}">🗑 Delete</button>
+              </td>
+            </tr>
+          `).join("")}
+        </tbody>
+      </table>
+    `;
+
+    // Add event listeners
+    containerEl.querySelectorAll(".admin-btn-toggle-vis").forEach((btn) => {
+      btn.addEventListener("click", async () => {
+        const key = btn.getAttribute("data-key");
+        const currentVis = btn.getAttribute("data-vis");
+        const newVis = currentVis === "public" ? "unlisted" : "public";
+        await updateVideoVisibility(key!, newVis);
+        await loadVideos(container);
+      });
+    });
+
+    containerEl.querySelectorAll(".admin-btn-delete-video").forEach((btn) => {
+      btn.addEventListener("click", async () => {
+        if (!confirm("Delete this video permanently?")) return;
+        const key = btn.getAttribute("data-key");
+        await deleteVideo(key!);
+        await loadVideos(container);
+      });
+    });
+
+  } catch (err: any) {
+    containerEl.innerHTML = `<p class="admin-error">Failed to load videos: ${escapeHtml(err.message)}</p>`;
+  }
+}
+
+async function loadStats(container: HTMLElement): Promise<void> {
+  const containerEl = container.querySelector("#stats-content");
+  if (!containerEl) return;
+
+  try {
+    const base = apiBase();
+    if (!base) throw new Error("API base not configured");
+
+    const response = await fetch(`${base}/api/admin/stats`, {
+      headers: { Authorization: `Bearer ${localStorage.getItem("zmbc-auth-token")}` },
+    });
+
+    if (!response.ok) throw new Error("Failed to load stats");
+
+    const stats = await response.json();
+
+    containerEl.innerHTML = `
+      <div class="admin-stats-grid">
+        <div class="admin-stat-card">
+          <span class="admin-stat-value">${stats.totalUsers ?? 0}</span>
+          <span class="admin-stat-label">Total Users</span>
+        </div>
+        <div class="admin-stat-card">
+          <span class="admin-stat-value">${stats.totalVideos ?? 0}</span>
+          <span class="admin-stat-label">Total Videos</span>
+        </div>
+        <div class="admin-stat-card">
+          <span class="admin-stat-value">${formatBytes(stats.totalStorageBytes ?? 0)}</span>
+          <span class="admin-stat-label">Total Storage</span>
+        </div>
+        <div class="admin-stat-card">
+          <span class="admin-stat-value">${stats.moderatedVideos ?? 0}</span>
+          <span class="admin-stat-label">Moderated Videos</span>
+        </div>
+      </div>
+    `;
+  } catch (err: any) {
+    containerEl.innerHTML = `<p class="admin-error">Failed to load stats: ${escapeHtml(err.message)}</p>`;
+  }
+}
+
+async function toggleAdmin(userId: string, makeAdmin: boolean): Promise<void> {
+  const base = apiBase();
+  if (!base) return;
+  await fetch(`${base}/api/admin/users/${userId}/admin`, {
+    method: "PATCH",
+    headers: {
+      "Content-Type": "application/json",
+      Authorization: `Bearer ${localStorage.getItem("zmbc-auth-token")}`,
+    },
+    body: JSON.stringify({ admin: makeAdmin }),
+  });
+}
+
+async function updateVideoVisibility(key: string, visibility: string): Promise<void> {
+  const base = apiBase();
+  if (!base) return;
+  await fetch(`${base}/api/admin/videos/${encodeURIComponent(key)}/visibility`, {
+    method: "PATCH",
+    headers: {
+      "Content-Type": "application/json",
+      Authorization: `Bearer ${localStorage.getItem("zmbc-auth-token")}`,
+    },
+    body: JSON.stringify({ visibility }),
+  });
+}
+
+async function deleteVideo(key: string): Promise<void> {
+  const base = apiBase();
+  if (!base) return;
+  await fetch(`${base}/api/admin/videos/${encodeURIComponent(key)}`, {
+    method: "DELETE",
+    headers: { Authorization: `Bearer ${localStorage.getItem("zmbc-auth-token")}` },
+  });
+}
+
+function formatBytes(bytes: number): string {
+  if (bytes < 1024) return `${bytes} B`;
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
+  if (bytes < 1024 * 1024 * 1024) return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+  return `${(bytes / (1024 * 1024 * 1024)).toFixed(1)} GB`;
+}

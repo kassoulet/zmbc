@@ -21,7 +21,7 @@ import { formatSize } from "zmbc-web-player-shared/dom-helpers";
 import { Decoder, HeaderInfo } from "zmbc-web-player-shared/decoder";
 import { pixelFormatLabel, audioLabel, compressionLabel } from "zmbc-web-player-shared/format-helpers";
 import { navigate } from "./router";
-import { autoLoginStudioEditor, configuredStudioEditor, isMockAuthEnabled, requireAuth, getCurrentUser } from "./auth";
+import { autoLoginStudioEditor, configuredStudioEditor, isMockAuthEnabled, requireAuth, getCurrentUser, renderAuthButton } from "./auth";
 import { linkBase, mediaBase, uploadEndpoint, uploadToken, apiBase } from "./media-base";
 import { PouetSearch, type PouetCandidate } from "zmbc-web-player-shared/pouet";
 import {
@@ -284,6 +284,12 @@ export async function renderStudio(container: HTMLElement, url: string): Promise
 
   container.innerHTML = TEMPLATE;
 
+  // Render auth button in header
+  const authBtnContainer = document.getElementById("studio-auth-btn");
+  if (authBtnContainer) {
+    renderAuthButton(authBtnContainer);
+  }
+
   // Back button
   document.getElementById("studio-back")!.addEventListener("click", () => {
     navigate("/");
@@ -359,7 +365,7 @@ const GUEST_TEMPLATE = `
     <span class="studio-status">Sign in required</span>
     <nav class="studio-nav">
       <a href="#/upload" class="nav-link nav-link-accent">⬆ Upload</a>
-      <a href="#/about" class="nav-link">ℹ️ About lowres</a>
+      <a href="#/about" class="nav-link">ℹ️ About</a>
     </nav>
   </header>
   <div class="studio-content">
@@ -384,7 +390,8 @@ const TEMPLATE = `
     <span id="studio-status" class="studio-status">Loading…</span>
     <nav class="studio-nav">
       <a href="#/upload" class="nav-link nav-link-accent">⬆ Upload</a>
-      <a href="#/about" class="nav-link">ℹ️ About lowres</a>
+      <a href="#/about" class="nav-link">ℹ️ About</a>
+      <div id="studio-auth-btn"></div>
     </nav>
   </header>
 

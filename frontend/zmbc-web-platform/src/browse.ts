@@ -15,6 +15,7 @@ import { isStudioEnabled, isUploadEnabled } from "./features";
 import { escapeHtml } from "zmbc-web-player-shared/dom";
 import { canvasToDataURL } from "zmbc-web-player-shared/image-format";
 import { pixelFormatShortLabel } from "zmbc-web-player-shared/format-helpers";
+import { renderAuthButton } from "./auth";
 import {
   loadServerThumbgrid,
   getGridCell,
@@ -415,7 +416,8 @@ export function renderBrowse(
             <a href="#/encode" class="nav-link">⚡ Encode</a>
             ${isStudioEnabled() ? `<a href="#/studio" class="nav-link">✏️ Studio</a>` : ""}
             ${isUploadEnabled() ? `<a href="#/upload" class="nav-link nav-link-accent">⬆ Upload</a>` : ""}
-            <a href="#/about" class="nav-link">ℹ️ About lowres</a>
+            <a href="#/about" class="nav-link">ℹ️ About</a>
+            <div id="browse-auth-btn"></div>
           </nav>
         </div>
         <p class="tagline">Pixel-perfect demoscene captures</p>
@@ -504,6 +506,12 @@ export function renderBrowse(
       <div class="browse-pagination" id="browse-pagination" hidden></div>
     </div>
   `;
+
+  // Render auth button in header nav
+  const authBtnContainer = document.getElementById("browse-auth-btn");
+  if (authBtnContainer) {
+    renderAuthButton(authBtnContainer);
+  }
 
   const grid = document.getElementById("grid")!;
   const featuredContainer = document.getElementById("featured-section");
@@ -1440,7 +1448,7 @@ function renderOfflinePage(container: HTMLElement): void {
             <a href="#/encode" class="nav-link">⚡ Encode</a>
             ${isStudioEnabled() ? `<a href="#/studio" class="nav-link">✏️ Studio</a>` : ""}
             ${isUploadEnabled() ? `<a href="#/upload" class="nav-link nav-link-accent">⬆ Upload</a>` : ""}
-            <a href="#/about" class="nav-link">ℹ️ About lowres</a>
+            <a href="#/about" class="nav-link">ℹ️ About</a>
           </nav>
         </div>
       </header>

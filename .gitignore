@@ -89,3 +89,6 @@ scripts/dev/.env
 # rather than OPUS.md so it does not collide with the (uncommitted) OPUS.md
 # Opus design doc that the source cross-references.
 RELEASE-REVIEW.md
+
+# Stray copy of the test fixture (tests use tests/fixtures/); kept local only
+/frontend/zmbc-web-platform/public/test-fixtures/

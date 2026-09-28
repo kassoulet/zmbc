@@ -5,6 +5,7 @@
 
 import { Decoder } from "zmbc-web-player-shared/decoder";
 import { escapeHtml } from "zmbc-web-player-shared/dom";
+import { renderAuthButton } from "./auth";
 import {
   components as verComponents,
   versionNotes,
@@ -231,6 +232,7 @@ export function renderAbout(container: HTMLElement): void {
     <div class="about-page">
       <div class="about-topbar">
         <a href="#/" class="back-btn" aria-label="Back to Browse">←</a>
+        <div id="about-auth-btn"></div>
       </div>
 
       <div class="about-hero">
@@ -348,9 +350,13 @@ export function renderAbout(container: HTMLElement): void {
     </div>
   `;
 
-  // Render component versions table from build-time data
-  renderVersions();
+  // Render auth button in topbar
+  const authBtnContainer = document.getElementById("about-auth-btn");
+  if (authBtnContainer) {
+    renderAuthButton(authBtnContainer);
+  }
 
+  renderVersions();
   // Start demo (lazy — triggered by IntersectionObserver when the
   // canvas scrolls into view).
   const canvas = document.getElementById("demo-canvas") as HTMLCanvasElement;

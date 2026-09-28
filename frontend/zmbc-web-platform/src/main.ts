@@ -18,15 +18,15 @@ import { renderUpload } from "./upload";
 import { Player } from "./simple-player";
 import { renderStress } from "./stress";
 import { renderAbout } from "./about";
+import { renderAdmin } from "./admin";
 import { renderLanding } from "./landing";
 import { toggleTheme, getCurrentTheme } from "zmbc-web-player-shared/theme";
 import { resolveFetchPolicy } from "zmbc-web-player-shared/fetch-policy";
 import { initColour, getCurrentColour, setColour, VALID_PRESETS, PRESET_LABELS, PRESET_SWATCH } from "zmbc-web-player-shared/colour";
-import { renderAuthButton } from "./auth";
-import { isCrtEnabled, isUploadEnabled, isStudioEnabled, isLandingMode } from "./features";
-import { crtOptionsHtml, scaleOptionsHtml } from "zmbc-web-player-shared/display-controls";
 import { escapeHtml } from "zmbc-web-player-shared/dom";
 import { gitCommit, gitCommitUrl } from "virtual:zmbc-versions";
+import { isCrtEnabled, isUploadEnabled, isStudioEnabled, isLandingMode } from "./features";
+import { crtOptionsHtml, scaleOptionsHtml } from "zmbc-web-player-shared/display-controls";
 
 /** Track the active simple-player instance for cleanup on route change. */
 let activeSimplePlayer: Player | null = null;
@@ -177,6 +177,7 @@ router.onRoute((path, query) => {
   if ((root as any).__studioCleanup) (root as any).__studioCleanup();
   if ((root as any).__watchCleanup) (root as any).__watchCleanup();
   if ((root as any).__aboutCleanup) (root as any).__aboutCleanup();
+  if ((root as any).__adminCleanup) (root as any).__adminCleanup();
   if ((root as any).__stressCleanup) (root as any).__stressCleanup();
   if ((root as any).__landingCleanup) (root as any).__landingCleanup();
   root.innerHTML = "";
@@ -273,6 +274,9 @@ router.onRoute((path, query) => {
   } else if (path === "/about") {
     root.classList.add("about");
     renderAbout(root);
+  } else if (path === "/admin") {
+    root.classList.add("admin");
+    renderAdmin(root);
   } else if (path === "/player") {
     renderSimplePlayer(query);
   } else if (path === "/browse") {
@@ -445,6 +449,19 @@ function renderSettingsPopup(): void {
     colourSection.appendChild(swatchRow);
     content.appendChild(colourSection);
 
+    // ── Admin link ──────────────────────────────────────────────────
+    const adminSection = document.createElement("div");
+    adminSection.className = "settings-popup-section";
+
+    const adminLink = document.createElement("a");
+    adminLink.className = "settings-popup-admin";
+    adminLink.href = "#/admin";
+    adminLink.textContent = "⚙️ Admin";
+    adminLink.addEventListener("click", closePopup);
+
+    adminSection.appendChild(adminLink);
+    content.appendChild(adminSection);
+
     // ── About link ──────────────────────────────────────────────────
     const aboutSection = document.createElement("div");
     aboutSection.className = "settings-popup-section";
@@ -452,7 +469,7 @@ function renderSettingsPopup(): void {
     const aboutLink = document.createElement("a");
     aboutLink.className = "settings-popup-about";
     aboutLink.href = "#/about";
-    aboutLink.textContent = "ℹ️ About lowres";
+    aboutLink.textContent = "ℹ️ About";
     aboutLink.addEventListener("click", closePopup);
 
     aboutSection.appendChild(aboutLink);
@@ -487,27 +504,6 @@ function renderSettingsPopup(): void {
     closePopup();
   });
 }
-
-// Render the auth button ONCE at startup into a body-level container.
-// This is deliberately NOT wired to route changes: the container lives
-// outside #app so it survives navigation, and renderAuthButton adds a
-// window "zmbc-auth-changed" listener that would accumulate if this were
-// re-invoked per route. Re-renders happen via that event instead.
-// (OPUS-REVIEW finding 9b.)
-function renderAuthOnRoute(): void {
-  // Remove any existing auth button container
-  const existing = document.getElementById("auth-header-root");
-  if (existing) existing.remove();
-
-  const headerRoot = document.createElement("div");
-  headerRoot.id = "auth-header-root";
-  headerRoot.className = "auth-header-root";
-  document.body.appendChild(headerRoot);
-
-  renderAuthButton(headerRoot);
-}
-
-renderAuthOnRoute();
 
 // Global keyboard shortcuts
 window.addEventListener("keydown", (e) => {

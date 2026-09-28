@@ -17,7 +17,7 @@ import { HeaderInfo } from "zmbc-web-player-shared/decoder";
 import { escapeHtml } from "zmbc-web-player-shared/dom";
 import { formatSize, setupDropZone } from "zmbc-web-player-shared/dom-helpers";
 import { navigate } from "./router";
-import { getCurrentUser } from "./auth";
+import { getCurrentUser, renderAuthButton } from "./auth";
 import { resolveLinkUrl, resolveMediaUrl, uploadEndpoint, uploadToken } from "./media-base";
 import {
   audioCodecMode,
@@ -185,6 +185,12 @@ export async function renderUpload(container: HTMLElement): Promise<void> {
   state.flacLevel = transcodeSettings.flacLevel;
   state.opusBitrate = transcodeSettings.opusBitrate;
   container.innerHTML = TEMPLATE;
+
+  // Render auth button in header
+  const authBtnContainer = document.getElementById("upload-auth-btn");
+  if (authBtnContainer) {
+    renderAuthButton(authBtnContainer);
+  }
 
   syncTranscodeControls(container);
   updateTranscodeSettingsVisibility(container);
@@ -412,7 +418,8 @@ const TEMPLATE = `
     <button id="upload-back" class="back-btn" aria-label="Back">←</button>
     <span class="logo-3d">lowres</span>
     <span class="watch-title">Upload Portal</span>
-    <a href="#/about" class="nav-link" style="margin-left:auto">ℹ️ About lowres</a>
+    <a href="#/about" class="nav-link" style="margin-left:auto">ℹ️ About</a>
+    <div id="upload-auth-btn"></div>
   </header>
 
   <div class="upload-content" id="upload-content">

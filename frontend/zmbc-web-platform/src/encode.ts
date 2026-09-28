@@ -11,6 +11,7 @@ import init, {
   type AviMetadata,
 } from "zmbc-encoder-wasm";
 import { navigate } from "./router";
+import { renderAuthButton } from "./auth";
 import {
   compressionMode,
   describeTranscodeSettings,
@@ -200,6 +201,12 @@ export async function renderEncode(container: HTMLElement): Promise<void> {
 
   container.innerHTML = TEMPLATE;
 
+  // Render auth button in header
+  const authBtnContainer = document.getElementById("encode-auth-btn");
+  if (authBtnContainer) {
+    renderAuthButton(authBtnContainer);
+  }
+
   // Sync the settings controls to the effective defaults (config can override
   // the baked-in code defaults), then apply forced-mode hiding.
   syncSettingsControls(container);
@@ -245,7 +252,8 @@ const TEMPLATE = `
   <header class="watch-header">
     <button id="encode-back" class="back-btn" aria-label="Back">←</button>
     <span class="logo-3d">lowres</span>
-    <a href="#/about" class="nav-link" style="margin-left:auto">ℹ️ About lowres</a>
+    <a href="#/about" class="nav-link" style="margin-left:auto">ℹ️ About</a>
+    <div id="encode-auth-btn"></div>
   </header>
 
   <div class="encode-content">
