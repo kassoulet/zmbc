@@ -5,6 +5,7 @@
 import { escapeHtml } from "zmbc-web-player-shared/dom";
 import { getCurrentUser, requireAuth } from "./auth";
 import { apiBase } from "./media-base";
+import { navigate } from "./router";
 
 // Types
 interface AdminUser {
@@ -41,26 +42,7 @@ export function renderAdmin(container: HTMLElement): void {
     // Check if user is admin (for now, first user is admin)
     const isAdmin = await checkAdminStatus(user.id);
     if (!isAdmin) {
-      container.innerHTML = `
-        <div class="admin-page">
-          <div class="admin-topbar">
-            <a href="#/" class="back-btn" aria-label="Back to Browse">←</a>
-            <div id="admin-auth-btn"></div>
-            <div id="settings-slot"></div>
-          </div>
-          <div class="admin-body">
-            <div class="admin-card">
-              <h2>Access Denied</h2>
-              <p>You need administrator privileges to access this page.</p>
-            </div>
-          </div>
-        </div>
-      `;
-      const { renderAuthButton } = await import("./auth");
-      const authBtnContainer = document.getElementById("admin-auth-btn");
-      if (authBtnContainer) {
-        renderAuthButton(authBtnContainer);
-      }
+      navigate("/");
       return;
     }
 
