@@ -25,7 +25,8 @@
  *  - `fonts.googleapis.com` / `fonts.gstatic.com` for the display font;
  *  - `blob:` for canvas/AVIF frame handling in the encode path.
  * Pouët production links are plain navigations to a new tab — CSP does not
- * restrict those, so no pouet.net directive is needed.
+ * restrict those. API searches hit `api.pouet.net`, which is allowed in
+ * connect-src.
  */
 
 import { createHash } from "node:crypto";
@@ -66,7 +67,7 @@ export function buildCsp(extraSources = []) {
     .join(" ");
   const img = ["'self'", "data:", "blob:", extra].filter(Boolean).join(" ");
   const media = ["'self'", "blob:", extra].filter(Boolean).join(" ");
-  const connect = ["'self'", "blob:", "wasm:", extra].filter(Boolean).join(" ");
+  const connect = ["'self'", "blob:", "wasm:", "https://api.pouet.net", extra].filter(Boolean).join(" ");
   return [
     "default-src 'self'",
     // `wasm-unsafe-eval` allows WebAssembly.instantiate from bytes only —
