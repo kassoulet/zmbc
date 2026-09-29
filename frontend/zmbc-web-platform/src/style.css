@@ -6441,7 +6441,7 @@ html.colour-rainbow {
 }
 
 .auth-dropdown-item:hover {
-  background: rgba(212, 148, 58, 0.08);
+  background: color-mix(in srgb, var(--accent) 8%, transparent);
 }
 
 .auth-dropdown-item:last-child {

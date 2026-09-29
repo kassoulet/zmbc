@@ -21,7 +21,7 @@ import { formatSize } from "zmbc-web-player-shared/dom-helpers";
 import { Decoder, HeaderInfo } from "zmbc-web-player-shared/decoder";
 import { pixelFormatLabel, audioLabel, compressionLabel } from "zmbc-web-player-shared/format-helpers";
 import { navigate } from "./router";
-import { autoLoginStudioEditor, configuredStudioEditor, isMockAuthEnabled, requireAuth, getCurrentUser, renderAuthButton } from "./auth";
+import { autoLoginStudioEditor, configuredStudioEditor, requireAuth, getCurrentUser, renderAuthButton } from "./auth";
 import { linkBase, mediaBase, uploadEndpoint, uploadToken, apiBase } from "./media-base";
 import { PouetSearch, type PouetCandidate } from "zmbc-web-player-shared/pouet";
 import {
@@ -253,23 +253,21 @@ export async function renderStudio(container: HTMLElement, url: string): Promise
   await autoLoginStudioEditor();
 
   // Auth gate: require sign-in before editing metadata
-  if (isMockAuthEnabled()) {
-    const allowed = await requireAuth(container, "edit video metadata");
-    if (!allowed) {
-      container.innerHTML = GUEST_TEMPLATE;
-      document.getElementById("studio-guest-back")?.addEventListener("click", () => {
-        navigate("/");
-      });
-      document.getElementById("studio-guest-signin")?.addEventListener("click", async () => {
-        const { showAuthModal } = await import("./auth");
-        const user = await showAuthModal(container);
-        if (user) {
-          // Re-render with full studio
-          renderStudio(container, url);
-        }
-      });
-      return;
-    }
+  const allowed = await requireAuth(container, "edit video metadata");
+  if (!allowed) {
+    container.innerHTML = GUEST_TEMPLATE;
+    document.getElementById("studio-guest-back")?.addEventListener("click", () => {
+      navigate("/");
+    });
+    document.getElementById("studio-guest-signin")?.addEventListener("click", async () => {
+      const { showAuthModal } = await import("./auth");
+      const user = await showAuthModal(container);
+      if (user) {
+        // Re-render with full studio
+        renderStudio(container, url);
+      }
+    });
+    return;
   }
 
   // Only videos hosted by this deployment can be edited (see

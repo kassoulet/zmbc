@@ -26,6 +26,8 @@ import { initColour, getCurrentColour, setColour, VALID_PRESETS, PRESET_LABELS, 
 import { escapeHtml } from "zmbc-web-player-shared/dom";
 import { gitCommit, gitCommitUrl } from "virtual:zmbc-versions";
 import { isCrtEnabled, isUploadEnabled, isStudioEnabled, isLandingMode } from "./features";
+import { getCurrentUser } from "./auth";
+import { apiBase } from "./media-base";
 import { crtOptionsHtml, scaleOptionsHtml } from "zmbc-web-player-shared/display-controls";
 
 /** Track the active simple-player instance for cleanup on route change. */
@@ -380,7 +382,7 @@ function toggleSettingsPopup(): void {
   if (popup) {
     closeSettingsPopup();
   } else {
-    openSettingsPopup();
+    openSettingsPopup().catch((e) => console.error("Failed to open settings popup:", e));
   }
 }
 function closeSettingsPopup(): void {
@@ -395,7 +397,7 @@ function closeSettingsPopup(): void {
  *  currently lives in the DOM (it is re-parented per view, so the popup
  *  must follow it). Appends to document.body with position:fixed so the
  *  popup is not clipped by header overflow/fullscreen-stacking contexts. */
-function openSettingsPopup(): void {
+async function openSettingsPopup(): Promise<void> {
   const btn = document.getElementById(SETTINGS_BTN_ID);
   if (!btn) return;
   closeSettingsPopup();
@@ -426,12 +428,30 @@ function openSettingsPopup(): void {
   header.appendChild(closeBtn);
   content.appendChild(header);
 
+  // Check admin status for current user
+  let isAdmin = false;
+  const user = await getCurrentUser();
+  if (user) {
+    try {
+      const base = apiBase();
+      if (base) {
+        const response = await fetch(`${base}/api/admin/check`, {
+          headers: { Authorization: `Bearer ${localStorage.getItem("zmbc-auth-token")}` },
+        });
+        isAdmin = response.ok;
+      }
+    } catch {
+      isAdmin = false;
+    }
+  }
+
   // ── Navigate section (moved out of the per-view headers) ────────────
   const NAV_LINKS: Array<{ href: string; label: string }> = [
     { href: "#/player", label: "▶ Player" },
     { href: "#/encode", label: "⚡ Encode" },
     ...(isStudioEnabled() ? [{ href: "#/studio", label: "✏️ Studio" }] : []),
     ...(isUploadEnabled() ? [{ href: "#/upload", label: "⬆ Upload" }] : []),
+    ...(isAdmin ? [{ href: "#/admin", label: "🛡 Admin" }] : []),
     { href: "#/about", label: "ℹ️ About" },
   ];
 
