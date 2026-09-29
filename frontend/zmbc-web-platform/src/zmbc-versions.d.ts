@@ -12,4 +12,6 @@ declare module "virtual:zmbc-versions" {
   export const gitCommit: string;
   /** HTTPS URL of the commit page for gitCommit ("" if unavailable). */
   export const gitCommitUrl: string;
+  /** Application version from package.json. */
+  export const appVersion: string;
 }

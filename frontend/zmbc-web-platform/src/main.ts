@@ -24,7 +24,7 @@ import { toggleTheme, getCurrentTheme } from "zmbc-web-player-shared/theme";
 import { resolveFetchPolicy } from "zmbc-web-player-shared/fetch-policy";
 import { initColour, getCurrentColour, setColour, VALID_PRESETS, PRESET_LABELS, PRESET_SWATCH } from "zmbc-web-player-shared/colour";
 import { escapeHtml } from "zmbc-web-player-shared/dom";
-import { gitCommit, gitCommitUrl } from "virtual:zmbc-versions";
+import { gitCommit, gitCommitUrl, appVersion } from "virtual:zmbc-versions";
 import { isCrtEnabled, isUploadEnabled, isStudioEnabled, isLandingMode } from "./features";
 import { getCurrentUser } from "./auth";
 import { apiBase } from "./media-base";
@@ -553,6 +553,24 @@ async function openSettingsPopup(): Promise<void> {
 
   colourSection.appendChild(swatchRow);
   content.appendChild(colourSection);
+
+  // ── Version ────────────────────────────────────────────────────────
+  const versionSection = document.createElement("div");
+  versionSection.className = "settings-popup-section settings-popup-version";
+
+  const versionLabel = document.createElement("span");
+  versionLabel.className = "settings-popup-label";
+  versionLabel.textContent = "Version";
+  versionSection.appendChild(versionLabel);
+
+  const versionText = document.createElement("span");
+  versionText.className = "settings-popup-version-text";
+  versionText.textContent = `v${appVersion}`;
+  if (gitCommit) {
+    versionText.textContent += ` (${gitCommit})`;
+  }
+  versionSection.appendChild(versionText);
+  content.appendChild(versionSection);
 
   // ── Admin link ─────────────────────────────────────────────────
   const adminSection = document.createElement("div");

@@ -139,6 +139,8 @@ function versionsPlugin(): Plugin {
       }
       const versionNotes = notes.length > 0 ? notes.join(" · ") : "";
       const gitCommit = gitCommitHash();
+      // Read version from package.json
+      const pkgVersion = readVersion(path.join(__dirname, "package.json"));
       // Commit page URL, empty when the commit or repo can't be resolved.
       const gitCommitUrl =
         gitCommit && gitRepoUrl() ? `${gitRepoUrl()}/commit/${gitCommit}` : "";
@@ -148,6 +150,7 @@ export const components = ${JSON.stringify(rows)};
 export const versionNotes = ${JSON.stringify(versionNotes)};
 export const gitCommit = ${JSON.stringify(gitCommit)};
 export const gitCommitUrl = ${JSON.stringify(gitCommitUrl)};
+export const appVersion = ${JSON.stringify(pkgVersion)};
 `;
     },
   };

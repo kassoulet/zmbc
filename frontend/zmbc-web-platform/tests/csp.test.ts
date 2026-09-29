@@ -49,7 +49,7 @@ describe("CSP construction (F3)", () => {
     });
     expect(policy).toContain("img-src 'self' data: blob: https://media.example.com https://api.example.com");
     expect(policy).toContain("media-src 'self' blob: https://media.example.com https://api.example.com");
-    expect(policy).toContain("connect-src 'self' blob: wasm: https://media.example.com https://api.example.com");
+    expect(policy).toContain("connect-src 'self' blob: wasm: https://api.pouet.net https://media.example.com https://api.example.com");
     // Must NOT widen script/style.
     expect(policy).not.toMatch(/script-src[^;]*example\.com/);
     expect(policy).not.toMatch(/style-src[^;]*example\.com/);
