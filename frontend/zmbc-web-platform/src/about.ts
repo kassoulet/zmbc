@@ -11,6 +11,7 @@ import {
   versionNotes,
   gitCommit,
   gitCommitUrl,
+  appVersion,
 } from "virtual:zmbc-versions";
 
 // ── Demo state ──────────────────────────────────────────────────────────
@@ -339,7 +340,7 @@ export function renderAbout(container: HTMLElement): void {
         </div>
 
         <p class="about-footer">
-          ${import.meta.env.VITE_SITE_TITLE} · Open Source (MIT / Apache 2.0) · Version 1 WIP
+          ${import.meta.env.VITE_SITE_TITLE} · Open Source (MIT / Apache 2.0) · v${appVersion}
           ${gitCommit
             ? ` · commit ${
                 gitCommitUrl

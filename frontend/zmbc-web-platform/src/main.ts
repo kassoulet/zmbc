@@ -296,31 +296,31 @@ router.onRoute((path, query) => {
   }
 });
 
-// ── Settings popup ─────────────────────────────────────────────────────────
+// ── Menu popup ─────────────────────────────────────────────────────────────
 
 // Initialise accent colour from stored preference (or gold default).
 initColour();
 
 /**
- * Settings gear — one instance, re-parented into each view's #settings-slot
+ * Menu button (hamburger) — one instance, re-parented into each view's #settings-slot
  * after every route render. Views provide <div id="settings-slot"></div> at
- * the end of their header so the gear sits inline with the other header
+ * the end of their header so the button sits inline with the other header
  * buttons (auth button, back button) instead of floating in the body corner.
  */
-const SETTINGS_BTN_ID = "settings-btn";
+const SETTINGS_BTN_ID = "menu-btn";
 
 function createSettingsButton(): HTMLElement {
   const btn = document.createElement("button");
   btn.id = SETTINGS_BTN_ID;
   btn.className = "settings-btn";
-  btn.title = "Settings";
-  btn.setAttribute("aria-label", "Open settings");
-  btn.textContent = "⚙";
+  btn.title = "Menu";
+  btn.setAttribute("aria-label", "Open menu");
+  btn.textContent = "☰";
   btn.addEventListener("click", toggleSettingsPopup);
   return btn;
 }
 
-/** Move the gear into the current view's #settings-slot. Views render
+/** Move the menu button into the current view's #settings-slot. Views render
  *  asynchronously (renderEncode etc. are async, and #/watch resolves its
  *  catalog id via a promise), so poll briefly instead of failing when the
  *  slot has not appeared yet. */
@@ -341,7 +341,7 @@ export function mountSettingsButton(): void {
   const timer = setInterval(() => {
     if (mount() || ++tries >= 20) {
       clearInterval(timer);
-      // Headerless view: keep the gear reachable as a fixed body child
+      // Headerless view: keep the menu reachable as a fixed body child
       // (top-right corner, as before the slot layout existed).
       if (!mount() && !document.getElementById(SETTINGS_BTN_ID)) {
         const btn = createSettingsButton();
@@ -375,7 +375,7 @@ function renderFooterBuildInfo(): void {
       ? `<a href="${escapeHtml(gitCommitUrl)}" target="_blank" rel="noopener">${escapeHtml(gitCommit)}</a>`
       : `<code>${escapeHtml(gitCommit)}</code>`
     : "";
-  el.innerHTML = `Version 1 WIP${commitHtml ? ` · commit ${commitHtml}` : ""}`;
+  el.innerHTML = `v${appVersion}${commitHtml ? ` · commit ${commitHtml}` : ""}`;
 }
 
 function toggleSettingsPopup(): void {
@@ -416,12 +416,12 @@ async function openSettingsPopup(): Promise<void> {
 
   const title = document.createElement("span");
   title.className = "settings-popup-title";
-  title.textContent = "Settings";
+  title.textContent = "Menu";
 
   const closeBtn = document.createElement("button");
   closeBtn.className = "settings-popup-close";
   closeBtn.textContent = "✕";
-  closeBtn.setAttribute("aria-label", "Close settings");
+  closeBtn.setAttribute("aria-label", "Close menu");
   closeBtn.addEventListener("click", closeSettingsPopup);
 
   header.appendChild(title);

@@ -26,7 +26,7 @@
   --accent-hover: #e0a84c;
 }
 
-/* ── Settings gear button ──────────────────────────────────────────── */
+/* ── Menu button (hamburger) ───────────────────────────────────────── */
 /* Inline in each view's header (#settings-slot), same size/shape as the
    other header buttons (auth button, back button). .settings-btn-float is
    the fallback for headerless views (fixed, top-right corner). */
@@ -66,13 +66,13 @@
   z-index: 1000;
 }
 
-/* ── Settings gear mount point ───────────────────────────────────── */
+/* ── Menu button mount point ─────────────────────────────────────── */
 #settings-slot {
   display: inline-flex;
   align-items: center;
 }
 
-/* ── Settings popup ─────────────────────────────────────────────── */
+/* ── Menu popup ──────────────────────────────────────────────────── */
 /* Fixed to the viewport, anchored beneath the gear at open time (top/right
    set inline in openSettingsPopup()) so it is never clipped by header
    overflow or fullscreen stacking contexts. */
@@ -108,7 +108,7 @@
   }
 }
 
-/* ── Settings popup header ─────────────────────────────────────────── */
+/* ── Menu popup header ─────────────────────────────────────────────── */
 .settings-popup-header {
   display: flex;
   align-items: center;
@@ -143,7 +143,7 @@
   background: rgba(212, 148, 58, 0.08);
 }
 
-/* ── Settings popup sections ───────────────────────────────────────── */
+/* ── Menu popup sections ───────────────────────────────────────────── */
 .settings-popup-section {
   padding: 12px 14px;
   border-bottom: 1px solid var(--border);
@@ -239,7 +239,7 @@
   background-size: cover;
 }
 
-/* ── Settings popup navigate links ────────────────────────────────── */
+/* ── Menu popup navigate links ─────────────────────────────────────── */
 /* Player/Encode/Studio/Upload/About moved here from the per-view headers. */
 .settings-popup-nav {
   display: flex;
@@ -7327,7 +7327,7 @@ html.colour-rainbow {
   letter-spacing: 0.5px;
 }
 
-/* Settings popup admin link */
+/* Menu popup admin link */
 .settings-popup-admin {
   display: flex;
   align-items: center;
