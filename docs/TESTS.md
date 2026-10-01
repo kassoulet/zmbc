@@ -881,6 +881,27 @@ Two further jobs run in parallel:
 E2E tests are `#[ignore]`d in CI — they require ffmpeg + generated fixtures.
 Fuzz targets are not run in CI (require nightly toolchain).
 
+## Deploy workflows
+
+Two more workflows publish on push to `main`. Neither is a test gate — both
+re-run the checks that matter before they ship, so a push that skipped CI still
+cannot publish broken code.
+
+| Workflow | Trigger | Publishes | Pre-publish gates |
+|---|---|---|---|
+| `deploy-web-platform.yml` | `frontend/**`, wasm crate paths | Cloudflare Pages | vite build + `tsc --noEmit` + Playwright; fails loudly if `PAGES_PROJECT` / `ZMBC_MEDIA_BASE_URL` are unset |
+| `deploy-worker.yml` | `worker-ts/**`, `docs/schema.sql` | the **production Cloudflare Worker** (`lowres-stream`) | `tsc --noEmit`, the 72 vitest tests, and `wrangler deploy --dry-run` with a hard assertion that `RATE_LIMITER` is among the resolved bindings |
+
+`deploy-worker.yml` also applies `docs/schema.sql` with `d1 execute --remote`
+**before** publishing — `upload-complete` returns 500 without `pending_uploads`
+and `moderation_tombstones` (W3/W8). The file is idempotent (zero `ALTER`,
+zero `DROP`, every `CREATE` is `IF NOT EXISTS`), so re-running it per deploy is
+a no-op on an up-to-date database.
+
+Both use `concurrency` with `cancel-in-progress: false` so two deploys can never
+race for the same environment or half-apply a schema.
+
+
 Pre-commit (`prek` or manual `.pre-commit-config.yaml`):
 - `scripts/large-fixture-guard.sh` — rejects staged pushes containing files above 50 MiB
 - `scripts/check-doc-drift.sh` — verifies documentation references match code
