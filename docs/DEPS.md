@@ -129,6 +129,13 @@ Browser AVI (ZMBV) → `.zmbc` encoder. Not a workspace member — built via
 The Worker path's shared algorithm crate (workspace member, builds for
 native tests and `wasm32-unknown-unknown`).
 
+**Status (2026-10-01):** its only consumer, the Rust `zmbc-worker`, was
+RETIRED and the crate **deleted** (OPUS.md W18). This crate survives as a
+workspace member and its unit tests still run in `cargo test --workspace`, but
+nothing deploys it: `zmbc-inspect thumbgrid` produces the AVIF grids that ship,
+and in-browser generation covers the upload path. Kept as reusable,
+natively-tested sheet-encoding code.
+
 | Crate | Version | Purpose |
 |---|---|---|
 | `zmbc-core` | — | (internal path dep) Container parsing, `decompress_prefix` keyframe early-stop, `SeekableZmbcReader` for the in-memory extractor. |
@@ -137,21 +144,17 @@ native tests and `wasm32-unknown-unknown`).
 | `gamut-core` | 2.0.1 | `ImageRef`/`Rgba8`/`Dimensions` input types for `gamut-webp`. |
 | `serde` / `serde_json` | 1 | `SheetValidateOutcome` layout descriptor serialization. |
 
-### zmbc-worker (wasm)
+### worker-ts — the production API
 
-The Cloudflare Worker (`workers-rs`). **Not a workspace member** — build
-wasm32-only via `cargo build --target wasm32-unknown-unknown --release
---manifest-path crates/zmbc-worker/Cargo.toml`.
+The Cloudflare Worker that actually ships (script `lowres-stream`).
 
-| Crate | Version | Purpose |
+| Package | Version | Purpose |
 |---|---|---|
-| `zmbc-core` | — | (internal path dep) Header/framerate types for the catalog row. |
-| `zmbc-worker-sheet` | — | (internal path dep) validate → extract → shard → encode pipeline. |
-| [`worker`](https://crates.io/crates/worker) | 0.8.5 | `workers-rs` runtime: `#[event(fetch)]`, Router, R2 `Bucket`/`Data`/`HttpMetadata`, D1 `D1Database`/`D1Type` (via the `d1` feature), `js_sys` re-export for the unix clock. |
-| `serde` / `serde_json` | 1 | Request body + response JSON. |
-
-Deployment config sample: `crates/zmbc-worker/wrangler.toml.example` (R2
-`ZMBC_BUCKET` + D1 `ZMBC_D1` bindings).
+| [`hono`](https://hono.dev/) | ^4.6.0 | Router, middleware and `c.json`/`c.text` responses. |
+| [`wrangler`](https://developers.cloudflare.com/workers/wrangler/) | **^4.36.0** | CLI + deploy. The floor is not cosmetic: the `[[ratelimits]]` binding that implements the W15 edge rate limiting is **silently dropped** by older versions, which would take the limiter offline with no error. CI runs `wrangler deploy --dry-run` to keep the binding from disappearing. |
+| [`@cloudflare/workers-types`](https://www.npmjs.com/package/@cloudflare/workers-types) | ^5.20260930.2 | Worker runtime types for `tsc --noEmit`. Tracked to wrangler's `peerOptional` range — bumping wrangler past a major bumps this too, or `npm ci` fails with ERESOLVE. |
+| `typescript` | ^5.6.0 | Type check. |
+| `vitest` | ^2.1.0 | Unit tests — the upload-security suite (presign key policy, grant lifecycle, ownership takeover, tombstones, W4 container validation). Needs `skipLibCheck` in `tsconfig.json`: vitest's bundled types reference NodeJS globals this project deliberately does not install, and adding `@types/node` would collide with `@cloudflare/workers-types` (both declare `EventTarget`/`EventListener`). |
 
 ---
 
@@ -285,7 +288,7 @@ These tools are installed and used only in CI ([`.github/workflows/ci.yml`](../.
 |---|---|---|
 | `wasm` | zstd (in zmbc-core, zmbc-encoder-wasm) | Compiles zstd for `wasm32-unknown-unknown` (no ASM backends). Always enabled for zmbc-core. |
 | `derive` | clap (in zmbc-encoder, zmbc-inspect) | Enables `#[derive(Parser)]` / `#[derive(Subcommand)]` derive macros for CLI structs. |
-| `d1` | worker (in zmbc-worker) | D1 database bindings (`D1Database`/`D1Type`) for the catalog row write. |
+| `d1` | ~~worker (in zmbc-worker)~~ | Removed with the retired Rust Worker (2026-10-01). The production API uses `wrangler`'s own D1 bindings from TypeScript. |
 | `threading` | ravif (in zmbc-player) | Parallel AVIF encode for player frame export. |
 | `memory-budget-assert` | zmbc-core (optional) | Emits `eprintln!` warning when a GOP's decoded pixel buffer exceeds 1 GiB. Off by default. |
 

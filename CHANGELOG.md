@@ -6,10 +6,11 @@ The format follows [Keep a Changelog](https://keepachangelog.com/), and
 versioning follows [Semantic Versioning 2.0](https://semver.org/) per
 [`VERSIONING.md`](./VERSIONING.md).
 
-All ten workspace crates (`zmbc-core`, `zmbc-encoder`, `zmbc-player`,
+All workspace crates (`zmbc-core`, `zmbc-encoder`, `zmbc-player`,
 `zmbc-inspect`, `zmbc-decoder-wasm`, `zmbc-encoder-wasm`, `zmbc-avi`,
-`zmbv-decoder`, `zmbc-worker`, `zmbc-worker-sheet`) are released in lockstep
-at the same version.
+`zmbv-decoder`, `zmbc-worker-sheet`) are released in lockstep at the same
+version. (`zmbc-worker` — the retired Rust Cloudflare Worker — was removed
+2026-10-01; the production API is the TypeScript worker in `worker-ts/`.)
 
 ---
 

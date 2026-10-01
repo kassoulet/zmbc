@@ -2,6 +2,13 @@ name = "lowres-stream"
 main = "src/index.ts"
 compatibility_date = "2024-11-01"
 
+# W18: this is the ONLY API worker. The Rust `zmbc-worker` (script `zmbc`)
+# bound the same D1 + R2 with different password hashing, admin-role and
+# delete semantics; it has been retired, so `*.workers.dev` must not serve it.
+# The custom domain is the only ingress — this also keeps the zone WAF and
+# rate rules in front of the API instead of bypassable via workers.dev.
+workers_dev = false
+
 # W18: node_compat was removed in wrangler v4 and the code uses no node
 # built-ins (verified — WebCrypto + Uint8Array only).
 
@@ -11,8 +18,10 @@ compatibility_date = "2024-11-01"
 # W15: edge rate limiting — the public catalog GET and login bursts used to
 # cost a D1 WRITE per request (100k rows/day cap on Free; a D1 error 429'd
 # the whole site). Counters now live at the edge; period must be 10 or 60.
-# Requires wrangler >= 4.36.0. No binding in local dev — ratelimit.ts falls
-# back to in-isolate windows there.
+# Requires wrangler >= 4.36.0 — older versions SILENTLY DROP this block, so
+# package.json pins wrangler ^4.36.0 and CI runs `wrangler deploy --dry-run`
+# to keep the binding from disappearing unnoticed. No binding in local dev —
+# ratelimit.ts falls back to in-isolate windows there.
 [[ratelimits]]
 name = "RATE_LIMITER"
 namespace_id = "1001"

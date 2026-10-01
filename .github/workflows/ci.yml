@@ -164,13 +164,16 @@ jobs:
         # target compiles, and every test passes.
         run: cargo test --workspace
 
-      - name: Clippy the excluded wasm-only crates (M10)
-        # `zmbc-encoder-wasm` and `zmbc-worker` are deliberately NOT
-        # workspace members (wasm32-only, see the `exclude` list in the
-        # root Cargo.toml), so `cargo clippy --workspace` never touches
-        # them. zmbc-worker carries the upload-validation and D1
-        # catalog path — the security-relevant server side — so it must
-        # not rot silently. Build + lint both against wasm32.
+      - name: Clippy the excluded wasm-only crate (M10)
+        # `zmbc-encoder-wasm` is deliberately NOT a workspace member
+        # (wasm32-only, see the `exclude` list in the root Cargo.toml), so
+        # `cargo clippy --workspace` never touches it. Build + lint it
+        # against wasm32.
+        #
+        # `crates/zmbc-worker` was DELETED on 2026-10-01 (retired, OPUS.md W18 —
+        # two Workers, one D1, different rules). The production API is the
+        # TypeScript worker in `worker-ts/`, linted and tested by the
+        # `worker-ts` CI job.
         #
         # The wasm32 target is NOT part of the toolchain install above,
         # so it must be added here before the first wasm32 clippy run
@@ -179,9 +182,6 @@ jobs:
           rustup target add wasm32-unknown-unknown
           cargo clippy --target wasm32-unknown-unknown \
             --manifest-path crates/zmbc-encoder-wasm/Cargo.toml \
-            --all-targets -- -D warnings
-          cargo clippy --target wasm32-unknown-unknown \
-            --manifest-path crates/zmbc-worker/Cargo.toml \
             --all-targets -- -D warnings
 
       - name: Install wasm-pack and wasm32 target for wasm-bindgen-test
@@ -344,3 +344,43 @@ jobs:
           cargo build --release -p zmbc-inspect
           target/release/zmbc-inspect validate \
             frontend/zmbc-web-platform/test-results/opus-web.zmbc
+
+  worker-ts:
+    name: worker-ts (tsc + vitest)
+    # The single production API (script `lowres-stream`). It is the
+    # security-relevant server side — auth, presign, upload-complete, admin —
+    # and until this job existed it had NO CI coverage at all, which is how
+    # the Rust/TS drift of OPUS.md W18 went unnoticed. Keep typecheck + tests
+    # here; deployment stays a manual `npm run deploy` (see the W18 note in
+    # the repo-root OPUS.md deploy checklist).
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: worker-ts
+    steps:
+      - name: Check out the repository
+        uses: actions/checkout@v7
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v7
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: worker-ts/package-lock.json
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: TypeScript type check
+        run: npm run typecheck
+
+      - name: Unit tests
+        run: npx vitest run --passWithNoTests
+
+      - name: Wrangler can parse the deployed config
+        # `wrangler deploy --dry-run` resolves wrangler.toml (bindings,
+        # [[ratelimits]], compat date) without touching the account. The
+        # ratelimits binding needs wrangler >= 4.36.0 and is silently DROPPED
+        # on older versions — which would take the W15 rate limiter offline
+        # without any error. `--dry-run` fails loudly instead.
+        run: npx wrangler deploy --dry-run --outdir dist

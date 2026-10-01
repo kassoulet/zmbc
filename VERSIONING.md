@@ -48,7 +48,7 @@ would be a breaking change requiring a MAJOR crate version bump.
 
 ## 3. Workspace Lockstep Versioning
 
-All ten crates in the workspace **share the same version number** and are
+All crates in the workspace **share the same version number** and are
 released together:
 
 - `zmbc-core`
@@ -59,8 +59,10 @@ released together:
 - `zmbc-encoder-wasm`
 - `zmbc-avi`
 - `zmbv-decoder`
-- `zmbc-worker`
 - `zmbc-worker-sheet`
+
+(Removed 2026-10-01: `zmbc-worker`, the retired Rust Cloudflare Worker —
+OPUS.md W18. The production API is the TypeScript worker in `worker-ts/`.)
 
 Rationale: the crates are tightly coupled — `zmbc-core` defines the wire
 format that all others consume. Releasing them independently would cause

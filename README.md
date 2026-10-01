@@ -172,7 +172,7 @@ All files are lossless — bit-identical to source. Full breakdown: [`docs/COMPR
 | `zmbc-decoder-wasm` | `crates/zmbc-decoder-wasm` | `wasm-bindgen` browser decoder |
 | `zmbc-encoder-wasm` | `crates/zmbc-encoder-wasm` | `wasm-bindgen` browser encoder |
 | `zmbc-worker-sheet` | `crates/zmbc-worker-sheet` | Server-side per-GOP thumbnail-sheet encoder (WebP q75 / PNG8) |
-| `zmbc-worker` | `crates/zmbc-worker` | Cloudflare Worker: fast-validate uploads + thumbnail sheets + D1 catalog |
+| `worker-ts` | `worker-ts` | **The production Cloudflare Worker** (catalog, auth, presign, upload, admin) |
 | `zmbc-web-platform` | `frontend/zmbc-web-platform` | Browse-and-watch web app (Vite + TypeScript) |
 | `zmbc-web-player-shared` | `frontend/zmbc-web-player-shared` | Shared TS decoder/renderer/shaders |
 | `zmbc-encode-farm` | `backend/zmbc-encode-farm` | Python FastAPI batch encode pipeline |

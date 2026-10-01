@@ -22,7 +22,7 @@ items listed there.
 - [ ] `cargo build --workspace --all-targets`
 - [ ] `cargo test --workspace` (all crates green)
 - [ ] `cargo clippy --workspace -- -D warnings`
-- [ ] wasm32 check: `cargo check -p zmbc-decoder-wasm -p zmbc-encoder-wasm --target wasm32-unknown-unknown` (and `zmbc-worker*` if touched)
+- [ ] wasm32 check: `cargo check -p zmbc-decoder-wasm -p zmbc-encoder-wasm --target wasm32-unknown-unknown` (and `zmbc-worker-sheet*` if touched)
 - [ ] `cargo deny check` (license + advisory, mirrors CI)
 - [ ] `bash scripts/check-doc-drift.sh` + `bash scripts/check-mermaid.sh`
 - [ ] `.github/workflows/ci.yml` green on `develop` (fmt/build/test/clippy/deny)
@@ -41,7 +41,6 @@ Workspace lockstep: bump **all 10** crates (VERSIONING.md §3 — list updated
 - [ ] `crates/zmbc-encoder-wasm/Cargo.toml`
 - [ ] `crates/zmbc-avi/Cargo.toml`
 - [ ] `crates/zmbv-decoder/Cargo.toml`
-- [ ] `crates/zmbc-worker/Cargo.toml`
 - [ ] `crates/zmbc-worker-sheet/Cargo.toml`
 
   `sed -i 's/^version = "0\.1\.0"/version = "0.2.0"/' crates/*/Cargo.toml`
