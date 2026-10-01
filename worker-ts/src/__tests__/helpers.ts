@@ -1,0 +1,395 @@
+// Test doubles for the Cloudflare bindings the Worker talks to.
+//
+// Nothing here reaches the network. D1 is a tiny SQL router over
+// pre-programmed rows (every statement the handler issues must be routed —
+// an unmatched query THROWS, because a silent `null` would make an assertion
+// like "this returns 403" pass for the wrong reason), and R2 is a Map of
+// byte arrays. The `.zmbc` builder emits a real container so the W4 parser
+// under test is genuinely exercised rather than stubbed.
+
+import type { Env } from '../utils';
+
+// ── CRC-32C oracle ─────────────────────────────────────────────────────────
+//
+// Deliberately a BITWISE implementation while `upload_complete.ts` uses a
+// table-driven one: two independent encodings of the same spec that must
+// agree. `crc32c_check_value` below pins the implementation to the published
+// Castagnoli check value, so a broken oracle cannot make every CRC assertion
+// in the suite vacuously true.
+
+export function crc32c(bytes: Uint8Array): number {
+  let crc = 0xffffffff;
+  for (let i = 0; i < bytes.length; i++) {
+    crc ^= bytes[i];
+    for (let bit = 0; bit < 8; bit++) {
+      crc = (crc >>> 1) ^ (0x82f63b78 & -(crc & 1));
+    }
+  }
+  return (crc ^ 0xffffffff) >>> 0;
+}
+
+/** CRC-32C("123456789") === 0xE3069283 (RFC 3720 / iSCSI check value). */
+export const crc32c_check_value = crc32c(new TextEncoder().encode('123456789'));
+
+// ── .zmbc container builder ────────────────────────────────────────────────
+
+export interface ZmbcSpec {
+  version?: number;
+  width?: number;
+  height?: number;
+  pixelFormat?: number;
+  compression?: number;
+  audioCodec?: number;
+  framerateNum?: number;
+  framerateDen?: number;
+  frameCount?: number;
+  flags?: number;
+  par?: number;
+  /** GOP count written into the header (u24 at 0x1D) AND the ZIDX count. */
+  gopCount?: number;
+  /** Frames per ZIDX entry (u8) — only used for realism. */
+  framesPerGop?: number;
+  /** Flip the header chunk's CRC so the W4 integrity check must reject it. */
+  corruptHeaderCrc?: boolean;
+  /** Flip the ZIDX chunk's CRC. */
+  corruptZidxCrc?: boolean;
+  /** Declare a ZIDX entry count that disagrees with the header's. */
+  zidxEntryCountOverride?: number;
+  /** Bytes of GOP payload appended after the index. */
+  gopBytes?: Uint8Array;
+}
+
+const te = new TextEncoder();
+
+function u16(v: number): Uint8Array {
+  const b = new Uint8Array(2);
+  new DataView(b.buffer).setUint16(0, v, true);
+  return b;
+}
+function u32(v: number): Uint8Array {
+  const b = new Uint8Array(4);
+  new DataView(b.buffer).setUint32(0, v >>> 0, true);
+  return b;
+}
+function concat(parts: Uint8Array[]): Uint8Array {
+  const total = parts.reduce((n, p) => n + p.length, 0);
+  const out = new Uint8Array(total);
+  let off = 0;
+  for (const p of parts) {
+    out.set(p, off);
+    off += p.length;
+  }
+  return out;
+}
+
+/** `[name(4)][length u32 LE][crc32c u32 LE][content]` (FORMAT.md ). */
+function chunk(name: string, content: Uint8Array, corruptCrc = false): Uint8Array {
+  const crc = corruptCrc ? (crc32c(content) ^ 0xffffffff) >>> 0 : crc32c(content);
+  return concat([te.encode(name), u32(content.length), u32(crc), content]);
+}
+
+/**
+ * Build a container the W4 parser accepts: a 32-byte "ZMBC" header chunk
+ * followed by an at-start "ZIDX" chunk (§E.7 — u32 count + 5-byte entries,
+ * no sentinel), then GOP payload.
+ */
+export function buildZmbc(spec: ZmbcSpec = {}): Uint8Array {
+  const {
+    version = 1,
+    width = 320,
+    height = 200,
+    pixelFormat = 3,
+    compression = 1,
+    audioCodec = 0,
+    framerateNum = 50,
+    framerateDen = 1,
+    frameCount = 300,
+    flags = 0,
+    par = 1,
+    gopCount = 3,
+    framesPerGop = 100,
+    corruptHeaderCrc = false,
+    corruptZidxCrc = false,
+    zidxEntryCountOverride,
+  } = spec;
+
+  const header = new Uint8Array(32);
+  const dv = new DataView(header.buffer);
+  dv.setUint16(0x00, version, true);
+  dv.setUint16(0x02, width, true);
+  dv.setUint16(0x04, height, true);
+  header[0x06] = pixelFormat;
+  header[0x07] = compression;
+  header[0x08] = audioCodec;
+  header[0x09] = 1; // channels
+  header[0x0a] = 16; // bits per sample
+  dv.setUint32(0x0b, 48000, true); // audio sample rate
+  dv.setUint32(0x0f, framerateNum, true);
+  dv.setUint32(0x13, framerateDen, true);
+  dv.setUint32(0x17, frameCount, true);
+  header[0x1b] = flags;
+  header[0x1c] = par;
+  // gop count is a u24 at 0x1D
+  header[0x1d] = gopCount & 0xff;
+  header[0x1e] = (gopCount >>> 8) & 0xff;
+  header[0x1f] = (gopCount >>> 16) & 0xff;
+
+  const entryCount = zidxEntryCountOverride ?? gopCount;
+  const entryBytes: Uint8Array[] = [u32(entryCount)];
+  const KEYFRAME_BYTES = 64;
+  for (let i = 0; i < entryCount; i++) {
+    entryBytes.push(u32(KEYFRAME_BYTES));
+    entryBytes.push(new Uint8Array([framesPerGop & 0xff]));
+  }
+  const zidxContent = concat(entryBytes);
+
+  const gops =
+    spec.gopBytes ?? new Uint8Array(entryCount * KEYFRAME_BYTES).fill(0x5a);
+
+  return concat([
+    chunk('ZMBC', header, corruptHeaderCrc),
+    chunk('ZIDX', zidxContent, corruptZidxCrc),
+    gops,
+  ]);
+}
+
+// ── Fake D1 ────────────────────────────────────────────────────────────────
+
+export type Row = Record<string, unknown>;
+
+export interface ExecutedStatement {
+  sql: string;
+  params: unknown[];
+}
+
+export interface D1Route {
+  /** Matched against the whitespace-collapsed SQL. */
+  match: RegExp;
+  /** Result rows. A function receives the bound params. */
+  rows?: Row[] | ((params: unknown[]) => Row[]);
+}
+
+export interface FakeD1Options {
+  routes: D1Route[];
+  /** When the batch runs, throw — exercises the "catalog write failed" path. */
+  failBatch?: boolean;
+  /** Allow unmatched queries to return no rows instead of throwing. */
+  lenient?: boolean;
+}
+
+export function normaliseSql(sql: string): string {
+  return sql.replace(/\s+/g, ' ').trim();
+}
+
+/** Statement handle returned by `prepare().bind()`. */
+class FakeStatement {
+  constructor(
+    private readonly d1: FakeD1,
+    readonly sql: string,
+    readonly params: unknown[] = []
+  ) {}
+
+  bind(...params: unknown[]): FakeStatement {
+    return new FakeStatement(this.d1, this.sql, params);
+  }
+
+  async first<T = Row>(): Promise<T | null> {
+    const rows = this.d1.exec(this.sql, this.params);
+    return (rows[0] as T | undefined) ?? null;
+  }
+
+  async all<T = Row>(): Promise<{ results: T[] }> {
+    return { results: this.d1.exec(this.sql, this.params) as T[] };
+  }
+
+  async run(): Promise<unknown> {
+    this.d1.exec(this.sql, this.params);
+    return { success: true };
+  }
+
+  /** Only used to satisfy `batch()`'s parameter type. */
+  get __statement(): true {
+    return true;
+  }
+}
+
+export class FakeD1 {
+  /** Every statement executed outside a batch, in order. */
+  readonly executed: ExecutedStatement[] = [];
+  /** Each `batch()` call as a list of its statements. */
+  readonly batches: ExecutedStatement[][] = [];
+  readonly unmatched: ExecutedStatement[] = [];
+
+  constructor(private readonly opts: FakeD1Options) {}
+
+  prepare(sql: string): FakeStatement {
+    return new FakeStatement(this, normaliseSql(sql));
+  }
+
+  async batch(statements: FakeStatement[]): Promise<unknown[]> {
+    const list = statements.map((s) => ({ sql: normaliseSql(s.sql), params: s.params }));
+    this.batches.push(list);
+    if (this.opts.failBatch) {
+      throw new Error('simulated D1 batch failure');
+    }
+    for (const s of list) this.exec(s.sql, s.params);
+    return list.map(() => ({ success: true }));
+  }
+
+  /** Route a statement to its programmed rows. Throws when unmatched. */
+  exec(sql: string, params: unknown[]): Row[] {
+    const normalised = normaliseSql(sql);
+    const route = this.opts.routes.find((r) => r.match.test(normalised));
+    if (!route) {
+      this.unmatched.push({ sql: normalised, params });
+      if (!this.opts.lenient) {
+        throw new Error(
+          `FakeD1: no route for query:\n  ${normalised}\n  params: ${JSON.stringify(params)}`
+        );
+      }
+      return [];
+    }
+    const rows = typeof route.rows === 'function' ? route.rows(params) : (route.rows ?? []);
+    if (!this.opts.lenient) {
+      this.executed.push({ sql: normalised, params });
+    }
+    return rows;
+  }
+}
+
+// ── Fake R2 ────────────────────────────────────────────────────────────────
+
+export interface StoredObject {
+  body: Uint8Array;
+  etag?: string;
+}
+
+export class FakeR2 {
+  readonly objects = new Map<string, StoredObject>();
+  /** Keys passed to `get()`, in order — lets a test assert a read never happened. */
+  readonly reads: string[] = [];
+
+  put(key: string, body: Uint8Array, etag = 'etag-1'): void {
+    this.objects.set(key, { body, etag });
+  }
+
+  async get(key: string): Promise<unknown> {
+    this.reads.push(key);
+    const stored = this.objects.get(key);
+    if (!stored) return null;
+    const copy = stored.body.slice();
+    return {
+      size: copy.byteLength,
+      httpEtag: stored.etag ?? 'etag-1',
+      arrayBuffer: async () => copy.buffer.slice(copy.byteOffset, copy.byteOffset + copy.byteLength),
+    };
+  }
+
+  async delete(key: string): Promise<void> {
+    this.objects.delete(key);
+  }
+}
+
+// ── Env ────────────────────────────────────────────────────────────────────
+
+/** Must be ≥ 32 chars — `getJWTSecret` fails closed below that (W13). */
+export const TEST_JWT_SECRET = 'test-secret-must-be-at-least-32-characters-long';
+
+export const TEST_ORIGIN = 'https://lowres.stream';
+
+export interface TestEnvOptions {
+  d1: FakeD1;
+  bucket?: FakeR2;
+  /** Fixed so presigned URLs and grant expiry are reproducible. */
+  nowMs?: number;
+  /** Omit to exercise the "R2 credentials not configured" fail-closed path. */
+  r2Credentials?: { accessKeyId: string; secretAccessKey: string } | null;
+  environment?: string;
+}
+
+export function makeEnv(opts: TestEnvOptions): Env {
+  const creds =
+    opts.r2Credentials === undefined
+      ? { accessKeyId: 'AKIATEST', secretAccessKey: 'testsecret' }
+      : opts.r2Credentials;
+  return {
+    ZMBC_BUCKET: opts.bucket as unknown as Env['ZMBC_BUCKET'],
+    ZMBC_D1: opts.d1 as unknown as Env['ZMBC_D1'],
+    JWT_SECRET: TEST_JWT_SECRET,
+    R2_ACCESS_KEY_ID: creds?.accessKeyId ?? '',
+    R2_SECRET_ACCESS_KEY: creds?.secretAccessKey ?? '',
+    R2_REGION: 'auto',
+    R2_ENDPOINT: 'https://zmbc-media.r2.cloudflarestorage.com',
+    R2_PREFIX: 'lowres-stream/',
+    R2_BUCKET_NAME: 'zmbc-media',
+    // Always present so the dev fixed-window fallback in ratelimit.ts (whose
+    // counter is module-scope and would leak between tests) is never used.
+    RATE_LIMITER: { limit: async () => ({ success: true }) },
+    DEV_ORIGIN: 'http://localhost:5173',
+    ENVIRONMENT: opts.environment,
+  } as unknown as Env;
+}
+
+// ── Request builders ───────────────────────────────────────────────────────
+
+export const USER_A = 'user-alice';
+export const USER_B = 'user-bob';
+
+export interface AuthedRequestOptions {
+  token?: string | null;
+  origin?: string | null;
+  body?: unknown;
+  url?: string;
+  referer?: string | null;
+}
+
+export function jsonRequest(path: string, opts: AuthedRequestOptions = {}): Request {
+  const headers = new Headers({ 'Content-Type': 'application/json' });
+  if (opts.token !== null) {
+    headers.set('Authorization', `Bearer ${opts.token ?? 'unsigned'}`);
+  }
+  if (opts.origin) headers.set('Origin', opts.origin);
+  if (opts.referer) headers.set('Referer', opts.referer);
+  return new Request(`https://lowres.stream${path}`, {
+    method: 'POST',
+    headers,
+    body: JSON.stringify(opts.body ?? {}),
+  });
+}
+
+/** The per-user key namespace presign issues and upload-complete demands. */
+export function keyFor(userId: string, stem = 'clip', uuid = '11111111-2222-3333-4444-555555555555'): string {
+  return `lowres-stream/u/${userId}/${uuid}-${stem}.zmbc`;
+}
+
+/** A row as `pending_uploads` stores it. */
+export function pendingRow(over: Partial<Row> = {}): Row {
+  return {
+    user_id: USER_A,
+    created_at: Math.floor(Date.now() / 1000) - 10,
+    expires_at: Math.floor(Date.now() / 1000) + 300,
+    consumed: 0,
+    ...over,
+  };
+}
+
+/** SQL the upload handler issues, for routing. */
+export const SQL = {
+  tombstoneCheck: /SELECT 1 FROM moderation_tombstones WHERE object_key = \?1/,
+  pendingByKey: /SELECT user_id, expires_at, consumed FROM pending_uploads WHERE key = \?1/,
+  pendingGrantForThumbgrid:
+    /SELECT 1 FROM pending_uploads WHERE key = \?1 AND user_id = \?2 AND expires_at > \?3/,
+  pendingInsert: /INSERT INTO pending_uploads/,
+  pendingConsume: /UPDATE pending_uploads SET consumed = 1 WHERE key = \?1/,
+  catalogOwner: /SELECT owner_id FROM catalog WHERE object_key = \?1/,
+  catalogInsert: /INSERT INTO catalog /,
+  catalogMetaInsert: /INSERT INTO catalog_meta/,
+  hourlyQuota: /INSERT INTO rate_limits .*'upload',/,
+  dailyQuota: /INSERT INTO rate_limits .*'upload_daily',/,
+} as const;
+
+/** Rate-limit rows the presign path needs (both quotas report a low count). */
+export const QUOTA_ROUTES: D1Route[] = [
+  { match: SQL.dailyQuota, rows: [{ count: 1 }] },
+  { match: SQL.hourlyQuota, rows: [{ count: 1 }] },
+];

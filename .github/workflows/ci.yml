@@ -375,7 +375,10 @@ jobs:
         run: npm run typecheck
 
       - name: Unit tests
-        run: npx vitest run --passWithNoTests
+        # The upload-security suite (presign key policy, grant lifecycle,
+        # ownership takeover, moderation tombstones). Every security guard it
+        # covers was mutation-verified — reverting one fails the suite.
+        run: npx vitest run
 
       - name: Wrangler can parse the deployed config
         # `wrangler deploy --dry-run` resolves wrangler.toml (bindings,

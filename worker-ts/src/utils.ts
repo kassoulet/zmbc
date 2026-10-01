@@ -148,11 +148,19 @@ export async function checkLoginRateLimit(identifier: string, env: Env): Promise
 }
 
 export function sanitizeFilename(name: string): string {
-  return name
-    .split('')
-    .filter(c => /[a-zA-Z0-9_\-.]/.test(c))
-    .join('')
-    .replace(/\.+$/, '');
+  return (
+    name
+      .split('')
+      .filter(c => /[a-zA-Z0-9_\-.]/.test(c))
+      .join('')
+      // Collapse dot runs. `upload_complete` refuses any key containing `..`
+      // or `//`, so a filename like `a..b.avi` used to mint a key that presign
+      // happily signed and upload-complete then rejected — the upload could
+      // never complete. Slashes are already stripped above, so `..` in the
+      // stem could only ever come from interior dots in the name.
+      .replace(/\.{2,}/g, '.')
+      .replace(/\.+$/, '')
+  );
 }
 
 export function sanitizeStem(name: string): string {

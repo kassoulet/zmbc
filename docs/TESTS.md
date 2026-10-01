@@ -33,8 +33,10 @@ how to run them. Last updated 2026-07-19.
 | `zmbc-inspect` | ~25 | — | — | — |
 | `zmbc-player` | ~21 | — | — | — |
 | `zmbc-decoder-wasm` | ~4 | — | — | — |
+| `worker-ts` (not a crate) | — | 72 vitest | — | — |
 
-**Total: ~380 tests** (including `#[ignore]`d e2e and benchmarks).
+**Total: ~450 tests** (including `#[ignore]`d e2e, benchmarks, and the
+`worker-ts` suite).
 New since 2026-07-19: `multi_resolution_gop_round_trip.rs` (3 tests),
 6 new `e2e_concat_multi_input.rs` tests, 6 new `zmbc-player/src/tests.rs`
 per-GOP-dimension tests, 2 bats suites (`zmbc-concat_grouping.bats` +
@@ -686,6 +688,59 @@ cd zmbc-web-player-shared && npx vitest run src/renderer.test.ts src/scaling.tes
 cd zmbc-web-platform && npx playwright test tests/crt-brightness.spec.ts tests/aspect.spec.ts
 ```
 
+#### `worker-ts/src/__tests__/` — upload security (72 tests)
+
+The **production Cloudflare Worker** (`worker-ts/`, script `lowres-stream`).
+Added 2026-10-01 when the deploy target lost its CI coverage; the crate it
+superseded was deleted (OPUS.md W18). No network, no real bindings — a fake D1
+routes SQL to programmed rows and **throws on any unrouted query** (so a `403`
+assertion can never pass on a silently-empty result set), and a fake R2 serves
+byte arrays from a Map.
+
+- `presign.test.ts` (31) — **W5/W6 key policy.** Keys are namespaced
+  `{prefix}u/{user}/` and derived server-side; a client-supplied `key` /
+  `object_key` is ignored; traversal in a filename cannot escape the namespace;
+  the SigV4 URL is an exact-key `PUT` with no `starts-with` prefix policy and a
+  signature that differs per key; the content-type allowlist is exact-match so
+  prefix/suffix variants (`application/octet-stream-evil`) are refused; the
+  size cap matches what upload-complete enforces; missing R2 credentials fail
+  closed. Plus auth/origin (W14) and the thumbgrid path, the one place a client
+  *does* name a key and must therefore prove an existing pending grant.
+- `upload_complete.test.ts` (41) — **W3 grant lifecycle** (foreign namespace /
+  no row / wrong owner / consumed / expired each refused distinctly; the grant is
+  consumed in the same atomic batch as catalog + meta), **W3 ownership takeover**
+  (another user's row rejected with zero writes; same-owner and null-owner rows
+  re-upload normally; the `ON CONFLICT` branch is asserted never to mention
+  `owner_id`; the bound owner is the token subject, not the request), **W8
+  moderation tombstones** (refused before the object is read and before any
+  grant is consumed), and **W4** — real `.zmbc` containers built by the helper so
+  the parser and its CRC-32C checks run for real: tampered header CRC, tampered
+  ZIDX CRC, index/header count disagreement, bad version, zero dimensions,
+  truncation and non-`.zmbc` bytes are each rejected, and client-supplied
+  `total_gops` / `frame_count` / `width` / `height` are proven ignored in favour
+  of the file's.
+
+**Two properties of the doubles themselves are load-bearing:** the CRC oracle in
+`helpers.ts` is an *independent bitwise* implementation (the handler's is
+table-driven) pinned to the published `0xE3069283` check value, so a broken
+oracle cannot make every CRC assertion vacuously true; and `buildZmbc` emits a
+genuine container rather than stubbing the parser.
+
+Every guard is **mutation-verified** — reverting the tombstone check, the
+takeover rejection, the namespace check, the consumed-grant check, key
+namespacing, the content-type allowlist, the size cap, the thumbgrid target check,
+the grant INSERT, or the dot-collapse fix in `sanitizeFilename` each fails the
+suite.
+
+**Run:**
+```bash
+cd worker-ts && npx vitest run
+```
+
+> `tsc --noEmit` needs `skipLibCheck` (set in `worker-ts/tsconfig.json`): vitest's
+> bundled types reference NodeJS globals this project does not install, and adding
+> `@types/node` collides with `@cloudflare/workers-types` on `EventTarget`.
+
 ### Bash script tests (bats)
 
 Located in `tests/`. Pin the pure-bash helpers used by
@@ -792,6 +847,11 @@ cd zmbc-core/fuzz && cargo +nightly fuzz run fuzz_seekable_reader
 
 # ── TypeScript ──────────────────────────────────────────────
 cd zmbc-web-platform && npx vitest run
+
+# ── Cloudflare Worker (production API, 72 tests) ────────────
+cd worker-ts && npx vitest run
+cd worker-ts && npm run typecheck              # tsc --noEmit (needs skipLibCheck)
+cd worker-ts && npx wrangler deploy --dry-run --outdir dist   # asserts the W15 ratelimits binding survives
 ```
 
 ---
@@ -804,6 +864,19 @@ CI (`.github/workflows/ci.yml`) enforces fail-fast ordering:
 2. **fmt** — `cargo fmt --all -- --check`
 3. **build** — `cargo build --workspace --all-targets`
 4. **test** — `cargo test --workspace`
+
+Two further jobs run in parallel:
+
+- **`web`** — the platform app: wasm builds, `tsc --noEmit`, vite build, vitest,
+  Playwright (chromium + the `@matrix` cross-browser guard), then native-verify
+  the browser-encoded Opus capture with `zmbc-inspect validate`.
+- **`worker-ts`** — the **production Cloudflare Worker**: `npm ci`, `tsc
+  --noEmit`, `vitest run` (the 72 upload-security tests), and
+  `wrangler deploy --dry-run`. That last step is a canary, not ceremony: the
+  `[[ratelimits]]` binding implementing the W15 edge rate limiting is
+  **silently dropped** by wrangler < 4.36.0, which would take the limiter
+  offline with no error — the dry-run prints the resolved bindings, so a
+  disappeared `RATE_LIMITER` fails the job instead of production.
 
 E2E tests are `#[ignore]`d in CI — they require ffmpeg + generated fixtures.
 Fuzz targets are not run in CI (require nightly toolchain).

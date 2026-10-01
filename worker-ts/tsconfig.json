@@ -11,7 +11,14 @@
     "allowSyntheticDefaultImports": true,
     "forceConsistentCasingInFileNames": true,
     "resolveJsonModule": true,
-    "types": ["@cloudflare/workers-types"]
+    // Only the Workers runtime types — adding `@types/node` collides with
+    // them (both declare EventTarget/EventListener) and produces a wall of
+    // errors inside vitest's own .d.ts files.
+    "types": ["@cloudflare/workers-types"],
+    // Skip type-checking of dependency .d.ts files. vitest's bundled types
+    // reference NodeJS globals this project deliberately does not install;
+    // without this, `tsc --noEmit` reports errors in node_modules only.
+    "skipLibCheck": true
   },
   "include": ["src/**/*", "worker-configuration.d.ts"]
 }

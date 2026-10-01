@@ -1,0 +1,440 @@
+// POST /api/presign-upload — key policy (OPUS.md W5, W6, W3).
+//
+// The presign response is the only thing standing between a browser and a
+// signed PUT URL for an arbitrary R2 key. These tests pin the four
+// properties that make that safe:
+//
+//   1. keys are namespaced per user — a caller cannot name someone else's
+//      key, or any key outside their own namespace;
+//   2. the signature covers the EXACT key (not a `starts-with` prefix
+//      policy), so a granted upload cannot be redirected to another object;
+//   3. the content type is an exact-match allowlist (two entries);
+//   4. credentials missing → fail closed, never sign with empty keys.
+//
+// Plus the thumbgrid path, which is the one place a client *does* name a key
+// — and must therefore prove an existing pending grant for it.
+
+import { describe, it, expect, beforeEach, vi } from 'vitest';
+import { presignUpload } from '../presign';
+import { generateJWT } from '../auth';
+import {
+  D1Route,
+  FakeD1,
+  QUOTA_ROUTES,
+  SQL,
+  TEST_ORIGIN,
+  USER_A,
+  USER_B,
+  jsonRequest,
+  keyFor,
+  makeEnv,
+  pendingRow,
+} from './helpers';
+
+let tokenA: string;
+let tokenB: string;
+
+async function tokenFor(userId: string): Promise<string> {
+  const env = makeEnv({ d1: new FakeD1({ routes: [] }) });
+  return generateJWT(env, userId, `${userId}@example.test`, userId);
+}
+
+beforeEach(async () => {
+  tokenA = await tokenFor(USER_A);
+  tokenB = await tokenFor(USER_B);
+});
+
+interface PresignSetup {
+  routes?: D1Route[];
+  credentials?: { accessKeyId: string; secretAccessKey: string } | null;
+}
+
+function setup(opts: PresignSetup = {}) {
+  // The grant INSERT is on every success path, so it is routed by default;
+  // a test that omits it would trip the strict "no route" guard.
+  const d1 = new FakeD1({
+    routes: [
+      ...QUOTA_ROUTES,
+      { match: SQL.pendingInsert, rows: [] },
+      ...(opts.routes ?? []),
+    ],
+  });
+  const env = makeEnv({ d1, r2Credentials: opts.credentials });
+  return { d1, env };
+}
+
+const OCTET = 'application/octet-stream';
+
+async function post(env: ReturnType<typeof makeEnv>, body: unknown, token = tokenA) {
+  const res = await presignUpload(
+    jsonRequest('/api/presign-upload', { token, origin: TEST_ORIGIN, body }),
+    env
+  );
+  return { res, json: (await res.json()) as Record<string, unknown> };
+}
+
+// ── Auth + origin ──────────────────────────────────────────────────────────
+
+describe('presign auth', () => {
+  it('rejects a request with no bearer token', async () => {
+    const { env } = setup();
+    const res = await presignUpload(
+      jsonRequest('/api/presign-upload', { token: null, body: {} }),
+      env
+    );
+    expect(res.status).toBe(401);
+  });
+
+  it('rejects a token signed with a different secret', async () => {
+    const { env } = setup();
+    // A genuinely different secret — reusing TEST_JWT_SECRET here would mint a
+    // perfectly valid token and the assertion would pass for the wrong reason.
+    const foreignEnv = {
+      ...makeEnv({ d1: new FakeD1({ routes: [] }) }),
+      JWT_SECRET: 'a-completely-different-secret-of-32-plus-chars',
+    } as ReturnType<typeof makeEnv>;
+    const foreign = await generateJWT(foreignEnv, USER_A, 'a@b.test', 'a');
+    const { res } = await post(env, { filename: 'a.avi', file_size: 4096, content_type: OCTET }, foreign);
+    expect(res.status).toBe(401);
+  });
+
+  it('rejects an expired token', async () => {
+    const { env } = setup();
+    // `generateJWT` issues a 30-day TTL, so mint one and then step the clock
+    // past its `exp` (W13).
+    const stale = await generateJWT(env, USER_A, 'a@b.test', 'a');
+    vi.useFakeTimers();
+    try {
+      vi.setSystemTime(Date.now() + 31 * 24 * 3600 * 1000);
+      const { res } = await post(env, {
+        filename: 'a.avi',
+        file_size: 4096,
+        content_type: OCTET,
+      }, stale);
+      expect(res.status).toBe(401);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('rejects a request from a foreign origin (W14)', async () => {
+    const { env } = setup();
+    const res = await presignUpload(
+      jsonRequest('/api/presign-upload', {
+        token: tokenA,
+        origin: 'https://evil.example',
+        body: { filename: 'a.avi', file_size: 10, content_type: OCTET },
+      }),
+      env
+    );
+    expect(res.status).toBe(403);
+  });
+
+  it('accepts a request with no Origin header (non-browser client)', async () => {
+    const { env } = setup();
+    const { res } = await post(env, { filename: 'a.avi', file_size: 4096, content_type: OCTET });
+    expect(res.status).toBe(200);
+  });
+});
+
+// ── W5: the key is derived, never client-chosen ────────────────────────────
+
+describe('presign key policy', () => {
+  it('namespaces the key under the caller identity', async () => {
+    const { env } = setup();
+    const { res, json } = await post(env, {
+      filename: 'my capture.avi',
+      file_size: 4096,
+      content_type: OCTET,
+    });
+    expect(res.status).toBe(200);
+    expect(json.key).toMatch(new RegExp(`^lowres-stream/u/${USER_A}/`));
+    expect(json.key).toMatch(/\.zmbc$/);
+  });
+
+  it('ignores any key the client tries to supply', async () => {
+    const { env } = setup();
+    const { json } = await post(env, {
+      filename: 'a.avi',
+      file_size: 4096,
+      content_type: OCTET,
+      // Every one of these is attacker-controlled and must not reach the key.
+      key: `lowres-stream/u/${USER_B}/stolen.zmbc`,
+      object_key: 'lowres-stream/manifest.json',
+    });
+    expect(json.key).not.toContain('stolen');
+    expect(json.key).not.toContain('manifest.json');
+    expect(json.key).toContain(USER_A);
+  });
+
+  it('never lets a filename escape the user namespace', async () => {
+    const { env } = setup();
+    const { json } = await post(env, {
+      filename: '../../../../etc/passwd',
+      file_size: 4096,
+      content_type: OCTET,
+    });
+    const key = json.key as string;
+    expect(key).toMatch(new RegExp(`^lowres-stream/u/${USER_A}/[0-9a-f-]+-`));
+    // Exactly the namespace's own separators: no traversal segment, and no
+    // `..` (upload-complete rejects a key containing either, so a key that
+    // carried one could never be completed).
+    const stem = key.slice(`lowres-stream/u/${USER_A}/`.length);
+    expect(stem).not.toContain('..');
+    expect(stem).not.toContain('/');
+    expect(key.split('/')).toHaveLength(4);
+  });
+
+  it('strips a `.zmbc` extension so keys never double up', async () => {
+    const { env } = setup();
+    const { json } = await post(env, {
+      filename: 'clip.zmbc',
+      file_size: 4096,
+      content_type: OCTET,
+    });
+    expect(json.key).toMatch(/-clip\.zmbc$/);
+    expect(json.key).not.toMatch(/\.zmbc\.zmbc$/);
+  });
+
+  it('gives two uploads distinct keys (uuid prefix)', async () => {
+    const { env } = setup();
+    const first = await post(env, { filename: 'a.avi', file_size: 4096, content_type: OCTET });
+    const second = await post(env, { filename: 'a.avi', file_size: 4096, content_type: OCTET });
+    expect(first.json.key).not.toBe(second.json.key);
+  });
+
+  it('issues a PUT against the exact key, with no prefix policy', async () => {
+    const { env } = setup();
+    const { json } = await post(env, { filename: 'a.avi', file_size: 4096, content_type: OCTET });
+    const url = new URL(json.url as string);
+
+    expect(json.method).toBe('PUT');
+    expect(url.pathname).toBe(`/zmbc-media/${json.key}`);
+    // SigV4 query auth only — a `policy` document would imply a prefix grant.
+    expect(url.searchParams.get('X-Amz-Algorithm')).toBe('AWS4-HMAC-SHA256');
+    expect(url.searchParams.get('X-Amz-SignedHeaders')).toBe('host');
+    expect(url.searchParams.get('X-Amz-Signature')).toMatch(/^[0-9a-f]{64}$/);
+    expect(url.searchParams.has('policy')).toBe(false);
+    expect(url.search).not.toContain('starts-with');
+  });
+
+  it('binds the signature to the key — a different key yields a different signature', async () => {
+    const { env } = setup();
+    const first = await post(env, { filename: 'a.avi', file_size: 4096, content_type: OCTET });
+    const second = await post(env, { filename: 'b.avi', file_size: 4096, content_type: OCTET });
+    const sigOf = (u: string) => new URL(u).searchParams.get('X-Amz-Signature');
+    expect(sigOf(first.json.url as string)).not.toBe(sigOf(second.json.url as string));
+  });
+
+  it('derives thumbgrid_key from the granted video key', async () => {
+    const { env } = setup();
+    const { json } = await post(env, { filename: 'a.avi', file_size: 4096, content_type: OCTET });
+    const key = json.key as string;
+    expect(json.thumbgrid_key).toBe(`${key.slice(0, -'.zmbc'.length)}-thumbgrid.avif`);
+  });
+});
+
+// ── W6: wire contract ──────────────────────────────────────────────────────
+
+describe('presign request validation', () => {
+  it('accepts camelCase fields as well as snake_case', async () => {
+    const { env } = setup();
+    const { res } = await post(env, { filename: 'a.avi', fileSize: 4096, contentType: OCTET });
+    expect(res.status).toBe(200);
+  });
+
+  it('allows exactly two content types', async () => {
+    // `image/avif` is only meaningful as a thumbgrid sidecar, so it must name
+    // an owned `.zmbc` video key — a bare filename is correctly refused.
+    const { env } = setup({ routes: [{ match: SQL.pendingGrantForThumbgrid, rows: [{ '1': 1 }] }] });
+    const octet = await post(env, {
+      filename: 'a.avi',
+      file_size: 4096,
+      content_type: OCTET,
+    });
+    expect(octet.res.status).toBe(200);
+
+    const avif = await post(env, {
+      filename: keyFor(USER_A),
+      file_size: 4096,
+      content_type: 'image/avif',
+    });
+    expect(avif.res.status).toBe(200);
+  });
+
+  it('refuses any other content type', async () => {
+    const { env } = setup();
+    for (const ct of ['text/html', 'image/png', 'application/json', 'text/plain']) {
+      const { res, json } = await post(env, { filename: 'a.avi', file_size: 4096, content_type: ct });
+      expect(res.status, ct).toBe(400);
+      expect(json.error).toBe('content type not allowed');
+    }
+  });
+
+  it('does not accept a content-type prefix or suffix match', async () => {
+    const { env } = setup();
+    // An allowlist checked with `startsWith` would let both of these through.
+    for (const ct of ['application/octet-stream-evil', 'x-application/octet-stream']) {
+      const { res } = await post(env, { filename: 'a.avi', file_size: 4096, content_type: ct });
+      expect(res.status, ct).toBe(400);
+    }
+  });
+
+  it('rejects a size above the cap that upload-complete enforces', async () => {
+    const { env } = setup();
+    const { res, json } = await post(env, {
+      filename: 'a.avi',
+      file_size: 64 * 1024 * 1024 + 1,
+      content_type: OCTET,
+    });
+    expect(res.status).toBe(400);
+    expect(json.error).toBe('file size out of range');
+    expect(json.max).toBe(64 * 1024 * 1024);
+  });
+
+  it('rejects a zero or negative size', async () => {
+    const { env } = setup();
+    for (const size of [0, -1]) {
+      const { res } = await post(env, { filename: 'a.avi', file_size: size, content_type: OCTET });
+      expect(res.status, String(size)).toBe(400);
+    }
+  });
+
+  it('rejects a non-numeric size', async () => {
+    const { env } = setup();
+    for (const size of ['big', null, undefined, {}]) {
+      const { res } = await post(env, { filename: 'a.avi', file_size: size, content_type: OCTET });
+      expect(res.status, JSON.stringify(size)).toBe(400);
+    }
+  });
+
+  it('rejects an empty filename', async () => {
+    const { env } = setup();
+    for (const name of ['', '!!!', '///']) {
+      const { res } = await post(env, { filename: name, file_size: 4096, content_type: OCTET });
+      expect(res.status, JSON.stringify(name)).toBe(400);
+    }
+  });
+
+  it('fails closed when R2 credentials are absent (W6)', async () => {
+    const { env } = setup({ credentials: null });
+    await expect(
+      presignUpload(
+        jsonRequest('/api/presign-upload', {
+          token: tokenA,
+          origin: TEST_ORIGIN,
+          body: { filename: 'a.avi', file_size: 4096, content_type: OCTET },
+        }),
+        env
+      )
+    ).rejects.toThrow(/credentials/i);
+  });
+});
+
+// ── W3: every grant is recorded ────────────────────────────────────────────
+
+describe('presign records the pending_uploads grant', () => {
+  it('inserts a grant for the exact key it signed', async () => {
+    const { env, d1 } = setup();
+    const { json } = await post(env, { filename: 'a.avi', file_size: 4096, content_type: OCTET });
+    const key = json.key as string;
+
+    const insert = d1.executed.find((s) => SQL.pendingInsert.test(s.sql));
+    expect(insert).toBeDefined();
+    expect(insert?.params[0]).toBe(key);
+    expect(insert?.params[1]).toBe(USER_A);
+    expect(Number(insert?.params[3])).toBeGreaterThan(Math.floor(Date.now() / 1000));
+  });
+
+  it('re-arms a consumed grant rather than failing the upsert', async () => {
+    const { env, d1 } = setup();
+    await post(env, { filename: 'a.avi', file_size: 4096, content_type: OCTET });
+    const insert = d1.executed.find((s) => SQL.pendingInsert.test(s.sql));
+    // The ON CONFLICT branch must clear `consumed`, or a replayed key could
+    // never be re-uploaded.
+    expect(insert?.sql).toMatch(/ON CONFLICT\(key\) DO UPDATE SET/i);
+    expect(insert?.sql).toMatch(/consumed = 0/i);
+  });
+});
+
+// ── Thumbgrids: the one path where the client names the key ────────────────
+
+describe('presign thumbgrid targeting', () => {
+  /** The caller holds a live grant for the video being sidecarred. */
+  const granted = (): D1Route => ({
+    match: SQL.pendingGrantForThumbgrid,
+    rows: [{ '1': 1 }],
+  });
+
+  it('issues a thumbgrid key beside the video the caller owns', async () => {
+    const videoKey = keyFor(USER_A);
+    const { env } = setup({ routes: [granted()] });
+    const { res, json } = await post(env, {
+      filename: videoKey,
+      file_size: 8192,
+      content_type: 'image/avif',
+    });
+    expect(res.status).toBe(200);
+    expect(json.key).toBe(`${videoKey.slice(0, -'.zmbc'.length)}-thumbgrid.avif`);
+  });
+
+  it('refuses a thumbgrid for a key in another user namespace', async () => {
+    const { env } = setup({ routes: [granted()] });
+    const { res, json } = await post(env, {
+      filename: keyFor(USER_B),
+      file_size: 8192,
+      content_type: 'image/avif',
+    });
+    expect(res.status).toBe(400);
+    expect(json.error).toBe('invalid thumbgrid target');
+  });
+
+  it('refuses a thumbgrid for a video with no pending grant', async () => {
+    const { env } = setup({ routes: [{ match: SQL.pendingGrantForThumbgrid, rows: [] }] });
+    const { res, json } = await post(env, {
+      filename: keyFor(USER_A),
+      file_size: 8192,
+      content_type: 'image/avif',
+    });
+    expect(res.status).toBe(403);
+    expect(json.error).toBe('no pending upload for this key');
+  });
+
+  it('refuses a non-.zmbc thumbgrid target', async () => {
+    const { env } = setup({ routes: [granted()] });
+    const { res } = await post(env, {
+      filename: `${keyFor(USER_A)}-thumbgrid.avif`,
+      file_size: 8192,
+      content_type: 'image/avif',
+    });
+    expect(res.status).toBe(400);
+  });
+
+  it('does not let a thumbgrid request write outside the namespace', async () => {
+    const videoKey = keyFor(USER_A);
+    const { env } = setup({ routes: [granted()] });
+    const { json } = await post(env, {
+      filename: videoKey,
+      file_size: 8192,
+      content_type: 'image/avif',
+    });
+    expect(json.key).toMatch(new RegExp(`^lowres-stream/u/${USER_A}/`));
+  });
+});
+
+// ── Fake D1 self-check ─────────────────────────────────────────────────────
+// If the doubles themselves were wrong, every assertion above could pass for
+// the wrong reason. These two pin the harness.
+
+describe('test harness sanity', () => {
+  it('the fake D1 throws on an unrouted query', async () => {
+    const d1 = new FakeD1({ routes: [] });
+    expect(() => d1.exec('SELECT * FROM nowhere', [])).toThrow(/no route/i);
+  });
+
+  it('pendingRow defaults describe an unconsumed live grant', () => {
+    const row = pendingRow();
+    expect(row.consumed).toBe(0);
+    expect(Number(row.expires_at)).toBeGreaterThan(Math.floor(Date.now() / 1000));
+  });
+});
