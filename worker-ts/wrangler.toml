@@ -6,13 +6,12 @@ compatibility_date = "2024-11-01"
 # bound the same D1 + R2 with different password hashing, admin-role and
 # delete semantics; it has been retired and deleted.
 #
-# INGRESS: still `*.workers.dev`, deliberately. No custom domain (or route) is
-# declared here, so `workers_dev = false` would leave the worker with NO
-# ingress at all and the API would 404 on deploy. Flipping this to `false` is
-# the intended W18 hardening — it keeps the zone WAF and rate rules in front of
-# the API instead of leaving workers.dev as a bypass — but it must land
-# together with a `routes`/`custom_domain` entry, in the same commit.
-workers_dev = true
+# INGRESS: custom domain `api.lowres.stream` (proxied, WAF + rate rules in front).
+# `workers_dev = false` disables the workers.dev bypass.
+workers_dev = false
+
+# Custom domain added via: wrangler custom-domains add api.lowres.stream --name lowres-stream
+# Or Cloudflare Dashboard: Workers & Pages → lowres-stream → Triggers → Custom Domains
 
 # W18: node_compat was removed in wrangler v4 and the code uses no node
 # built-ins (verified — WebCrypto + Uint8Array only).
