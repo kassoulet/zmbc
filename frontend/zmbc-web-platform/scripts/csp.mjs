@@ -72,7 +72,9 @@ export function buildCsp(extraSources = []) {
     "default-src 'self'",
     // `wasm-unsafe-eval` allows WebAssembly.instantiate from bytes only —
     // JS eval()/new Function() remain forbidden.
-    `script-src 'self' 'wasm-unsafe-eval' ${inlineScriptHashes().join(" ")}`,
+    // 'unsafe-inline' + static.cloudflareinsights.com for Cloudflare Insights beacon
+    // (injected when [observability] enabled in Workers/Pages).
+    `script-src 'self' 'wasm-unsafe-eval' 'unsafe-inline' https://static.cloudflareinsights.com ${inlineScriptHashes().join(" ")}`,
     // Vite's theme handling and the framework's own inline style attributes
     // need 'unsafe-inline'; remote stylesheets stay pinned to Google Fonts.
     "style-src 'self' 'unsafe-inline' https://fonts.googleapis.com",

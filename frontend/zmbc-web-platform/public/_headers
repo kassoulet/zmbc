@@ -23,7 +23,7 @@
   # is then inert. When the header is absent (this file honoured) the meta is
   # also absent (meta is only injected into index.html at build; the header
   # here covers it). One policy, two delivery mechanisms.
-  Content-Security-Policy: default-src 'self'; script-src 'self' 'wasm-unsafe-eval' 'sha256-hFNgcLd1S33cVh2NDjN3xYoJUhDq26/Q+RjXhxXfO04='; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; font-src 'self' https://fonts.gstatic.com; img-src 'self' data: blob:; media-src 'self' blob:; connect-src 'self' blob: wasm: https://api.pouet.net; object-src 'none'; base-uri 'none'; form-action 'self'; frame-ancestors 'self'
+  Content-Security-Policy: default-src 'self'; script-src 'self' 'wasm-unsafe-eval' 'unsafe-inline' https://static.cloudflareinsights.com 'sha256-hFNgcLd1S33cVh2NDjN3xYoJUhDq26/Q+RjXhxXfO04='; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; font-src 'self' https://fonts.gstatic.com; img-src 'self' data: blob:; media-src 'self' blob:; connect-src 'self' blob: wasm: https://api.pouet.net; object-src 'none'; base-uri 'none'; form-action 'self'; frame-ancestors 'self'
 
 # Vite emits content-hashed filenames under /assets, so they can be cached
 # indefinitely. Everything else (index.html, the manifest placeholder) must be
