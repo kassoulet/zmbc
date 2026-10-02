@@ -46,7 +46,7 @@ database_name = "zmbc-catalog"
 database_id = "ecaf75b8-76c9-46da-8623-8fc52115c75d"
 
 [observability]
-enabled = true
+enabled = false
 
 # Environment variables (can be overridden by secrets)
 [vars]
