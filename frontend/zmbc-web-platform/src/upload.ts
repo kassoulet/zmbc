@@ -608,33 +608,12 @@ const TEMPLATE = `
                     <input type="text" id="meta-platform" class="studio-input" placeholder="e.g. MS-DOS, Amiga, C64" />
                   </div>
                   <div class="studio-field">
-                    <label class="studio-label">Visibility</label>
-                    <div class="visibility-selector" id="visibility-selector">
-                      <label class="visibility-option" data-value="public">
-                        <input type="radio" name="meta-visibility" value="public" checked />
-                        <span class="vis-icon">🌐</span>
-                        <div class="vis-info">
-                          <span class="vis-label">Public</span>
-                          <span class="vis-desc">Shown to everyone on the browse page</span>
-                        </div>
-                      </label>
-                      <label class="visibility-option" data-value="unlisted">
-                        <input type="radio" name="meta-visibility" value="unlisted" />
-                        <span class="vis-icon">🔗</span>
-                        <div class="vis-info">
-                          <span class="vis-label">Unlisted</span>
-                          <span class="vis-desc">Hidden from browse, accessible via direct link</span>
-                        </div>
-                      </label>
-                      <label class="visibility-option" data-value="private">
-                        <input type="radio" name="meta-visibility" value="private" />
-                        <span class="vis-icon">🔒</span>
-                        <div class="vis-info">
-                          <span class="vis-label">Private</span>
-                          <span class="vis-desc">Hidden everywhere (requires direct URL access)</span>
-                        </div>
-                      </label>
-                    </div>
+                    <label for="meta-visibility" class="studio-label">Visibility</label>
+                    <select id="meta-visibility" class="studio-select">
+                      <option value="public" selected>🌐 Public — shown to everyone on the browse page</option>
+                      <option value="unlisted">🔗 Unlisted — hidden from browse, accessible via direct link</option>
+                      <option value="private">🔒 Private — hidden everywhere (requires direct URL access)</option>
+                    </select>
                   </div>
                 </div>
               </div>
@@ -2088,10 +2067,8 @@ function buildMetaPayload(): Record<string, unknown> {
   if (type) payload.type = type;
 
   // Visibility
-  const visRadio = document.querySelector(
-    '#visibility-selector input[name="meta-visibility"]:checked'
-  ) as HTMLInputElement | null;
-  if (visRadio?.value) payload.visibility = visRadio.value;
+  const visSelect = document.getElementById("meta-visibility") as HTMLSelectElement | null;
+  if (visSelect?.value) payload.visibility = visSelect.value;
 
   // Release details
   const releaseDate = getVal("meta-release-date");
