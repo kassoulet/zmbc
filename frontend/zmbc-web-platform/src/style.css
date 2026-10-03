@@ -10,6 +10,7 @@
   --accent: #d4943a;
   --accent-hover: #e0a84c;
   --error: #cc4444;
+  --backdrop: rgba(0, 0, 0, 0.55);
   --font-mono: 'Courier New', Courier, monospace;
   --font-pixel: 'Bitcount Grid Double', 'Courier New', monospace;
 }
@@ -24,6 +25,7 @@
   --text-muted: #888888;
   --accent: #d4943a;
   --accent-hover: #e0a84c;
+  --backdrop: rgba(0, 0, 0, 0.7);
 }
 
 /* ── Menu button (hamburger) ───────────────────────────────────────── */
@@ -6453,7 +6455,7 @@ html.colour-rainbow {
   position: fixed;
   inset: 0;
   z-index: 10000;
-  background: rgba(0, 0, 0, 0.6);
+  background: var(--backdrop);
   display: flex;
   align-items: center;
   justify-content: center;
@@ -6730,7 +6732,7 @@ html.colour-rainbow {
   position: fixed;
   inset: 0;
   z-index: 9999;
-  background: rgba(0, 0, 0, 0.5);
+  background: var(--backdrop);
   display: flex;
   align-items: center;
   justify-content: center;
