@@ -18,7 +18,7 @@ import { escapeHtml } from "zmbc-web-player-shared/dom";
 import { formatSize, setupDropZone } from "zmbc-web-player-shared/dom-helpers";
 import { navigate } from "./router";
 import { getCurrentUser, renderAuthButton } from "./auth";
-import { resolveLinkUrl, resolveMediaUrl, uploadEndpoint, uploadToken } from "./media-base";
+import { resolveLinkUrl, resolveMediaUrl, uploadEndpoint, uploadToken, uploadBucket, mediaBase, linkBase, apiBase } from "./media-base";
 import {
   audioCodecMode,
   compressionMode,
@@ -39,6 +39,14 @@ import {
 } from "zmbc-web-player-shared/gop-stats";
 import { metaEntriesFromPayload, withMetaChunk } from "zmbc-web-player-shared/meta-stamp";
 import { dbg } from "./debug";
+
+// Build-time values injected by Vite's `define` (same as media-base.ts)
+declare const __ZMBC_MEDIA_BASE_URL__: string;
+declare const __ZMBC_CDN_BASE_URL__: string;
+declare const __ZMBC_S3_UPLOAD_URL__: string;
+declare const __ZMBC_S3_UPLOAD_BUCKET__: string;
+declare const __ZMBC_S3_UPLOAD_TOKEN__: string;
+declare const __ZMBC_API_BASE_URL__: string;
 
 /**
  * How much of a `.zmbc` to read for inspection.
@@ -185,6 +193,37 @@ export async function renderUpload(container: HTMLElement): Promise<void> {
   state.flacLevel = transcodeSettings.flacLevel;
   state.opusBitrate = transcodeSettings.opusBitrate;
   container.innerHTML = TEMPLATE;
+
+  // Populate debug panel with environment variables
+  const debugPanel = document.getElementById("upload-debug-panel");
+  const debugVars = document.getElementById("upload-debug-vars");
+  if (debugPanel && debugVars) {
+    const vars = {
+      "ZMBC_S3_UPLOAD_URL (window)": window.ZMBC_S3_UPLOAD_URL ?? "(not set)",
+      "ZMBC_S3_UPLOAD_URL (build)": (typeof __ZMBC_S3_UPLOAD_URL__ === "string" ? __ZMBC_S3_UPLOAD_URL__ : "(not set)"),
+      "ZMBC_S3_UPLOAD_BUCKET (window)": window.ZMBC_S3_UPLOAD_BUCKET ?? "(not set)",
+      "ZMBC_S3_UPLOAD_BUCKET (build)": (typeof __ZMBC_S3_UPLOAD_BUCKET__ === "string" ? __ZMBC_S3_UPLOAD_BUCKET__ : "(not set)"),
+      "ZMBC_CDN_BASE_URL (window)": window.ZMBC_CDN_BASE_URL ?? "(not set)",
+      "ZMBC_CDN_BASE_URL (build)": (typeof __ZMBC_CDN_BASE_URL__ === "string" ? __ZMBC_CDN_BASE_URL__ : "(not set)"),
+      "ZMBC_MEDIA_BASE_URL (window)": window.ZMBC_MEDIA_BASE_URL ?? "(not set)",
+      "ZMBC_MEDIA_BASE_URL (build)": (typeof __ZMBC_MEDIA_BASE_URL__ === "string" ? __ZMBC_MEDIA_BASE_URL__ : "(not set)"),
+      "ZMBC_API_BASE_URL (window)": window.ZMBC_API_BASE_URL ?? "(not set)",
+      "ZMBC_API_BASE_URL (build)": (typeof __ZMBC_API_BASE_URL__ === "string" ? __ZMBC_API_BASE_URL__ : "(not set)"),
+      "uploadEndpoint()": uploadEndpoint(),
+      "uploadBucket()": uploadBucket(),
+      "mediaBase()": mediaBase(),
+      "linkBase()": linkBase(),
+      "apiBase()": apiBase(),
+    };
+    debugVars.textContent = Object.entries(vars).map(([k, v]) => `${k}: ${v}`).join("\n");
+    // Toggle with Ctrl+Shift+D
+    document.addEventListener("keydown", (e) => {
+      if (e.ctrlKey && e.shiftKey && e.key === "D") {
+        e.preventDefault();
+        debugPanel.hidden = !debugPanel.hidden;
+      }
+    });
+  }
 
   // Render auth button in header
   const authBtnContainer = document.getElementById("upload-auth-btn");
@@ -424,6 +463,14 @@ const TEMPLATE = `
   </header>
 
   <div class="upload-content" id="upload-content">
+    <!-- Debug panel (hidden by default, toggle with Ctrl+Shift+D) -->
+    <div id="upload-debug-panel" class="upload-debug-panel" hidden>
+      <details>
+        <summary>🔧 Debug: Environment Variables</summary>
+        <pre id="upload-debug-vars" style="font-size:11px;background:var(--bg);padding:8px;border:1px solid var(--border);border-radius:4px;overflow:auto;max-height:200px"></pre>
+      </details>
+    </div>
+
     <div class="upload-tagline">
       Upload your .zmbc or .avi captures to lowres.stream.
     </div>
