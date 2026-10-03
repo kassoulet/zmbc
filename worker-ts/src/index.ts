@@ -66,15 +66,6 @@ app.use('/api/*', async (c, next) => {
   }
 });
 
-// CSP for observability beacon (injected when [observability] enabled = true)
-app.use('*', async (c, next) => {
-  await next();
-  c.res.headers.set(
-    'Content-Security-Policy',
-    "script-src 'self' 'wasm-unsafe-eval' 'unsafe-inline' https://static.cloudflareinsights.com; object-src 'none'"
-  );
-});
-
 // Health check
 app.get('/', (c) => c.text('zmbc-worker TypeScript up'));
 app.get('/health', (c) => c.text('ok'));
