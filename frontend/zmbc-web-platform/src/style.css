@@ -11,6 +11,7 @@
   --accent-hover: #e0a84c;
   --error: #cc4444;
   --backdrop: rgba(0, 0, 0, 0.55);
+  --shadow-modal: rgba(0, 0, 0, 0.35);
   --font-mono: 'Courier New', Courier, monospace;
   --font-pixel: 'Bitcount Grid Double', 'Courier New', monospace;
 }
@@ -26,6 +27,7 @@
   --accent: #d4943a;
   --accent-hover: #e0a84c;
   --backdrop: rgba(0, 0, 0, 0.7);
+  --shadow-modal: rgba(0, 0, 0, 0.5);
 }
 
 /* ── Menu button (hamburger) ───────────────────────────────────────── */
@@ -6475,7 +6477,7 @@ html.colour-rainbow {
   width: 90%;
   max-height: 85vh;
   overflow-y: auto;
-  box-shadow: 0 24px 64px rgba(0, 0, 0, 0.5);
+  box-shadow: 0 24px 64px var(--shadow-modal);
   animation: modalSlideIn 0.2s ease;
 }
 
@@ -6747,7 +6749,7 @@ html.colour-rainbow {
   max-width: 380px;
   width: 90%;
   text-align: center;
-  box-shadow: 0 24px 64px rgba(0, 0, 0, 0.5);
+  box-shadow: 0 24px 64px var(--shadow-modal);
   animation: modalSlideIn 0.2s ease;
   display: flex;
   flex-direction: column;
