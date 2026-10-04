@@ -1598,6 +1598,7 @@ function getAuthToken(): string | null {
 /** `Authorization: Bearer <JWT>` header for the Worker presign endpoint. */
 function presignAuthHeaders(): Record<string, string> {
   const token = getAuthToken();
+  dbg(`[upload] Auth token from localStorage: ${token ? token.slice(0, 20) + "..." : "(null)"}`);
   return token ? { Authorization: `Bearer ${token}` } : {};
 }
 
@@ -1643,10 +1644,12 @@ async function uploadToS3(): Promise<void> {
   let presignedFields: Record<string, string> = {};
 
   try {
+    const authHeaders = presignAuthHeaders();
+    dbg(`[upload] Request headers: ${JSON.stringify(authHeaders)}`);
     dbg("[upload] Requesting presigned POST token…");
     const resp = await fetch(uploadUrl, {
       method: "POST",
-      headers: { "Content-Type": "application/json", ...presignAuthHeaders() },
+      headers: { "Content-Type": "application/json", ...authHeaders },
       body: JSON.stringify({
         filename: sanitizeFilename(fileName),
         fileSize,
@@ -1658,6 +1661,7 @@ async function uploadToS3(): Promise<void> {
 
     if (!resp.ok) {
       const text = await resp.text().catch(() => "");
+      dbg(`[upload] Presign failed: HTTP ${resp.status}, response: ${text}`);
       throw new Error(`Presigned POST request failed (HTTP ${resp.status}): ${text}`);
     }
 
