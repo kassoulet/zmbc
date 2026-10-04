@@ -398,7 +398,6 @@ export async function loginWithWorker(email: string, password: string): Promise<
   const response = await fetch(`${base}/api/auth/login`, {
     method: "POST",
     headers: { "Content-Type": "application/json" },
-    credentials: "include", // Include CSRF cookie
     body: JSON.stringify({ email, password }),
   });
   
