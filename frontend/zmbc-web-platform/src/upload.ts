@@ -1584,11 +1584,14 @@ async function startUpload(): Promise<void> {
 
 // ── S3 Upload (Presigned POST) ────────────────────────────────────────
 
-/** `Authorization: Bearer` header for the presign relay, when a token is
- *  configured (the relay's write endpoints are token-gated; see
- *  backend/zmbc-s3-presign). Empty object = no auth (local dev). */
+/** JWT from the auth session for the Worker presign endpoint. */
+function getAuthToken(): string | null {
+  try { return localStorage.getItem("zmbc-auth-token"); } catch { return null; }
+}
+
+/** `Authorization: Bearer <JWT>` header for the Worker presign endpoint. */
 function presignAuthHeaders(): Record<string, string> {
-  const token = uploadToken();
+  const token = getAuthToken();
   return token ? { Authorization: `Bearer ${token}` } : {};
 }
 
