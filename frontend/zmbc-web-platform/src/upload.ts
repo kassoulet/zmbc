@@ -17,7 +17,7 @@ import { HeaderInfo } from "zmbc-web-player-shared/decoder";
 import { escapeHtml } from "zmbc-web-player-shared/dom";
 import { formatSize, setupDropZone } from "zmbc-web-player-shared/dom-helpers";
 import { navigate } from "./router";
-import { getCurrentUser, renderAuthButton } from "./auth";
+import { getCurrentUser, renderAuthButton, requireAuth } from "./auth";
 import { resolveLinkUrl, resolveMediaUrl, uploadEndpoint, uploadToken, uploadBucket, mediaBase, linkBase, apiBase } from "./media-base";
 import {
   audioCodecMode,
@@ -1549,6 +1549,12 @@ function failAviTranscode(message: string): void {
 
 async function startUpload(): Promise<void> {
   if (!state.file || state.uploading) return;
+
+  // Require authentication for upload
+  const uploadContent = document.getElementById("upload-content")!;
+  const allowed = await requireAuth(uploadContent, "upload videos");
+  if (!allowed) return;
+
   state.uploading = true;
   state.progress = 0;
   state.result = "idle";
