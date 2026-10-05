@@ -266,6 +266,13 @@ version. (`zmbc-worker` — the retired Rust Cloudflare Worker — was removed
 
 ### Fixed
 
+- **Worker-catalog videos failed with "No seek index found" (2026-10-05).**
+  `fetchWorkerCatalog` used the bare object key as the entry URL, so the
+  player fetched `lowres.stream/lowres-stream/…zmbc` same-origin and got the
+  Pages SPA fallback (`200 text/html`) instead of the video. Entry `url` and
+  `thumbnail` are now resolved against the media base, as the static
+  manifest path already did.
+
 - **Auth buttons rendered as white UA buttons; links used UA blue
   (2026-10-05).** The Auth UI block of `style.css` had been pasted inside
   an open `@media (max-width: 400px)`, so the sign-in, avatar, dropdown

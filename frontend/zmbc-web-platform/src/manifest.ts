@@ -284,6 +284,9 @@ async function fetchWorkerCatalog(): Promise<Manifest> {
   const limit = 200;
   let total = 0;
   let catalogVersion = 1;
+  // Object keys are bucket-relative: resolve them against the media base
+  // like fetchManifest does, or a same-origin SPA fallback (HTML) is fetched.
+  const base = mediaBase() || window.location.origin;
   
   do {
     const url = `${catalogUrl}?limit=${limit}&offset=${offset}`;
@@ -305,11 +308,11 @@ async function fetchWorkerCatalog(): Promise<Manifest> {
       
       // Convert Worker entry to ManifestEntry
       const manifestEntry: ManifestEntry = {
-        url: entry.object_key,
+        url: join(base, entry.object_key),
         id: entry.id,
         title: entry.title,
         description: entry.description,
-        thumbnail: entry.thumbnail,
+        thumbnail: entry.thumbnail ? join(base, entry.thumbnail) : undefined,
         thumbnailGop: entry.thumbnail_gop,
         thumbnailKeyframe: entry.thumbnail_keyframe,
         tags: entry.tags,
@@ -337,9 +340,6 @@ async function fetchWorkerCatalog(): Promise<Manifest> {
     
     offset += limit;
   } while (offset < total);
-  
-  // Use the first entry's base URL or derive from media base
-  const base = mediaBase() || window.location.origin;
   
   return {
     version: MANIFEST_VERSION,

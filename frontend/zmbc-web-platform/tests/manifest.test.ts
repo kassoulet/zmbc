@@ -308,3 +308,32 @@ describe("entryGroups", () => {
     ]);
   });
 });
+
+// ═══════════════════════════════════════════════════════════════════
+describe("loadManifest (Worker catalog)", () => {
+  afterEach(() => {
+    delete (window as any).ZMBC_API_BASE_URL;
+    delete (window as any).ZMBC_MEDIA_BASE_URL;
+  });
+
+  it("resolves bare object keys against the media base", async () => {
+    // A bare key fetched same-origin hits the SPA fallback (200 text/html),
+    // which the streaming decoder reports as "No seek index found".
+    (window as any).ZMBC_API_BASE_URL = "https://api.example";
+    (window as any).ZMBC_MEDIA_BASE_URL = "https://media.example";
+    stubFetch({
+      total: 1,
+      catalog_version: 1,
+      entries: [{
+        object_key: "lowres-stream/u/user_a/x.zmbc",
+        thumbnail: "lowres-stream/u/user_a/x-thumbgrid.avif",
+        title: "x",
+        visibility: "public",
+      }],
+    });
+
+    const [entry] = (await loadManifest()).entries;
+    expect(entry.url).toBe("https://media.example/lowres-stream/u/user_a/x.zmbc");
+    expect(entry.thumbnail).toBe("https://media.example/lowres-stream/u/user_a/x-thumbgrid.avif");
+  });
+});
