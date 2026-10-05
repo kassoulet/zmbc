@@ -41,8 +41,8 @@ bucket_name = "zmbc-media"
 # D1: catalog write-through
 [[d1_databases]]
 binding = "ZMBC_D1"
-database_name = "zmbc-catalog"
-database_id = "ecaf75b8-76c9-46da-8623-8fc52115c75d"
+database_name = "lowres-stream-metadata"
+database_id = "00000000-0000-0000-0000-000000000000"
 
 [observability]
 enabled = false
