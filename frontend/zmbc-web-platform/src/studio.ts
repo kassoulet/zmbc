@@ -22,7 +22,7 @@ import { Decoder, HeaderInfo } from "zmbc-web-player-shared/decoder";
 import { pixelFormatLabel, audioLabel, compressionLabel } from "zmbc-web-player-shared/format-helpers";
 import { navigate } from "./router";
 import { autoLoginStudioEditor, configuredStudioEditor, requireAuth, getCurrentUser, renderAuthButton } from "./auth";
-import { linkBase, mediaBase, uploadEndpoint, uploadToken, apiBase } from "./media-base";
+import { linkBase, mediaBase, uploadEndpoint, uploadToken, apiBase, objectKeyFromUrl } from "./media-base";
 import { PouetSearch, type PouetCandidate } from "zmbc-web-player-shared/pouet";
 import {
   loadServerThumbgrid,
@@ -621,14 +621,13 @@ const TEMPLATE = `
 
 async function loadMetaFromCatalog(): Promise<void> {
   // Extract object key from the .zmbc URL
-  const objectKey = state.url.split("/").pop()?.replace(/\.zmbc$/i, "") || "";
-  const fullKey = `lowres-stream/${objectKey}.zmbc`;
+  const fullKey = objectKeyFromUrl(state.url);
   
   const api = apiBase();
   if (api) {
     try {
       // Fetch from Worker catalog API
-      const resp = await fetch(`${api}/api/catalog?q=${encodeURIComponent(fullKey)}&limit=1`, {
+      const resp = await fetch(`${api}/api/catalog?key=${encodeURIComponent(fullKey)}&limit=1`, {
         signal: AbortSignal.timeout(TIMEOUT_META_SIDECAR),
       });
       if (resp.ok) {
@@ -1180,8 +1179,7 @@ async function saveMeta(): Promise<void> {
     const payload = buildMetaPayload();
     
     // Get the object key from the URL
-    const objectKey = state.url.split("/").pop()?.replace(/\.zmbc$/i, "") || "";
-    const fullKey = `lowres-stream/${objectKey}.zmbc`;
+    const fullKey = objectKeyFromUrl(state.url);
     
     const api = apiBase();
     if (!api) {

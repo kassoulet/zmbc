@@ -266,6 +266,13 @@ version. (`zmbc-worker` — the retired Rust Cloudflare Worker — was removed
 
 ### Fixed
 
+- **Studio catalog lookup hit D1's 50-byte LIKE cap (2026-10-05).**
+  `#/studio` searched `/api/catalog?q=<full object key>`, a ~120-byte LIKE
+  pattern D1 rejects ("pattern too complex"), and rebuilt the key from the
+  basename, dropping `u/<user>/`. `/api/catalog` now takes an exact `key=`
+  filter and 400s an over-long `q`; studio derives the key from the URL
+  path (`objectKeyFromUrl`) for both load and save.
+
 - **upload-complete 500 "catalog write failed" (2026-10-05).** The Worker
   inserts `catalog.created_at` (and the admin list sorts on it), but the
   column was missing from `docs/schema.sql`; it is now declared. Apply to

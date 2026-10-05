@@ -107,6 +107,14 @@ export function mediaBase(): string {
  */
 export const MANIFEST_PATH = "lowres-stream/manifest.json";
 
+/** Bucket object key of a media URL: its path from the `lowres-stream/`
+ *  prefix on, so per-user keys (`lowres-stream/u/<user>/…`) survive. */
+export function objectKeyFromUrl(url: string): string {
+  const path = decodeURIComponent(new URL(url, location.href).pathname);
+  const i = path.indexOf("lowres-stream/");
+  return i >= 0 ? path.slice(i) : `lowres-stream/${path.split("/").pop()}`;
+}
+
 /**
  * Base URL for links handed to the user after an upload, without a trailing
  * slash. Falls back to {@link mediaBase} so a deployment that serves and links

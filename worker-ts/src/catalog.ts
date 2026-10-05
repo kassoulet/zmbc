@@ -5,6 +5,7 @@
 // - `limit` (default 50, max 200)
 // - `offset` (default 0)
 // - `q` — search query (title, description, tags, groups, platforms, object_key)
+// - `key` — exact object_key match (use this, not `q`, to look up one video)
 // - `tag` — exact tag match
 // - `platform` — exact platform match
 // - `status` — comma-separated statuses (default: done,validated,thumbnailed,processing)
@@ -15,11 +16,14 @@ import { Env, jsonResponse, getClientIP, checkCatalogRateLimit } from './utils';
 
 const DEFAULT_LIMIT = 50;
 const MAX_LIMIT = 200;
+// D1 caps LIKE/GLOB patterns at 50 bytes ("pattern too complex" past that).
+const MAX_LIKE_PATTERN_BYTES = 50;
 
 interface CatalogQuery {
   limit?: string;
   offset?: string;
   q?: string;
+  key?: string;
   tag?: string;
   platform?: string;
   status?: string;
@@ -107,12 +111,20 @@ export async function getCatalog(req: Request, env: Env): Promise<Response> {
   if (params.q) {
     const escaped = params.q.replace(/\\/g, '\\\\').replace(/%/g, '\\%').replace(/_/g, '\\_');
     const like = `%${escaped}%`;
+    if (new TextEncoder().encode(like).length > MAX_LIKE_PATTERN_BYTES) {
+      return jsonResponse(400, { error: 'search query too long' });
+    }
     whereParts.push(
       `(title LIKE ? ESCAPE '\\' OR description LIKE ? ESCAPE '\\' \
        OR tags LIKE ? ESCAPE '\\' OR groups LIKE ? ESCAPE '\\' \
        OR platforms LIKE ? ESCAPE '\\' OR object_key LIKE ? ESCAPE '\\')`
     );
     for (let i = 0; i < 6; i++) bindValues.push(like);
+  }
+
+  if (params.key) {
+    whereParts.push('object_key = ?');
+    bindValues.push(params.key);
   }
 
   if (params.tag) {

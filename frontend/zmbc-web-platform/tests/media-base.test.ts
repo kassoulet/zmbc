@@ -20,6 +20,7 @@ import {
   resolveMediaUrl,
   uploadBucket,
   uploadEndpoint,
+  objectKeyFromUrl,
 } from "../src/media-base";
 
 /** Clear every runtime global so each test starts from the build-time default. */
@@ -138,5 +139,21 @@ describe("upload configuration", () => {
     window.ZMBC_S3_UPLOAD_BUCKET = "upload.example.org";
     expect(uploadEndpoint()).toBe("/__test_upload");
     expect(uploadBucket()).toBe("upload.example.org");
+  });
+});
+
+describe("objectKeyFromUrl", () => {
+  it("keeps the per-user path of an uploaded video", () => {
+    expect(
+      objectKeyFromUrl("https://media.lowres.stream/lowres-stream/u/user_a/b85-13_37.zmbc"),
+    ).toBe("lowres-stream/u/user_a/b85-13_37.zmbc");
+  });
+  it("decodes the path and tolerates a base with its own path", () => {
+    expect(objectKeyFromUrl("https://cdn.example/bucket/lowres-stream/a%20b.zmbc")).toBe(
+      "lowres-stream/a b.zmbc",
+    );
+  });
+  it("falls back to the prefix + basename for a foreign URL", () => {
+    expect(objectKeyFromUrl("https://x.example/other/demo.zmbc")).toBe("lowres-stream/demo.zmbc");
   });
 });
