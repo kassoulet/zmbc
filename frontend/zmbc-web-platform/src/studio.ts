@@ -1191,7 +1191,7 @@ async function saveMeta(): Promise<void> {
     statusEl.textContent = "Saving metadata to catalog…";
     
     const user = await getCurrentUser();
-    const authHeader = user ? `Bearer ${sessionStorage.getItem("zmbc-auth-token")}` : "";
+    const authHeader = user ? `Bearer ${localStorage.getItem("zmbc-auth-token")}` : "";
     
     // Prepare the update payload for Worker API
     const updatePayload: Record<string, unknown> = {};

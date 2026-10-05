@@ -55,6 +55,18 @@ describe("CSP construction (F3)", () => {
     expect(policy).not.toMatch(/style-src[^;]*example\.com/);
   });
 
+  it("allows the origins of the configured base URLs", () => {
+    const policy = cspFromEnv({
+      ZMBC_CSP_EXTRA_SOURCES: "https://api.example.com",
+      ZMBC_API_BASE_URL: "https://api.example.com/v1",
+      ZMBC_MEDIA_BASE_URL: "https://media.example.com/lowres-stream/",
+      ZMBC_CDN_BASE_URL: "",
+    });
+    expect(policy).toContain(
+      "connect-src 'self' blob: wasm: https://api.pouet.net https://api.example.com https://media.example.com;",
+    );
+  });
+
   it("matches the literal policy shipped in public/_headers", () => {
     const headers = readFileSync(join(pkgRoot, "public/_headers"), "utf8");
     const shipped = headers.match(/^  Content-Security-Policy: (.+)$/m)?.[1];

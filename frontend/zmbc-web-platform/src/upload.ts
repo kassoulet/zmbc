@@ -1572,7 +1572,11 @@ async function startUpload(): Promise<void> {
   resultSection.hidden = true;
 
   try {
-    await uploadToS3();
+    // Prod: the Worker is the only API (W18) — presign, direct R2 PUT,
+    // upload-complete. The presigned-POST relay is the local dev stack.
+    const api = apiBase();
+    if (api) await uploadViaWorker(api);
+    else await uploadToS3();
 
     state.result = "done";
     showResult(true);
@@ -1600,6 +1604,114 @@ function presignAuthHeaders(): Record<string, string> {
   const token = getAuthToken();
   dbg(`[upload] Auth token from localStorage: ${token ? token.slice(0, 20) + "..." : "(null)"}`);
   return token ? { Authorization: `Bearer ${token}` } : {};
+}
+
+/** POST JSON to a Worker endpoint with the session JWT; throws on non-2xx. */
+async function workerPost<T>(url: string, body: unknown): Promise<T> {
+  const resp = await fetch(url, {
+    method: "POST",
+    headers: { "Content-Type": "application/json", ...presignAuthHeaders() },
+    body: JSON.stringify(body),
+    signal: AbortSignal.timeout(TIMEOUT_S3_PRESIGNED),
+  });
+  const data = await resp.json().catch(() => ({}));
+  if (!resp.ok) {
+    throw new Error(`${new URL(url).pathname} failed (HTTP ${resp.status}): ${data.error || ""}`);
+  }
+  return data as T;
+}
+
+/** PUT a blob to a presigned R2 URL, reporting upload progress (0–1). */
+function putPresigned(
+  url: string,
+  headers: Record<string, string>,
+  body: Blob,
+  onProgress?: (f: number) => void,
+): Promise<void> {
+  return new Promise<void>((resolve, reject) => {
+    const xhr = new XMLHttpRequest();
+    xhr.open("PUT", url, true);
+    for (const [k, v] of Object.entries(headers)) xhr.setRequestHeader(k, v);
+    if (onProgress) {
+      xhr.upload.onprogress = (e) => { if (e.lengthComputable) onProgress(e.loaded / e.total); };
+    }
+    xhr.onload = () =>
+      xhr.status >= 200 && xhr.status < 300
+        ? resolve()
+        : reject(new Error(`Upload failed (HTTP ${xhr.status})`));
+    xhr.onerror = () => reject(new Error("Network error during upload"));
+    xhr.ontimeout = () => reject(new Error("Upload timed out"));
+    xhr.timeout = 600000; // 10 min
+    xhr.send(body);
+  });
+}
+
+interface PresignGrant {
+  url: string;
+  key: string;
+  headers: Record<string, string>;
+}
+
+/**
+ * Worker upload: presign → PUT the .zmbc to R2 → PUT the client thumbgrid
+ * (needs the still-pending grant) → upload-complete, which validates the
+ * object server-side and writes the catalog row from the form metadata.
+ */
+async function uploadViaWorker(api: string): Promise<void> {
+  const clientThumbgrid: Promise<Blob | null> = state.thumbgridAvif
+    ? Promise.resolve(state.thumbgridAvif)
+    : renderThumbgridForUpload().catch(() => null);
+  const meta = buildMetaPayload();
+  const body = await withMetaChunk(state.file!, metaEntriesFromPayload(meta));
+
+  updateProgress(0.05, "Requesting upload token…");
+  const grant = await workerPost<PresignGrant>(`${api}/api/presign-upload`, {
+    filename: sanitizeFilename(state.file!.name),
+    file_size: body.size,
+    content_type: "application/octet-stream",
+  });
+  dbg(`[upload] Worker presign granted ${grant.key}`);
+
+  await putPresigned(grant.url, grant.headers, body, (f) => {
+    const pct = 0.05 + f * 0.8; // 5%–85%
+    updateProgress(pct, `Uploading .zmbc… ${Math.round(pct * 100)}%`);
+  });
+
+  updateProgress(0.88, "Uploading thumbnails…");
+  const grid = await clientThumbgrid;
+  if (grid) {
+    try {
+      const g = await workerPost<PresignGrant>(`${api}/api/presign-upload`, {
+        filename: grant.key,
+        file_size: grid.size,
+        content_type: "image/avif",
+      });
+      await putPresigned(g.url, g.headers, grid);
+    } catch (e: any) {
+      console.warn("[upload] Thumbgrid upload failed (non-fatal):", e.message);
+    }
+  }
+
+  updateProgress(0.95, "Validating…");
+  await workerPost(`${api}/api/upload-complete`, {
+    key: grant.key,
+    title: meta.title,
+    groups: meta.groups,
+    platforms: meta.platforms,
+    type_: meta.type,
+    release_date: meta.releaseDate,
+    release_party: meta.releaseParty,
+    compo: meta.compo,
+    pouet_id: meta.pouet_id,
+    visibility: meta.visibility,
+  });
+
+  state.mediaUrl = resolveLinkUrl(`/${grant.key}`);
+  updateProgress(1.0, "Done!");
+  showNotification(`✅ Uploaded — ${state.file!.name} sent to media server`);
+  setTimeout(() => {
+    navigate(`/studio?url=${encodeURIComponent(state.mediaUrl!)}`);
+  }, 1800);
 }
 
 async function uploadToS3(): Promise<void> {

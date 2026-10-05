@@ -50,10 +50,26 @@ export function inlineScriptHashes() {
   return hashes;
 }
 
-/** Extra origins from the environment (space separated). */
+/** Base-URL settings whose origins the SPA fetches from — allowed
+ *  automatically so a configured API/media origin can never be CSP-blocked. */
+const BASE_URL_VARS = [
+  "ZMBC_MEDIA_BASE_URL",
+  "ZMBC_CDN_BASE_URL",
+  "ZMBC_API_BASE_URL",
+  "ZMBC_S3_UPLOAD_URL",
+];
+
+/** Extra origins from the environment: ZMBC_CSP_EXTRA_SOURCES (space
+ *  separated) plus the origin of every configured base URL, deduplicated. */
 export function extraSourcesFromEnv(env = process.env) {
   const raw = (env && env.ZMBC_CSP_EXTRA_SOURCES) || "";
-  return raw.length > 0 ? raw.split(/\s+/).filter(Boolean) : [];
+  const sources = raw.split(/\s+/).filter(Boolean);
+  for (const name of BASE_URL_VARS) {
+    try {
+      sources.push(new URL(env[name]).origin);
+    } catch {} // unset, empty or relative → same-origin, nothing to add
+  }
+  return [...new Set(sources)];
 }
 
 /**

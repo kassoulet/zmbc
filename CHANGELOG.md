@@ -18,6 +18,14 @@ version. (`zmbc-worker` — the retired Rust Cloudflare Worker — was removed
 
 ### Changed
 
+- **Upload portal uses the Worker API (2026-10-05, W18).** With
+  `ZMBC_API_BASE_URL` set, `#/upload` presigns via `/api/presign-upload`,
+  PUTs straight to R2 and finalises with `/api/upload-complete`; the
+  presigned-POST relay remains the local-dev path. The Worker now signs for
+  the `zmbc-media` bucket at the account R2 endpoint (it targeted a
+  non-existent `zmbc-media`), and studio save reads the session JWT from
+  `localStorage` (it read an always-empty `sessionStorage`).
+
 - **Encoder + decoder performance (2026-09-28, OPUS.md P1/P2).** The video
   encoder now holds one `zstd::bulk::Compressor` per encode run and reuses
   it across every GOP chunk (WebSys allocates a new compression context on

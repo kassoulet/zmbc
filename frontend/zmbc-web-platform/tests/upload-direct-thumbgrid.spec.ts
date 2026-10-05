@@ -36,11 +36,25 @@ function uploadedFileParts(raw: string | null): string[] {
   return names;
 }
 
+// The mocked hosts are outside the app's CSP connect-src (F3).
+test.use({ bypassCSP: true });
+
 test.describe("direct .zmbc upload thumbgrid", () => {
   test("renders and uploads the client AVIF grid alongside the .zmbc", async ({
     page,
   }) => {
     test.setTimeout(90_000);
+
+    // Signed-in session: the upload view is auth-gated, and the frontend only
+    // decodes the JWT payload (the Worker verifies the signature).
+    await page.addInitScript(() => {
+      const b64 = (o: object) => btoa(JSON.stringify(o)).replace(/=+$/, "");
+      const exp = Math.floor(Date.now() / 1000) + 3600;
+      localStorage.setItem(
+        "zmbc-auth-token",
+        `${b64({ alg: "HS256" })}.${b64({ sub: "user_x", name: "Tester", exp })}.sig`,
+      );
+    });
 
     // Configure the presign relay before the app boots.
     //
