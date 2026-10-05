@@ -266,6 +266,13 @@ version. (`zmbc-worker` — the retired Rust Cloudflare Worker — was removed
 
 ### Fixed
 
+- **upload-complete 500 "catalog write failed" (2026-10-05).** The Worker
+  inserts `catalog.created_at` (and the admin list sorts on it), but the
+  column was missing from `docs/schema.sql`; it is now declared. Apply to
+  prod D1 with `ALTER TABLE catalog ADD COLUMN created_at INTEGER`. The
+  catch now logs the underlying D1 error (`wrangler tail`) instead of
+  swallowing it.
+
 - **Worker API base defaulted to the prod workers.dev URL — broke vitest and
   would ping prod from dev (2026-09-28).** The restored frontend batch added
   `__ZMBC_API_BASE_URL__` to `vite.config.ts` with a hardcoded

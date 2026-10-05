@@ -32,6 +32,7 @@ CREATE TABLE IF NOT EXISTS catalog (
     meta_etag        TEXT,
     has_sidecar      INTEGER,
     updated_at       TEXT,
+    created_at       INTEGER,  -- unix secs; written by upload-complete, sorted by admin list
     moderated        INTEGER NOT NULL DEFAULT 0,  -- 1 = server-verified (Worker validated)
     catalog_version  INTEGER NOT NULL DEFAULT 1,
     owner_id         TEXT REFERENCES users(user_id)  -- User who uploaded/owns this video

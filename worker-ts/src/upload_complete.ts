@@ -376,7 +376,9 @@ export async function uploadComplete(req: Request, env: Env): Promise<Response> 
       db.prepare(metaSql).bind(...metaBind),
       db.prepare('UPDATE pending_uploads SET consumed = 1 WHERE key = ?1').bind(body.key),
     ]);
-  } catch {
+  } catch (e) {
+    // Logged (visible in `wrangler tail`), never echoed — D1 messages leak schema.
+    console.error('upload-complete catalog write failed', body.key, e);
     return jsonResponse(500, { error: 'catalog write failed' });
   }
 
