@@ -160,6 +160,32 @@ class TestObjectPolicy(unittest.TestCase):
         self.assertEqual(relay._sidecar_manifest_fields({"pouet_id": "42", "visibility": "unlisted"}),
                          {"pouet_id": 42, "visibility": "unlisted"})
 
+    def test_sidecar_const_fields_handles_untrusted_types(self):
+        # Must not raise KeyError or TypeError on malformed/nested types for groups, platforms, or title
+        got = relay._sidecar_const_fields({
+            "title": {"nested": "dict"},
+            "group": {"x": 1},
+            "groups": {"a": 1},
+            "platforms": 123,
+            "platform": True,
+            "pouet_id": 42,
+        })
+        self.assertEqual(got, [("pouet_id", "42")])
+
+        # Valid strings/lists are extracted correctly
+        got_valid = relay._sidecar_const_fields({
+            "title": "My Demo",
+            "groups": ["My Group", "Other Group"],
+            "platforms": ["DOS", "Windows"],
+            "type": "64k",
+        })
+        self.assertEqual(dict(got_valid), {
+            "title": "My Demo",
+            "author": "My Group",
+            "platform": "DOS",
+            "type": "64k",
+        })
+
     def test_oversized_upload_is_refused_from_content_length(self):
         async def run():
             class R:

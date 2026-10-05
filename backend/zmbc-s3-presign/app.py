@@ -422,18 +422,30 @@ def _sidecar_const_fields(sidecar: dict) -> list[tuple[str, str]]:
     def add(key: str, value: object) -> None:
         if value is None:
             return
-        s = str(value).strip()
-        if s:
-            fields.append((key, s))
+        if isinstance(value, (str, int, float)) and not isinstance(value, bool):
+            s = str(value).strip()
+            if s:
+                fields.append((key, s))
+
+    def first_string(val: object) -> str | None:
+        if isinstance(val, str):
+            s = val.strip()
+            return s if s else None
+        if isinstance(val, list):
+            for item in val:
+                if isinstance(item, str):
+                    s = item.strip()
+                    if s:
+                        return s
+        return None
 
     add("title", sidecar.get("title"))
     # `author` is the META-chunk convention; the sidecar stores it as
-    # `group` (or the first entry of `groups`, like the farm does).
-    add("author", sidecar.get("group") or (sidecar.get("groups") or [None])[0])
+    # `group` (or the first string entry of `groups`, like the farm does).
+    add("author", first_string(sidecar.get("group")) or first_string(sidecar.get("groups")))
     # Prefer the full `platforms` list; fall back to the legacy single
     # `platform` field (META stores the primary platform).
-    platforms = sidecar.get("platforms") or ([sidecar["platform"]] if sidecar.get("platform") else [])
-    add("platform", (platforms or [None])[0])
+    add("platform", first_string(sidecar.get("platforms")) or first_string(sidecar.get("platform")))
     add("type", sidecar.get("type"))
     add("pouet_id", sidecar.get("pouet_id"))
     add("release_date", sidecar.get("releaseDate"))
