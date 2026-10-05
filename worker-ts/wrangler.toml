@@ -51,5 +51,6 @@ enabled = false
 [vars]
 R2_PREFIX = "lowres-stream/"
 R2_REGION = "auto"
-R2_ENDPOINT = "https://zmbc-media.r2.cloudflarestorage.com"
+R2_ENDPOINT = "https://ACCOUNT_ID.r2.cloudflarestorage.com"
+R2_BUCKET_NAME = "zmbc-media"
 DEV_ORIGIN = "http://localhost:5173"
