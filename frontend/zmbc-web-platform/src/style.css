@@ -288,6 +288,11 @@ body {
   overflow-x: hidden;
 }
 
+/* Bare links follow the theme instead of the UA blue/purple. */
+a {
+  color: var(--accent);
+}
+
 #app {
   min-height: 100vh;
 }
@@ -6304,8 +6309,7 @@ html.colour-rainbow {
   }
 }
 
-@media (max-width: 400px) {
-  /* ═══════════════════════════════════════════════════════════════════════════
+/* ═══════════════════════════════════════════════════════════════════════════
    Auth UI — sign-in button, mock login modal, user dropdown, auth gates
    ═══════════════════════════════════════════════════════════════════════════ */
 
@@ -6848,7 +6852,8 @@ html.colour-rainbow {
   max-width: 360px;
 }
 
-.about-logo-3d {
+@media (max-width: 400px) {
+  .about-logo-3d {
     font-size: 40px;
     letter-spacing: 4px;
   }

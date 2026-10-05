@@ -266,6 +266,12 @@ version. (`zmbc-worker` — the retired Rust Cloudflare Worker — was removed
 
 ### Fixed
 
+- **Auth buttons rendered as white UA buttons; links used UA blue
+  (2026-10-05).** The Auth UI block of `style.css` had been pasted inside
+  an open `@media (max-width: 400px)`, so the sign-in, avatar, dropdown
+  and auth-gate styles only applied on ≤400px screens. The media opener
+  is back on its own rules, and bare links now take `var(--accent)`.
+
 - **Studio catalog lookup hit D1's 50-byte LIKE cap (2026-10-05).**
   `#/studio` searched `/api/catalog?q=<full object key>`, a ~120-byte LIKE
   pattern D1 rejects ("pattern too complex"), and rebuilt the key from the
