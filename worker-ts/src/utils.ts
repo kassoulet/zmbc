@@ -163,6 +163,14 @@ export function sanitizeFilename(name: string): string {
   );
 }
 
+/** `bytes` random bytes as lowercase hex — short ids that read cleanly in
+ *  keys and URLs. Callers that need uniqueness check and retry. */
+export function randomHex(bytes: number): string {
+  return Array.from(crypto.getRandomValues(new Uint8Array(bytes)), (x) =>
+    x.toString(16).padStart(2, '0')
+  ).join('');
+}
+
 export function sanitizeStem(name: string): string {
   const sanitized = sanitizeFilename(name);
   return sanitized.replace(/\.zmbc$/, '');

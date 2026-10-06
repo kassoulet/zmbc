@@ -2,7 +2,7 @@
 // POST /api/auth/login — email/password login, returns JWT + sets CSRF cookie.
 // POST /api/auth/logout — clears session (client-side token removal).
 
-import { Env, jsonResponse, checkLoginRateLimit, getClientIP } from './utils';
+import { Env, jsonResponse, checkLoginRateLimit, getClientIP, randomHex } from './utils';
 import { hashPassword, verifyPassword, generateJWT, PBKDF2_ITERATIONS } from './auth';
 
 const MIN_PASSWORD_LENGTH = 8;
@@ -27,10 +27,16 @@ interface AuthResponse {
   };
 }
 
-function generateUserId(): string {
-  // Simple UUID v4 generation
-  return 'user_' + crypto.randomUUID().replace(/-/g, '');
+/** Short opaque id for keys and URLs (`lowres-stream/u/<id>/…`): `u` + 8
+ *  hex. Users are identified by their unique username; this is only the
+ *  stable handle. 32 bits can collide, so register() retries on a clash. */
+export function generateUserId(): string {
+  return 'u' + randomHex(4);
 }
+
+/** Username rules: 2–32 characters after trimming, no control characters.
+ *  Uniqueness is case-insensitive (idx_users_name, COLLATE NOCASE). */
+const USERNAME_RE = /^[^\p{Cc}]{2,32}$/u;
 
 export async function register(req: Request, env: Env): Promise<Response> {
   let body: RegisterRequest;
@@ -48,6 +54,10 @@ export async function register(req: Request, env: Env): Promise<Response> {
     return jsonResponse(400, { error: 'Email, password, and name required' });
   }
 
+  if (!USERNAME_RE.test(name)) {
+    return jsonResponse(400, { error: 'username must be 2-32 characters' });
+  }
+
   if (password.length < MIN_PASSWORD_LENGTH) {
     return jsonResponse(400, { error: 'Registration failed' });
   }
@@ -59,6 +69,16 @@ export async function register(req: Request, env: Env): Promise<Response> {
   }
 
   const db = env.ZMBC_D1;
+
+  // Usernames are public (shown as uploader), so saying it is taken leaks
+  // nothing — unlike the email check below. Checked before PBKDF2.
+  const nameTaken = await db
+    .prepare('SELECT 1 FROM users WHERE name = ?1 COLLATE NOCASE')
+    .bind(name)
+    .first();
+  if (nameTaken) {
+    return jsonResponse(409, { error: 'username already taken' });
+  }
 
   // W11: anti-enumeration. A known email pays the PBKDF2 cost; an unknown
   // email pays a matching dummy-verify cost, and both paths return the same
@@ -75,16 +95,29 @@ export async function register(req: Request, env: Env): Promise<Response> {
 
   // Hash password
   const passwordHash = await hashPassword(password);
-  const userId = generateUserId();
   const now = Math.floor(Date.now() / 1000);
 
-  // Create user with password hash
-  await db
-    .prepare(
-      'INSERT INTO users (user_id, email, name, password_hash, created_at, updated_at) VALUES (?1, ?2, ?3, ?4, ?5, ?5)'
-    )
-    .bind(userId, email, name, passwordHash, now)
-    .run();
+  // The unique indexes are the real guards (the checks above race): retry
+  // a short-id clash, map a name/email clash to the same 409s.
+  let userId = '';
+  for (let attempt = 0; !userId; attempt++) {
+    const candidate = generateUserId();
+    try {
+      await db
+        .prepare(
+          'INSERT INTO users (user_id, email, name, password_hash, created_at, updated_at) VALUES (?1, ?2, ?3, ?4, ?5, ?5)'
+        )
+        .bind(candidate, email, name, passwordHash, now)
+        .run();
+      userId = candidate;
+    } catch (e) {
+      const msg = String((e as Error)?.message ?? e);
+      if (msg.includes('users.user_id') && attempt < 4) continue;
+      if (msg.includes('users.name')) return jsonResponse(409, { error: 'username already taken' });
+      if (msg.includes('users.email')) return jsonResponse(409, { error: 'Registration failed' });
+      throw e;
+    }
+  }
 
   // Generate JWT
   const token = await generateJWT(env, userId, email, name, false);

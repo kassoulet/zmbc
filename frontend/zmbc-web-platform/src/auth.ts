@@ -357,7 +357,7 @@ export async function registerUser(email: string, password: string, name: string
   if (db.has(normalizedEmail)) throw new Error("Email already registered");
   if (password.length < 8) throw new Error("Password must be at least 8 characters");
   
-  const username = name.toLowerCase().replace(/[^a-z0-9]/g, "").slice(0, 20) || "user";
+  const username = name.trim();
   const passwordHash = await hashPassword(password);
   
   const user: StoredUser = {
@@ -409,6 +409,28 @@ export async function loginWithWorker(email: string, password: string): Promise<
   const data = await response.json();
   const token = data.token;
   setSession(token);
+  return data.user;
+}
+
+/** Register via Worker API — used in production. The Worker enforces the
+ *  unique (case-insensitive) username and answers 409 when it is taken. */
+export async function registerWithWorker(email: string, password: string, name: string): Promise<ZmbcUser | null> {
+  const base = apiBase();
+  if (!base) throw new Error("API base not configured");
+
+  const response = await fetch(`${base}/api/auth/register`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ email, password, name }),
+  });
+
+  if (!response.ok) {
+    const err = await response.json().catch(() => ({ error: "Registration failed" }));
+    throw new Error(err.error || "Registration failed");
+  }
+
+  const data = await response.json();
+  setSession(data.token);
   return data.user;
 }
 
@@ -518,7 +540,9 @@ export async function showAuthModal(
             const name = (backdrop.querySelector("#auth-name") as HTMLInputElement).value.trim();
             const confirm = (backdrop.querySelector("#auth-confirm") as HTMLInputElement).value;
             if (password !== confirm) throw new Error("Passwords do not match");
-            user = await registerUser(email, password, name);
+            user = useWorkerAuth()
+              ? await registerWithWorker(email, password, name)
+              : await registerUser(email, password, name);
           }
           if (user) settle(user);
         } catch (err: any) {

@@ -358,8 +358,8 @@ export function jsonRequest(path: string, opts: AuthedRequestOptions = {}): Requ
 }
 
 /** The per-user key namespace presign issues and upload-complete demands. */
-export function keyFor(userId: string, stem = 'clip', uuid = '11111111-2222-3333-4444-555555555555'): string {
-  return `lowres-stream/u/${userId}/${uuid}-${stem}.zmbc`;
+export function keyFor(userId: string, stem = 'clip', hash = 'a1b2c3'): string {
+  return `lowres-stream/u/${userId}/${hash}-${stem}.zmbc`;
 }
 
 /** A row as `pending_uploads` stores it. */
@@ -380,6 +380,7 @@ export const SQL = {
   pendingGrantForThumbgrid:
     /SELECT 1 FROM pending_uploads WHERE key = \?1 AND user_id = \?2 AND expires_at > \?3/,
   pendingInsert: /INSERT INTO pending_uploads/,
+  keyTaken: /SELECT 1 FROM pending_uploads WHERE key = \?1 UNION ALL SELECT 1 FROM catalog/,
   pendingConsume: /UPDATE pending_uploads SET consumed = 1 WHERE key = \?1/,
   catalogOwner: /SELECT owner_id FROM catalog WHERE object_key = \?1/,
   catalogInsert: /INSERT INTO catalog /,

@@ -15,7 +15,7 @@
 // The policy allows one content-type (application/octet-stream for .zmbc);
 // thumbgrids are requested with their own presign call (image/avif).
 
-import { Env, jsonResponse, sanitizeStem, checkUploadRateLimit, PRESIGN_TTL_SECS, MAX_UPLOAD_BYTES, MIN_FILE_SIZE } from './utils';
+import { Env, jsonResponse, sanitizeStem, randomHex, checkUploadRateLimit, PRESIGN_TTL_SECS, MAX_UPLOAD_BYTES, MIN_FILE_SIZE } from './utils';
 import { verifyJWT, verifyCSRF } from './auth';
 
 interface PresignRequest {
@@ -205,7 +205,25 @@ export async function presignUpload(req: Request, env: Env): Promise<Response> {
     return badRequest('invalid filename');
   }
 
-  const key = `${prefix}u/${userId}/${crypto.randomUUID()}-${stem}.zmbc`;
+  // `<6 hex>-<stem>`: the per-user folder + the name already separate
+  // almost everything, so 6 hex (16.7M) only has to split re-uploads of one
+  // name. A drawn key that was EVER granted or catalogued is redrawn, never
+  // reused: grant()'s upsert would reopen its consumed grant and the upload
+  // would overwrite that video.
+  let key = '';
+  for (let attempt = 0; attempt < 5 && !key; attempt++) {
+    const candidate = `${prefix}u/${userId}/${randomHex(3)}-${stem}.zmbc`;
+    const taken = await env.ZMBC_D1
+      .prepare(
+        'SELECT 1 FROM pending_uploads WHERE key = ?1 UNION ALL SELECT 1 FROM catalog WHERE object_key = ?1'
+      )
+      .bind(candidate)
+      .first();
+    if (!taken) key = candidate;
+  }
+  if (!key) {
+    return jsonResponse(503, { error: 'could not allocate an upload key, retry' });
+  }
 
   return jsonResponse(200, await grant(env, bucket, key, userId, contentType, stem));
 }

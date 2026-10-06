@@ -18,6 +18,19 @@ version. (`zmbc-worker` — the retired Rust Cloudflare Worker — was removed
 
 ### Changed
 
+- **Users are identified by a unique username; user ids are short
+  (2026-10-06).** `name` is now the username: 2–32 characters, unique
+  case-insensitively (`idx_users_name`, `COLLATE NOCASE`), and registration
+  answers 409 `username already taken`. The opaque `user_id` used in keys and
+  URLs is `u` + 8 hex (was `user_` + 32 hex), retried on collision.
+  `worker-ts/migrations/0001_short_user_ids.sql` shortens existing ids in
+  every table and adds the index; outstanding JWTs need a fresh login.
+  Fixed alongside: in Worker mode the register form created a browser-local
+  mock account the Worker never saw — it now calls `/api/auth/register`.
+  Upload keys shrink the same way: `u/<user>/<6 hex>-<name>.zmbc` (was a
+  36-char UUID). A drawn key that was ever granted or catalogued is redrawn,
+  never reused — the grant upsert would reopen it and overwrite that video.
+
 - **Upload portal uses the Worker API (2026-10-05, W18).** With
   `ZMBC_API_BASE_URL` set, `#/upload` presigns via `/api/presign-upload`,
   PUTs straight to R2 and finalises with `/api/upload-complete`; the

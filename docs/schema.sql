@@ -14,6 +14,10 @@ CREATE TABLE IF NOT EXISTS users (
     updated_at    INTEGER NOT NULL
 );
 
+-- Users are identified by their username: unique, case-insensitively.
+-- user_id is an opaque `u` + 8 hex handle for keys and URLs.
+CREATE UNIQUE INDEX IF NOT EXISTS idx_users_name ON users(name COLLATE NOCASE);
+
 -- Processing state: one row per video, keyed by S3/R2 object key
 CREATE TABLE IF NOT EXISTS catalog (
     object_key       TEXT PRIMARY KEY,

@@ -50,13 +50,15 @@ interface PresignSetup {
 }
 
 function setup(opts: PresignSetup = {}) {
-  // The grant INSERT is on every success path, so it is routed by default;
-  // a test that omits it would trip the strict "no route" guard.
+  // The grant INSERT and the fresh-key check are on every success path, so
+  // they are routed by default (a test's own routes come first and win);
+  // a test that omits them would trip the strict "no route" guard.
   const d1 = new FakeD1({
     routes: [
+      ...(opts.routes ?? []),
       ...QUOTA_ROUTES,
       { match: SQL.pendingInsert, rows: [] },
-      ...(opts.routes ?? []),
+      { match: SQL.keyTaken, rows: [] },
     ],
   });
   const env = makeEnv({ d1, r2Credentials: opts.credentials });
@@ -196,11 +198,32 @@ describe('presign key policy', () => {
     expect(json.key).not.toMatch(/\.zmbc\.zmbc$/);
   });
 
-  it('gives two uploads distinct keys (uuid prefix)', async () => {
+  it('gives two uploads distinct keys (short hash prefix)', async () => {
     const { env } = setup();
     const first = await post(env, { filename: 'a.avi', file_size: 4096, content_type: OCTET });
     const second = await post(env, { filename: 'a.avi', file_size: 4096, content_type: OCTET });
+    expect(first.json.key).toMatch(new RegExp(`^lowres-stream/u/${USER_A}/[0-9a-f]{6}-a\\.avi\\.zmbc$`));
     expect(first.json.key).not.toBe(second.json.key);
+  });
+
+  it('redraws a key that was already granted or catalogued — never reuses it', async () => {
+    let checks = 0;
+    const { env, d1 } = setup({
+      routes: [{ match: SQL.keyTaken, rows: () => (++checks === 1 ? [{ '1': 1 }] : []) }],
+    });
+    const { res, json } = await post(env, { filename: 'a.avi', file_size: 4096, content_type: OCTET });
+    expect(res.status).toBe(200);
+    const probed = d1.executed.filter((s) => SQL.keyTaken.test(s.sql)).map((s) => s.params[0]);
+    expect(probed).toHaveLength(2);
+    expect(json.key).toBe(probed[1]);
+    expect(json.key).not.toBe(probed[0]);
+  });
+
+  it('gives up with 503 when every drawn key is taken', async () => {
+    const { env, d1 } = setup({ routes: [{ match: SQL.keyTaken, rows: [{ '1': 1 }] }] });
+    const { res } = await post(env, { filename: 'a.avi', file_size: 4096, content_type: OCTET });
+    expect(res.status).toBe(503);
+    expect(d1.executed.some((s) => SQL.pendingInsert.test(s.sql))).toBe(false);
   });
 
   it('issues a PUT against the exact key, with no prefix policy', async () => {
