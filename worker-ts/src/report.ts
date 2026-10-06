@@ -15,7 +15,7 @@
 // digest change, or — weekly, on Mondays — a non-empty sweep. No binding,
 // no mail; the stored report still updates.
 
-import { Env, jsonResponse } from './utils';
+import { Env, jsonResponse, stagingKey } from './utils';
 import { requireAdmin } from './admin_auth';
 import { verifyCSRF } from './auth';
 
@@ -45,7 +45,9 @@ export function registeredKeys(
   inflight: string[],
   prefix: string
 ): Set<string> {
-  const keys = new Set<string>([`${prefix}manifest.json`, ...inflight]);
+  // In-flight uploads are registered at their final key AND at the staging
+  // twin their PUT actually writes (S2).
+  const keys = new Set<string>([`${prefix}manifest.json`, ...inflight, ...inflight.map((k) => stagingKey(k, prefix))]);
   for (const key of catalogKeys) {
     keys.add(key);
     const stem = key.replace(/\.zmbc$/, '');

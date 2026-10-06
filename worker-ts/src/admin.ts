@@ -18,13 +18,10 @@ interface AdminPayload {
   sub: string;
 }
 
-function decodeParam(raw: string | undefined): string {
-  if (!raw) return '';
-  try {
-    return decodeURIComponent(raw);
-  } catch {
-    return raw;
-  }
+/** Route params arrive already decoded by Hono — decoding again turned
+ *  `a%2541.zmbc` into `aA.zmbc` and acted on the wrong object (S13). */
+function routeParam(raw: string | undefined): string {
+  return raw ?? '';
 }
 
 function deny(): Response {
@@ -75,7 +72,7 @@ export async function toggleAdmin(req: Request, env: Env, params: Record<string,
     return jsonResponse(403, { error: 'origin verification failed' });
   }
 
-  const userId = decodeParam(params.id);
+  const userId = routeParam(params.id);
   if (!userId) {
     return jsonResponse(400, { error: 'missing user id' });
   }
@@ -160,7 +157,7 @@ export async function updateVideoVisibility(req: Request, env: Env, params: Reco
     return jsonResponse(403, { error: 'origin verification failed' });
   }
 
-  const key = decodeParam(params.key);
+  const key = routeParam(params.key);
   if (!key) {
     return jsonResponse(400, { error: 'missing video key' });
   }
@@ -175,15 +172,20 @@ export async function updateVideoVisibility(req: Request, env: Env, params: Reco
     return jsonResponse(400, { error: 'invalid visibility' });
   }
 
-  const result = await env.ZMBC_D1
-    .prepare('UPDATE catalog_meta SET visibility = ?1, catalog_version = catalog_version + 1 WHERE object_key = ?2')
-    .bind(body.visibility, key)
-    .run();
-
-  if (result.success) {
-    return jsonResponse(200, { ok: true });
+  // S11: an admin's choice is a moderation decision. `catalog.hidden` (which
+  // the public view honours and owners cannot touch) carries it, so an owner
+  // re-publishing via PATCH no longer undoes it; `visibility` mirrors it.
+  const db = env.ZMBC_D1;
+  const [hide] = await db.batch([
+    db.prepare('UPDATE catalog SET hidden = ?1 WHERE object_key = ?2')
+      .bind(body.visibility === 'private' ? 1 : 0, key),
+    db.prepare('UPDATE catalog_meta SET visibility = ?1, catalog_version = catalog_version + 1 WHERE object_key = ?2')
+      .bind(body.visibility, key),
+  ]);
+  if (!(hide as D1Result).meta?.changes) {
+    return jsonResponse(404, { error: 'video not found' });
   }
-  return jsonResponse(500, { error: 'failed to update visibility' });
+  return jsonResponse(200, { ok: true });
 }
 
 /// Delete a video (admin moderation): catalog row (meta cascades), R2
@@ -198,7 +200,7 @@ export async function deleteVideo(req: Request, env: Env, params: Record<string,
     return jsonResponse(403, { error: 'origin verification failed' });
   }
 
-  const key = decodeParam(params.key);
+  const key = routeParam(params.key);
   if (!key) {
     return jsonResponse(400, { error: 'missing video key' });
   }

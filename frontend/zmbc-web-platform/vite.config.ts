@@ -261,7 +261,6 @@ function devWindowInjection(): Plugin {
   const assigns: string[] = [];
   for (const key of [
     "ZMBC_S3_UPLOAD_URL",
-    "ZMBC_S3_UPLOAD_TOKEN",
     "ZMBC_MEDIA_BASE_URL",
     "ZMBC_CDN_BASE_URL",
   ] as const) {
@@ -311,8 +310,6 @@ export default defineConfig({
       JSON.stringify(process.env.ZMBC_S3_UPLOAD_URL || ""),
     __ZMBC_S3_UPLOAD_BUCKET__:
       JSON.stringify(process.env.ZMBC_S3_UPLOAD_BUCKET || ""),
-    __ZMBC_S3_UPLOAD_TOKEN__:
-      JSON.stringify(process.env.ZMBC_S3_UPLOAD_TOKEN || ""),
     __ZMBC_CDN_BASE_URL__:
       JSON.stringify(process.env.ZMBC_CDN_BASE_URL || ""),
     __ZMBC_API_BASE_URL__:

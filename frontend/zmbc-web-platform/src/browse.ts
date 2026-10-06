@@ -635,6 +635,11 @@ function renderFeaturedSection(
     </div>
   `;
 
+  // Declared before the background loop below uses it (F-A: it used to be
+  // declared after, a TDZ ReferenceError that blanked browse whenever a
+  // featured entry had a thumbnail).
+  const track = container.querySelector(".featured-track") as HTMLElement;
+
   // F1: assign each slide's background via the CSSOM — a style attribute
   // can be broken out of; setProperty cannot inject selectors or markup.
   entries.forEach((entry, idx) => {
@@ -649,7 +654,6 @@ function renderFeaturedSection(
   });
 
   // Bind navigation.
-  const track = container.querySelector(".featured-track") as HTMLElement;
   const slides = track.querySelectorAll(".featured-slide");
   const dots = container.querySelectorAll(".featured-dot");
   const prevBtn = container.querySelector(".featured-arrow-prev") as HTMLButtonElement;

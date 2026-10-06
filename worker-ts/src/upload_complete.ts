@@ -17,8 +17,9 @@
 //   `rank_status` / `uploader` / arbitrary `thumbnail`; visibility is an
 //   enum; catalog + meta are written in one `db.batch`.
 
-import { Env, jsonResponse, nowSecs, durationMS, MAX_UPLOAD_BYTES } from './utils';
-import { verifyJWT, verifyCSRF } from './auth';
+import { Env, jsonResponse, nowSecs, durationMS, MAX_UPLOAD_BYTES, MAX_THUMBGRID_BYTES, stagingKey } from './utils';
+import { authenticate, verifyCSRF } from './auth';
+import { metadataError, readJsonObject } from './metadata';
 
 interface UploadCompleteRequest {
   key: string;
@@ -197,13 +198,22 @@ function jsonStr(v: unknown, fallback = '[]'): string {
   return JSON.stringify(v.map(x => String(x)));
 }
 
+/** An R2 object's content as a `put()` body: streamed with its known length
+ *  in the Workers runtime (no buffering of a 1 GiB upload), buffered in
+ *  tests (no FixedLengthStream there). */
+async function r2Body(obj: R2ObjectBody): Promise<ReadableStream | ArrayBuffer> {
+  return typeof FixedLengthStream !== 'undefined'
+    ? obj.body.pipeThrough(new FixedLengthStream(obj.size))
+    : obj.arrayBuffer();
+}
+
 export async function uploadComplete(req: Request, env: Env): Promise<Response> {
   // ── Auth first (W19: never parse the body before auth) ─────────────
   const authHeader = req.headers.get('Authorization');
   if (!authHeader || !authHeader.startsWith('Bearer ')) {
     return jsonResponse(401, { error: 'missing bearer token' });
   }
-  const payload = await verifyJWT(env, authHeader.slice(7));
+  const payload = await authenticate(env, req);
   if (!payload) {
     return jsonResponse(401, { error: 'invalid or expired token' });
   }
@@ -216,18 +226,16 @@ export async function uploadComplete(req: Request, env: Env): Promise<Response> 
     return jsonResponse(403, { error: 'origin verification failed' });
   }
 
-  let body: UploadCompleteRequest;
-  try {
-    body = await req.json();
-  } catch {
-    return jsonResponse(400, { error: 'bad request body' });
-  }
+  const parsedBody = await readJsonObject<UploadCompleteRequest>(req);
+  if (parsedBody instanceof Response) return parsedBody;
+  const body = parsedBody;
 
   if (!body.key || typeof body.key !== 'string' || !body.title || typeof body.title !== 'string') {
     return jsonResponse(400, { error: 'key and title are required' });
   }
-  if (body.title.length > 200) {
-    return jsonResponse(400, { error: 'title too long' });
+  const metaProblem = metadataError(body as unknown as Record<string, unknown>);
+  if (metaProblem) {
+    return jsonResponse(400, { error: metaProblem });
   }
 
   // ── W3: the key must be this user's unconsumed pending grant ────────
@@ -267,21 +275,31 @@ export async function uploadComplete(req: Request, env: Env): Promise<Response> 
   // ── Read + validate the object ──────────────────────────────────────
   // Head only (S16): the parse needs < 330 KiB, so object size never
   // touches Worker memory. `object.size` is still the full object's size.
-  const object = await bucket.get(body.key, { range: { offset: 0, length: HEAD_READ_BYTES } });
+  // The upload sits at its staging twin (S2, utils.stagingKey).
+  const staged = stagingKey(body.key, prefix);
+  const finalGrid = `${body.key.slice(0, -'.zmbc'.length)}-thumbgrid.avif`;
+  const stagedGrid = stagingKey(finalGrid, prefix);
+  // S1: a rejected upload is deleted, never left on the public bucket.
+  const reject = async (status: number, payload: unknown): Promise<Response> => {
+    await Promise.allSettled([bucket.delete(staged), bucket.delete(stagedGrid)]);
+    return jsonResponse(status, payload);
+  };
+
+  const object = await bucket.get(staged, { range: { offset: 0, length: HEAD_READ_BYTES } });
   if (!object) {
     return jsonResponse(404, { error: 'object not found' });
   }
   if (object.size > MAX_UPLOAD_BYTES) {
-    return jsonResponse(413, { error: 'object too large', max: MAX_UPLOAD_BYTES });
+    return reject(413, { error: 'object too large', max: MAX_UPLOAD_BYTES });
   }
 
   const bytes = new Uint8Array(await object.arrayBuffer());
   const parsed = parseZmbcStart(bytes, object.size);
   if (typeof parsed === 'string') {
-    return jsonResponse(422, { error: 'invalid .zmbc', reason: parsed });
+    return reject(422, { error: 'invalid .zmbc', reason: parsed });
   }
   if (parsed.gop_count > MAX_GOP_COUNT) {
-    return jsonResponse(422, { error: 'too many GOPs' });
+    return reject(422, { error: 'too many GOPs' });
   }
 
   // W3: ownership. An existing row with a different owner is a takeover
@@ -299,7 +317,22 @@ export async function uploadComplete(req: Request, env: Env): Promise<Response> 
     body.visibility && VISIBILITIES.has(body.visibility) ? body.visibility : 'public';
 
   const stem = body.key.slice(0, -'.zmbc'.length);
-  const thumbnail = `${stem}-thumbgrid.avif`;
+  // ── S2: publish exactly the validated version ─────────────────────
+  // `etagMatches` pins the copy to the object the parse read; a re-PUT in
+  // between fails the precondition (no body) instead of slipping through.
+  const full = await bucket.get(staged, { onlyIf: { etagMatches: object.etag } });
+  if (!full || !('body' in full)) {
+    return reject(409, { error: 'upload changed during validation — upload again' });
+  }
+  const published = await bucket.put(body.key, await r2Body(full), {
+    httpMetadata: { contentType: 'application/octet-stream' },
+  });
+  const grid = await bucket.get(stagedGrid);
+  let thumbnail = '';
+  if (grid && 'body' in grid && grid.size <= MAX_THUMBGRID_BYTES) {
+    await bucket.put(finalGrid, await r2Body(grid), { httpMetadata: { contentType: 'image/avif' } });
+    thumbnail = finalGrid;
+  }
 
   // Derive a display uploader from the token's own identity — never accept
   // it from the request.
@@ -325,7 +358,7 @@ export async function uploadComplete(req: Request, env: Env): Promise<Response> 
   const catalogBind = [
     body.key,
     object.size,
-    object.httpEtag || '',
+    published?.httpEtag || '',
     new Date().toISOString(),
     frameCount,
     parsed.gop_count,
@@ -362,7 +395,7 @@ export async function uploadComplete(req: Request, env: Env): Promise<Response> 
     String(body.description || ''),
     jsonStr(body.tags),
     jsonStr(body.groups),
-    body.pouet_id ? String(Number(body.pouet_id)) : '',
+    body.pouet_id ? String(body.pouet_id) : '',
     jsonStr(body.platforms),
     String(body.type_ || ''),
     String(body.release_date || ''),
@@ -386,8 +419,11 @@ export async function uploadComplete(req: Request, env: Env): Promise<Response> 
   } catch (e) {
     // Logged (visible in `wrangler tail`), never echoed — D1 messages leak schema.
     console.error('upload-complete catalog write failed', body.key, e);
+    // Unpublish; staging stays so the client can simply retry.
+    await Promise.allSettled([bucket.delete(body.key), bucket.delete(finalGrid)]);
     return jsonResponse(500, { error: 'catalog write failed' });
   }
+  await Promise.allSettled([bucket.delete(staged), bucket.delete(stagedGrid)]);
 
   const response: UploadCompleteResponse = {
     key: body.key,

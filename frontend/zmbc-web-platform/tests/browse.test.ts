@@ -495,6 +495,19 @@ describe("multi-group support", () => {
     // Only one Fairlight badge despite the duplicate entry.
     expect(badges.filter((b) => b === "Fairlight")).toHaveLength(1);
   });
+
+  it("renders a featured entry that has a thumbnail (F-A: TDZ crash blanked browse)", async () => {
+    loadManifest.mockResolvedValue({
+      version: 1,
+      entries: [{ url: "feat.zmbc", title: "Featured", featured: true, thumbnail: "feat-thumbgrid.avif" }],
+    });
+    const c = makeContainer();
+    renderBrowse(c);
+    await flush();
+    expect(c.textContent).not.toContain("Catalog offline");
+    const bg = c.querySelector<HTMLElement>(".featured-slide-bg");
+    expect(bg?.style.backgroundImage).toContain("feat-thumbgrid.avif");
+  });
 });
 
 // ═══════════════════════════════════════════════════════════════════

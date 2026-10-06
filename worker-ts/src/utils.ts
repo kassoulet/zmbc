@@ -13,9 +13,12 @@ export interface Env {
   R2_BUCKET_NAME?: string;
   /** Workers Rate Limiting binding (W15) — optional; dev falls back to
    *  in-isolate windows. See ratelimit.ts. */
-  RATE_LIMITER?: {
-    limit(cfg: { key: string }): Promise<{ success: boolean }>;
-  };
+  RATE_LIMITER?: EdgeLimiter;
+  /** Per-policy limiters (S6): a binding's limit is fixed in wrangler.toml,
+   *  so login (10/min), upload (6/min) and register (3/min) each need one. */
+  LOGIN_LIMITER?: EdgeLimiter;
+  UPLOAD_LIMITER?: EdgeLimiter;
+  REGISTER_LIMITER?: EdgeLimiter;
   DEV_ORIGIN: string;
   /** Set to "development" to allow localhost origins (W14). */
   ENVIRONMENT?: string;
@@ -24,6 +27,16 @@ export interface Env {
   DIGEST_EMAIL?: SendEmail;
   DIGEST_FROM?: string;
   DIGEST_TO?: string;
+}
+
+interface EdgeLimiter {
+  limit(cfg: { key: string }): Promise<{ success: boolean }>;
+}
+
+/** Rate-limit identity of a client: the address for IPv4, the /64 for IPv6
+ *  (one subscriber owns a whole /64, so per-/128 keys are free to rotate). */
+export function ipKey(ip: string): string {
+  return ip.includes(':') ? ip.split(':').slice(0, 4).join(':') + '::/64' : ip;
 }
 
 export function jsonResponse(status: number, value: unknown): Response {
@@ -62,7 +75,7 @@ export function getClientIPFromRequest(req: Request): string {
  */
 export async function checkCatalogRateLimit(identifier: string, env: Env): Promise<boolean> {
   const { rateLimit } = await import('./ratelimit');
-  return rateLimit(env, `cat:${identifier}`, 60, 60);
+  return rateLimit(env, `cat:${ipKey(identifier)}`, 60, 60);
 }
 
 /**
@@ -74,7 +87,7 @@ export async function checkCatalogRateLimit(identifier: string, env: Env): Promi
  */
 export async function checkUploadRateLimit(userId: string, env: Env): Promise<boolean> {
   const { rateLimit } = await import('./ratelimit');
-  if (!await rateLimit(env, `up:${userId}`, 6, 60)) {
+  if (!await rateLimit(env, `up:${userId}`, 6, 60, 'UPLOAD_LIMITER')) {
     return false;
   }
 
@@ -119,37 +132,70 @@ export async function checkUploadRateLimit(userId: string, env: Env): Promise<bo
 }
 
 /**
- * Login limiter (W11/W15): the request-burst dimension (10/min per IP or
- * email) moved to the edge binding. The failure-counter lock (10 FAILED
- * attempts/hour, per email) stays in D1 — it must outlive a single edge
- * window and is only written by auth-gated, low-volume POSTs. Per-IP
- * callers prefix their identifier with "ip:"; per-email callers pass the
- * raw email.
+ * Login limiter (W11/W15, S5/S6). Burst: 10/min per network and per email
+ * at the edge (LOGIN_LIMITER). Failure locks in D1, hourly:
+ * - 10 failures for one (network, email) pair locks that pair only — an
+ *   attacker elsewhere can no longer lock a victim out (S5);
+ * - 200 failures for one email from anywhere locks it (distributed spray).
+ * Failures are recorded for unknown emails too, so a lock reveals nothing.
  */
-export async function checkLoginRateLimit(identifier: string, env: Env): Promise<boolean> {
+export async function checkLoginRateLimit(ip: string, email: string, env: Env): Promise<boolean> {
   const { rateLimit } = await import('./ratelimit');
-  if (!await rateLimit(env, `login:${identifier}`, 10, 60)) {
+  const net = ipKey(ip);
+  if (
+    !await rateLimit(env, `login:ip:${net}`, 10, 60, 'LOGIN_LIMITER') ||
+    !await rateLimit(env, `login:${email}`, 10, 60, 'LOGIN_LIMITER')
+  ) {
     return false;
   }
-
-  const db = env.ZMBC_D1;
   const now = Math.floor(Date.now() / 1000);
-  const hourStart = now - (now % 3600);
-
-  // W11: a locked account is keyed on FAILED attempts only, so a victim's
-  // own successful logins never trip it.
-  const failAction = `login_fail:${identifier}`;
-  const fails = await db
+  const { results } = await env.ZMBC_D1
     .prepare(
-      `SELECT count FROM rate_limits WHERE user_id = ?1 AND action = ?2 AND window_start = ?3`
+      `SELECT action, count FROM rate_limits
+        WHERE user_id = ?1 AND window_start = ?2 AND action IN (?3, 'login_fail:*')`
     )
-    .bind(identifier, failAction, hourStart)
-    .first<{ count: number }>();
-
-  if (fails?.count !== undefined && fails.count >= 10) {
-    return false;
+    .bind(email, now - (now % 3600), `login_fail:${net}`)
+    .all<{ action: string; count: number }>();
+  for (const r of results ?? []) {
+    if (r.action === 'login_fail:*' ? r.count >= 200 : r.count >= 10) return false;
   }
   return true;
+}
+
+/** Count one failed login against its (network, email) pair and the email. */
+export async function recordLoginFailure(ip: string, email: string, env: Env): Promise<void> {
+  const now = Math.floor(Date.now() / 1000);
+  const db = env.ZMBC_D1;
+  const upsert = `INSERT INTO rate_limits (user_id, action, window_start, count)
+                  VALUES (?1, ?2, ?3, 1)
+                  ON CONFLICT(user_id, action, window_start) DO UPDATE SET count = count + 1`;
+  const hour = now - (now % 3600);
+  await db.batch([
+    db.prepare(upsert).bind(email, `login_fail:${ipKey(ip)}`, hour),
+    db.prepare(upsert).bind(email, 'login_fail:*', hour),
+  ]);
+}
+
+/**
+ * Registration limiter (S4): 3/min per network at the edge, 5/hour per
+ * network in D1. Bounds account farming (each account multiplies the
+ * upload quotas) and the 409-vs-201 email probe rate.
+ */
+export async function checkRegisterRateLimit(ip: string, env: Env): Promise<boolean> {
+  const { rateLimit } = await import('./ratelimit');
+  const net = ipKey(ip);
+  if (!await rateLimit(env, `reg:${net}`, 3, 60, 'REGISTER_LIMITER')) return false;
+  const now = Math.floor(Date.now() / 1000);
+  const row = await env.ZMBC_D1
+    .prepare(
+      `INSERT INTO rate_limits (user_id, action, window_start, count)
+       VALUES (?1, 'register', ?2, 1)
+       ON CONFLICT(user_id, action, window_start) DO UPDATE SET count = count + 1
+       RETURNING count`
+    )
+    .bind(`ip:${net}`, now - (now % 3600))
+    .first<{ count: number }>();
+  return !(row && row.count > 5);
 }
 
 export function sanitizeFilename(name: string): string {
@@ -175,6 +221,21 @@ export function randomHex(bytes: number): string {
     x.toString(16).padStart(2, '0')
   ).join('');
 }
+
+/**
+ * Where a presigned PUT really lands (S2): the client's handle is the final
+ * key `<prefix>u/<user>/<file>`, but its URL writes `<prefix>incoming/
+ * <user>/<file>`. upload-complete validates the staged object and copies
+ * exactly that version to the final key, for which no URL ever existed — so
+ * a re-PUT through a still-valid URL can only touch staging.
+ */
+export function stagingKey(finalKey: string, prefix: string): string {
+  const userSpace = `${prefix}u/`;
+  return finalKey.startsWith(userSpace) ? `${prefix}incoming/${finalKey.slice(userSpace.length)}` : finalKey;
+}
+
+/** Thumbgrid AVIFs are a few hundred KB; this bounds the companion PUT. */
+export const MAX_THUMBGRID_BYTES = 16 * 1024 * 1024;
 
 export function sanitizeStem(name: string): string {
   const sanitized = sanitizeFilename(name);

@@ -10,7 +10,7 @@
 
 import { Env } from './utils';
 
-interface JWTPayload {
+export interface JWTPayload {
   sub: string;
   email: string;
   name: string;
@@ -18,9 +18,16 @@ interface JWTPayload {
   /** Required — tokens without `exp` are rejected (W13). */
   exp: number;
   admin?: boolean;
-  iss?: string;
-  aud?: string;
+  /** Required and pinned (S14). */
+  iss: string;
+  aud: string;
+  /** users.token_version at issue time; a bump revokes the token (S14).
+   *  Absent on pre-S14 tokens, which count as version 0. */
+  tv?: number;
 }
+
+/** Session lifetime (S14: was 30 days, with no way to revoke). */
+const JWT_TTL_SECS = 7 * 86400;
 
 /** Token issuer/audience pinned by this Worker (W13). */
 export const JWT_ISSUER = 'lowres-stream';
@@ -87,6 +94,28 @@ function isOriginAllowed(origin: string, allowed: string[]): boolean {
 
 /// Verify a JWT token using the secret from environment.
 /// Returns the decoded payload if valid, null otherwise.
+/**
+ * The caller of an authenticated route: a valid bearer JWT whose user still
+ * exists with the same token_version (S14 — logout and a deleted account
+ * revoke every outstanding token). Returns the payload plus the user's
+ * admin flag from D1 (never the JWT claim, W7), or null.
+ */
+export async function authenticate(
+  env: Env,
+  req: Request
+): Promise<(JWTPayload & { isAdmin: boolean }) | null> {
+  const header = req.headers.get('Authorization');
+  if (!header?.startsWith('Bearer ')) return null;
+  const payload = await verifyJWT(env, header.slice(7));
+  if (!payload) return null;
+  const row = await env.ZMBC_D1
+    .prepare('SELECT admin, token_version FROM users WHERE user_id = ?1')
+    .bind(payload.sub)
+    .first<{ admin: number; token_version: number }>();
+  if (!row || Number(row.token_version ?? 0) !== (payload.tv ?? 0)) return null;
+  return { ...payload, isAdmin: Number(row.admin) === 1 };
+}
+
 export async function verifyJWT(env: Env, token: string): Promise<JWTPayload | null> {
   try {
     return await verifyHMAC(env, token);
@@ -133,12 +162,9 @@ async function verifyHMAC(env: Env, token: string): Promise<JWTPayload> {
     throw new Error('token expired or missing exp');
   }
 
-  // Pin issuer and audience when present; reject a wrong value outright.
-  if (payload.iss !== undefined && payload.iss !== JWT_ISSUER) {
-    throw new Error('unexpected issuer');
-  }
-  if (payload.aud !== undefined && payload.aud !== JWT_AUDIENCE) {
-    throw new Error('unexpected audience');
+  // Issuer and audience are required and pinned (S14).
+  if (payload.iss !== JWT_ISSUER || payload.aud !== JWT_AUDIENCE) {
+    throw new Error('unexpected issuer or audience');
   }
 
   return payload;
@@ -184,7 +210,14 @@ function verifyOrigin(env: Env, req: Request): void {
 }
 
 /// Generate a JWT token for a user
-export async function generateJWT(env: Env, userId: string, email: string, name: string, admin: boolean = false): Promise<string> {
+export async function generateJWT(
+  env: Env,
+  userId: string,
+  email: string,
+  name: string,
+  admin: boolean = false,
+  tokenVersion: number = 0
+): Promise<string> {
   const secret = getJWTSecret(env);
 
   const header = { alg: 'HS256', typ: 'JWT' };
@@ -194,8 +227,9 @@ export async function generateJWT(env: Env, userId: string, email: string, name:
     email,
     name,
     iat: now,
-    exp: now + 30 * 86400, // 30 days
+    exp: now + JWT_TTL_SECS,
     admin,
+    tv: tokenVersion,
     iss: JWT_ISSUER,
     aud: JWT_AUDIENCE,
   };

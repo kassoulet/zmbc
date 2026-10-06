@@ -213,6 +213,16 @@ class FakeStatement {
   }
 }
 
+/** Plumbing every authenticated route now issues; a test's own routes win.
+ *  - authenticate(): the caller is a live, non-admin user at token version 0.
+ *  - register/login limiters: well under quota. */
+export const IMPLICIT_ROUTES: D1Route[] = [
+  { match: /^SELECT admin, token_version FROM users WHERE user_id = \?1$/, rows: [{ admin: 0, token_version: 0 }] },
+  { match: /INSERT INTO rate_limits .*'register'/, rows: [{ count: 1 }] },
+  { match: /SELECT action, count FROM rate_limits/, rows: [] },
+  { match: /INSERT INTO rate_limits .*login_fail|VALUES \(\?1, \?2, \?3, 1\)/, rows: [] },
+];
+
 export class FakeD1 {
   /** Every statement executed outside a batch, in order. */
   readonly executed: ExecutedStatement[] = [];
@@ -239,7 +249,9 @@ export class FakeD1 {
   /** Route a statement to its programmed rows. Throws when unmatched. */
   exec(sql: string, params: unknown[]): Row[] {
     const normalised = normaliseSql(sql);
-    const route = this.opts.routes.find((r) => r.match.test(normalised));
+    const route =
+      this.opts.routes.find((r) => r.match.test(normalised)) ??
+      IMPLICIT_ROUTES.find((r) => r.match.test(normalised));
     if (!route) {
       this.unmatched.push({ sql: normalised, params });
       if (!this.opts.lenient) {
@@ -269,21 +281,34 @@ export class FakeR2 {
   /** Keys passed to `get()`, in order — lets a test assert a read never happened. */
   readonly reads: string[] = [];
 
-  put(key: string, body: Uint8Array, etag = 'etag-1'): void {
-    this.objects.set(key, { body, etag });
+  /** Sync so test setup can seed objects; the Worker awaits it like R2's. */
+  put(key: string, body: Uint8Array | ArrayBuffer, etagOrOpts: string | object = 'etag-1'): { httpEtag: string } {
+    const etag = typeof etagOrOpts === 'string' ? etagOrOpts : `etag-copy-${key}`;
+    this.objects.set(key, { body: body instanceof Uint8Array ? body : new Uint8Array(body), etag });
+    return { httpEtag: etag };
   }
 
-  async get(key: string, opts?: { range?: { offset?: number; length?: number } }): Promise<unknown> {
+  async get(
+    key: string,
+    opts?: { range?: { offset?: number; length?: number }; onlyIf?: { etagMatches?: string } }
+  ): Promise<unknown> {
     this.reads.push(key);
     const stored = this.objects.get(key);
     if (!stored) return null;
+    const etag = stored.etag ?? 'etag-1';
+    // Like R2: a failed precondition returns the metadata without a body.
+    if (opts?.onlyIf?.etagMatches !== undefined && opts.onlyIf.etagMatches !== etag) {
+      return { size: stored.body.byteLength, etag, httpEtag: etag };
+    }
     // Like R2: a ranged get returns the slice but reports the full size.
     const start = opts?.range?.offset ?? 0;
     const end = opts?.range?.length !== undefined ? start + opts.range.length : undefined;
     const copy = stored.body.slice(start, end);
     return {
       size: stored.body.byteLength,
-      httpEtag: stored.etag ?? 'etag-1',
+      etag,
+      httpEtag: etag,
+      body: new Response(copy).body,
       arrayBuffer: async () => copy.buffer.slice(copy.byteOffset, copy.byteOffset + copy.byteLength),
     };
   }
@@ -328,6 +353,9 @@ export function makeEnv(opts: TestEnvOptions): Env {
     // Always present so the dev fixed-window fallback in ratelimit.ts (whose
     // counter is module-scope and would leak between tests) is never used.
     RATE_LIMITER: { limit: async () => ({ success: true }) },
+    LOGIN_LIMITER: { limit: async () => ({ success: true }) },
+    UPLOAD_LIMITER: { limit: async () => ({ success: true }) },
+    REGISTER_LIMITER: { limit: async () => ({ success: true }) },
     DEV_ORIGIN: 'http://localhost:5173',
     ENVIRONMENT: opts.environment,
   } as unknown as Env;

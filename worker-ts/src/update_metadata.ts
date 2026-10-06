@@ -14,7 +14,8 @@
 //   exist at all — the old meta-only check passed for orphan rows).
 
 import { Env, jsonResponse } from './utils';
-import { verifyJWT, verifyCSRF } from './auth';
+import { authenticate, verifyCSRF } from './auth';
+import { metadataError, readJsonObject } from './metadata';
 
 interface UpdateMetadataRequest {
   title?: string;
@@ -35,13 +36,8 @@ interface UpdateMetadataRequest {
 const VISIBILITIES = new Set(['public', 'unlisted', 'private']);
 
 export async function updateMetadata(req: Request, env: Env, params: Record<string, string>): Promise<Response> {
-  // Extract key from path (route params are percent-encoded).
-  let key = params.key || '';
-  try {
-    key = decodeURIComponent(key);
-  } catch {
-    // Malformed escape — treat as the literal key.
-  }
+  // Already decoded by Hono; decoding again mangled `%` keys (S13).
+  const key = params.key || '';
   if (!key) {
     return jsonResponse(400, { error: 'missing key parameter' });
   }
@@ -52,7 +48,7 @@ export async function updateMetadata(req: Request, env: Env, params: Record<stri
     return jsonResponse(401, { error: 'missing bearer token' });
   }
 
-  const payload = await verifyJWT(env, authHeader.slice(7));
+  const payload = await authenticate(env, req);
   if (!payload) {
     return jsonResponse(401, { error: 'invalid or expired token' });
   }
@@ -66,17 +62,15 @@ export async function updateMetadata(req: Request, env: Env, params: Record<stri
     return jsonResponse(403, { error: 'origin verification failed' });
   }
 
-  let body: UpdateMetadataRequest;
-  try {
-    body = await req.json();
-  } catch {
-    return jsonResponse(400, { error: 'bad request body' });
-  }
+  const parsedBody = await readJsonObject<UpdateMetadataRequest>(req);
+  if (parsedBody instanceof Response) return parsedBody;
+  const body = parsedBody;
 
-  // Type-check scalar fields before touching the DB (a non-string `title`
-  // used to throw AFTER the catalog row was written elsewhere).
-  if (body.title !== undefined && typeof body.title !== 'string') {
-    return jsonResponse(400, { error: 'invalid title' });
+  // Type- and length-check every field before touching the DB (S7: PATCH
+  // used to accept any length, title included).
+  const metaProblem = metadataError(body as unknown as Record<string, unknown>);
+  if (metaProblem) {
+    return jsonResponse(400, { error: metaProblem });
   }
 
   const db = env.ZMBC_D1;
@@ -117,7 +111,7 @@ export async function updateMetadata(req: Request, env: Env, params: Record<stri
   addField('tags', body.tags);
   addField('group_name', body.group);
   addField('groups', body.groups);
-  if (body.pouet_id !== undefined) addField('pouet_id', String(Number(body.pouet_id) || 0));
+  if (body.pouet_id !== undefined) addField('pouet_id', body.pouet_id ? String(body.pouet_id) : '');
   addField('platform', body.platform);
   addField('platforms', body.platforms);
   addField('type', body.type_);

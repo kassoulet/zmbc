@@ -11,7 +11,8 @@ CREATE TABLE IF NOT EXISTS users (
     password_hash TEXT NOT NULL,  -- PBKDF2-SHA256 hash
     admin         INTEGER NOT NULL DEFAULT 0,
     created_at    INTEGER NOT NULL,
-    updated_at    INTEGER NOT NULL
+    updated_at    INTEGER NOT NULL,
+    token_version INTEGER NOT NULL DEFAULT 0  -- JWT `tv`; logout bumps it (S14)
 );
 
 -- Users are identified by their username: unique, case-insensitively.
@@ -39,7 +40,8 @@ CREATE TABLE IF NOT EXISTS catalog (
     created_at       INTEGER,  -- unix secs; written by upload-complete, sorted by admin list
     moderated        INTEGER NOT NULL DEFAULT 0,  -- 1 = server-verified (Worker validated)
     catalog_version  INTEGER NOT NULL DEFAULT 1,
-    owner_id         TEXT REFERENCES users(user_id)  -- User who uploaded/owns this video
+    owner_id         TEXT REFERENCES users(user_id),  -- User who uploaded/owns this video
+    hidden           INTEGER NOT NULL DEFAULT 0  -- admin moderation switch (S11); owners cannot change it
 );
 
 -- Manifest-facing metadata: one row per video, CASCADE-deleted with catalog row
@@ -78,6 +80,7 @@ CREATE INDEX IF NOT EXISTS idx_catalog_owner ON catalog(owner_id);
 CREATE INDEX IF NOT EXISTS idx_catalog_meta_pouet_id ON catalog_meta(pouet_id);
 CREATE INDEX IF NOT EXISTS idx_catalog_meta_visibility ON catalog_meta(visibility);
 CREATE INDEX IF NOT EXISTS idx_catalog_meta_featured ON catalog_meta(featured);
+CREATE INDEX IF NOT EXISTS idx_catalog_meta_version ON catalog_meta(catalog_version);
 
 -- Trigger to maintain catalog_version on catalog_meta changes
 CREATE TRIGGER IF NOT EXISTS trg_catalog_meta_version
@@ -173,4 +176,5 @@ SELECT
 FROM catalog c
 LEFT JOIN catalog_meta m ON m.object_key = c.object_key
 WHERE c.status IN ('done', 'validated', 'thumbnailed', 'processing')
+  AND c.hidden = 0
   AND (m.visibility IS NULL OR m.visibility = 'public' OR m.visibility = 'unlisted');

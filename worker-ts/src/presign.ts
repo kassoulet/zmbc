@@ -5,9 +5,13 @@
 //   with a correct SigV4 query-string signature. Accepts camelCase or
 //   snake_case request fields.
 // - W5: the signature covers the **exact key** (no `starts-with $key`
-//   prefix policy), keys are namespaced per user, and the size is bound to
-//   the declared file size (capped at MAX_UPLOAD_BYTES so upload-complete
-//   can always validate what presign allowed).
+//   prefix policy) and keys are namespaced per user.
+// - S1 (2026-10-06): `content-length` (the exact declared size, capped at
+//   MAX_UPLOAD_BYTES) and `content-type` are SIGNED headers, so R2 refuses a
+//   PUT of any other size or type — previously only `host` was signed and a
+//   1-byte grant could store 5 GiB of text/html on the public media domain.
+// - S2: the URL targets a staging key (utils.stagingKey); upload-complete
+//   copies the validated version to the final key.
 // - W3: every grant is recorded in `pending_uploads`; upload-complete
 //   requires an unexpired matching row, so an upload can only ever be
 //   finalised for the key this endpoint actually granted.
@@ -15,8 +19,8 @@
 // The policy allows one content-type (application/octet-stream for .zmbc);
 // thumbgrids are requested with their own presign call (image/avif).
 
-import { Env, jsonResponse, sanitizeStem, randomHex, checkUploadRateLimit, PRESIGN_TTL_SECS, COMPLETE_WINDOW_SECS, MAX_UPLOAD_BYTES, MIN_FILE_SIZE } from './utils';
-import { verifyJWT, verifyCSRF } from './auth';
+import { Env, jsonResponse, sanitizeStem, randomHex, stagingKey, MAX_THUMBGRID_BYTES, checkUploadRateLimit, PRESIGN_TTL_SECS, COMPLETE_WINDOW_SECS, MAX_UPLOAD_BYTES, MIN_FILE_SIZE } from './utils';
+import { authenticate, verifyCSRF } from './auth';
 
 interface PresignRequest {
   filename?: string;
@@ -56,17 +60,22 @@ function hexEncode(bytes: Uint8Array): string {
 
 /**
  * Build a SigV4 presigned PUT URL (query-string auth, UNSIGNED-PAYLOAD).
- * The signed headers list is exactly `host`, so the client must not send a
- * body-hash and the URL is stable.
+ * Signed headers: `content-length;content-type;host` (S1) — the client must
+ * send exactly that Content-Type, and its body must be exactly that size
+ * (browsers derive Content-Length from the body itself).
  */
-async function presignPut(
+const SIGNED_HEADERS = 'content-length;content-type;host';
+
+export async function presignPut(
   secretKey: string,
   accessKey: string,
   region: string,
   endpointHost: string,
   bucket: string,
   key: string,
-  expiresSecs: number
+  expiresSecs: number,
+  contentLength: number,
+  contentType: string
 ): Promise<string> {
   const now = new Date();
   const date = now.toISOString().slice(0, 10).replace(/-/g, '');
@@ -81,7 +90,7 @@ async function presignPut(
     `X-Amz-Credential=${credential}`,
     `X-Amz-Date=${datetime}`,
     `X-Amz-Expires=${expiresSecs}`,
-    `X-Amz-SignedHeaders=host`,
+    `X-Amz-SignedHeaders=${enc(SIGNED_HEADERS)}`,
   ].join('&');
 
   // Path-style canonical URI: /{bucket}/{key}, each segment encoded.
@@ -91,9 +100,11 @@ async function presignPut(
     'PUT',
     canonicalUri,
     query,
+    `content-length:${contentLength}`,
+    `content-type:${contentType}`,
     `host:${endpointHost}`,
     '',
-    'host',
+    SIGNED_HEADERS,
     'UNSIGNED-PAYLOAD',
   ].join('\n');
 
@@ -126,12 +137,11 @@ export async function presignUpload(req: Request, env: Env): Promise<Response> {
     return jsonResponse(401, { error: 'missing bearer token' });
   }
 
-  const token = authHeader.startsWith('Bearer ') ? authHeader.slice(7) : null;
-  if (!token) {
+  if (!authHeader.startsWith('Bearer ')) {
     return jsonResponse(401, { error: 'missing bearer token' });
   }
 
-  const payload = await verifyJWT(env, token);
+  const payload = await authenticate(env, req);
   if (!payload) {
     return jsonResponse(401, { error: 'invalid or expired token' });
   }
@@ -162,7 +172,7 @@ export async function presignUpload(req: Request, env: Env): Promise<Response> {
   const fileSize = Number(body.file_size ?? body.fileSize);
   const contentType = String(body.content_type ?? body.contentType ?? '');
 
-  if (!Number.isFinite(fileSize) || fileSize < MIN_FILE_SIZE || fileSize > MAX_UPLOAD_BYTES) {
+  if (!Number.isInteger(fileSize) || fileSize < MIN_FILE_SIZE || fileSize > MAX_UPLOAD_BYTES) {
     return badRequest(`file size out of range (max ${MAX_UPLOAD_BYTES / 1024 / 1024} MiB)`, {
       min: MIN_FILE_SIZE,
       max: MAX_UPLOAD_BYTES,
@@ -196,8 +206,11 @@ export async function presignUpload(req: Request, env: Env): Promise<Response> {
     if (!granted) {
       return jsonResponse(403, { error: 'no pending upload for this key' });
     }
+    if (fileSize > MAX_THUMBGRID_BYTES) {
+      return badRequest('thumbgrid too large', { max: MAX_THUMBGRID_BYTES });
+    }
     const thumbgridKey = `${videoKey.slice(0, -'.zmbc'.length)}-thumbgrid.avif`;
-    return jsonResponse(200, await grant(env, bucket, thumbgridKey, userId, contentType));
+    return jsonResponse(200, await grant(env, bucket, thumbgridKey, userId, contentType, fileSize));
   }
 
   const stem = sanitizeStem(String(body.filename || ''));
@@ -225,7 +238,7 @@ export async function presignUpload(req: Request, env: Env): Promise<Response> {
     return jsonResponse(503, { error: 'could not allocate an upload key, retry' });
   }
 
-  return jsonResponse(200, await grant(env, bucket, key, userId, contentType, stem));
+  return jsonResponse(200, await grant(env, bucket, key, userId, contentType, fileSize, stem));
 }
 
 /** Sign a presigned PUT for `key`, record the pending_uploads grant, and
@@ -236,6 +249,7 @@ async function grant(
   key: string,
   userId: string,
   contentType: string,
+  contentLength: number,
   stem?: string
 ): Promise<PresignResponse> {
   const secretKey = env.R2_SECRET_ACCESS_KEY || '';
@@ -248,8 +262,11 @@ async function grant(
   const endpoint = env.R2_ENDPOINT || '';
   const endpointHost = endpoint ? new URL(endpoint).host : `${bucket}.r2.cloudflarestorage.com`;
 
+  // The grant (and the client's handle) is the FINAL key; the URL writes
+  // its staging twin (S2).
   const url = await presignPut(
-    secretKey, accessKey, region, endpointHost, bucket, key, PRESIGN_TTL_SECS
+    secretKey, accessKey, region, endpointHost, bucket,
+    stagingKey(key, env.R2_PREFIX || 'lowres-stream/'), PRESIGN_TTL_SECS, contentLength, contentType
   );
 
   // W3: record the grant upload-complete will require.

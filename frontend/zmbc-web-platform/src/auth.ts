@@ -435,6 +435,13 @@ export async function registerWithWorker(email: string, password: string, name: 
 }
 
 export function logoutUser(): void {
+  // Revoke server-side first (S14: bumps token_version, killing every
+  // session of this user). Fire-and-forget: local logout never waits on it.
+  const token = localStorage.getItem(SESSION_KEY);
+  const base = apiBase();
+  if (token && base && useWorkerAuth()) {
+    fetch(`${base}/api/auth/logout`, { method: "POST", headers: { Authorization: `Bearer ${token}` } }).catch(() => {});
+  }
   clearSession();
   window.dispatchEvent(new CustomEvent("zmbc-auth-changed", { detail: { action: "logout" } }));
 }

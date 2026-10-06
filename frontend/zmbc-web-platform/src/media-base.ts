@@ -38,7 +38,6 @@ declare global {
   interface Window {
     ZMBC_S3_UPLOAD_URL?: string;
     ZMBC_S3_UPLOAD_BUCKET?: string;
-    ZMBC_S3_UPLOAD_TOKEN?: string;
     ZMBC_CDN_BASE_URL?: string;
     ZMBC_MEDIA_BASE_URL?: string;
     ZMBC_API_BASE_URL?: string;
@@ -59,7 +58,6 @@ declare const __ZMBC_MEDIA_BASE_URL__: string;
 declare const __ZMBC_CDN_BASE_URL__: string;
 declare const __ZMBC_S3_UPLOAD_URL__: string;
 declare const __ZMBC_S3_UPLOAD_BUCKET__: string;
-declare const __ZMBC_S3_UPLOAD_TOKEN__: string;
 declare const __ZMBC_API_BASE_URL__: string;
 
 /** Runtime `window` value if set, otherwise the build-time default. */
@@ -149,11 +147,13 @@ export function uploadBucket(): string {
  * relay is not configured to require one (e.g. local dev). Sent as
  * `Authorization: Bearer <token>` on the presign negotiation and the
  * upload POST.
+ * 
+ * Build-time injection removed (F-B): the token was a repo variable baked
+ * into the prod bundle. Production uses the Worker path; the relay token
+ * (if needed) is configured on the relay server, not the client.
  */
 export function uploadToken(): string {
-  const buildTime =
-    typeof __ZMBC_S3_UPLOAD_TOKEN__ === "string" ? __ZMBC_S3_UPLOAD_TOKEN__ : "";
-  return setting(window.ZMBC_S3_UPLOAD_TOKEN, buildTime);
+  return "";
 }
 
 /**

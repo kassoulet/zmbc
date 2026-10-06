@@ -16,7 +16,7 @@
 
 import { describe, it, expect, beforeEach, vi } from 'vitest';
 import { presignUpload } from '../presign';
-import { MAX_UPLOAD_BYTES, PRESIGN_TTL_SECS, COMPLETE_WINDOW_SECS } from '../utils';
+import { MAX_UPLOAD_BYTES, PRESIGN_TTL_SECS, COMPLETE_WINDOW_SECS, stagingKey } from '../utils';
 import { generateJWT } from '../auth';
 import {
   D1Route,
@@ -227,16 +227,19 @@ describe('presign key policy', () => {
     expect(d1.executed.some((s) => SQL.pendingInsert.test(s.sql))).toBe(false);
   });
 
-  it('issues a PUT against the exact key, with no prefix policy', async () => {
+  it('issues a PUT against the exact staging twin of the key, with no prefix policy', async () => {
     const { env } = setup();
     const { json } = await post(env, { filename: 'a.avi', file_size: 4096, content_type: OCTET });
     const url = new URL(json.url as string);
 
     expect(json.method).toBe('PUT');
-    expect(url.pathname).toBe(`/zmbc-media/${json.key}`);
+    // S2: the URL writes staging; the handle (`key`) stays the final key.
+    expect(url.pathname).toBe(`/zmbc-media/${stagingKey(json.key as string, 'lowres-stream/')}`);
+    expect(json.key).toMatch(/^lowres-stream\/u\//);
     // SigV4 query auth only — a `policy` document would imply a prefix grant.
     expect(url.searchParams.get('X-Amz-Algorithm')).toBe('AWS4-HMAC-SHA256');
-    expect(url.searchParams.get('X-Amz-SignedHeaders')).toBe('host');
+    // S1: size and type are signed, so R2 refuses any other PUT.
+    expect(url.searchParams.get('X-Amz-SignedHeaders')).toBe('content-length;content-type;host');
     expect(url.searchParams.get('X-Amz-Signature')).toMatch(/^[0-9a-f]{64}$/);
     expect(url.searchParams.has('policy')).toBe(false);
     expect(url.search).not.toContain('starts-with');

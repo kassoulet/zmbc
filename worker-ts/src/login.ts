@@ -2,8 +2,8 @@
 // POST /api/auth/login — email/password login, returns JWT + sets CSRF cookie.
 // POST /api/auth/logout — clears session (client-side token removal).
 
-import { Env, jsonResponse, checkLoginRateLimit, getClientIP, randomHex } from './utils';
-import { hashPassword, verifyPassword, generateJWT, PBKDF2_ITERATIONS } from './auth';
+import { Env, jsonResponse, checkLoginRateLimit, checkRegisterRateLimit, recordLoginFailure, getClientIP, randomHex } from './utils';
+import { hashPassword, verifyPassword, generateJWT, authenticate, verifyCSRF, PBKDF2_ITERATIONS } from './auth';
 
 const MIN_PASSWORD_LENGTH = 8;
 
@@ -34,28 +34,52 @@ export function generateUserId(): string {
   return 'u' + randomHex(4);
 }
 
-/** Username rules: 2–32 characters after trimming, no control characters.
- *  Uniqueness is case-insensitive (idx_users_name, COLLATE NOCASE). */
-const USERNAME_RE = /^[^\p{Cc}]{2,32}$/u;
+/** Username rules (S15), applied after NFKC normalisation: 2–32
+ *  characters; letters, marks, numbers, punctuation and symbols, with single
+ *  inner spaces — no control/format characters (bidi overrides, zero-width
+ *  joiners) and no exotic spaces. Uniqueness is case-insensitive
+ *  (idx_users_name, COLLATE NOCASE). */
+const USERNAME_RE = /^(?=.{2,32}$)[\p{L}\p{M}\p{N}\p{P}\p{S}]+(?: [\p{L}\p{M}\p{N}\p{P}\p{S}]+)*$/u;
+
+/** Latin mixed with Cyrillic or Greek is the classic look-alike of an
+ *  existing name ("Kassoulеt" with a Cyrillic е); single-script names in
+ *  any script stay allowed. */
+function mixesConfusableScripts(name: string): boolean {
+  return /\p{Script=Latin}/u.test(name) && /[\p{Script=Cyrillic}\p{Script=Greek}]/u.test(name);
+}
 
 export async function register(req: Request, env: Env): Promise<Response> {
+  // S4: throttle per network before any work (each account multiplies the
+  // upload quotas, and each attempt costs a PBKDF2).
+  if (!await checkRegisterRateLimit(getClientIP(req), env)) {
+    return jsonResponse(429, { error: 'Too many registrations. Try again later.' });
+  }
+
   let body: RegisterRequest;
   try {
     body = await req.json();
   } catch {
     return jsonResponse(400, { error: 'Invalid request body' });
   }
+  if (typeof body?.email !== 'string' || typeof body.password !== 'string' || typeof body.name !== 'string') {
+    return jsonResponse(400, { error: 'Email, password, and name required' });
+  }
 
   const email = body.email.toLowerCase().trim();
   const password = body.password;
-  const name = body.name.trim();
+  const name = body.name.normalize('NFKC').trim();
 
   if (!email || !password || !name) {
     return jsonResponse(400, { error: 'Email, password, and name required' });
   }
 
   if (!USERNAME_RE.test(name)) {
-    return jsonResponse(400, { error: 'username must be 2-32 characters' });
+    return jsonResponse(400, {
+      error: 'username must be 2-32 characters, without control characters or double spaces',
+    });
+  }
+  if (mixesConfusableScripts(name)) {
+    return jsonResponse(400, { error: 'username mixes Latin with Cyrillic or Greek letters' });
   }
 
   if (password.length < MIN_PASSWORD_LENGTH) {
@@ -120,7 +144,7 @@ export async function register(req: Request, env: Env): Promise<Response> {
   }
 
   // Generate JWT
-  const token = await generateJWT(env, userId, email, name, false);
+  const token = await generateJWT(env, userId, email, name, false, 0);
 
   return jsonResponse(201, {
     token,
@@ -136,6 +160,9 @@ export async function login(req: Request, env: Env): Promise<Response> {
     return jsonResponse(400, { error: 'Invalid request body' });
   }
 
+  if (typeof body?.email !== 'string' || typeof body.password !== 'string') {
+    return jsonResponse(400, { error: 'Email and password required' });
+  }
   const email = body.email.toLowerCase().trim();
   const password = body.password;
 
@@ -147,12 +174,10 @@ export async function login(req: Request, env: Env): Promise<Response> {
     return jsonResponse(400, { error: 'Invalid credentials' });
   }
 
-  // Rate limit by email AND by IP (W11): the per-email limit alone lets an
-  // attacker lock victims out while spraying passwords across many emails
-  // from one IP. The per-IP bucket stops the spray; the per-email bucket
-  // counts only FAILURES, so a victim's own successful logins are unaffected.
+  // Bursts per network and per email; failure locks per (network, email)
+  // pair, plus a high per-email ceiling (S5 — see checkLoginRateLimit).
   const ip = getClientIP(req);
-  if (!await checkLoginRateLimit(`ip:${ip}`, env) || !await checkLoginRateLimit(email, env)) {
+  if (!await checkLoginRateLimit(ip, email, env)) {
     return jsonResponse(429, { error: 'Too many login attempts. Try again later.' });
   }
 
@@ -160,19 +185,21 @@ export async function login(req: Request, env: Env): Promise<Response> {
 
   // Get user with password hash
   const user = await db
-    .prepare('SELECT user_id, email, name, password_hash, admin FROM users WHERE email = ?1')
+    .prepare('SELECT user_id, email, name, password_hash, admin, token_version FROM users WHERE email = ?1')
     .bind(email)
-    .first<{ user_id: string; email: string; name: string; password_hash: string; admin: number }>();
+    .first<{ user_id: string; email: string; name: string; password_hash: string; admin: number; token_version: number }>();
 
   if (!user) {
-    // W11: unknown email pays the same hash cost as a known one.
+    // W11: unknown email pays the same hash cost as a known one, and is
+    // counted like one (S5: a lock must not reveal that an account exists).
     await verifyPassword(password, DUMMY_HASH);
+    await recordLoginFailure(ip, email, env);
     return jsonResponse(401, { error: 'Invalid credentials' });
   }
 
   const passwordHash = user.password_hash || '';
   if (!passwordHash || !await verifyPassword(password, passwordHash)) {
-    await recordLoginFailure(email, env);
+    await recordLoginFailure(ip, email, env);
     return jsonResponse(401, { error: 'Invalid credentials' });
   }
 
@@ -182,7 +209,7 @@ export async function login(req: Request, env: Env): Promise<Response> {
   const isAdmin = Boolean(user.admin);
 
   // Generate JWT
-  const token = await generateJWT(env, userId, userEmail, userName, isAdmin);
+  const token = await generateJWT(env, userId, userEmail, userName, isAdmin, Number(user.token_version ?? 0));
 
   return jsonResponse(200, {
     token,
@@ -200,22 +227,19 @@ export async function login(req: Request, env: Env): Promise<Response> {
 const DUMMY_HASH_SEED = 'zmbc-dummy-hash-seed-';
 const DUMMY_HASH = `$pbkdf2-sha256$${PBKDF2_ITERATIONS}$${DUMMY_HASH_SEED}$${DUMMY_HASH_SEED}`;
 
-async function recordLoginFailure(email: string, env: Env): Promise<void> {
-  const db = env.ZMBC_D1;
-  const now = Math.floor(Date.now() / 1000);
-  const hourStart = now - (now % 3600);
-  await db
-    .prepare(
-      `INSERT INTO rate_limits (user_id, action, window_start, count)
-       VALUES (?1, ?2, ?3, 1)
-       ON CONFLICT(user_id, action, window_start) DO UPDATE SET count = count + 1`
-    )
-    .bind(email, `login_fail:${email}`, hourStart)
+/** Log out everywhere (S14): bump token_version, which revokes every
+ *  outstanding token of this user. Idempotent for an already-dead token. */
+export async function logout(req: Request, env: Env): Promise<Response> {
+  const user = await authenticate(env, req);
+  if (!user) return jsonResponse(200, { ok: true });
+  try {
+    verifyCSRF(env, req);
+  } catch {
+    return jsonResponse(403, { error: 'origin verification failed' });
+  }
+  await env.ZMBC_D1
+    .prepare('UPDATE users SET token_version = token_version + 1, updated_at = ?2 WHERE user_id = ?1')
+    .bind(user.sub, Math.floor(Date.now() / 1000))
     .run();
-}
-
-export async function logout(_req: Request, _env: Env): Promise<Response> {
-  // Client handles token removal; we just return success
-  // Optionally could set a cookie to expire the CSRF token
   return jsonResponse(200, { ok: true });
 }

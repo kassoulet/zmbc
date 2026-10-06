@@ -10,7 +10,7 @@
 // - `platform` — exact platform match
 // - `status` — comma-separated statuses (default: done,validated,thumbnailed,processing)
 // - `featured` — "true" to filter featured only
-// - `visibility` — comma-separated visibilities (default: public,unlisted)
+// - (visibility is not a parameter: public only; unlisted only with `key`)
 
 import { Env, jsonResponse, getClientIP, checkCatalogRateLimit } from './utils';
 
@@ -90,13 +90,23 @@ function parseOptionalNumber(s: string | null): number | undefined {
   return isNaN(n) ? undefined : n;
 }
 
+/** Edge cache for the public catalog (S12): the response is the same for
+ *  every visitor, so a hit costs no D1 read and no rate-limit token. Edits
+ *  show up within CACHE_SECS. Absent outside the Workers runtime (tests). */
+const CACHE_SECS = 60;
+
 export async function getCatalog(req: Request, env: Env): Promise<Response> {
+  const url = new URL(req.url);
+  const cache = typeof caches !== 'undefined' ? (caches as unknown as { default: Cache }).default : undefined;
+  const cacheKey = new Request(url.toString(), { method: 'GET' });
+  const hit = await cache?.match(cacheKey);
+  if (hit) return new Response(hit.body, hit); // mutable copy: CORS is added later
+
   const clientIP = getClientIP(req);
   if (!await checkCatalogRateLimit(clientIP, env)) {
     return jsonResponse(429, { error: 'rate limit exceeded', retry_after: 60 });
   }
 
-  const url = new URL(req.url);
   const params: CatalogQuery = Object.fromEntries(url.searchParams) as CatalogQuery;
 
   const limit = Math.min(Math.max(parseInt(params.limit || String(DEFAULT_LIMIT), 10), 1), MAX_LIMIT);
@@ -154,33 +164,25 @@ export async function getCatalog(req: Request, env: Env): Promise<Response> {
     whereParts.push('featured = 1');
   }
 
-  const visibilities = (params.visibility || 'public,unlisted')
-    .split(',')
-    .map(s => s.trim())
-    .filter(s => s);
-  if (visibilities.length > 0) {
-    const placeholders = visibilities.map(() => '?').join(',');
-    whereParts.push(`(visibility IS NULL OR visibility IN (${placeholders}))`);
-    bindValues.push(...visibilities);
-  }
+  // S10: listings show public videos only. "Unlisted" means reachable by
+  // its exact key, never listed — so it is returned only for `?key=`. The
+  // client-supplied `visibility` param is no longer honoured.
+  whereParts.push(params.key ? "(visibility IS NULL OR visibility IN ('public', 'unlisted'))"
+                             : "(visibility IS NULL OR visibility = 'public')");
 
   const whereClause = whereParts.length > 0 ? ` WHERE ${whereParts.join(' AND ')}` : '';
 
-  // Get total count
-  const countSQL = `SELECT COUNT(*) as total FROM catalog_public${whereClause}`;
-  let countStmt = db.prepare(countSQL);
-  if (bindValues.length > 0) {
-    countStmt = countStmt.bind(...bindValues);
-  }
-  const countRow = await countStmt.first<{ total: number }>();
-  const total = countRow?.total || 0;
-
-  // Get paginated entries
-  const entriesSQL = `SELECT * FROM catalog_public${whereClause} ORDER BY last_modified DESC LIMIT ? OFFSET ?`;
-  let entriesStmt = db.prepare(entriesSQL);
-  const entriesBindValues = [...bindValues, limit, offset];
-  entriesStmt = entriesStmt.bind(...entriesBindValues);
-  const entriesRows = await entriesStmt.all<Record<string, unknown>>();
+  // Count, page and version in ONE round trip (S12); MAX(catalog_version)
+  // is served by idx_catalog_meta_version (migration 0003).
+  const countStmt = db.prepare(`SELECT COUNT(*) as total FROM catalog_public${whereClause}`);
+  const [countRes, entriesRows, versionRes] = await db.batch([
+    bindValues.length > 0 ? countStmt.bind(...bindValues) : countStmt,
+    db
+      .prepare(`SELECT * FROM catalog_public${whereClause} ORDER BY last_modified DESC LIMIT ? OFFSET ?`)
+      .bind(...bindValues, limit, offset),
+    db.prepare('SELECT MAX(catalog_version) as catalog_version FROM catalog_meta'),
+  ]) as [D1Result<{ total: number }>, D1Result<Record<string, unknown>>, D1Result<{ catalog_version: number }>];
+  const total = countRes.results?.[0]?.total || 0;
 
   const entries: CatalogEntry[] = (entriesRows.results || []).map(row => ({
     object_key: String(row.object_key || ''),
@@ -218,11 +220,7 @@ export async function getCatalog(req: Request, env: Env): Promise<Response> {
     thumbnail: row.thumbnail ? String(row.thumbnail) : undefined,
   }));
 
-  // Get global catalog version (max from catalog_meta)
-  const versionRow = await db
-    .prepare('SELECT MAX(catalog_version) as catalog_version FROM catalog_meta')
-    .first<{ catalog_version: number }>();
-  const catalogVersion = versionRow?.catalog_version || 1;
+  const catalogVersion = versionRes.results?.[0]?.catalog_version || 1;
 
   const response: CatalogResponse = {
     entries,
@@ -232,5 +230,10 @@ export async function getCatalog(req: Request, env: Env): Promise<Response> {
     catalog_version: catalogVersion,
   };
 
-  return jsonResponse(200, response);
+  const res = new Response(JSON.stringify(response), {
+    status: 200,
+    headers: { 'Content-Type': 'application/json', 'Cache-Control': `public, max-age=${CACHE_SECS}` },
+  });
+  if (cache) await cache.put(cacheKey, res.clone());
+  return res;
 }

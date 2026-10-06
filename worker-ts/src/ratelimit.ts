@@ -20,6 +20,9 @@
 
 import { Env } from './utils';
 
+/** wrangler.toml [[ratelimits]] bindings, one per policy (S6). */
+export type Limiter = 'RATE_LIMITER' | 'LOGIN_LIMITER' | 'UPLOAD_LIMITER' | 'REGISTER_LIMITER';
+
 interface LimitResult {
   success: boolean;
 }
@@ -31,15 +34,21 @@ interface LimitResult {
  * @param key stable actor identifier, e.g. `cat:${ip}` or `login:ip:${ip}`
  * @param limit max calls allowed within `periodSecs`
  * @param periodSecs 10 or 60 for the binding; any value for the dev fallback
+ * @param bindingName which edge binding enforces it. A binding's limit and
+ *   period are fixed in wrangler.toml and `limit()` ignores per-call values
+ *   (S6), so each policy needs its own binding — `limit`/`periodSecs` here
+ *   must match that binding's config (they drive only the dev fallback).
  */
 export async function rateLimit(
   env: Env,
   key: string,
   limit: number,
-  periodSecs: number
+  periodSecs: number,
+  bindingName: Limiter = 'RATE_LIMITER'
 ): Promise<boolean> {
-  const binding = (env as unknown as { RATE_LIMITER?: { limit(cfg: { key: string }): Promise<LimitResult> } })
-    .RATE_LIMITER;
+  const binding = (env as unknown as Record<Limiter, { limit(cfg: { key: string }): Promise<LimitResult> } | undefined>)[
+    bindingName
+  ];
   if (binding && typeof binding.limit === 'function') {
     try {
       const res = await binding.limit({ key });
@@ -57,10 +66,11 @@ export async function rateLimit(
   // Module-scope map survives across requests in one isolate/colo.
   const now = Math.floor(Date.now() / 1000);
   const windowStart = now - (now % periodSecs);
-  let entry = devBuckets.get(key);
+  const bucketKey = `${bindingName}:${key}`;
+  let entry = devBuckets.get(bucketKey);
   if (!entry || entry.windowStart !== windowStart) {
     entry = { windowStart, count: 0 };
-    devBuckets.set(key, entry);
+    devBuckets.set(bucketKey, entry);
   }
   entry.count += 1;
   // Opportunistic pruning so the map cannot grow without bound in a

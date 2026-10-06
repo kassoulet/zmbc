@@ -45,7 +45,6 @@ declare const __ZMBC_MEDIA_BASE_URL__: string;
 declare const __ZMBC_CDN_BASE_URL__: string;
 declare const __ZMBC_S3_UPLOAD_URL__: string;
 declare const __ZMBC_S3_UPLOAD_BUCKET__: string;
-declare const __ZMBC_S3_UPLOAD_TOKEN__: string;
 declare const __ZMBC_API_BASE_URL__: string;
 
 /**
@@ -203,8 +202,7 @@ export async function renderUpload(container: HTMLElement): Promise<void> {
       "ZMBC_S3_UPLOAD_URL (build)": (typeof __ZMBC_S3_UPLOAD_URL__ === "string" ? __ZMBC_S3_UPLOAD_URL__ : "(not set)"),
       "ZMBC_S3_UPLOAD_BUCKET (window)": window.ZMBC_S3_UPLOAD_BUCKET ?? "(not set)",
       "ZMBC_S3_UPLOAD_BUCKET (build)": (typeof __ZMBC_S3_UPLOAD_BUCKET__ === "string" ? __ZMBC_S3_UPLOAD_BUCKET__ : "(not set)"),
-      "ZMBC_S3_UPLOAD_TOKEN (window)": window.ZMBC_S3_UPLOAD_TOKEN ?? "(not set)",
-      "ZMBC_S3_UPLOAD_TOKEN (build)": (typeof __ZMBC_S3_UPLOAD_TOKEN__ === "string" ? __ZMBC_S3_UPLOAD_TOKEN__ : "(not set)"),
+      "ZMBC_S3_UPLOAD_TOKEN": "removed (F-B: was repo var baked into bundle)",
       "ZMBC_CDN_BASE_URL (window)": window.ZMBC_CDN_BASE_URL ?? "(not set)",
       "ZMBC_CDN_BASE_URL (build)": (typeof __ZMBC_CDN_BASE_URL__ === "string" ? __ZMBC_CDN_BASE_URL__ : "(not set)"),
       "ZMBC_MEDIA_BASE_URL (window)": window.ZMBC_MEDIA_BASE_URL ?? "(not set)",
@@ -1641,7 +1639,9 @@ function putPresigned(
         : reject(new Error(`Upload failed (HTTP ${xhr.status})`));
     xhr.onerror = () => reject(new Error("Network error during upload"));
     xhr.ontimeout = () => reject(new Error("Upload timed out"));
-    xhr.timeout = 600000; // 10 min
+    // No timeout: a 1 GiB upload on a slow link legitimately runs for an
+    // hour; the presigned URL only bounds when the PUT may start.
+    xhr.timeout = 0;
     xhr.send(body);
   });
 }

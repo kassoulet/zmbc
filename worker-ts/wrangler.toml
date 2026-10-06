@@ -33,6 +33,29 @@ namespace_id = "1001"
 limit = 60
 period = 60
 
+# S6: one binding per policy — limit() ignores per-call limits, so a shared
+# binding made login and upload 60/min. Keep in sync with utils.ts callers.
+[[ratelimits]]
+name = "LOGIN_LIMITER"
+namespace_id = "1002"
+[ratelimits.simple]
+limit = 10
+period = 60
+
+[[ratelimits]]
+name = "UPLOAD_LIMITER"
+namespace_id = "1003"
+[ratelimits.simple]
+limit = 6
+period = 60
+
+[[ratelimits]]
+name = "REGISTER_LIMITER"
+namespace_id = "1004"
+[ratelimits.simple]
+limit = 3
+period = 60
+
 # R2: read the uploaded .zmbc + write sheets and layout descriptors
 [[r2_buckets]]
 binding = "ZMBC_BUCKET"

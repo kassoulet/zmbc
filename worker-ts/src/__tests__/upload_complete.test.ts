@@ -16,7 +16,7 @@
 
 import { describe, it, expect, beforeEach } from 'vitest';
 import { uploadComplete } from '../upload_complete';
-import { MAX_UPLOAD_BYTES } from '../utils';
+import { MAX_UPLOAD_BYTES, stagingKey } from '../utils';
 import { generateJWT } from '../auth';
 import {
   D1Route,
@@ -87,8 +87,9 @@ async function complete(
 
 const validBytes = () => buildZmbc({ gopCount: 3, frameCount: 300, width: 320, height: 200 });
 
+/** An upload as the presigned PUT leaves it: at the key's staging twin (S2). */
 function objectsFor(key: string, bytes = validBytes()): Record<string, Uint8Array> {
-  return { [key]: bytes };
+  return { [stagingKey(key, 'lowres-stream/')]: bytes };
 }
 
 // ── Harness self-check ─────────────────────────────────────────────────────
@@ -461,7 +462,9 @@ describe('upload-complete object handling', () => {
     };
     const { res } = await complete(env, { key, title: 'head only' });
     expect(res.status).toBe(200);
-    expect(ranges).toEqual([{ offset: 0, length: expect.any(Number) }]);
+    // The parse reads a ranged head; the later full read is the
+    // etag-pinned copy (S2), streamed in production.
+    expect(ranges[0]).toEqual({ offset: 0, length: expect.any(Number) });
     expect((ranges[0] as { length: number }).length).toBeLessThan(512 * 1024);
   });
 
@@ -497,7 +500,11 @@ describe('upload-complete object handling', () => {
   });
 
   it('derives the thumbnail key from the granted key, not the request', async () => {
-    const { env, d1 } = setup({ routes: happyRoutes(), objects: objectsFor(key) });
+    const grid = `${key.slice(0, -'.zmbc'.length)}-thumbgrid.avif`;
+    const { env, d1 } = setup({
+      routes: happyRoutes(),
+      objects: { ...objectsFor(key), [stagingKey(grid, 'lowres-stream/')]: new Uint8Array([1, 2, 3]) },
+    });
     const { json } = await complete(env, {
       key,
       title: 'x',
@@ -540,10 +547,11 @@ describe('upload-complete object handling', () => {
     }
   });
 
-  it('coerces a non-array tags field instead of trusting it', async () => {
+  it('rejects a non-array tags field instead of trusting it (S7)', async () => {
     const { env, d1 } = setup({ routes: happyRoutes(), objects: objectsFor(key) });
-    await complete(env, { key, title: 'x', tags: 'not-an-array' });
-    const meta = d1.batches[0].find((s) => SQL.catalogMetaInsert.test(s.sql));
-    expect(meta?.params[3]).toBe('[]');
+    const { res, json } = await complete(env, { key, title: 'x', tags: 'not-an-array' });
+    expect(res.status).toBe(400);
+    expect(json.error).toBe('invalid tags');
+    expect(d1.batches).toHaveLength(0);
   });
 });
