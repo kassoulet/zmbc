@@ -1,0 +1,195 @@
+// Daily operator report (Cron Trigger, wrangler.toml [triggers]).
+//
+// Two parts, one run:
+// - Bucket sweep: every R2 object must be registered — a catalogued
+//   `.zmbc`, one of its sidecars (`-thumbgrid.avif`, `.meta.json`,
+//   `.thumb.avif`, the catalog_meta `thumbnail`), the manifest, or an
+//   upload still in flight (unexpired pending grant). Anything else is an
+//   orphan (e.g. a PUT whose upload-complete failed). Catalogued videos whose
+//   object is gone are reported as `missing`. Report only — never deletes.
+// - Digest: users, videos and removals since the previous run.
+//
+// The latest report is stored in D1 (`operator_reports`, read by the admin
+// Stats tab via GET /api/admin/report). Mail goes out through the
+// `DIGEST_EMAIL` send_email binding when there is something to say: any
+// digest change, or — weekly, on Mondays — a non-empty sweep. No binding,
+// no mail; the stored report still updates.
+
+import { Env, jsonResponse } from './utils';
+import { requireAdmin } from './admin_auth';
+import { verifyCSRF } from './auth';
+
+export interface BucketObject {
+  key: string;
+  size: number;
+}
+
+export interface Report {
+  run_at: number;
+  since: number;
+  scanned: number;
+  orphans: BucketObject[];
+  missing: string[];
+  new_users: string[];
+  new_videos: { key: string; title: string | null; uploader: string | null }[];
+  removed: string[];
+}
+
+const DAY = 86400;
+const SIDECARS = ['-thumbgrid.avif', '.meta.json', '.thumb.avif'];
+
+/** Every key the catalog accounts for. Pure — unit-tested. */
+export function registeredKeys(
+  catalogKeys: string[],
+  thumbnails: (string | null)[],
+  inflight: string[],
+  prefix: string
+): Set<string> {
+  const keys = new Set<string>([`${prefix}manifest.json`, ...inflight]);
+  for (const key of catalogKeys) {
+    keys.add(key);
+    const stem = key.replace(/\.zmbc$/, '');
+    for (const suffix of SIDECARS) keys.add(stem + suffix);
+  }
+  for (const t of thumbnails) if (t) keys.add(t);
+  return keys;
+}
+
+/** The plain-text mail body; '' when there is nothing worth sending. */
+export function digestText(r: Report, weekly: boolean): string {
+  const lines: string[] = [];
+  const section = (title: string, items: string[]) => {
+    if (items.length) lines.push(`${title} (${items.length})`, ...items.map((i) => `  - ${i}`), '');
+  };
+  section('New users', r.new_users);
+  section(
+    'New videos',
+    r.new_videos.map((v) => `${v.title || v.key}${v.uploader ? ` by ${v.uploader}` : ''}`)
+  );
+  section('Removed by moderation', r.removed);
+  if (weekly) {
+    section('Unregistered bucket files', r.orphans.map((o) => `${o.key} (${o.size} B)`));
+    section('Catalogued but missing from the bucket', r.missing);
+  }
+  return lines.join('\n');
+}
+
+async function listBucket(env: Env): Promise<BucketObject[]> {
+  const out: BucketObject[] = [];
+  let cursor: string | undefined;
+  do {
+    const page = await env.ZMBC_BUCKET.list({ cursor, limit: 1000 });
+    for (const o of page.objects) out.push({ key: o.key, size: o.size });
+    cursor = page.truncated ? page.cursor : undefined;
+  } while (cursor);
+  return out;
+}
+
+export async function buildReport(env: Env, nowSecs: number): Promise<Report> {
+  const db = env.ZMBC_D1;
+  const prefix = env.R2_PREFIX || 'lowres-stream/';
+  const last = await db
+    .prepare('SELECT run_at FROM operator_reports WHERE id = 1')
+    .first<{ run_at: number }>();
+  const since = last?.run_at ?? nowSecs - DAY;
+  // catalog-sync stamps first_seen (ISO, no created_at); the Worker stamps
+  // created_at (unix secs). Either counts as "new".
+  const sinceIso = new Date(since * 1000).toISOString().slice(0, 19);
+
+  const [objects, catalog, thumbs, inflight, users, videos, removed] = await Promise.all([
+    listBucket(env),
+    db.prepare('SELECT object_key, status FROM catalog').all<{ object_key: string; status: string }>(),
+    db.prepare('SELECT thumbnail FROM catalog_meta WHERE thumbnail IS NOT NULL').all<{ thumbnail: string }>(),
+    db.prepare('SELECT key FROM pending_uploads WHERE expires_at > ?1').bind(nowSecs).all<{ key: string }>(),
+    db.prepare('SELECT name FROM users WHERE created_at > ?1 ORDER BY created_at').bind(since).all<{ name: string }>(),
+    db
+      .prepare(
+        `SELECT c.object_key AS key, m.title, m.uploader FROM catalog c
+           LEFT JOIN catalog_meta m ON m.object_key = c.object_key
+          WHERE c.created_at > ?1 OR (c.created_at IS NULL AND c.first_seen > ?2)
+          ORDER BY c.object_key`
+      )
+      .bind(since, sinceIso)
+      .all<{ key: string; title: string | null; uploader: string | null }>(),
+    db
+      .prepare('SELECT object_key FROM moderation_tombstones WHERE created_at > ?1')
+      .bind(since)
+      .all<{ object_key: string }>(),
+  ]);
+
+  const rows = catalog.results ?? [];
+  const registered = registeredKeys(
+    rows.map((r) => r.object_key),
+    (thumbs.results ?? []).map((r) => r.thumbnail),
+    (inflight.results ?? []).map((r) => r.key),
+    prefix
+  );
+  const present = new Set(objects.map((o) => o.key));
+
+  return {
+    run_at: nowSecs,
+    since,
+    scanned: objects.length,
+    orphans: objects.filter((o) => !registered.has(o.key)),
+    missing: rows
+      .filter((r) => r.status !== 'removed' && !present.has(r.object_key))
+      .map((r) => r.object_key),
+    new_users: (users.results ?? []).map((r) => r.name),
+    new_videos: videos.results ?? [],
+    removed: (removed.results ?? []).map((r) => r.object_key),
+  };
+}
+
+async function sendDigest(env: Env, r: Report, body: string): Promise<void> {
+  const from = env.DIGEST_FROM || 'digest@lowres.stream';
+  const to = env.DIGEST_TO || '';
+  const date = new Date(r.run_at * 1000);
+  const raw = [
+    `From: lowres.stream <${from}>`,
+    `To: ${to}`,
+    `Subject: lowres.stream digest ${date.toISOString().slice(0, 10)}`,
+    `Date: ${date.toUTCString()}`,
+    `Message-ID: <${crypto.randomUUID()}@lowres.stream>`,
+    'MIME-Version: 1.0',
+    'Content-Type: text/plain; charset=utf-8',
+    'Content-Transfer-Encoding: 8bit',
+    '',
+    body,
+  ].join('\r\n');
+  // Dynamic import: the module exists only in the Workers runtime (vitest
+  // never reaches this path — no binding in tests).
+  const { EmailMessage } = await import('cloudflare:email');
+  await env.DIGEST_EMAIL!.send(new EmailMessage(from, to, raw));
+}
+
+/** Build, store and (when worth it) mail the report. */
+export async function runReport(env: Env, nowSecs: number, mail: boolean): Promise<Report> {
+  const report = await buildReport(env, nowSecs);
+  await env.ZMBC_D1
+    .prepare('INSERT OR REPLACE INTO operator_reports (id, run_at, report) VALUES (1, ?1, ?2)')
+    .bind(nowSecs, JSON.stringify(report))
+    .run();
+  const weekly = new Date(nowSecs * 1000).getUTCDay() === 1;
+  const body = digestText(report, weekly);
+  if (mail && body && env.DIGEST_EMAIL && env.DIGEST_TO) {
+    await sendDigest(env, report, body);
+  }
+  return report;
+}
+
+/** GET: latest stored report. POST: run now (stored, never mailed). Admin only. */
+export async function adminReport(req: Request, env: Env): Promise<Response> {
+  if (!(await requireAdmin(env, req))) return jsonResponse(403, { error: 'admin required' });
+  try {
+    verifyCSRF(env, req);
+  } catch {
+    return jsonResponse(403, { error: 'origin verification failed' });
+  }
+  if (req.method === 'POST') {
+    return jsonResponse(200, await runReport(env, Math.floor(Date.now() / 1000), false));
+  }
+  const row = await env.ZMBC_D1
+    .prepare('SELECT report FROM operator_reports WHERE id = 1')
+    .first<{ report: string }>();
+  return jsonResponse(200, row ? JSON.parse(row.report) : null);
+}

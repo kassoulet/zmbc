@@ -126,6 +126,14 @@ CREATE TABLE IF NOT EXISTS moderation_tombstones (
     created_at INTEGER NOT NULL
 );
 
+-- Daily operator report (worker-ts/src/report.ts, migration 0002): the
+-- latest bucket sweep + digest, one row (id = 1).
+CREATE TABLE IF NOT EXISTS operator_reports (
+    id      INTEGER PRIMARY KEY,
+    run_at  INTEGER NOT NULL,
+    report  TEXT NOT NULL
+);
+
 -- View for the public catalog API (joins catalog + catalog_meta)
 CREATE VIEW IF NOT EXISTS catalog_public AS
 SELECT

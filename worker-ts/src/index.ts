@@ -26,6 +26,7 @@ import {
   adminStats
 } from './admin';
 import { requireAdmin } from './admin_auth';
+import { adminReport, runReport } from './report';
 
 const app = new Hono<{ Bindings: Env }>();
 
@@ -102,5 +103,13 @@ app.get('/api/admin/videos', async (c) => listVideos(c.req.raw, c.env));
 app.patch('/api/admin/videos/:key/visibility', async (c) => updateVideoVisibility(c.req.raw, c.env, c.req.param()));
 app.delete('/api/admin/videos/:key', async (c) => deleteVideo(c.req.raw, c.env, c.req.param()));
 app.get('/api/admin/stats', async (c) => adminStats(c.req.raw, c.env));
+app.get('/api/admin/report', async (c) => adminReport(c.req.raw, c.env));
+app.post('/api/admin/report', async (c) => adminReport(c.req.raw, c.env));
 
-export default app;
+export default {
+  fetch: app.fetch,
+  // Daily operator report: bucket sweep + digest mail (report.ts).
+  async scheduled(_event: ScheduledController, env: Env, ctx: ExecutionContext): Promise<void> {
+    ctx.waitUntil(runReport(env, Math.floor(Date.now() / 1000), true));
+  },
+};

@@ -19,6 +19,11 @@ export interface Env {
   DEV_ORIGIN: string;
   /** Set to "development" to allow localhost origins (W14). */
   ENVIRONMENT?: string;
+  /** Daily operator digest mail (report.ts): send_email binding + its
+   *  verified destination. Unset = report stored in D1 only. */
+  DIGEST_EMAIL?: SendEmail;
+  DIGEST_FROM?: string;
+  DIGEST_TO?: string;
 }
 
 export function jsonResponse(status: number, value: unknown): Response {

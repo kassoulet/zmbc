@@ -18,6 +18,19 @@ version. (`zmbc-worker` — the retired Rust Cloudflare Worker — was removed
 
 ### Changed
 
+- **Daily operator report: bucket sweep + digest mail (2026-10-06).** A
+  Worker Cron Trigger (`0 6 * * *`, `worker-ts/src/report.ts`) checks that
+  every R2 object is registered: a catalogued `.zmbc`, its sidecars or
+  `thumbnail`, the manifest, or an upload still in flight. Anything else is
+  an orphan; catalogued videos whose object is gone are `missing`. It reports
+  only and never deletes. It also digests new users, videos and moderation
+  removals since the previous run. The latest report lives in D1
+  `operator_reports` (migration `0002`) and on the admin Stats tab
+  (`/api/admin/report`, POST = run now). Mail goes through a Cloudflare Email
+  Routing `send_email` binding (`DIGEST_EMAIL`; the recipient is the
+  `DIGEST_TO` secret, kept out of the repo): the digest whenever something
+  changed, sweep findings weekly (Mondays).
+
 - **Users are identified by a unique username; user ids are short
   (2026-10-06).** `name` is now the username: 2–32 characters, unique
   case-insensitively (`idx_users_name`, `COLLATE NOCASE`), and registration

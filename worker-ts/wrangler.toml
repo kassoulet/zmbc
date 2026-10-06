@@ -44,6 +44,20 @@ binding = "ZMBC_D1"
 database_name = "lowres-stream-metadata"
 database_id = "00000000-0000-0000-0000-000000000000"
 
+# Daily operator report (src/report.ts): bucket ↔ catalog sweep + digest.
+# The sweep runs daily (stored for the admin Stats tab); its findings are
+# mailed weekly (Mondays), the digest whenever something changed.
+[triggers]
+crons = ["0 6 * * *"]
+
+# Digest mail via Cloudflare Email Routing (enabled on lowres.stream). No
+# destination_address: Cloudflare only delivers to addresses verified in
+# Email Routing anyway, and keeping it out of this file keeps the operator's
+# address out of the repo — it is the DIGEST_TO secret
+# (`wrangler secret put DIGEST_TO`).
+[[send_email]]
+name = "DIGEST_EMAIL"
+
 [observability]
 enabled = false
 
