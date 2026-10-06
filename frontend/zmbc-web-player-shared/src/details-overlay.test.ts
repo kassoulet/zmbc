@@ -463,12 +463,12 @@ describe("Cache section", () => {
 // ═══════════════════════════════════════════════════════════════════════
 
 describe("Layout", () => {
-  it("renders all 6 tabs when GOP blocks > 1", () => {
+  it("renders all 7 tabs when GOP blocks > 1", () => {
     const html = buildDetailsOverlayHTML(makeData({ totalGopBlocks: 5 }));
-    for (const tab of ["video", "stream", "gop", "performance", "cache", "plot"]) {
+    for (const tab of ["video", "stream", "gop", "performance", "cache", "memory", "plot"]) {
       expect(html).toContain(`data-tab="${tab}"`);
     }
-    expect(html.match(/<button class="details-tab/g)!.length).toBe(6);
+    expect(html.match(/<button class="details-tab/g)!.length).toBe(7);
   });
 
   it("renders 5 tabs (no GOP) when totalGopBlocks <= 1", () => {
@@ -477,10 +477,11 @@ describe("Layout", () => {
     expect(html).toContain(`data-tab="stream"`);
     expect(html).toContain(`data-tab="performance"`);
     expect(html).toContain(`data-tab="cache"`);
+    expect(html).toContain(`data-tab="memory"`);
     expect(html).toContain(`data-tab="plot"`);
     // The GOP tab/panel is only rendered when totalGopBlocks > 1
     expect(html).not.toContain(`data-tab="gop"`);
-    expect(html.match(/<button class="details-tab/g)!.length).toBe(5);
+    expect(html.match(/<button class="details-tab/g)!.length).toBe(6);
   });
 });
 

@@ -79,7 +79,8 @@ export type DetailsOverlayTab =
   | "gop"
   | "performance"
   | "cache"
-  | "plot";
+  | "plot"
+  | "memory";
 
 /** All the data needed to render the details overlay. */
 export interface DetailsOverlayData {
@@ -164,6 +165,15 @@ export interface DetailsOverlayData {
   fileBytes?: number;
   /** Number of frames that were skipped/dropped (not decoded/presented). */
   missedFrames?: number;
+  /** JS heap memory info (performance.memory), when available. */
+  jsHeapUsed?: number;
+  jsHeapTotal?: number;
+  jsHeapLimit?: number;
+  /** WASM linear memory info, when available. */
+  wasmMemoryPages?: number;
+  wasmMemoryMaxPages?: number;
+  /** GOP video uncompressed bytes (for D8 bound reference). */
+  gopVideoUncompressed?: number;
 }
 
 /** `h:mm:ss` / `m:ss` — seconds alone are unreadable past a minute. */
@@ -375,6 +385,26 @@ export class DetailsOverlayRenderer {
     setText("dov-audio-ctx", data.audioContextState ?? "—");
     setText("dov-audio-src", data.audioSourceActive ? 'active' : "idle");
 
+    // Update memory tab
+    const perfMem = (performance as any).memory;
+    if (perfMem) {
+      setText("dov-js-heap-used", perfMem.usedJSHeapSize !== undefined ? formatBytes(perfMem.usedJSHeapSize) : "—");
+      setText("dov-js-heap-total", perfMem.totalJSHeapSize !== undefined ? formatBytes(perfMem.totalJSHeapSize) : "—");
+      setText("dov-js-heap-limit", perfMem.jsHeapSizeLimit !== undefined ? formatBytes(perfMem.jsHeapSizeLimit) : "—");
+    }
+    // WASM memory from decoder
+    if (data.wasmMemoryPages !== undefined) {
+      setText("dov-wasm-pages", `${data.wasmMemoryPages} (${(data.wasmMemoryPages * 65536 / 1024 / 1024).toFixed(1)} MB)`);
+    }
+    if (data.wasmMemoryMaxPages !== undefined) {
+      setText("dov-wasm-max-pages", `${data.wasmMemoryMaxPages} (${(data.wasmMemoryMaxPages * 65536 / 1024 / 1024).toFixed(1)} MB)`);
+    }
+    if (data.gopVideoUncompressed !== undefined) {
+      setText("dov-gop-video-uncompressed", formatBytes(data.gopVideoUncompressed));
+    }
+    setText("dov-decoded-buf-mem", `${(data.decodedQueueBytes / (1024 * 1024)).toFixed(1)} MB`);
+    setText("dov-gop-cache-mem", `${data.gopCacheSize} blocks (${(data.gopCacheBytes / 1024).toFixed(0)} KB)`);
+
     // Update more complex elements
     if (data.header.audio_codec === 2 && data.audioBackend) {
       const el = this.elements.get("dov-audio-buf");
@@ -570,6 +600,7 @@ ${row("Crossed", `${g.boundaries}`)}${row(
             ...(data.totalGopBlocks > 1 ? [["gop", "GOP"]] : []),
             ["performance", "Performance"],
             ["cache", "Cache"],
+            ["memory", "Memory"],
             ["plot", "Plot"],
           ] as [string, string][]
         ).map(
@@ -761,6 +792,40 @@ ${row("Crossed", `${g.boundaries}`)}${row(
         </div>
         ` : ""}
         <div id="dov-audio-timeline">${data.audioTimeline ? audioTimelineRows(data.audioTimeline, data.audioOnlyPreDecodes) : ""}</div>
+      </div>
+      <div class="details-tab-panel${(data.activeTab ?? "video") === "memory" ? " active" : ""}" data-tab="memory">
+        <div class="details-row">
+          <span class="details-label">JS heap used</span>
+          <span class="details-value" id="dov-js-heap-used">${data.jsHeapUsed !== undefined ? formatBytes(data.jsHeapUsed) : "—"}</span>
+        </div>
+        <div class="details-row">
+          <span class="details-label">JS heap total</span>
+          <span class="details-value" id="dov-js-heap-total">${data.jsHeapTotal !== undefined ? formatBytes(data.jsHeapTotal) : "—"}</span>
+        </div>
+        <div class="details-row">
+          <span class="details-label">JS heap limit</span>
+          <span class="details-value" id="dov-js-heap-limit">${data.jsHeapLimit !== undefined ? formatBytes(data.jsHeapLimit) : "—"}</span>
+        </div>
+        <div class="details-row">
+          <span class="details-label">WASM pages</span>
+          <span class="details-value" id="dov-wasm-pages">${data.wasmMemoryPages !== undefined ? `${data.wasmMemoryPages} (${(data.wasmMemoryPages * 65536 / 1024 / 1024).toFixed(1)} MB)` : "—"}</span>
+        </div>
+        <div class="details-row">
+          <span class="details-label">WASM max pages</span>
+          <span class="details-value" id="dov-wasm-max-pages">${data.wasmMemoryMaxPages !== undefined ? `${data.wasmMemoryMaxPages} (${(data.wasmMemoryMaxPages * 65536 / 1024 / 1024).toFixed(1)} MB)` : "—"}</span>
+        </div>
+        <div class="details-row">
+          <span class="details-label">GOP video uncompressed</span>
+          <span class="details-value" id="dov-gop-video-uncompressed">${data.gopVideoUncompressed !== undefined ? formatBytes(data.gopVideoUncompressed) : "—"}</span>
+        </div>
+        <div class="details-row">
+          <span class="details-label">Decoded buffer</span>
+          <span class="details-value" id="dov-decoded-buf-mem">${(data.decodedQueueBytes / (1024 * 1024)).toFixed(1)} MB</span>
+        </div>
+        <div class="details-row">
+          <span class="details-label">GOP cache</span>
+          <span class="details-value" id="dov-gop-cache-mem">${data.gopCacheSize} blocks (${(data.gopCacheBytes / 1024).toFixed(0)} KB)</span>
+        </div>
       </div>
       <div class="details-tab-panel${(data.activeTab ?? "video") === "plot" ? " active" : ""}" data-tab="plot">
         <canvas id="perf-plot-canvas" class="perf-plot-canvas" width="280" height="100"></canvas>

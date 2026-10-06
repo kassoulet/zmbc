@@ -2546,6 +2546,34 @@ export class Decoder {
     return this._audioBackend;
   }
 
+  /** Current WASM linear memory size in pages (64 KiB each). */
+  get wasmMemoryPages(): number | undefined {
+    if (!this.wasm) return undefined;
+    const mem = (this.wasm as any).memory;
+    if (!mem) return undefined;
+    return mem.buffer ? mem.buffer.byteLength / 65536 : undefined;
+  }
+
+  /** Maximum WASM linear memory pages (if capped), or undefined if uncapped. */
+  get wasmMemoryMaxPages(): number | undefined {
+    if (!this.wasm) return undefined;
+    const mem = (this.wasm as any).memory;
+    if (!mem) return undefined;
+    // WebAssembly.Memory doesn't expose max pages directly in TS types
+    // but we can try to read it from the memory object
+    const max = (mem as WebAssembly.Memory & { max?: number }).max;
+    return max !== undefined ? max : undefined;
+  }
+
+  /** GOP video uncompressed bytes (for D8 bound reference: 1 + 768 + w×h×4). */
+  get gopVideoUncompressed(): number | undefined {
+    if (!this._header) return undefined;
+    const w = this._header.width;
+    const h = this._header.height;
+    const bpp = 4; // RGBA
+    return 1 + 768 + w * h * bpp;
+  }
+
   get bandwidthEstimate(): number {
     return this._bandwidthBps;
   }

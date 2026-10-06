@@ -153,6 +153,13 @@ export class DetailsOverlayController {
         paceStats: paceTraceStats(),
         fileBytes: decoder.fileBytes,
         missedFrames: decoder.missedFrames,
+        // Memory / GC info
+        jsHeapUsed: (performance as any).memory?.usedJSHeapSize,
+        jsHeapTotal: (performance as any).memory?.totalJSHeapSize,
+        jsHeapLimit: (performance as any).memory?.jsHeapSizeLimit,
+        wasmMemoryPages: decoder.wasmMemoryPages,
+        wasmMemoryMaxPages: decoder.wasmMemoryMaxPages,
+        gopVideoUncompressed: decoder.gopVideoUncompressed,
       });
 
       this._renderer.setActiveTab(this._activeTab);
