@@ -614,6 +614,10 @@ pub fn read_gop_block<R: Read + Seek>(
     let video_uncompressed = u32::from_le_bytes([rest[4], rest[5], rest[6], rest[7]]);
     let keyframe_decompressed = u32::from_le_bytes([rest[8], rest[9], rest[10], rest[11]]);
     let frame_count_u16 = u16::from_le_bytes([rest[12], rest[13]]);
+    // D7: reject frame_count > 255 (u8 in ZIDX index entry, §E.7).
+    if frame_count_u16 > u8::MAX as u16 {
+        return Err(ZmbzError::InvalidFrameCount(frame_count_u16));
+    }
     let audio_compressed = u32::from_le_bytes([rest[14], rest[15], rest[16], rest[17]]);
     let audio_uncompressed = u32::from_le_bytes([rest[18], rest[19], rest[20], rest[21]]);
     let gop_width = u16::from_le_bytes([rest[22], rest[23]]);
@@ -725,6 +729,21 @@ pub fn read_gop_block<R: Read + Seek>(
         return Err(ZmbzError::GopInnerByteRangeInvalid {
             keyframe_decompressed,
             gop_video_uncompressed: video_uncompressed,
+        });
+    }
+    // D8: keyframe_decompressed bound check — keyframe cannot be larger
+    // than 1 byte (frame type) + 768 bytes (palette) + w×h×4 (raw frame).
+    // Also cap the allocation at 1 MiB to prevent OOM from bomb files.
+    let max_keyframe = (1u64
+        + 768
+        + (gop_width as u64)
+            .saturating_mul(gop_height as u64)
+            .saturating_mul(4))
+    .min(1_048_576);
+    if u64::from(keyframe_decompressed) > max_keyframe {
+        return Err(ZmbzError::GopInnerByteRangeInvalid {
+            keyframe_decompressed,
+            gop_video_uncompressed: max_keyframe as u32,
         });
     }
 

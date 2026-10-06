@@ -41,6 +41,18 @@ pub(crate) struct GopStream {
 }
 
 impl GopStream {
+    /// Compute batch_max based on frame size to avoid OOM on wasm32.
+    /// If a single frame is >= 64 MiB, only decode one frame at a time.
+    fn compute_batch_max(width: u16, height: u16, batch_max: u32) -> u32 {
+        let frame_size = (width as usize) * (height as usize) * 4;
+        const FRAME_SIZE_64_MIB: usize = 64 * 1024 * 1024;
+        if frame_size >= FRAME_SIZE_64_MIB {
+            1
+        } else {
+            batch_max
+        }
+    }
+
     pub(crate) fn new(
         decompressed: Vec<u8>,
         keyframe_decompressed: u32,
@@ -50,6 +62,7 @@ impl GopStream {
         batch_max: u32,
     ) -> Self {
         let frame_size = (width as usize) * (height as usize) * 4;
+        let batch_max = Self::compute_batch_max(width, height, batch_max);
         GopStream {
             decompressed,
             keyframe_decompressed,

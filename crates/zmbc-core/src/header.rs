@@ -288,7 +288,8 @@ impl Framerate {
         }
     }
 
-    /// Returns Err if `num == 0 || den == 0` (illegal framerate).
+    /// Returns Err if `num == 0 || den == 0` (illegal framerate) or if the
+    /// framerate is outside the normative range 1 ≤ num/den ≤ 1000 (D2/D9).
     pub fn validate(self) -> Result<(), ZmbzError> {
         if self.num == 0 || self.den == 0 {
             return Err(ZmbzError::InvalidFramerate {
@@ -296,7 +297,27 @@ impl Framerate {
                 den: self.den,
             });
         }
+        // D2/D9: normative framerate range 1 ≤ num/den ≤ 1000
+        let hz = self.hz();
+        if hz < 1.0 || hz > 1000.0 {
+            return Err(ZmbzError::InvalidFramerate {
+                num: self.num,
+                den: self.den,
+            });
+        }
         Ok(())
+    }
+
+    /// Maximum audio sample span for a single GOP at this framerate,
+    /// given 255 frames max and 48 kHz max sample rate (D2/D9).
+    pub fn max_gop_audio_samples(self) -> u64 {
+        const MAX_FRAMES: u64 = 255;
+        const MAX_SAMPLE_RATE: u64 = 48_000;
+        const MAX_GOP_SECONDS: u64 = 30; // D9: per-GOP span ceiling ≤ 30s × 48 kHz
+        let frame_duration_secs = self.den as f64 / self.num as f64;
+        let gop_duration_secs = frame_duration_secs * MAX_FRAMES as f64;
+        let capped_duration = gop_duration_secs.min(MAX_GOP_SECONDS as f64);
+        (capped_duration * MAX_SAMPLE_RATE as f64).ceil() as u64
     }
 }
 
@@ -533,6 +554,14 @@ impl ZmbcHeader {
                     bits: audio_bits_per_sample,
                 });
             }
+            // D2/D9: Opus channels ≤ 2
+            if audio_codec == AudioCodec::Opus && audio_channels > 2 {
+                return Err(ZmbzError::InvalidAudioParams {
+                    channels: audio_channels,
+                    sample_rate: audio_sample_rate,
+                    bits: audio_bits_per_sample,
+                });
+            }
             if audio_sample_rate == 0 || audio_sample_rate > 1_000_000 {
                 return Err(ZmbzError::InvalidAudioParams {
                     channels: audio_channels,
@@ -684,12 +713,8 @@ impl ZmbcHeader {
         }
         let bytes_per_sample = (self.audio_bits_per_sample as usize).div_ceil(8);
         let channels = self.audio_channels.max(1) as usize;
-        let samples = gop_sample_span(
-            u64::from(gop_start_frame),
-            frame_count,
-            self.framerate,
-            self.audio_sample_rate.max(1),
-        );
+        // D2/D9: use the per-GOP span ceiling from Framerate (≤ 30s × 48 kHz)
+        let samples = self.framerate.max_gop_audio_samples() as usize;
         // FLAC framing overhead (~42 B/GOP STREAMINFO + frame headers) plus
         // a small slack factor so legitimately dense streams are not
         // rejected; the result stays orders of magnitude below the u32 the

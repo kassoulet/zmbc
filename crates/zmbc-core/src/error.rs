@@ -47,6 +47,9 @@ pub enum ZmbzError {
     BlockSizeExceedsFile { declared: u64, remaining: u64 },
     /// Decoder was asked to apply a delta before seeing a keyframe.
     NoKeyframeYet,
+    /// GOP lead-in declares frame_count > 255, exceeding the §E.7 index
+    /// entry's u8 frame_count field (D7).
+    InvalidFrameCount(u16),
     /// Frame lead-in CRC-32C did not match (corruption / bitrot).
     FrameChecksumMismatch {
         frame_index: u64,
@@ -213,6 +216,9 @@ impl std::fmt::Display for ZmbzError {
                     f,
                     "delta frame before keyframe (decoder still initialising)"
                 )
+            }
+            Self::InvalidFrameCount(count) => {
+                write!(f, "GOP frame_count {count} exceeds maximum 255 (u8 in ZIDX index entry)")
             }
             Self::FrameChecksumMismatch {
                 frame_index,
