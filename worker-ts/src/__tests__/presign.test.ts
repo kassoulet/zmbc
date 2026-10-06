@@ -16,6 +16,7 @@
 
 import { describe, it, expect, beforeEach, vi } from 'vitest';
 import { presignUpload } from '../presign';
+import { MAX_UPLOAD_BYTES, PRESIGN_TTL_SECS, COMPLETE_WINDOW_SECS } from '../utils';
 import { generateJWT } from '../auth';
 import {
   D1Route,
@@ -307,12 +308,12 @@ describe('presign request validation', () => {
     const { env } = setup();
     const { res, json } = await post(env, {
       filename: 'a.avi',
-      file_size: 64 * 1024 * 1024 + 1,
+      file_size: MAX_UPLOAD_BYTES + 1,
       content_type: OCTET,
     });
     expect(res.status).toBe(400);
-    expect(json.error).toBe('file size out of range');
-    expect(json.max).toBe(64 * 1024 * 1024);
+    expect(json.error).toBe('file size out of range (max 1024 MiB)');
+    expect(json.max).toBe(MAX_UPLOAD_BYTES);
   });
 
   it('rejects a zero or negative size', async () => {
@@ -367,6 +368,15 @@ describe('presign records the pending_uploads grant', () => {
     expect(insert?.params[0]).toBe(key);
     expect(insert?.params[1]).toBe(USER_A);
     expect(Number(insert?.params[3])).toBeGreaterThan(Math.floor(Date.now() / 1000));
+  });
+
+  it('keeps the grant completable long after the URL stops accepting a new PUT', async () => {
+    const { env, d1 } = setup();
+    const { json } = await post(env, { filename: 'a.avi', file_size: 4096, content_type: OCTET });
+    const insert = d1.executed.find((s) => SQL.pendingInsert.test(s.sql));
+    const ttl = Number(insert?.params[3]) - Number(insert?.params[2]);
+    expect(ttl).toBe(PRESIGN_TTL_SECS + COMPLETE_WINDOW_SECS);
+    expect(json.expires).toBe(PRESIGN_TTL_SECS); // the signed URL itself stays short
   });
 
   it('re-arms a consumed grant rather than failing the upsert', async () => {

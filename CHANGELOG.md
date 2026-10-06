@@ -292,6 +292,14 @@ version. (`zmbc-worker` — the retired Rust Cloudflare Worker — was removed
 
 ### Fixed
 
+- **Uploads over 64 MiB refused ("file size out of range") (2026-10-06).**
+  The cap existed because upload-complete loaded the whole object into the
+  Worker (128 MB isolate) to parse ~330 KiB. It now range-reads only the
+  header + ZIDX (checked against the real object size), so the cap rises to
+  1 GiB and the error states it. The pending grant now stays completable for
+  6 h after the URL's 300 s start deadline; a long PUT used to finish after
+  the grant expired (410 at upload-complete).
+
 - **Worker-catalog videos failed with "No seek index found" (2026-10-05).**
   `fetchWorkerCatalog` used the bare object key as the entry URL, so the
   player fetched `lowres.stream/lowres-stream/…zmbc` same-origin and got the

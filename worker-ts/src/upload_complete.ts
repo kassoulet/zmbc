@@ -57,6 +57,10 @@ interface UploadCompleteResponse {
 
 const HEADER_CONTENT_SIZE = 32;
 const CHUNK_HEADER_SIZE = 12;
+/** Bytes upload-complete reads: header chunk + a ZIDX of MAX_GOP_COUNT
+ *  entries (u32 count + 5 B each). A larger index fails as 'truncated ZIDX',
+ *  which MAX_GOP_COUNT would reject anyway. */
+const HEAD_READ_BYTES = 2 * CHUNK_HEADER_SIZE + HEADER_CONTENT_SIZE + 4 + 5 * 65535;
 
 interface ParsedFile {
   width: number;
@@ -99,7 +103,7 @@ function crc32c(bytes: Uint8Array): number {
  * then the "ZIDX" chunk (CRC verified, entry count sane, size consistent).
  * Every value comes from the file.
  */
-function parseZmbcStart(bytes: Uint8Array): ParsedFile | string {
+function parseZmbcStart(bytes: Uint8Array, fileSize: number): ParsedFile | string {
   if (bytes.length < CHUNK_HEADER_SIZE + HEADER_CONTENT_SIZE + CHUNK_HEADER_SIZE) {
     return 'file too short';
   }
@@ -165,7 +169,8 @@ function parseZmbcStart(bytes: Uint8Array): ParsedFile | string {
     const entryOff = zidxOff + CHUNK_HEADER_SIZE + 4 + i * 5;
     totalKeyframeBytes += dv.getUint32(entryOff, true);
   }
-  const gopsAvailable = bytes.length - (zidxOff + CHUNK_HEADER_SIZE + zidxLen);
+  // Against the whole object (`bytes` is only its head).
+  const gopsAvailable = fileSize - (zidxOff + CHUNK_HEADER_SIZE + zidxLen);
   if (totalKeyframeBytes > gopsAvailable) return 'ZIDX sizes exceed file';
 
   return {
@@ -260,7 +265,9 @@ export async function uploadComplete(req: Request, env: Env): Promise<Response> 
   }
 
   // ── Read + validate the object ──────────────────────────────────────
-  const object = await bucket.get(body.key);
+  // Head only (S16): the parse needs < 330 KiB, so object size never
+  // touches Worker memory. `object.size` is still the full object's size.
+  const object = await bucket.get(body.key, { range: { offset: 0, length: HEAD_READ_BYTES } });
   if (!object) {
     return jsonResponse(404, { error: 'object not found' });
   }
@@ -269,7 +276,7 @@ export async function uploadComplete(req: Request, env: Env): Promise<Response> 
   }
 
   const bytes = new Uint8Array(await object.arrayBuffer());
-  const parsed = parseZmbcStart(bytes);
+  const parsed = parseZmbcStart(bytes, object.size);
   if (typeof parsed === 'string') {
     return jsonResponse(422, { error: 'invalid .zmbc', reason: parsed });
   }

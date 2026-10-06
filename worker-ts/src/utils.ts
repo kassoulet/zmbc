@@ -198,10 +198,15 @@ export function durationMS(framerateNum: number, framerateDen: number, frameCoun
   return Math.floor((frameCount * 1000 * framerateDen) / framerateNum);
 }
 
-export const MAX_UPLOAD_BYTES = 64 * 1024 * 1024;
-export const MAX_FILE_SIZE = 500 * 1024 * 1024;
+// upload-complete only range-reads the head (header + ZIDX), so this caps
+// storage per upload, not Worker memory.
+export const MAX_UPLOAD_BYTES = 1024 * 1024 * 1024;
 export const MIN_FILE_SIZE = 1;
 export const PRESIGN_TTL_SECS = 300;
+/** How long after the PUT may START that upload-complete still accepts the
+ *  grant. The presigned URL only bounds the start (PRESIGN_TTL_SECS); a
+ *  1 GiB PUT on a slow link runs far past it. */
+export const COMPLETE_WINDOW_SECS = 6 * 3600;
 
 export const ALLOWED_CONTENT_TYPES = [
   'application/octet-stream', // .zmbc

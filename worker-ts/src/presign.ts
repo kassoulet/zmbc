@@ -15,7 +15,7 @@
 // The policy allows one content-type (application/octet-stream for .zmbc);
 // thumbgrids are requested with their own presign call (image/avif).
 
-import { Env, jsonResponse, sanitizeStem, randomHex, checkUploadRateLimit, PRESIGN_TTL_SECS, MAX_UPLOAD_BYTES, MIN_FILE_SIZE } from './utils';
+import { Env, jsonResponse, sanitizeStem, randomHex, checkUploadRateLimit, PRESIGN_TTL_SECS, COMPLETE_WINDOW_SECS, MAX_UPLOAD_BYTES, MIN_FILE_SIZE } from './utils';
 import { verifyJWT, verifyCSRF } from './auth';
 
 interface PresignRequest {
@@ -163,7 +163,7 @@ export async function presignUpload(req: Request, env: Env): Promise<Response> {
   const contentType = String(body.content_type ?? body.contentType ?? '');
 
   if (!Number.isFinite(fileSize) || fileSize < MIN_FILE_SIZE || fileSize > MAX_UPLOAD_BYTES) {
-    return badRequest('file size out of range', {
+    return badRequest(`file size out of range (max ${MAX_UPLOAD_BYTES / 1024 / 1024} MiB)`, {
       min: MIN_FILE_SIZE,
       max: MAX_UPLOAD_BYTES,
     });
@@ -253,7 +253,7 @@ async function grant(
   );
 
   // W3: record the grant upload-complete will require.
-  const expiresAt = Math.floor(Date.now() / 1000) + PRESIGN_TTL_SECS;
+  const expiresAt = Math.floor(Date.now() / 1000) + PRESIGN_TTL_SECS + COMPLETE_WINDOW_SECS;
   await env.ZMBC_D1
     .prepare(
       `INSERT INTO pending_uploads (key, user_id, created_at, expires_at, consumed)

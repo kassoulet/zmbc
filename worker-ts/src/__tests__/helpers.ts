@@ -273,13 +273,16 @@ export class FakeR2 {
     this.objects.set(key, { body, etag });
   }
 
-  async get(key: string): Promise<unknown> {
+  async get(key: string, opts?: { range?: { offset?: number; length?: number } }): Promise<unknown> {
     this.reads.push(key);
     const stored = this.objects.get(key);
     if (!stored) return null;
-    const copy = stored.body.slice();
+    // Like R2: a ranged get returns the slice but reports the full size.
+    const start = opts?.range?.offset ?? 0;
+    const end = opts?.range?.length !== undefined ? start + opts.range.length : undefined;
+    const copy = stored.body.slice(start, end);
     return {
-      size: copy.byteLength,
+      size: stored.body.byteLength,
       httpEtag: stored.etag ?? 'etag-1',
       arrayBuffer: async () => copy.buffer.slice(copy.byteOffset, copy.byteOffset + copy.byteLength),
     };

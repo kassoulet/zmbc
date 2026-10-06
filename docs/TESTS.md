@@ -33,7 +33,7 @@ how to run them. Last updated 2026-07-19.
 | `zmbc-inspect` | ~25 | — | — | — |
 | `zmbc-player` | ~21 | — | — | — |
 | `zmbc-decoder-wasm` | ~4 | — | — | — |
-| `worker-ts` (not a crate) | — | 72 vitest | — | — |
+| `worker-ts` (not a crate) | — | 85 vitest | — | — |
 
 **Total: ~450 tests** (including `#[ignore]`d e2e, benchmarks, and the
 `worker-ts` suite).
@@ -688,7 +688,7 @@ cd zmbc-web-player-shared && npx vitest run src/renderer.test.ts src/scaling.tes
 cd zmbc-web-platform && npx playwright test tests/crt-brightness.spec.ts tests/aspect.spec.ts
 ```
 
-#### `worker-ts/src/__tests__/` — upload security (72 tests)
+#### `worker-ts/src/__tests__/` — upload security, accounts, operator report (85 tests)
 
 The **production Cloudflare Worker** (`worker-ts/`, script `lowres-stream`).
 Added 2026-10-01 when the deploy target lost its CI coverage; the crate it
@@ -697,7 +697,7 @@ routes SQL to programmed rows and **throws on any unrouted query** (so a `403`
 assertion can never pass on a silently-empty result set), and a fake R2 serves
 byte arrays from a Map.
 
-- `presign.test.ts` (31) — **W5/W6 key policy.** Keys are namespaced
+- `presign.test.ts` (33) — **W5/W6 key policy.** Keys are namespaced
   `{prefix}u/{user}/` and derived server-side; a client-supplied `key` /
   `object_key` is ignored; traversal in a filename cannot escape the namespace;
   the SigV4 URL is an exact-key `PUT` with no `starts-with` prefix policy and a
@@ -705,7 +705,9 @@ byte arrays from a Map.
   prefix/suffix variants (`application/octet-stream-evil`) are refused; the
   size cap matches what upload-complete enforces; missing R2 credentials fail
   closed. Plus auth/origin (W14) and the thumbgrid path, the one place a client
-  *does* name a key and must therefore prove an existing pending grant.
+  *does* name a key and must therefore prove an existing pending grant. Since
+  2026-10-06 keys are `<6 hex>-<name>.zmbc`: a drawn key that is already granted
+  or catalogued is redrawn, and five misses answer 503.
 - `upload_complete.test.ts` (41) — **W3 grant lifecycle** (foreign namespace /
   no row / wrong owner / consumed / expired each refused distinctly; the grant is
   consumed in the same atomic batch as catalog + meta), **W3 ownership takeover**
@@ -719,6 +721,17 @@ byte arrays from a Map.
   truncation and non-`.zmbc` bytes are each rejected, and client-supplied
   `total_gops` / `frame_count` / `width` / `height` are proven ignored in favour
   of the file's.
+- `login.test.ts` (6, 2026-10-06) — **registration identity.** A new user gets a
+  `u` + 8 hex id and keeps the username as given; a taken username is refused
+  (409), and so is a racing duplicate that only the `idx_users_name` unique
+  index catches; a short-id collision is retried with a fresh id; one-character
+  and control-character usernames are rejected; `generateUserId` format.
+- `report.test.ts` (5, 2026-10-06) — **daily operator report.**
+  `registeredKeys` covers a video, its sidecars, its thumbnail, the manifest and
+  in-flight uploads; `buildReport` finds orphans across a paginated R2 listing,
+  catalogued-but-missing objects and what changed since the last run;
+  `digestText` is empty when nothing changed (no mail), mails sweep findings
+  only on the weekly run, and lists new videos by title and uploader.
 
 **Two properties of the doubles themselves are load-bearing:** the CRC oracle in
 `helpers.ts` is an *independent bitwise* implementation (the handler's is
@@ -848,7 +861,7 @@ cd zmbc-core/fuzz && cargo +nightly fuzz run fuzz_seekable_reader
 # ── TypeScript ──────────────────────────────────────────────
 cd zmbc-web-platform && npx vitest run
 
-# ── Cloudflare Worker (production API, 72 tests) ────────────
+# ── Cloudflare Worker (production API, 85 tests) ────────────
 cd worker-ts && npx vitest run
 cd worker-ts && npm run typecheck              # tsc --noEmit (needs skipLibCheck)
 cd worker-ts && npx wrangler deploy --dry-run --outdir dist   # asserts the W15 ratelimits binding survives
@@ -871,7 +884,7 @@ Two further jobs run in parallel:
   Playwright (chromium + the `@matrix` cross-browser guard), then native-verify
   the browser-encoded Opus capture with `zmbc-inspect validate`.
 - **`worker-ts`** — the **production Cloudflare Worker**: `npm ci`, `tsc
-  --noEmit`, `vitest run` (the 72 upload-security tests), and
+  --noEmit`, `vitest run` (the 85 Worker tests), and
   `wrangler deploy --dry-run`. That last step is a canary, not ceremony: the
   `[[ratelimits]]` binding implementing the W15 edge rate limiting is
   **silently dropped** by wrangler < 4.36.0, which would take the limiter
@@ -890,7 +903,7 @@ cannot publish broken code.
 | Workflow | Trigger | Publishes | Pre-publish gates |
 |---|---|---|---|
 | `deploy-web-platform.yml` | `frontend/**`, wasm crate paths | Cloudflare Pages | vite build + `tsc --noEmit` + Playwright; fails loudly if `PAGES_PROJECT` / `ZMBC_MEDIA_BASE_URL` are unset |
-| `deploy-worker.yml` | `worker-ts/**`, `docs/schema.sql` | the **production Cloudflare Worker** (`lowres-stream`) | `tsc --noEmit`, the 72 vitest tests, and `wrangler deploy --dry-run` with a hard assertion that `RATE_LIMITER` is among the resolved bindings |
+| `deploy-worker.yml` | `worker-ts/**`, `docs/schema.sql` | the **production Cloudflare Worker** (`lowres-stream`) | `tsc --noEmit`, the 85 vitest tests, and `wrangler deploy --dry-run` with a hard assertion that `RATE_LIMITER` is among the resolved bindings |
 
 `deploy-worker.yml` also applies `docs/schema.sql` with `d1 execute --remote`
 **before** publishing — `upload-complete` returns 500 without `pending_uploads`

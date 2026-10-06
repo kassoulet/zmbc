@@ -16,6 +16,7 @@
 
 import { describe, it, expect, beforeEach } from 'vitest';
 import { uploadComplete } from '../upload_complete';
+import { MAX_UPLOAD_BYTES } from '../utils';
 import { generateJWT } from '../auth';
 import {
   D1Route,
@@ -436,24 +437,39 @@ describe('upload-complete object handling', () => {
 
   it('413s for an object larger than the presign cap', async () => {
     const { env } = setup({ routes: happyRoutes(), objects: objectsFor(key) });
-    // Report an oversized `size` without allocating 64 MiB — the cap check
+    // Report an oversized `size` without allocating it — the cap check
     // reads `object.size` before the body is fetched.
     (env.ZMBC_BUCKET as unknown as FakeR2).get = async () => ({
-      size: 64 * 1024 * 1024 + 1,
+      size: MAX_UPLOAD_BYTES + 1,
       httpEtag: 'etag-big',
       arrayBuffer: async () => new ArrayBuffer(0),
     });
     const { res, json } = await complete(env, { key, title: 'huge' });
     expect(res.status).toBe(413);
     expect(json.error).toBe('object too large');
-    expect(json.max).toBe(64 * 1024 * 1024);
+    expect(json.max).toBe(MAX_UPLOAD_BYTES);
+  });
+
+  it('reads only the head of the object, never the whole upload (S16)', async () => {
+    const { env } = setup({ routes: happyRoutes(), objects: objectsFor(key) });
+    const bucket = env.ZMBC_BUCKET as unknown as FakeR2;
+    const realGet = bucket.get.bind(bucket);
+    const ranges: unknown[] = [];
+    bucket.get = async (k: string, opts?: { range?: { offset?: number; length?: number } }) => {
+      ranges.push(opts?.range);
+      return realGet(k, opts);
+    };
+    const { res } = await complete(env, { key, title: 'head only' });
+    expect(res.status).toBe(200);
+    expect(ranges).toEqual([{ offset: 0, length: expect.any(Number) }]);
+    expect((ranges[0] as { length: number }).length).toBeLessThan(512 * 1024);
   });
 
   it('shares one cap constant between presign and upload-complete', async () => {
     // A drifted constant would let presign grant a size upload-complete then
     // rejects (or worse, vice versa).
-    const { MAX_UPLOAD_BYTES } = await import('../utils');
-    expect(MAX_UPLOAD_BYTES).toBe(64 * 1024 * 1024);
+    const utils = await import('../utils');
+    expect(utils.MAX_UPLOAD_BYTES).toBe(1024 * 1024 * 1024);
   });
 
   it('writes catalog, meta and grant consumption in ONE batch', async () => {

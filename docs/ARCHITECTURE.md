@@ -84,7 +84,7 @@ api.pouet.net\nmetadata search"]
     STUDIO -->|"uploads .zmbc"| UPLOAD_BUCKET
     UPLOAD_BUCKET -->|"moved to media"| MEDIA
 
-    %% Data flows — the Worker is the ONLY D1 client; no DB credential
+    %% Data flows — the Worker is the ONLY public D1 client; no DB credential
     %% ever reaches a browser.
     WEB -->|"HTTP + Bearer JWT"| WORKER
     STUDIO -->|"HTTP + Bearer JWT"| WORKER
@@ -126,6 +126,15 @@ Subgraph colors: ![#1a1a2e](https://placehold.co/12x12/1a1a2e/1a1a2e) Clients,
 > Because validation and the catalog write happen in one request, the row is
 > written through in a local transaction: no internal service hop, no
 > regeneration job, nothing to invalidate.
+>
+> **As built (2026-10):** the Worker that shipped is TypeScript
+> (`worker-ts/`, script `lowres-stream`, Hono), not `workers-rs`, with
+> email/password auth rather than SceneID; it is live on `api.lowres.stream`
+> with D1 `lowres-stream-metadata` and R2 `zmbc-media`, uploads go by
+> presigned `PUT` straight into the media bucket, and it is the only
+> **public** D1 client. The operator apps (lowres-platform catalog-sync /
+> catalog-admin) are a second, operator-only writer through the Cloudflare
+> D1 REST API — see §4.5.
 
 > **Note on bucket architecture:** The `upload.lowres.stream` and `media.lowres.stream`
 > buckets are separate S3 buckets (names reflect the lowres.stream deployment).
@@ -141,11 +150,11 @@ Subgraph colors: ![#1a1a2e](https://placehold.co/12x12/1a1a2e/1a1a2e) Clients,
 | Studio (metadata editing) | ✅ Shipped | — |
 | Desktop player | ✅ Shipped | (ideas) |
 | Farm (encode pipeline) | ✅ Shipped | — |
-| Media bucket (S3) | ❌ Blocked | §B.2 |
+| Media bucket (S3) | ✅ Live (R2 `zmbc-media`) | §B.2 |
 | Upload bucket (S3) | ❌ Blocked | §B.2 |
 | SceneID OAuth | 🔜 Planned | |
-| API — one Worker (`workers-rs`, D1 + R2 bindings) | 🔜 Planned | , , |
-| Cloudflare D1 (catalog + social) | 🔜 Planned | , |
+| API — one Worker (`worker-ts`, TypeScript; D1 + R2 bindings) | ✅ Live (`api.lowres.stream`) — §4.5 | , , |
+| Cloudflare D1 (catalog + users; social still planned) | ✅ Live (`lowres-stream-metadata`) | , |
 
 
 ---
@@ -330,12 +339,10 @@ development they can all run locally:
 | **web-player** | `lowres.stream` | Browse grid, watch page, in-browser encoder, standalone player, studio |
 | **studio** | `studio.lowres.stream` (future) | Pouët metadata search, edit, thumbnail picker, `.meta.json` save — currently a `#/studio` route in web-player |
 | **media** | `media.lowres.stream` | Static file server for `.zmbc`, `.meta.json`, thumbnails, `catalog.json` |
-| **auth**
-(planned) | `api.lowres.stream` | Backend API: JWT verification, presigned URL issuance (`/api/presign-upload`), greet handling (`/api/greet`) |
-| **data API**
-(planned) | Cloudflare Worker / Pages Function | The only D1 client. Catalog reads + write-through, greets, watchers, trending, rate limits, viewed state |
+| **API**
+(live) | `api.lowres.stream` | One Cloudflare Worker (`worker-ts`, §4.5): email/password auth + JWT, presigned upload `PUT` (`/api/presign-upload`), upload validation + catalog write-through, catalog reads, admin, daily operator report. Greets / watchers / trending / viewed still planned |
 | **db**
-(planned) | Cloudflare D1 | Serverless SQLite: catalog table (source of truth), greets, viewed, watching, rate_limits |
+(live) | Cloudflare D1 | Serverless SQLite: users, catalog (source of truth), pending uploads, tombstones, rate limits, operator reports |
 
 ### How media reaches the browser
 
@@ -461,7 +468,7 @@ JWT + rate-limited"]
     PLAYER -->|"HTTP + Bearer JWT"| WORKER
     UPLOAD2 -->|"POST /api/upload-complete"| VALIDATE
     VALIDATE -->|"sheets (R2 binding)"| MEDIA
-    WORKER -->|"D1 binding — the only client"| D1
+    WORKER -->|"D1 binding — the only public client"| D1
 
     %% Media serving
     MEDIA -->|"range requests"| PLAYER
@@ -537,6 +544,34 @@ deployment, or any S3-compatible bucket) hosts `.zmbc` files,
 - Written to local disk by the farm (batch encode outputs). Uploaded to S3
   by the operator via the studio upload portal
 - Studio upload portal (`#/upload`) uses presigned POST to write to the store
+  in local dev; with the Worker it is a presigned `PUT` (§4.5)
+
+### 4.5 API Worker — `worker-ts` (live)
+
+The production API is one Cloudflare Worker (`worker-ts/`, script
+`lowres-stream`, on `api.lowres.stream`) bound to D1 `lowres-stream-metadata`
+and R2 `zmbc-media`.
+
+- **Identity.** A user is identified by a username, unique case-insensitively
+  (`idx_users_name`, `COLLATE NOCASE`; a taken name answers 409). `user_id` is
+  an opaque `u` + 8 hex handle used in keys and URLs.
+- **Upload keys** are server-derived: `{prefix}u/<user_id>/<6 hex>-<name>.zmbc`.
+  A drawn key that was ever granted or catalogued is redrawn, never reused.
+  Keys issued before 2026-10-06 (`u/user_<32 hex>/<uuid>-…`) stay valid.
+- **Schema.** `docs/schema.sql` is the full schema; changes ship as numbered
+  files in `worker-ts/migrations/`, applied with
+  `wrangler d1 migrations apply lowres-stream-metadata --remote`.
+- **Daily operator report** (`src/report.ts`, Cron Trigger `0 6 * * *`): sweeps
+  the bucket against the catalog — **orphans** (objects that are no catalogued
+  `.zmbc`, sidecar, thumbnail, manifest or in-flight upload) and **missing**
+  (catalogued, no object); report only, never deletes — plus a digest of new
+  users / videos / removals. Stored in D1 `operator_reports`, shown on the
+  admin Stats tab (`/api/admin/report`), mailed via the `DIGEST_EMAIL` Email
+  Routing binding when enabled.
+- **Second writer.** lowres-platform's catalog-sync and catalog-admin run the
+  same SQL directly against this D1 through the Cloudflare REST API (operator
+  credentials, bound to localhost). They never create or migrate the schema;
+  the Worker remains the only public client.
 
 ---
 
