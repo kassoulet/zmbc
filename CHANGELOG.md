@@ -16,6 +16,24 @@ version. (`zmbc-worker` — the retired Rust Cloudflare Worker — was removed
 
 ## [Unreleased]
 
+### Fixed
+
+- **Upload: no duplicate uploads, "Upload another" (2026-10-07).** The upload
+  button stays disabled after a successful upload (a second click used to
+  publish a second copy), upload-complete answers 409 "already uploaded" for
+  a file whose content etag matches one the same user already published, and
+  the success card offers "Upload another" instead of auto-redirecting.
+- **OPUS.md 2026-10-06 residuals (2026-10-07).** D8 regression: the keyframe
+  bound is the physical `1 + 768 + w·h·4` again (a 1 MiB ceiling rejected
+  640×480 32bpp keyframes); 4K 32bpp parses. Login/register timing oracle
+  (S3) actually closed; admin moderation sticks (S11, migration `0004`);
+  stale staging uploads deleted (S1); sidecars deleted with the video (S2);
+  64 MiB per-GOP cap server- and client-side (D13); native audio caps (D2),
+  30 s span / Opus ≤ 2 channels (D9), sample rate 1000–384000 Hz (D10),
+  exact `gop_video_uncompressed` bound (D7), lazy streaming buffer (D3); lazy
+  routes no longer race or blank-page on a failed chunk; mock-auth secret
+  out of the prod bundle (F2); Worker `type` mapped; wasm-opt + release LTO.
+
 ### Changed
 
 - **Daily operator report: bucket sweep + digest mail (2026-10-06).** A
