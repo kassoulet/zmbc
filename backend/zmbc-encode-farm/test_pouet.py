@@ -172,6 +172,19 @@ def test_load_config_quiet_when_path_exists():
         T.eq(getattr(app, "_last_config_warning", None), None, "no warning expected")
 
 
+def test_simplify_production_sanitizes_non_finite_voteavg():
+    """Non-finite voteavg values (like 'nan' or 'inf') must be converted to 0.0."""
+    p_nan = _prod("111", "NaN Test", vote="nan")
+    meta_nan = app._simplify_production(p_nan)
+    T.eq(meta_nan.get("vote_avg"), 0.0, "nan converted to 0.0")
+    T.eq(meta_nan.get("popularity"), 0.0, "nan popularity converted to 0.0")
+
+    p_inf = _prod("222", "Inf Test", vote="inf")
+    meta_inf = app._simplify_production(p_inf)
+    T.eq(meta_inf.get("vote_avg"), 0.0, "inf converted to 0.0")
+    T.eq(meta_inf.get("popularity"), 0.0, "inf popularity converted to 0.0")
+
+
 if __name__ == "__main__":
     for fn in (
         test_search_parses_dict_shaped_results,
@@ -180,6 +193,7 @@ if __name__ == "__main__":
         test_fetch_candidates_end_to_end,
         test_load_config_warns_on_missing_explicit_path,
         test_load_config_quiet_when_path_exists,
+        test_simplify_production_sanitizes_non_finite_voteavg,
     ):
         print(f"- {fn.__name__}")
         fn()
