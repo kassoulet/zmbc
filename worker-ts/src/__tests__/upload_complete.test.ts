@@ -62,11 +62,12 @@ function setup(opts: CompleteSetup = {}) {
 }
 
 /** The routes a successful completion needs, all overridable per test. */
-function happyRoutes(over: Partial<Record<'pending' | 'owner', Row[]>> = {}): D1Route[] {
+function happyRoutes(over: Partial<Record<'pending' | 'owner' | 'duplicate', Row[]>> = {}): D1Route[] {
   return [
     { match: SQL.tombstoneCheck, rows: [] },
     { match: SQL.pendingByKey, rows: over.pending ?? [pendingRow()] },
     { match: SQL.catalogOwner, rows: over.owner ?? [] },
+    { match: SQL.catalogDuplicate, rows: over.duplicate ?? [] },
     { match: SQL.catalogInsert, rows: [] },
     { match: SQL.catalogMetaInsert, rows: [] },
     { match: SQL.pendingConsume, rows: [] },
@@ -343,6 +344,30 @@ describe('W3 ownership is never taken over', () => {
 });
 
 // ── W4: counts come from the file ──────────────────────────────────────────
+
+describe('duplicate upload', () => {
+  const key = keyFor(USER_A);
+
+  it('refuses bytes this user already published, and deletes the staged copy', async () => {
+    const { env, d1, bucket } = setup({
+      routes: happyRoutes({ duplicate: [{ object_key: 'lowres-stream/u/a/first.zmbc' }] }),
+      objects: objectsFor(key),
+    });
+    const { res, json } = await complete(env, { key, title: 'again' });
+    expect(res.status).toBe(409);
+    expect(json).toMatchObject({ error: 'already uploaded', key: 'lowres-stream/u/a/first.zmbc' });
+    expect(d1.batches).toEqual([]);
+    expect(bucket.objects.size).toBe(0);
+  });
+
+  it('scopes the check to the caller and the staged etag', async () => {
+    const { env, d1 } = setup({ routes: happyRoutes(), objects: objectsFor(key) });
+    const { res } = await complete(env, { key, title: 'first' });
+    expect(res.status).toBe(200);
+    const q = d1.executed.find((s) => SQL.catalogDuplicate.test(s.sql));
+    expect(q?.params).toEqual([USER_A, 'etag-1', key]);
+  });
+});
 
 describe('W4 validation reads the file, not the request', () => {
   const key = keyFor(USER_A);

@@ -220,6 +220,7 @@ export const IMPLICIT_ROUTES: D1Route[] = [
   { match: /^SELECT admin, token_version FROM users WHERE user_id = \?1$/, rows: [{ admin: 0, token_version: 0 }] },
   { match: /INSERT INTO rate_limits .*'register'/, rows: [{ count: 1 }] },
   { match: /SELECT action, count FROM rate_limits/, rows: [] },
+  { match: /SELECT object_key FROM catalog WHERE owner_id = \?1 AND etag = \?2/, rows: [] },
   { match: /INSERT INTO rate_limits .*login_fail|VALUES \(\?1, \?2, \?3, 1\)/, rows: [] },
 ];
 
@@ -414,6 +415,7 @@ export const SQL = {
   keyTaken: /SELECT 1 FROM pending_uploads WHERE key = \?1 UNION ALL SELECT 1 FROM catalog/,
   pendingConsume: /UPDATE pending_uploads SET consumed = 1 WHERE key = \?1/,
   catalogOwner: /SELECT owner_id FROM catalog WHERE object_key = \?1/,
+  catalogDuplicate: /SELECT object_key FROM catalog WHERE owner_id = \?1 AND etag = \?2/,
   catalogInsert: /INSERT INTO catalog /,
   catalogMetaInsert: /INSERT INTO catalog_meta/,
   hourlyQuota: /INSERT INTO rate_limits .*'upload',/,

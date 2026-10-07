@@ -312,6 +312,19 @@ export async function uploadComplete(req: Request, env: Env): Promise<Response> 
     return jsonResponse(403, { error: 'video belongs to another user' });
   }
 
+  // The same bytes already published by this user (a resubmit): refuse a
+  // second copy. R2's single-PUT etag is the content MD5, so the staged
+  // object's etag equals the one stored for the earlier publish.
+  const duplicate = await db
+    .prepare(
+      "SELECT object_key FROM catalog WHERE owner_id = ?1 AND etag = ?2 AND status = 'done' AND object_key != ?3"
+    )
+    .bind(userId, object.httpEtag, body.key)
+    .first<{ object_key: string }>();
+  if (duplicate) {
+    return reject(409, { error: 'already uploaded', key: duplicate.object_key });
+  }
+
   // ── W9: server-owned fields; client may set only descriptive metadata ─
   const visibility =
     body.visibility && VISIBILITIES.has(body.visibility) ? body.visibility : 'public';

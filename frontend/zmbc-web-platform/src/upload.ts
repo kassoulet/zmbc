@@ -416,6 +416,7 @@ export async function renderUpload(container: HTMLElement): Promise<void> {
 
   document.getElementById("upload-change-btn")!.addEventListener("click", resetToIdle);
   document.getElementById("upload-change-btn-2")?.addEventListener("click", resetToIdle);
+  document.getElementById("upload-another-btn")!.addEventListener("click", resetToIdle);
 
   // Open actions
   document.getElementById("upload-open-watch")!.addEventListener("click", () => {
@@ -787,6 +788,7 @@ const TEMPLATE = `
       <div id="upload-result-actions" class="upload-result-actions">
         <button id="upload-open-watch" class="upload-btn upload-btn-primary">▶ Watch</button>
         <button id="upload-open-studio" class="upload-btn upload-btn-outline">✏ Edit metadata</button>
+        <button id="upload-another-btn" class="upload-btn upload-btn-outline">⬆ Upload another</button>
         <button id="upload-open-browse" class="upload-btn upload-btn-ghost">Browse collection</button>
       </div>
       <div id="upload-error-actions" class="upload-error-actions" hidden>
@@ -1546,7 +1548,9 @@ function failAviTranscode(message: string): void {
 // ── Upload ─────────────────────────────────────────────────────────────
 
 async function startUpload(): Promise<void> {
-  if (!state.file || state.uploading) return;
+  // A finished upload stays finished: re-sending the same file would publish
+  // a second copy under a new key. "Upload another" resets the page.
+  if (!state.file || state.uploading || state.result === "done") return;
 
   // Require authentication for upload
   const uploadContent = document.getElementById("upload-content")!;
@@ -1585,8 +1589,10 @@ async function startUpload(): Promise<void> {
   } finally {
     state.uploading = false;
     dropZone.classList.remove("uploading");
-    startBtn.disabled = false;
+    startBtn.disabled = state.result === "done";
     changeBtn.disabled = false;
+    // Hide the action bar once published, so the only way on is the result card.
+    document.getElementById("upload-actions")!.hidden = state.result === "done";
   }
 }
 
@@ -1709,9 +1715,6 @@ async function uploadViaWorker(api: string): Promise<void> {
   state.mediaUrl = resolveLinkUrl(`/${grant.key}`);
   updateProgress(1.0, "Done!");
   showNotification(`✅ Uploaded — ${state.file!.name} sent to media server`);
-  setTimeout(() => {
-    navigate(`/studio?url=${encodeURIComponent(state.mediaUrl!)}`);
-  }, 1800);
 }
 
 async function uploadToS3(): Promise<void> {
@@ -2026,11 +2029,6 @@ async function uploadToS3(): Promise<void> {
 
   // Show a temporary toast notification
   showNotification(`✅ Uploaded — ${state.file!.name} sent to media server`);
-
-  // After S3 upload success, auto-redirect to studio for metadata editing
-  setTimeout(() => {
-    navigate(`/studio?url=${encodeURIComponent(state.mediaUrl!)}`);
-  }, 1800);
 }
 
 // ── Toast Notification ────────────────────────────────────────────────
@@ -2098,7 +2096,7 @@ function showResult(success: boolean): void {
       resultIcon.textContent = "✓";
       resultIcon.className = "upload-result-icon success";
       resultTitle.textContent = "Upload complete!";
-      resultDetail.innerHTML = `${escapeHtml(state.file?.name || "")} uploaded to media server. Redirecting to studio for metadata editing…`;
+      resultDetail.innerHTML = `${escapeHtml(state.file?.name || "")} uploaded to media server.`;
       resultActions.hidden = false;
       errorActions.hidden = true;
     } else {
@@ -2139,9 +2137,9 @@ function updateUI(): void {
   startBtn.hidden = !isZmbc;
   saveBtn.hidden = !isZmbc;
   transcodeBtn.hidden = !isAvi;
-  actions.hidden = false;
+  actions.hidden = state.result === "done";
 
-  startBtn.disabled = state.uploading || state.encoding;
+  startBtn.disabled = state.uploading || state.encoding || state.result === "done";
   saveBtn.disabled = state.uploading || state.encoding;
   transcodeBtn.disabled = state.uploading || state.encoding || !state.encoderWasmReady;
 
