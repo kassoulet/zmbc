@@ -147,6 +147,30 @@ export function formatAudioTimelineTrace(
   return [head, ...rows].join("\n");
 }
 
+/** D9: per-GOP audio span ceiling — zmbc-core's `MAX_GOP_AUDIO_SECONDS`. */
+export const MAX_GOP_AUDIO_SECONDS = 30;
+/** The same ceiling in decoded sample values (samples × channels) at 48 kHz
+ *  stereo — bounds what a FLAC STREAMINFO may declare. */
+export const MAX_GOP_AUDIO_SAMPLE_VALUES = MAX_GOP_AUDIO_SECONDS * 48000 * 2;
+
+/**
+ * D9: true when a raw FLAC GOP payload's STREAMINFO declares more decoded
+ * audio than one GOP can own, so `decodeAudioData` is never asked to
+ * allocate it. A payload without a readable STREAMINFO, or with the legal
+ * "unknown" total of 0, passes — the post-decode length check catches it.
+ */
+export function flacExceedsGopCeiling(bytes: Uint8Array): boolean {
+  // "fLaC" + 4-byte block header + 34-byte STREAMINFO.
+  if (bytes.length < 42 || bytes[0] !== 0x66 || bytes[1] !== 0x4c || bytes[2] !== 0x61 || bytes[3] !== 0x43) {
+    return false;
+  }
+  const si = 8; // STREAMINFO content offset
+  const channels = ((bytes[si + 12] >> 1) & 0x07) + 1;
+  const samples = (bytes[si + 13] & 0x0f) * 2 ** 32 +
+    ((bytes[si + 14] << 24) >>> 0) + (bytes[si + 15] << 16) + (bytes[si + 16] << 8) + bytes[si + 17];
+  return samples * channels > MAX_GOP_AUDIO_SAMPLE_VALUES;
+}
+
 export class AudioPlayer {
   private ctx: AudioContext | null = null;
   private _src: AudioBufferSourceNode | null = null;
@@ -418,8 +442,21 @@ export class AudioPlayer {
       bytes: audioBytes.byteLength,
       detail: "(compressed → decodeAudioData)",
     });
+    const refuse = (detail: string) => {
+      traceGop({ kind: "audio-silent", frame: opts?.startFrame, bytes: audioBytes.byteLength, detail });
+      // eslint-disable-next-line no-console
+      console.warn(`[zm-audio] ${detail}`);
+    };
+    if (flacExceedsGopCeiling(audioBytes)) {
+      refuse("FLAC STREAMINFO declares more audio than one GOP can hold");
+      return;
+    }
     ctx.decodeAudioData(buf)
       .then((ab) => {
+        if (ab.duration > MAX_GOP_AUDIO_SECONDS) {
+          refuse(`decoded FLAC GOP too long (${ab.duration.toFixed(1)} s)`);
+          return;
+        }
         this._cachedBuffer = ab;
         this._cachedKey = key;
         playBuffer(ab);

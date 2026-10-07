@@ -240,6 +240,15 @@ describe("WebCodecsOpusDecoder", () => {
     await expect(dec.decodeGop(gop())).rejects.toThrow("bad packet");
   });
 
+  it("rejects a GOP declaring more than 2 channels before configuring (D9)", async () => {
+    const seen: any[] = [];
+    const dec = new WebCodecsOpusDecoder(fakeGlobals({ seen }));
+    await expect(dec.decodeGop(gop({ channels: 255 }))).rejects.toThrow(/255 channels/);
+    expect(seen).toHaveLength(0);
+    // The queue is not wedged: a valid GOP still decodes afterwards.
+    await expect(dec.decodeGop(gop())).resolves.toBeInstanceOf(Float32Array);
+  });
+
   it("reconfigures per GOP so one GOP's tail cannot bleed into the next", async () => {
     const seen: any[] = [];
     const globals = fakeGlobals({ seen });

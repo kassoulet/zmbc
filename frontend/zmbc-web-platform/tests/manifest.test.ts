@@ -336,4 +336,22 @@ describe("loadManifest (Worker catalog)", () => {
     expect(entry.url).toBe("https://media.example/lowres-stream/u/user_a/x.zmbc");
     expect(entry.thumbnail).toBe("https://media.example/lowres-stream/u/user_a/x-thumbgrid.avif");
   });
+
+  it("maps the catalog's `type` field (not `type_`)", async () => {
+    (window as any).ZMBC_API_BASE_URL = "https://api.example";
+    stubFetch({
+      total: 1,
+      catalog_version: 1,
+      entries: [{ object_key: "a.zmbc", title: "a", visibility: "public", type: "64k" }],
+    });
+    const [entry] = (await loadManifest()).entries;
+    expect(entry.type).toBe("64k");
+  });
+
+  it("stops on an empty page even when `total` claims more", async () => {
+    (window as any).ZMBC_API_BASE_URL = "https://api.example";
+    stubFetch({ total: 1_000_000, catalog_version: 1, entries: [] });
+    expect((await loadManifest()).entries).toEqual([]);
+    expect(fetch).toHaveBeenCalledTimes(1);
+  });
 });

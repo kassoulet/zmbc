@@ -236,6 +236,15 @@ const decoder = new Decoder();  // no worker → direct WASM
 
 **File:** `zmbc-web-platform/package.json` — `build:wasm` script
 
+> **2026-10-07 — superseded.** Re-tested with wasm-pack 0.15 (current
+> wasm-bindgen + Binaryen): `--release` with `wasm-opt` no longer trips the
+> `Table.grow()` failure — the Chromium playback/encode e2e specs and the
+> Node wasm-encoder suite pass. `--no-opt` is dropped and the root
+> `[profile.release]` sets `lto = true, codegen-units = 1`. Decoder
+> 915 711 → 811 957 B (gzip 356 354 → 349 405); encoder 3 300 469 →
+> 2 776 356 B (gzip 1 036 056 → 986 506). The history below is kept for
+> context; if the error reappears, restore `--no-opt` first.
+
 ### The V8 funcref table bug
 
 A known V8/Chrome bug causes `WebAssembly.Table.grow()` to fail when a

@@ -260,6 +260,10 @@ const ZIDX_AT_START_COUNT_SIZE = 4;
 /** §E.7 at-start ZIDX entry size: `u32 keyframe_block_size | u8 frame_count`
  *  (one entry per GOP block). */
 const ZIDX_AT_START_ENTRY_SIZE = 5;
+/** D13: largest GOP block an index entry may declare. A single GOP is fetched
+ *  and copied whole (the batch planner cannot split it), so an upload-sized
+ *  GOP would cost gigabytes in the tab; real GOPs are a few MiB at most. */
+export const MAX_GOP_BLOCK_BYTES = 64 * 1024 * 1024;
 
 /** CRC-32C (Castagnoli) — the chunk-header checksum used across the format
  *  (`crc32c` crate on the Rust side). A mismatch on the ZIDX chunk marks
@@ -828,6 +832,8 @@ export class ZmbcRemoteFile {
     const hdv = new DataView(hdr.buffer, hdr.byteOffset, CHUNK_HEADER_SIZE);
     const chunkLen = hdv.getUint32(4, true);
     const expectedCrc = hdv.getUint32(8, true);
+    // D6: an index longer than the file is bogus — never fetch it.
+    if (contentStart + chunkLen > this.fileSize) return;
     if (!content) {
       content = await fetchRange(
         this.url,
@@ -851,19 +857,30 @@ export class ZmbcRemoteFile {
       return; // truncated index
     }
 
-    this.indexEntries = [];
+    const entries: FooterIndexEntry[] = [];
     let cumulativeOffset = gopBase;
     for (let e = 0; e < entryCount; e++) {
       const off = ZIDX_AT_START_COUNT_SIZE + e * ZIDX_AT_START_ENTRY_SIZE;
       const blockSize = cdv.getUint32(off, true);
       const frameCount = cdv.getUint8(off + ZIDX_AT_START_COUNT_SIZE);
-      this.indexEntries.push({
+      // D13: refuse the file outright — sequential fallback would still
+      // fetch the oversized GOP whole.
+      if (blockSize > MAX_GOP_BLOCK_BYTES) {
+        throw new Error(
+          `GOP ${e} declares ${blockSize} bytes (max ${MAX_GOP_BLOCK_BYTES})`,
+        );
+      }
+      // D6: GOPs past the end of the file mean a bogus index — drop it
+      // like a CRC mismatch and keep sequential decoding.
+      if (cumulativeOffset + blockSize > this.fileSize) return;
+      entries.push({
         offset: cumulativeOffset,
         is_keyframe: true,
         frame_count: frameCount > 0 ? frameCount : undefined,
       });
       cumulativeOffset += blockSize;
     }
+    this.indexEntries = entries;
     // End of the GOP stream = gopBase + Σ(sizes) (META sits beyond).
     this._frameRegionEnd = cumulativeOffset;
   }

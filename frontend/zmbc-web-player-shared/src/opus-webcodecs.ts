@@ -293,6 +293,11 @@ export class WebCodecsOpusDecoder {
 
   /** One GOP, with exclusive use of the decoder. Never call directly. */
   private async decodeGopExclusive(gop: RawOpusGop): Promise<Float32Array> {
+    // D9: per-GOP channels come from the file; Opus here is mono/stereo only,
+    // and a bigger count would multiply every planar allocation below.
+    if (!(gop.channels >= 1 && gop.channels <= 2)) {
+      throw new Error(`Opus GOP declares ${gop.channels} channels (max 2)`);
+    }
     const packets = splitOpusPackets(gop.payload, gop.packetLens);
     const call: DecodeCall = {
       chunks: Array.from({ length: gop.channels }, () => []),

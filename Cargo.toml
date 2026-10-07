@@ -27,3 +27,12 @@ opt-level = 3
 
 [profile.dev.package.ravif]
 opt-level = 3
+
+# Smaller, faster release artifacts — the browser downloads the wasm decoder
+# on every cold start (P7/P8). Applies to native release builds too (slower
+# link, no behaviour change); the dev-profile overrides above are unaffected.
+# The excluded zmbc-encoder-wasm crate is its own workspace root and does not
+# inherit this profile.
+[profile.release]
+lto = true
+codegen-units = 1

@@ -18,7 +18,7 @@ import { escapeHtml } from "zmbc-web-player-shared/dom";
 import { formatSize, setupDropZone } from "zmbc-web-player-shared/dom-helpers";
 import { navigate } from "./router";
 import { getCurrentUser, renderAuthButton, requireAuth } from "./auth";
-import { resolveLinkUrl, resolveMediaUrl, uploadEndpoint, uploadToken, uploadBucket, mediaBase, linkBase, apiBase } from "./media-base";
+import { resolveLinkUrl, resolveMediaUrl, uploadEndpoint, uploadBucket, mediaBase, linkBase, apiBase } from "./media-base";
 import {
   audioCodecMode,
   compressionMode,
@@ -211,7 +211,6 @@ export async function renderUpload(container: HTMLElement): Promise<void> {
       "ZMBC_API_BASE_URL (build)": (typeof __ZMBC_API_BASE_URL__ === "string" ? __ZMBC_API_BASE_URL__ : "(not set)"),
       "uploadEndpoint()": uploadEndpoint(),
       "uploadBucket()": uploadBucket(),
-      "uploadToken()": uploadToken() ? "(set)" : "(empty)",
       "mediaBase()": mediaBase(),
       "linkBase()": linkBase(),
       "apiBase()": apiBase(),
@@ -1830,10 +1829,6 @@ async function uploadToS3(): Promise<void> {
   await new Promise<void>((resolve, reject) => {
     const xhr = new XMLHttpRequest();
     xhr.open("POST", presignedUrl, true);
-    const token = uploadToken();
-    if (token && sameOrigin(presignedUrl, uploadUrl)) {
-      xhr.setRequestHeader("Authorization", `Bearer ${token}`);
-    }
 
     let lastLoggedPct = -1;
     let avifRampTimer: ReturnType<typeof setInterval> | null = null;
@@ -2325,10 +2320,6 @@ async function uploadSidecarPresigned(
   await new Promise<void>((resolve, reject) => {
     const xhr = new XMLHttpRequest();
     xhr.open("POST", presignedUrl, true);
-    const token = uploadToken();
-    if (token && sameOrigin(presignedUrl, uploadUrl)) {
-      xhr.setRequestHeader("Authorization", `Bearer ${token}`);
-    }
     xhr.onload = () => {
       if (xhr.status >= 200 && xhr.status < 300) resolve();
       else reject(new Error(`${filename} upload failed (HTTP ${xhr.status})`));
@@ -2663,17 +2654,6 @@ function sanitizeFilename(name: string): string {
   if (clean.length > 140) clean = clean.slice(0, 140 - ext.length) + ext;
   if (!clean || clean === ext) return "uploaded_file.zmbc";
   return clean;
-}
-
-/** True when `a` and `b` resolve to the same origin. The relay bearer token
- *  is only ever sent to the relay itself — never to a presigned URL on
- *  another origin (a real S3 endpoint) that the negotiation might return. */
-function sameOrigin(a: string, b: string): boolean {
-  try {
-    return new URL(a, window.location.href).origin === new URL(b, window.location.href).origin;
-  } catch {
-    return false;
-  }
 }
 
 

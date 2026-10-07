@@ -18,7 +18,7 @@
  *   - files smaller than 1 MiB open with a single clamped request
  */
 import { describe, expect, it, vi, beforeEach, afterEach } from "vitest";
-import { ZmbcRemoteFile, crc32c } from "./decoder";
+import { ZmbcRemoteFile, crc32c, MAX_GOP_BLOCK_BYTES } from "./decoder";
 import { DEFAULT_FETCH_POLICY } from "./fetch-policy";
 
 const CHUNK = 1024 * 1024; // MIN_BATCH_FETCH_SIZE
@@ -60,6 +60,15 @@ function buildZmbc(gopCount: number, gopSize: number): Uint8Array {
     buf[b + gopSize - 1] = 0xee;
   }
   return buf;
+}
+
+/** Overwrite ZIDX entry `i`'s block size and re-stamp the chunk CRC so the
+ *  index still passes the checksum (a hostile-but-valid file). */
+function setEntrySize(file: Uint8Array, i: number, size: number): void {
+  const dv = new DataView(file.buffer);
+  const zidxLen = dv.getUint32(44 + 4, true);
+  dv.setUint32(56 + 4 + i * 5, size, true);
+  dv.setUint32(44 + 8, crc32c(file.subarray(56, 56 + zidxLen)), true);
 }
 
 interface RangeCall {
@@ -297,6 +306,35 @@ describe("ZmbcRemoteFile read batching", () => {
     expect(calls).toHaveLength(2);
     expect(calls[1].start).toBe(CHUNK); // first byte past chunk 0
     expect(calls[1].end).toBe(end);
+  });
+
+  it("refuses an index entry larger than MAX_GOP_BLOCK_BYTES (D13)", async () => {
+    const file = buildZmbc(20, 4096);
+    setEntrySize(file, 0, MAX_GOP_BLOCK_BYTES + 1);
+    vi.stubGlobal("fetch", makeRangeServer(file).fetchMock);
+
+    await expect(ZmbcRemoteFile.open("mock://video.zmbc")).rejects.toThrow(/GOP 0 declares/);
+  });
+
+  it("drops an index whose GOPs run past the end of the file (D6)", async () => {
+    const file = buildZmbc(20, 4096);
+    setEntrySize(file, 19, 4096 * 2); // last GOP ends one GOP past EOF
+    vi.stubGlobal("fetch", makeRangeServer(file).fetchMock);
+
+    const rf = await ZmbcRemoteFile.open("mock://video.zmbc");
+    expect(rf.indexEntries).toHaveLength(0);
+  });
+
+  it("never fetches a ZIDX chunk declared longer than the file (D6)", async () => {
+    const file = buildZmbc(20, 4096);
+    new DataView(file.buffer).setUint32(44 + 4, 0xfffffff0, true);
+    const { fetchMock, calls } = makeRangeServer(file);
+    vi.stubGlobal("fetch", fetchMock);
+
+    const rf = await ZmbcRemoteFile.open("mock://video.zmbc");
+    expect(rf.indexEntries).toHaveLength(0);
+    // Initial read + the 12-byte chunk header — no multi-GiB content fetch.
+    expect(calls.every((c) => c.end - c.start < CHUNK)).toBe(true);
   });
 
   it("refuses a server that ignores Range (whole-file 200) when the file is large", async () => {

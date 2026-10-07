@@ -194,9 +194,14 @@ function cspMetaTag(): Plugin {
 
 /** Generate _headers file for Cloudflare Pages / Netlify with the same CSP. */
 function generateHeadersFile(): Plugin {
+  let outDir = "";
   return {
     name: "zmbc-headers-file",
     apply: "build",
+    configResolved(config) {
+      // Honour `--outDir` / `build.outDir` instead of assuming `dist`.
+      outDir = path.resolve(config.root, config.build.outDir);
+    },
     closeBundle() {
       const policy = cspFromEnv();
       const headers = `# Response headers for static hosts that read a \`_headers\` file
@@ -251,7 +256,6 @@ function generateHeadersFile(): Plugin {
 /manifest.json
   Cache-Control: no-cache
 `;
-      const outDir = path.resolve(__dirname, "dist");
       fs.writeFileSync(path.join(outDir, "_headers"), headers);
     },
   };

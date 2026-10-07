@@ -244,7 +244,8 @@ interface WorkerCatalogEntry {
   pouet_id?: number;
   platform?: string;
   platforms?: string[];
-  type_: string;
+  /** The catalog READ returns `type`; only the write endpoints take `type_`. */
+  type?: string;
   release_date?: string;
   release_party?: string;
   compo?: string;
@@ -271,6 +272,9 @@ function resolveApiBase(): string {
   return "";
 }
 
+/** Page cap for `fetchWorkerCatalog` (200 entries/page → 20 000 entries). */
+const MAX_CATALOG_PAGES = 100;
+
 /**
  * Load catalog from Worker API (paginated, fetches all pages).
  * This replaces the static manifest.json for production deployments.
@@ -283,6 +287,7 @@ async function fetchWorkerCatalog(): Promise<Manifest> {
   let offset = 0;
   const limit = 200;
   let total = 0;
+  let pages = 0;
   let catalogVersion = 1;
   // Object keys are bucket-relative: resolve them against the media base
   // like fetchManifest does, or a same-origin SPA fallback (HTML) is fetched.
@@ -323,7 +328,7 @@ async function fetchWorkerCatalog(): Promise<Manifest> {
         pouet_id: entry.pouet_id,
         platform: entry.platform,
         platforms: entry.platforms,
-        type: entry.type_,
+        type: entry.type,
         releaseDate: entry.release_date,
         releaseParty: entry.release_party,
         compo: entry.compo,
@@ -338,7 +343,11 @@ async function fetchWorkerCatalog(): Promise<Manifest> {
       allEntries.push(manifestEntry);
     }
     
-    offset += limit;
+    // Advance by what the server actually returned and stop on an empty page
+    // or at the page cap: `total` is untrusted, a page-loop must terminate.
+    offset += data.entries.length;
+    pages++;
+    if (data.entries.length === 0 || pages >= MAX_CATALOG_PAGES) break;
   } while (offset < total);
   
   return {

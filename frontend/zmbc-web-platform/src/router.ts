@@ -44,6 +44,19 @@ class Router {
 
 export const router = new Router();
 
+let navSeq = 0;
+
+/**
+ * Mark the start of a navigation. The returned predicate stays true only until
+ * the next navigation starts: a route handler checks it after every await (lazy
+ * chunk, catalog lookup) so a slow, superseded navigation never renders over
+ * the current view or registers a second cleanup hook.
+ */
+export function beginNavigation(): () => boolean {
+  const seq = ++navSeq;
+  return () => seq === navSeq;
+}
+
 /** Convenience helper exported for one-off navigation. */
 export function navigate(hash: string): void {
   router.navigate(hash);

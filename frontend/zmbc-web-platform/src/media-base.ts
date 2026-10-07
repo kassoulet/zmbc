@@ -143,20 +143,6 @@ export function uploadBucket(): string {
 }
 
 /**
- * Bearer token for the presign relay's write endpoints. Empty when the
- * relay is not configured to require one (e.g. local dev). Sent as
- * `Authorization: Bearer <token>` on the presign negotiation and the
- * upload POST.
- * 
- * Build-time injection removed (F-B): the token was a repo variable baked
- * into the prod bundle. Production uses the Worker path; the relay token
- * (if needed) is configured on the relay server, not the client.
- */
-export function uploadToken(): string {
-  return "";
-}
-
-/**
  * Base URL for the Worker API (catalog, presign, upload-complete).
  * 
  * @returns The configured base, or `""` when not configured (local dev).

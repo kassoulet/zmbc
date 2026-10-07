@@ -513,7 +513,7 @@ export async function showAuthModal(
               <button id="auth-switch-mode" class="auth-btn auth-btn-outline auth-btn-full">
                 ${isLogin ? "Don't have an account? Sign up" : "Already have an account? Sign in"}
               </button>
-              ${isMockAuthEnabled() ? `
+              ${MOCK_MACHINERY_ACTIVE && isMockAuthEnabled() ? `
               <div class="auth-divider"><span>dev only</span></div>
               <button id="auth-dev-mock" class="auth-btn auth-btn-ghost auth-btn-full">
                 🔧 Continue with mock user (dev)
@@ -537,19 +537,21 @@ export async function showAuthModal(
 
         try {
           let user: ZmbcUser | null = null;
+          // `MOCK_MACHINERY_ACTIVE` is a build-time constant: testing it
+          // first lets the bundler drop the mock user DB / signing secret
+          // from production (F2) — a runtime check alone keeps them alive.
+          const mock = MOCK_MACHINERY_ACTIVE && !useWorkerAuth();
           if (mode === "login") {
-            if (useWorkerAuth()) {
-              user = await loginWithWorker(email, password);
-            } else {
-              user = await loginUser(email, password);
-            }
+            user = mock
+              ? await loginUser(email, password)
+              : await loginWithWorker(email, password);
           } else {
             const name = (backdrop.querySelector("#auth-name") as HTMLInputElement).value.trim();
             const confirm = (backdrop.querySelector("#auth-confirm") as HTMLInputElement).value;
             if (password !== confirm) throw new Error("Passwords do not match");
-            user = useWorkerAuth()
-              ? await registerWithWorker(email, password, name)
-              : await registerUser(email, password, name);
+            user = mock
+              ? await registerUser(email, password, name)
+              : await registerWithWorker(email, password, name);
           }
           if (user) settle(user);
         } catch (err: any) {
@@ -564,8 +566,8 @@ export async function showAuthModal(
         renderModal();
       });
 
-      // Dev mock login
-      backdrop.querySelector("#auth-dev-mock")?.addEventListener("click", async () => {
+      // Dev mock login (compiled out of production, see above)
+      if (MOCK_MACHINERY_ACTIVE) backdrop.querySelector("#auth-dev-mock")?.addEventListener("click", async () => {
         const mockUser = MOCK_USERS[0];
         const token = await generateMockToken(mockUser);
         setSession(token);
@@ -658,6 +660,11 @@ export async function requireAuth(
 
 // ── Auth button in header ────────────────────────────────────────────
 
+/** Refresh of the most recently rendered header button. Views re-render the
+ *  button on every render, so ONE window listener (added on first use) drives
+ *  whichever button is current instead of one leaked listener per render. */
+let refreshAuthButton: (() => void) | null = null;
+
 export function renderAuthButton(headerEl: HTMLElement): void {
   const authContainer = document.createElement("div");
   authContainer.className = "auth-header-btn-container";
@@ -730,5 +737,6 @@ export function renderAuthButton(headerEl: HTMLElement): void {
   };
 
   updateButton();
-  window.addEventListener("zmbc-auth-changed", () => updateButton());
+  if (!refreshAuthButton) window.addEventListener("zmbc-auth-changed", () => refreshAuthButton?.());
+  refreshAuthButton = updateButton;
 }

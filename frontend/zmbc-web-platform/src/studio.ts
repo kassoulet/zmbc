@@ -22,7 +22,7 @@ import { Decoder, HeaderInfo } from "zmbc-web-player-shared/decoder";
 import { pixelFormatLabel, audioLabel, compressionLabel } from "zmbc-web-player-shared/format-helpers";
 import { navigate } from "./router";
 import { autoLoginStudioEditor, configuredStudioEditor, requireAuth, getCurrentUser, renderAuthButton } from "./auth";
-import { linkBase, mediaBase, uploadEndpoint, uploadToken, apiBase, objectKeyFromUrl } from "./media-base";
+import { linkBase, mediaBase, uploadEndpoint, apiBase, objectKeyFromUrl } from "./media-base";
 import { PouetSearch, type PouetCandidate } from "zmbc-web-player-shared/pouet";
 import {
   loadServerThumbgrid,
@@ -229,15 +229,6 @@ export function studioMetaFilename(url: string): string | null {
   const file = decodeURIComponent(u.pathname.split("/").pop() || "");
   if (!/^[A-Za-z0-9][A-Za-z0-9._-]*\.zmbc$/i.test(file)) return null;
   return file.replace(/\.zmbc$/i, ".meta.json");
-}
-
-/** Same-origin check for the relay bearer token (never sent elsewhere). */
-function sameOrigin(a: string, b: string): boolean {
-  try {
-    return new URL(a, window.location.href).origin === new URL(b, window.location.href).origin;
-  } catch {
-    return false;
-  }
 }
 
 // ── Render entry point ─────────────────────────────────────────────────
@@ -643,7 +634,7 @@ async function loadMetaFromCatalog(): Promise<void> {
             groups: entry.groups,
             platform: entry.platform,
             platforms: entry.platforms,
-            type: entry.type_,
+            type: entry.type,
             releaseDate: entry.release_date,
             releaseParty: entry.release_party,
             compo: entry.compo,

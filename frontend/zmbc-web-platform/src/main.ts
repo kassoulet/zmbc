@@ -8,7 +8,7 @@
  */
 
 import "./style.css";
-import { router, navigate } from "./router";
+import { router, navigate, beginNavigation } from "./router";
 import { loadEntryById } from "./manifest";
 import { renderBrowse, type BrowseUrlFilters } from "./browse";
 import { renderWatch } from "./watch";
@@ -201,7 +201,35 @@ function renderBrowseRoute(query: URLSearchParams): void {
   });
 }
 
+/** A route chunk failed to import — typically a stale hashed chunk after a
+ *  redeploy. A full reload fetches the current index.html and chunk names. */
+function renderChunkLoadError(e: unknown): void {
+  console.error("route chunk failed to load", e);
+  root.className = "browse";
+  root.innerHTML = `
+    <div class="browse">
+      <div class="empty">
+        <p>This page failed to load — the site may have been updated.</p>
+        <p><button type="button" id="chunk-reload">Reload</button></p>
+      </div>
+    </div>
+  `;
+  root.querySelector("#chunk-reload")?.addEventListener("click", () => location.reload());
+}
+
 router.onRoute(async (path, query) => {
+  const isCurrent = beginNavigation();
+  /** Await a lazy route chunk; null when a newer navigation started meanwhile
+   *  (render nothing) or the import failed (reload prompt shown). */
+  const lazy = async <T>(load: () => Promise<T>): Promise<T | null> => {
+    try {
+      const mod = await load();
+      return isCurrent() ? mod : null;
+    } catch (e) {
+      if (isCurrent()) renderChunkLoadError(e);
+      return null;
+    }
+  };
   destroySimplePlayer();
   // Call cleanup for any view that registered one (browse, encode, studio,
   // upload, watch, about, stress).
@@ -230,7 +258,7 @@ router.onRoute(async (path, query) => {
       // Route by stable video id: resolve through the catalog manifest.
       loadEntryById(id!)
         .then((entry) => {
-          if (!root.classList.contains("watch")) return; // route changed meanwhile
+          if (!isCurrent()) return; // route changed meanwhile
           if (entry) {
             renderWatch(root, entry.url, query);
           } else {
@@ -240,7 +268,7 @@ router.onRoute(async (path, query) => {
           }
         })
         .catch(() => {
-          if (!root.classList.contains("watch")) return;
+          if (!isCurrent()) return;
           root.innerHTML = "";
           root.className = "";
           renderBrowse(root);
@@ -248,7 +276,9 @@ router.onRoute(async (path, query) => {
     }
   } else if (path === "/encode") {
     root.classList.add("encode-page");
-    (await loadEncode()).renderEncode(root).catch((e) => {
+    const m = await lazy(loadEncode);
+    if (!m) return;
+    m.renderEncode(root).catch((e) => {
       root.innerHTML = `<div class="encode-page"><div class="encode-status error">Error: ${escapeHtml(String(e?.message ?? e))}</div></div>`;
     });
   } else if (path === "/studio") {
@@ -265,16 +295,20 @@ router.onRoute(async (path, query) => {
     }
     root.classList.add("studio-page");
     if (url) {
-      (await loadStudio()).renderStudio(root, url).catch((e) => {
+      const m = await lazy(loadStudio);
+      if (!m) return;
+      m.renderStudio(root, url).catch((e) => {
         root.innerHTML = `<div class="studio-page"><div class="studio-status error">Error: ${escapeHtml(String(e?.message ?? e))}</div></div>`;
       });
     } else {
       // Route by stable video id: resolve through the catalog manifest.
       loadEntryById(id!)
         .then(async (entry) => {
-          if (!root.classList.contains("studio-page")) return;
+          if (!isCurrent()) return;
           if (entry) {
-            (await loadStudio()).renderStudio(root, entry.url).catch((e) => {
+            const m = await lazy(loadStudio);
+            if (!m) return;
+            m.renderStudio(root, entry.url).catch((e) => {
               root.innerHTML = `<div class="studio-page"><div class="studio-status error">Error: ${escapeHtml(String(e?.message ?? e))}</div></div>`;
             });
           } else {
@@ -284,7 +318,7 @@ router.onRoute(async (path, query) => {
           }
         })
         .catch(() => {
-          if (!root.classList.contains("studio-page")) return;
+          if (!isCurrent()) return;
           root.innerHTML = "";
           root.className = "";
           renderBrowse(root);
@@ -297,20 +331,28 @@ router.onRoute(async (path, query) => {
       return;
     }
     root.classList.add("upload-page");
-    (await loadUpload()).renderUpload(root).catch((e) => {
+    const m = await lazy(loadUpload);
+    if (!m) return;
+    m.renderUpload(root).catch((e) => {
       root.innerHTML = `<div class="upload-page"><div class="upload-status error">Error: ${escapeHtml(String(e?.message ?? e))}</div></div>`;
     });
   } else if (path === "/stress") {
     root.classList.add("stress");
-    (await loadStress()).renderStress(root).catch((e) => {
+    const m = await lazy(loadStress);
+    if (!m) return;
+    m.renderStress(root).catch((e) => {
       root.innerHTML = `<div class="stress"><div class="stress-error">Error: ${escapeHtml(String(e?.message ?? e))}</div></div>`;
     });
   } else if (path === "/about") {
     root.classList.add("about");
-    (await loadAbout()).renderAbout(root);
+    const m = await lazy(loadAbout);
+    if (!m) return;
+    m.renderAbout(root);
   } else if (path === "/admin") {
     root.classList.add("admin");
-    (await loadAdmin()).renderAdmin(root);
+    const m = await lazy(loadAdmin);
+    if (!m) return;
+    m.renderAdmin(root);
   } else if (path === "/player") {
     renderSimplePlayer(query);
   } else if (path === "/browse") {
@@ -321,7 +363,9 @@ router.onRoute(async (path, query) => {
     // Landing mode (GitHub Pages): the default route presents ZMBC with
     // embedded player + encoder. No gallery/playlist in this deployment.
     root.classList.add("landing-page");
-    (await loadLanding()).renderLanding(root);
+    const m = await lazy(loadLanding);
+    if (!m) return;
+    m.renderLanding(root);
   } else {
     // Default route — the browse grid (also honours #/?page=N).
     renderBrowseRoute(query);
