@@ -1343,6 +1343,11 @@ pub fn decompress_audio(
     decompress(payload, compression, max_output)
 }
 
+/// D8: initial reserve for `decompress_prefix`. `limit` comes from the
+/// file, so reserving it up front lets a tiny bomb claim hundreds of MiB
+/// before a byte decodes; past this the `Vec` grows only as data arrives.
+const PREFIX_RESERVE_CAP: usize = 1 << 20;
+
 /// Streaming-decompress only the **first `limit` bytes** of a `.zmbc`
 /// payload (zlib or zstd), then stop — the **keyframe early-stop**.
 ///
@@ -1358,9 +1363,8 @@ pub fn decompress_audio(
 /// short buffer as an error by itself (the compressed stream may finish
 /// early on a trailing partial GOP).
 ///
-/// No decompression-bomb cap is needed here because `limit` is itself the
-/// cap — the reader stops consuming at `limit` bytes regardless of how
-/// large the full stream would have been.
+/// `limit` is itself the output cap — the reader stops consuming at `limit`
+/// bytes regardless of how large the full stream would have been.
 pub fn decompress_prefix(
     data: &[u8],
     compression: CompressionType,
@@ -1369,7 +1373,7 @@ pub fn decompress_prefix(
     match compression {
         CompressionType::Zlib => {
             let decoder = ZlibDecoder::new(data);
-            let mut out = Vec::with_capacity(limit);
+            let mut out = Vec::with_capacity(limit.min(PREFIX_RESERVE_CAP));
             decoder
                 .take(limit as u64)
                 .read_to_end(&mut out)
@@ -1380,7 +1384,7 @@ pub fn decompress_prefix(
             let decoder = ZstdDecoder::new(data).map_err(|e| {
                 ZmbzError::Io(std::io::Error::new(std::io::ErrorKind::InvalidData, e))
             })?;
-            let mut out = Vec::with_capacity(limit);
+            let mut out = Vec::with_capacity(limit.min(PREFIX_RESERVE_CAP));
             decoder
                 .take(limit as u64)
                 .read_to_end(&mut out)

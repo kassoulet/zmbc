@@ -731,15 +731,16 @@ pub fn read_gop_block<R: Read + Seek>(
             gop_video_uncompressed: video_uncompressed,
         });
     }
-    // D8: keyframe_decompressed bound check — keyframe cannot be larger
-    // than 1 byte (frame type) + 768 bytes (palette) + w×h×4 (raw frame).
-    // Also cap the allocation at 1 MiB to prevent OOM from bomb files.
-    let max_keyframe = (1u64
+    // D8: a keyframe body is at most 1 byte (frame type) + 768 (palette) +
+    // w×h×4 (raw 32bpp frame) — the physical bound for the GOP's own dims
+    // (≤ 256 MiB at MAX_DIMENSION², ~33 MB for 4K 32bpp). No fixed ceiling:
+    // a 1 MiB one rejected every 640×480 32bpp keyframe. The allocation
+    // side is capped separately in `decompress_prefix`.
+    let max_keyframe = 1u64
         + 768
         + (gop_width as u64)
             .saturating_mul(gop_height as u64)
-            .saturating_mul(4))
-    .min(1_048_576);
+            .saturating_mul(4);
     if u64::from(keyframe_decompressed) > max_keyframe {
         return Err(ZmbzError::GopInnerByteRangeInvalid {
             keyframe_decompressed,
@@ -1011,6 +1012,41 @@ mod tests {
         assert!(
             matches!(err, ZmbzError::GopAudioPresentWithCodecNone { .. }),
             "expected GopAudioPresentWithCodecNone, got {err:?}"
+        );
+    }
+
+    /// D8: patch the lead-in's dims and keyframe/video sizes to `w`×`h` and
+    /// `keyframe` bytes, then parse.
+    fn read_with_keyframe(w: u16, h: u16, keyframe: u32) -> Result<Option<GopBlock>, ZmbzError> {
+        let (video, k) = build_synthetic_gop_video();
+        let block = GopBlock::with_audio(k, video, GopAudioStream::default(), 8, 8, 0xFF);
+        let mut buf = Vec::new();
+        block.write(&mut buf).unwrap();
+        buf[0x05..0x09].copy_from_slice(&keyframe.to_le_bytes());
+        buf[0x09..0x0D].copy_from_slice(&keyframe.to_le_bytes());
+        buf[0x17..0x19].copy_from_slice(&w.to_le_bytes());
+        buf[0x19..0x1B].copy_from_slice(&h.to_le_bytes());
+        read_gop_block(Cursor::new(&buf), 0, false, false)
+    }
+
+    /// D8: the keyframe bound is physical (1 + 768 + w×h×4), with no fixed
+    /// ceiling — 4K 32bpp (~33 MB) and 640×480 32bpp (> 1 MiB) must parse.
+    #[test]
+    fn read_gop_block_accepts_large_legitimate_keyframes() {
+        for (w, h) in [(640u16, 480u16), (3840, 2160)] {
+            let max = 1 + 768 + u32::from(w) * u32::from(h) * 4;
+            read_with_keyframe(w, h, max)
+                .unwrap_or_else(|e| panic!("{w}x{h} keyframe of {max} B must parse: {e:?}"));
+        }
+    }
+
+    #[test]
+    fn read_gop_block_rejects_keyframe_above_physical_bound() {
+        let err = read_with_keyframe(8, 8, 1 + 768 + 8 * 8 * 4 + 1)
+            .expect_err("a keyframe larger than a raw 32bpp frame + palette must be rejected");
+        assert!(
+            matches!(err, ZmbzError::GopInnerByteRangeInvalid { .. }),
+            "expected GopInnerByteRangeInvalid, got {err:?}"
         );
     }
 

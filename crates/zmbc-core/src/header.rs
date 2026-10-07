@@ -133,6 +133,9 @@ pub const PAR_4_3: u8 = 0x01;
 /// safe on all targets.
 pub const MAX_DIMENSION: u16 = 8192;
 
+/// D9: absolute per-GOP audio span ceiling, in seconds.
+pub const MAX_GOP_AUDIO_SECONDS: u64 = 30;
+
 // ── PixelFormat ───────────────────────────────────────────────────────────
 
 /// Self-describing pixel format codes (SPEC §3.1 `0x0A`).
@@ -299,25 +302,13 @@ impl Framerate {
         }
         // D2/D9: normative framerate range 1 ≤ num/den ≤ 1000
         let hz = self.hz();
-        if hz < 1.0 || hz > 1000.0 {
+        if !(1.0..=1000.0).contains(&hz) {
             return Err(ZmbzError::InvalidFramerate {
                 num: self.num,
                 den: self.den,
             });
         }
         Ok(())
-    }
-
-    /// Maximum audio sample span for a single GOP at this framerate,
-    /// given 255 frames max and 48 kHz max sample rate (D2/D9).
-    pub fn max_gop_audio_samples(self) -> u64 {
-        const MAX_FRAMES: u64 = 255;
-        const MAX_SAMPLE_RATE: u64 = 48_000;
-        const MAX_GOP_SECONDS: u64 = 30; // D9: per-GOP span ceiling ≤ 30s × 48 kHz
-        let frame_duration_secs = self.den as f64 / self.num as f64;
-        let gop_duration_secs = frame_duration_secs * MAX_FRAMES as f64;
-        let capped_duration = gop_duration_secs.min(MAX_GOP_SECONDS as f64);
-        (capped_duration * MAX_SAMPLE_RATE as f64).ceil() as u64
     }
 }
 
@@ -713,8 +704,17 @@ impl ZmbcHeader {
         }
         let bytes_per_sample = (self.audio_bits_per_sample as usize).div_ceil(8);
         let channels = self.audio_channels.max(1) as usize;
-        // D2/D9: use the per-GOP span ceiling from Framerate (≤ 30s × 48 kHz)
-        let samples = self.framerate.max_gop_audio_samples() as usize;
+        // D2/D9: the GOP's own timeline span, hard-capped at 30 s of audio.
+        // Real captures (50–70 fps) sit far below it; a 255-frame GOP only
+        // reaches 30 s under ~8.5 fps.
+        let rate = self.audio_sample_rate.max(1);
+        let samples = gop_sample_span(
+            u64::from(gop_start_frame),
+            frame_count,
+            self.framerate,
+            rate,
+        )
+        .min(MAX_GOP_AUDIO_SECONDS as usize * rate as usize);
         // FLAC framing overhead (~42 B/GOP STREAMINFO + frame headers) plus
         // a small slack factor so legitimately dense streams are not
         // rejected; the result stays orders of magnitude below the u32 the
