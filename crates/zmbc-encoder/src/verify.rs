@@ -278,7 +278,12 @@ pub(crate) fn run_verify_with_writer<W: Write>(
                         &g.audio.gop_audio_payload,
                         header.compression,
                         header.flags.has_audio_payload_raw(),
-                        g.audio.gop_audio_uncompressed as usize,
+                        // D2: the declared u32 is untrusted.
+                        header.gop_audio_cap(
+                            gop_start_frame,
+                            g.frame_count,
+                            g.audio.gop_audio_uncompressed,
+                        ),
                     ) {
                         Ok(buf) => match header.audio_codec {
                             AudioCodec::None => false,

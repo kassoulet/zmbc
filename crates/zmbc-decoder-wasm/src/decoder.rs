@@ -170,6 +170,11 @@ fn resolve_opus_gop_params(
     if sample_rate != OPUS_PCM_SAMPLE_RATE {
         return Err(format!("unsupported Opus sample rate: {sample_rate} Hz"));
     }
+    // D9: the per-GOP §6.35 channel count is off the wire; Opus as written
+    // here is mono or stereo, as the header check already demands.
+    if !(1..=2).contains(&channels) {
+        return Err(format!("unsupported Opus channel count: {channels}"));
+    }
     Ok(OpusGopParams {
         channels,
         sample_rate,
@@ -227,6 +232,16 @@ fn fit_opus_gop<'a>(
         params.framerate,
         params.sample_rate,
     );
+    // D9: the span sizes what JS allocates for this GOP; hold it to the
+    // same 30 s ceiling as the payload cap (a 255-frame GOP at 1 fps
+    // would otherwise claim 255 s).
+    let max_span = zmbc_core::MAX_GOP_AUDIO_SECONDS as usize * params.sample_rate as usize;
+    if fit.expected > max_span {
+        return Err(format!(
+            "GOP audio span {} samples exceeds the {max_span}-sample ceiling",
+            fit.expected
+        ));
+    }
     if !fit.is_fittable() {
         return Err(format!(
             "GOP audio sample count {} disagrees with the R.8 expectation {} for \
@@ -940,16 +955,13 @@ impl ZmbcWasmDecoder {
         }
 
         // D2 (OPUS.md 2026-09-28): the declared u32 is untrusted — cap at
-        // the physical bound derived from this GOP's R.8 sample span, then
-        // .min() the declared value into it (0 falls back to the bound).
-        let physical_cap = self
-            .header
-            .max_gop_audio_payload_bytes(gop_start_frame, g.frame_count);
-        let cap = physical_cap.min(if g.audio.gop_audio_uncompressed > 0 {
-            g.audio.gop_audio_uncompressed as usize
-        } else {
-            usize::MAX
-        });
+        // the physical bound derived from this GOP's R.8 sample span
+        // (`ZmbcHeader::gop_audio_cap`).
+        let cap = self.header.gop_audio_cap(
+            gop_start_frame,
+            g.frame_count,
+            g.audio.gop_audio_uncompressed,
+        );
         let payload = zmbc_core::decompress_audio(
             &g.audio.gop_audio_payload,
             self.header.compression,
@@ -1026,14 +1038,11 @@ impl ZmbcWasmDecoder {
         if !g.audio.gop_audio_payload.is_empty() {
             // D2: physical cap from the GOP's R.8 sample span (see
             // decode_gop_audio_only) — the declared u32 is untrusted.
-            let physical_cap = self
-                .header
-                .max_gop_audio_payload_bytes(gop_start_frame, g.frame_count);
-            let cap = physical_cap.min(if g.audio.gop_audio_uncompressed > 0 {
-                g.audio.gop_audio_uncompressed as usize
-            } else {
-                usize::MAX
-            });
+            let cap = self.header.gop_audio_cap(
+                gop_start_frame,
+                g.frame_count,
+                g.audio.gop_audio_uncompressed,
+            );
             // §R.9: raw-audio files (FLAG_AUDIO_PAYLOAD_RAW) carry
             // the native FLAC/Opus stream verbatim — no zlib/zstd
             // decompress. Legacy files decompress as before.
@@ -1671,14 +1680,11 @@ impl ZmbcWasmDecoder {
                         // untrusted. Sized for multi-second GOPs (256 frames
                         // @ 70 fps ≈ 701 KiB FLAC), unlike the old
                         // one-second header bound.
-                        let physical_cap = self
-                            .header
-                            .max_gop_audio_payload_bytes(current_frame, g.frame_count);
-                        let cap = physical_cap.min(if g.audio.gop_audio_uncompressed > 0 {
-                            g.audio.gop_audio_uncompressed as usize
-                        } else {
-                            usize::MAX
-                        });
+                        let cap = self.header.gop_audio_cap(
+                            current_frame,
+                            g.frame_count,
+                            g.audio.gop_audio_uncompressed,
+                        );
                         // §R.9: raw-audio files carry the native FLAC/Opus
                         // stream verbatim; legacy files are zlib/zstd-wrapped.
                         match zmbc_core::decompress_audio(
@@ -2219,6 +2225,33 @@ mod opus_tests {
         let g = gop_with(None, 3, Some(table));
         let err = fit_opus_gop(&g, 0, &params).expect_err("a gross sample count must be rejected");
         assert!(err.contains("R.8 expectation"), "got: {err}");
+    }
+
+    /// D9: per-GOP Opus channels come off the wire — only mono/stereo.
+    #[test]
+    fn opus_gop_params_reject_more_than_two_channels() {
+        let fr = zmbc_core::Framerate { num: 30, den: 1 };
+        let mut ta = opus_time_audio(30, 1);
+        ta.gop_audio_channels = 3;
+        let g = gop_with(Some(ta), 3, None);
+        let err = resolve_opus_gop_params(&g, zmbc_core::AudioCodec::Opus, 2, 48_000, fr)
+            .expect_err("3-channel Opus GOP must be rejected");
+        assert!(err.contains("channel count"), "got: {err}");
+    }
+
+    /// D9: a 255-frame GOP at 1 fps claims a 255 s span; the 30 s ceiling
+    /// must refuse it before anything is sized from it.
+    #[test]
+    fn fit_opus_gop_rejects_a_span_above_the_ceiling() {
+        let (_payload, table) = encode_fixed_packets(960);
+        let params = OpusGopParams {
+            channels: 2,
+            sample_rate: 48_000,
+            framerate: zmbc_core::Framerate { num: 1, den: 1 },
+        };
+        let g = gop_with(None, 255, Some(table));
+        let err = fit_opus_gop(&g, 0, &params).expect_err("a 255 s span must be rejected");
+        assert!(err.contains("ceiling"), "got: {err}");
     }
 
     #[test]

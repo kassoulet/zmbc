@@ -553,7 +553,11 @@ impl ZmbcHeader {
                     bits: audio_bits_per_sample,
                 });
             }
-            if audio_sample_rate == 0 || audio_sample_rate > 1_000_000 {
+            // D10: 1000..=384000 Hz. A rate below the 1000 fps framerate
+            // ceiling makes R.8 per-frame offsets outnumber samples
+            // (`compute_pcm_frame_offsets` amplification); 384 kHz is the
+            // top of real hardware. Captures sit at 8000–96000 Hz.
+            if !(1_000..=384_000).contains(&audio_sample_rate) {
                 return Err(ZmbzError::InvalidAudioParams {
                     channels: audio_channels,
                     sample_rate: audio_sample_rate,
@@ -723,6 +727,20 @@ impl ZmbcHeader {
             .saturating_mul(channels)
             .saturating_mul(bytes_per_sample);
         pcm.saturating_mul(2).saturating_add(64 * 1024)
+    }
+
+    /// D2: decompression cap for one GOP's audio payload. The lead-in's
+    /// `declared` `gop_audio_uncompressed` is untrusted, so it only ever
+    /// tightens [`Self::max_gop_audio_payload_bytes`]. Raw payloads
+    /// (§R.9) ignore it: nothing inflates, and the encoder declares PCM
+    /// bytes there, which an incompressible FLAC stream can exceed.
+    pub fn gop_audio_cap(&self, gop_start_frame: u32, frame_count: u16, declared: u32) -> usize {
+        let physical = self.max_gop_audio_payload_bytes(gop_start_frame, frame_count);
+        if declared == 0 || self.flags.has_audio_payload_raw() {
+            physical
+        } else {
+            physical.min(declared as usize)
+        }
     }
 
     pub fn write(&self, mut writer: impl Write) -> Result<(), ZmbzError> {
@@ -1206,13 +1224,32 @@ mod tests {
 
         // Excess sample rate should be rejected.
         let mut h3 = sample();
-        h3.audio_sample_rate = 1_000_001;
+        h3.audio_sample_rate = 384_001;
         let mut buf3 = Vec::new();
         h3.write(&mut buf3).unwrap();
         assert!(matches!(
             ZmbcHeader::read(Cursor::new(&buf3)),
             Err(ZmbzError::InvalidAudioParams { .. })
         ));
+
+        // D10: a sub-1 kHz rate is rejected; the real-capture range reads.
+        for (rate, ok) in [
+            (999, false),
+            (1_000, true),
+            (8_000, true),
+            (96_000, true),
+            (384_000, true),
+        ] {
+            let mut h = sample();
+            h.audio_sample_rate = rate;
+            let mut buf = Vec::new();
+            h.write(&mut buf).unwrap();
+            assert_eq!(
+                ZmbcHeader::read(Cursor::new(&buf)).is_ok(),
+                ok,
+                "rate {rate}"
+            );
+        }
 
         // Excess bits per sample should be rejected.
         let mut h4 = sample();
@@ -1223,6 +1260,21 @@ mod tests {
             ZmbcHeader::read(Cursor::new(&buf4)),
             Err(ZmbzError::InvalidAudioParams { .. })
         ));
+    }
+
+    #[test]
+    fn gop_audio_cap_never_trusts_the_declared_size() {
+        let h = sample();
+        let physical = h.max_gop_audio_payload_bytes(0, 10);
+        // A 4 GiB declaration is clamped to the timeline bound (D2)...
+        assert_eq!(h.gop_audio_cap(0, 10, u32::MAX), physical);
+        // ...a smaller one tightens it, and 0 falls back to it.
+        assert_eq!(h.gop_audio_cap(0, 10, 100), 100);
+        assert_eq!(h.gop_audio_cap(0, 10, 0), physical);
+        // Raw payloads ignore the declaration (PCM bytes, not FLAC bytes).
+        let mut raw = h.clone();
+        raw.flags = HeaderFlags::from_byte(FLAG_AUDIO_PAYLOAD_RAW);
+        assert_eq!(raw.gop_audio_cap(0, 10, 100), physical);
     }
 
     #[test]

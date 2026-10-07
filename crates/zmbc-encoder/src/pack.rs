@@ -1562,18 +1562,24 @@ fn run_encode_from_zmbc(
         // §R.9: raw-audio sources (FLAG_AUDIO_PAYLOAD_RAW) carry the
         // native FLAC/Opus stream verbatim; legacy sources decompress.
         if src_audio_has_audio && !g.audio.gop_audio_payload.is_empty() {
+            // D2: cap by the GOP's physical timeline span, not the
+            // lead-in's untrusted u32.
+            let audio_cap =
+                header.gop_audio_cap(abs_frame, g.frame_count, g.audio.gop_audio_uncompressed);
             let decompressed = decompress_audio(
                 &g.audio.gop_audio_payload,
                 src_compression,
                 header.flags.has_audio_payload_raw(),
-                g.audio.gop_audio_uncompressed as usize,
+                audio_cap,
             )
             .map_err(|e| format!("decompress audio GOP #{gop_idx}: {e}"))?;
 
             match header.audio_codec {
                 AudioCodec::Flac => {
-                    // Decode FLAC → PCM.
-                    let pcm = crate::audio::decode_flac_to_pcm(&decompressed)
+                    // Decode FLAC → PCM. D10: a FLAC stream can declare far
+                    // more samples than its bytes; every sample is ≥ 1 PCM
+                    // byte, so the byte cap also caps the sample count.
+                    let pcm = crate::audio::decode_flac_to_pcm(&decompressed, audio_cap)
                         .map_err(|e| format!("decode audio GOP #{gop_idx}: {e}"))?;
 
                     // Split into per-frame PCM segments using R.8 floor math.

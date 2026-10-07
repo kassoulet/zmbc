@@ -6,7 +6,7 @@ use std::sync::{Arc, Mutex};
 use claxon::FlacReader;
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use opus::{Channels as OpusChannels, Decoder as OpusDecoder};
-use zmbc_core::{AudioCodec, CompressionType};
+use zmbc_core::AudioCodec;
 
 /// A single observation of the audio engine state at a point in time.
 /// Used by the stats-for-nerds time-series overlay.
@@ -117,33 +117,19 @@ pub(crate) struct AudioEngine {
 }
 
 impl AudioEngine {
-    #[allow(clippy::too_many_arguments)]
     pub(crate) fn new(
         frames: &[zmbc_core::ContainerBlock],
-        audio_codec: AudioCodec,
-        framerate: zmbc_core::Framerate,
-        compression: CompressionType,
-        audio_sample_rate: u32,
-        audio_channels: u16,
-        raw_audio: bool,
+        header: &zmbc_core::ZmbcHeader,
         verbose: bool,
     ) -> Option<Self> {
-        match audio_codec {
-            AudioCodec::Flac => Self::new_flac(frames, framerate, compression, raw_audio, verbose),
-            AudioCodec::Opus => Self::new_opus(
-                frames,
-                framerate,
-                compression,
-                audio_sample_rate,
-                audio_channels,
-                raw_audio,
-                verbose,
-            ),
+        match header.audio_codec {
+            AudioCodec::Flac => Self::new_flac(frames, header, verbose),
+            AudioCodec::Opus => Self::new_opus(frames, header, verbose),
             AudioCodec::Pcm => Self::new_pcm(
                 frames,
-                framerate,
-                audio_sample_rate,
-                audio_channels,
+                header.framerate,
+                header.audio_sample_rate,
+                header.audio_channels.into(),
                 verbose,
             ),
             _ => None,
@@ -251,13 +237,14 @@ impl AudioEngine {
     /// using R.8 floor math.
     fn new_opus(
         frames: &[zmbc_core::ContainerBlock],
-        framerate: zmbc_core::Framerate,
-        compression: CompressionType,
-        audio_sample_rate: u32,
-        audio_channels: u16,
-        raw_audio: bool,
+        header: &zmbc_core::ZmbcHeader,
         verbose: bool,
     ) -> Option<Self> {
+        let (framerate, compression) = (header.framerate, header.compression);
+        let (audio_sample_rate, audio_channels) =
+            (header.audio_sample_rate, u16::from(header.audio_channels));
+        // §R.9: raw-audio files carry FLAC/Opus payloads verbatim.
+        let raw_audio = header.flags.has_audio_payload_raw();
         let ch_cfg = match audio_channels {
             1 => OpusChannels::Mono,
             2 => OpusChannels::Stereo,
@@ -290,7 +277,12 @@ impl AudioEngine {
             // per-frame slices with the same R.8 floor math the browser
             // player applies — packet framing carries no frame boundaries.
             let decode_result: Result<(Vec<Vec<i16>>, u32, u16), String> = {
-                let cap = opus_gop.audio.gop_audio_uncompressed as usize;
+                // D2: physical cap; the declared u32 is untrusted.
+                let cap = header.gop_audio_cap(
+                    u32::try_from(cur_frame).unwrap_or(u32::MAX),
+                    opus_gop.frame_count,
+                    opus_gop.audio.gop_audio_uncompressed,
+                );
                 // §R.9: raw-audio files carry the raw packets verbatim;
                 // legacy files are zlib/zstd-wrapped.
                 match zmbc_core::decompress_audio(payload, compression, raw_audio, cap) {
@@ -394,11 +386,11 @@ impl AudioEngine {
     /// invalid stream header" (the original bug, fixed here).
     fn new_flac(
         frames: &[zmbc_core::ContainerBlock],
-        framerate: zmbc_core::Framerate,
-        compression: CompressionType,
-        raw_audio: bool,
+        header: &zmbc_core::ZmbcHeader,
         verbose: bool,
     ) -> Option<Self> {
+        let (framerate, compression) = (header.framerate, header.compression);
+        let raw_audio = header.flags.has_audio_payload_raw();
         let mut frame_audio: Vec<Vec<i16>> = Vec::new();
         let mut sample_rate: u32 = 44100;
         let mut channels: u16 = 2;
@@ -413,20 +405,22 @@ impl AudioEngine {
                 cur_frame += k as u64;
                 continue;
             }
-            // For GopBlock we use `gop_audio_uncompressed` (from the
-            // lead-in) as the §3.2 bomb-cap for `decompress` rather
-            // than `0` (unlimited). The lead-in's declared
-            // uncompressed size is the authoritative target — a
-            // malicious .zmbc with a tiny compressed payload that
-            // decompresses to gigabytes is rejected before it can OOM
-            // the player.
+            // D2: the §3.2 bomb cap is the GOP's physical timeline
+            // bound — the lead-in's declared u32 (up to 4 GiB) only ever
+            // tightens it. The same cap bounds the FLAC sample count
+            // (every sample is ≥ 1 PCM byte), so a tiny stream declaring
+            // hours of constant audio cannot OOM the player either.
             let decode_result: Result<(Vec<i16>, u32, u16), String> = {
                 let zmbc_core::ContainerBlock::Gop(g) = block;
-                let cap = g.audio.gop_audio_uncompressed as usize;
+                let cap = header.gop_audio_cap(
+                    u32::try_from(cur_frame).unwrap_or(u32::MAX),
+                    g.frame_count,
+                    g.audio.gop_audio_uncompressed,
+                );
                 // §R.9: raw-audio files carry the FLAC stream verbatim;
                 // legacy files are zlib/zstd-wrapped.
                 match zmbc_core::decompress_audio(payload, compression, raw_audio, cap) {
-                    Ok(d) => decode_flac_slice(&d),
+                    Ok(d) => decode_flac_slice(&d, cap),
                     Err(e) => Err(format!("decompress ({compression:?}): {e}")),
                 }
             };
@@ -787,17 +781,24 @@ impl AudioEngine {
 /// a `&Vec<u8>` (GopBlock after `decompress`). This avoids the per-frame
 /// `payload.to_vec()` allocation that would otherwise burn 600+ Vecs
 /// for a 30-fps capture.
-fn decode_flac_slice(data: impl AsRef<[u8]>) -> Result<(Vec<i16>, u32, u16), String> {
+fn decode_flac_slice(
+    data: impl AsRef<[u8]>,
+    max_samples: usize,
+) -> Result<(Vec<i16>, u32, u16), String> {
     let mut reader =
         FlacReader::new(Cursor::new(data.as_ref())).map_err(|e| format!("FLAC open: {e}"))?;
     let info = reader.streaminfo();
     let samples: Vec<i16> = reader
         .samples()
+        .take(max_samples.saturating_add(1))
         .map(|s| {
             let sample = s.map_err(|e| format!("FLAC read: {e}"))?;
             Ok(sample.clamp(i16::MIN as i32, i16::MAX as i32) as i16)
         })
         .collect::<Result<Vec<i16>, String>>()?;
+    if samples.len() > max_samples {
+        return Err(format!("FLAC stream exceeds {max_samples} samples"));
+    }
     Ok((samples, info.sample_rate, info.channels as u16))
 }
 

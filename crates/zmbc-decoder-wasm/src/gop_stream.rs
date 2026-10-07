@@ -24,9 +24,12 @@ pub(crate) struct GopStream {
     at_start: bool,
     width: u16,
     height: u16,
-    /// Reused across batches. `batch_max x width x height x 4` — the entire
-    /// point of this type is that this, not the GOP, bounds memory.
+    /// Reused across batches; grows on demand up to `batch_max x width x
+    /// height x 4` — the entire point of this type is that this, not the
+    /// GOP, bounds memory.
     scratch: Vec<u8>,
+    /// Frames per batch ceiling (1 for frames >= 64 MiB).
+    batch_max: u32,
     /// Set once `next_batch` returns an `Err`. A decode failure can happen
     /// after some frames within the batch already decoded successfully —
     /// which mutates the shared `ZmbzDecoder`'s reference-frame state —
@@ -61,8 +64,6 @@ impl GopStream {
         height: u16,
         batch_max: u32,
     ) -> Self {
-        let frame_size = (width as usize) * (height as usize) * 4;
-        let batch_max = Self::compute_batch_max(width, height, batch_max);
         GopStream {
             decompressed,
             keyframe_decompressed,
@@ -71,7 +72,10 @@ impl GopStream {
             at_start: true,
             width,
             height,
-            scratch: vec![0u8; frame_size.saturating_mul(batch_max as usize)],
+            // D3: no eager reserve — `next_batch` grows it to what a batch
+            // actually needs (a 64 MiB-frame GOP used to claim ~511 MiB here).
+            scratch: Vec::new(),
+            batch_max: Self::compute_batch_max(width, height, batch_max),
             poisoned: false,
         }
     }
@@ -133,7 +137,7 @@ impl GopStream {
             return Ok(0);
         }
         let frame_size = self.frame_size();
-        let want = max_frames.min(self.frames_remaining);
+        let want = max_frames.min(self.frames_remaining).min(self.batch_max);
         let need = frame_size.saturating_mul(want as usize);
         if self.scratch.len() < need {
             self.scratch.resize(need, 0);
@@ -334,6 +338,18 @@ mod tests {
         assert_eq!(stream.next_batch(&mut dec, 64).expect("batch"), 3);
         assert_eq!(stream.frames_remaining(), 0);
         assert_eq!(stream.next_batch(&mut dec, 64).expect("batch"), 0);
+    }
+
+    /// D3: opening a stream allocates nothing; the scratch grows to the
+    /// batch actually decoded, never past `batch_max` frames.
+    #[test]
+    fn scratch_is_allocated_lazily_and_capped_by_batch_max() {
+        let (body, kf_len, n_minus_one, w, h, bpp) = super::test_fixture::gop_of(5);
+        let mut dec = ZmbzDecoder::try_new(w, h, bpp).expect("decoder");
+        let mut stream = GopStream::new(body, kf_len, n_minus_one + 1, w, h, 2);
+        assert_eq!(stream.scratch.capacity(), 0, "no eager reserve");
+        assert_eq!(stream.next_batch(&mut dec, 64).expect("batch"), 2);
+        assert_eq!(stream.scratch.len(), 2 * stream.frame_size());
     }
 
     #[test]

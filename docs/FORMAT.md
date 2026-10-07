@@ -244,7 +244,7 @@ fourcc, not part of the header content):
 | `0x08` | 1 | Audio Codec | `0x00` None · `0x01` FLAC (frame-locked slices) · `0x02` PCM · `0x03` Opus |
 | `0x09` | 1 | Audio Channels | `0` if no audio |
 | `0x0A` | 1 | Audio Bits/Sample | `0` if no audio |
-| `0x0B` | 4 | Audio Sample Rate | u32 LE, Hz; `0` if no audio. The rate the **stored** stream decodes to — **always `48000` for Opus**, whatever the source capture's rate, because every Opus writer resamples (see the Opus section's writer contract). R.8 sample math reads this field, so a writer that stored the *source* rate here would describe a timeline its own payload does not fill |
+| `0x0B` | 4 | Audio Sample Rate | u32 LE, Hz; `0` if no audio, otherwise `1000..=384000` (readers reject anything else). The rate the **stored** stream decodes to — **always `48000` for Opus**, whatever the source capture's rate, because every Opus writer resamples (see the Opus section's writer contract). R.8 sample math reads this field, so a writer that stored the *source* rate here would describe a timeline its own payload does not fill |
 | `0x0F` | 4 | Framerate Numerator | u32 LE (e.g. `30000`) |
 | `0x13` | 4 | Framerate Denominator | u32 LE (e.g. `1001`) — **exact rational, no drift** |
 | `0x17` | 4 | Frame Count | u32 LE; `0` = unknown / still streaming |

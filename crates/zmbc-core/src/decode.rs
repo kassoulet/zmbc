@@ -1276,21 +1276,24 @@ pub fn bpp_bytes(bpp: u8) -> usize {
 /// `width`×`height`, `bytes_per_pixel` can legitimately declare — the §3.2
 /// bomb bound [`ZmbzDecoder::decode_gop_atomic`] enforces, exposed so other
 /// decode paths (the wasm decoder) apply the same check before
-/// decompressing. Per frame: 4× the raw frame (worst-case XOR/RAW block
-/// records) plus the 769-byte palette/header allowance.
+/// decompressing. D7: this is the exact encoder worst case per frame, the
+/// larger of a keyframe (1 flags + 768 palette + raw frame) and an all-RAW
+/// delta (1 flags + per block 1 opcode + the full, unclipped `bw×bh` block —
+/// edge blocks are padded). XOR records are < ½ a RAW block by
+/// `XOR_RAW_RATIO`, MV/SKIP ≤ 3 B, a SKIP frame 1 B, so neither exceeds it.
+/// Pass 4 for `bytes_per_pixel` when the GOP's format is unknown: 4×4
+/// blocks at 4 B/px dominate every format's bound.
 pub fn max_gop_video_uncompressed(
     width: u16,
     height: u16,
     bytes_per_pixel: usize,
     frame_count: u32,
 ) -> u64 {
-    u64::from(frame_count).saturating_mul(
-        u64::from(width)
-            .saturating_mul(u64::from(height))
-            .saturating_mul(bytes_per_pixel as u64)
-            .saturating_mul(4)
-            .saturating_add(769),
-    )
+    let (bw, bh) = if bytes_per_pixel == 1 { (8, 8) } else { (4, 4) };
+    let (w, h, bppb) = (u64::from(width), u64::from(height), bytes_per_pixel as u64);
+    let keyframe = 769 + w * h * bppb;
+    let delta = 1 + w.div_ceil(bw) * h.div_ceil(bh) * (1 + bw * bh * bppb);
+    u64::from(frame_count).saturating_mul(keyframe.max(delta))
 }
 
 pub fn decompress(
@@ -1602,6 +1605,49 @@ mod tests {
     use flate2::write::ZlibEncoder;
     use flate2::Compression;
     use std::io::{Read, Write};
+
+    /// D7: `max_gop_video_uncompressed` must hold the encoder's real worst
+    /// case — pure-noise frames (every block RAW, edge blocks padded) at
+    /// non-block-aligned dims — or a legitimate GOP would be refused.
+    #[test]
+    fn noise_gops_fit_max_gop_video_uncompressed() {
+        use crate::encode::ZmbzEncoder;
+        let mut seed = 0x9E37_79B9u32;
+        let mut noise = |n: usize| -> Vec<u8> {
+            (0..n)
+                .map(|_| {
+                    seed ^= seed << 13;
+                    seed ^= seed >> 17;
+                    seed ^= seed << 5;
+                    seed as u8
+                })
+                .collect()
+        };
+        for (pf, w, h) in [
+            (PixelFormat::Pal8, 9u16, 9u16),
+            (PixelFormat::Rgb565, 7, 5),
+            (PixelFormat::Rgb888, 13, 3),
+            (PixelFormat::Xrgb8888, 33, 17),
+        ] {
+            let n = w as usize * h as usize * pf.bpp_bytes();
+            let frames: Vec<Vec<u8>> = (0..4).map(|_| noise(n)).collect();
+            let refs: Vec<&[u8]> = frames.iter().map(|f| f.as_slice()).collect();
+            let pal = [7u8; 768];
+            let mut enc = ZmbzEncoder::new(w, h, pf, CompressionType::Zstd);
+            let v = enc
+                .encode_gop_atomic_video(&refs, (pf == PixelFormat::Pal8).then_some(&pal))
+                .unwrap();
+            let got = u64::from(v.gop_video_uncompressed);
+            assert!(
+                got <= max_gop_video_uncompressed(w, h, pf.bpp_bytes(), 4),
+                "{pf:?}"
+            );
+            assert!(
+                got <= max_gop_video_uncompressed(w, h, 4, 4),
+                "{pf:?} at 4 B/px"
+            );
+        }
+    }
 
     fn zlib_compress(raw: &[u8]) -> Vec<u8> {
         let mut e = ZlibEncoder::new(Vec::new(), Compression::default());

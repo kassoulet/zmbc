@@ -305,11 +305,21 @@ pub(crate) fn pcm_slices_from_pcm(
 /// are in `[-32768, 32767]`. We preserve full `i32` precision here so the
 /// downstream re-encode step (via `flacenc`) can apply dithering /
 /// bias control as appropriate.
-pub(crate) fn decode_flac_to_pcm(flac_stream: &[u8]) -> Result<Vec<i32>, String> {
+///
+/// `max_samples` (interleaved) bounds the output: a few bytes of FLAC can
+/// declare an arbitrarily long constant run, so untrusted input must pass
+/// a physical cap; exceeding it is an error.
+pub(crate) fn decode_flac_to_pcm(
+    flac_stream: &[u8],
+    max_samples: usize,
+) -> Result<Vec<i32>, String> {
     let mut reader =
         claxon::FlacReader::new(flac_stream).map_err(|e| format!("claxon open: {e}"))?;
     let mut samples: Vec<i32> = Vec::new();
     for sample_res in reader.samples() {
+        if samples.len() == max_samples {
+            return Err(format!("FLAC stream exceeds {max_samples} samples"));
+        }
         samples.push(sample_res.map_err(|e| format!("claxon sample: {e}"))?);
     }
     Ok(samples)
@@ -384,7 +394,8 @@ pub(crate) fn splice_gop_atomic_audio(
                 if slice.is_empty() {
                     continue; // video-only frame contributes 0 PCM samples
                 }
-                let pcm = decode_flac_to_pcm(slice)?;
+                // Our own per-frame slices, not file input.
+                let pcm = decode_flac_to_pcm(slice, usize::MAX)?;
                 all_pcm.extend_from_slice(&pcm);
             }
             if all_pcm.is_empty() {
@@ -960,5 +971,20 @@ mod resampler_tests {
     fn packet_size_is_twenty_milliseconds() {
         assert_eq!(OPUS_PACKET_SAMPLES, 960);
         assert_eq!(OPUS_PACKET_SAMPLES * 50, OPUS_SAMPLE_RATE as usize);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// D10: the FLAC decode is bounded by the caller's physical cap — a
+    /// stream declaring more samples than the GOP span is refused.
+    #[test]
+    fn decode_flac_to_pcm_refuses_output_past_the_cap() {
+        let pcm = vec![0u8; 1000 * 2 * 2]; // 1000 stereo s16 samples
+        let flac = encode_pcm_to_flac(&pcm, 44_100, 2).expect("encode");
+        assert_eq!(decode_flac_to_pcm(&flac, 2000).expect("fits").len(), 2000);
+        assert!(decode_flac_to_pcm(&flac, 1999).is_err());
     }
 }

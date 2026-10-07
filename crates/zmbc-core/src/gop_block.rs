@@ -748,6 +748,18 @@ pub fn read_gop_block<R: Read + Seek>(
         });
     }
 
+    // D7: the declared GOP stream can be no larger than `frame_count`
+    // worst-case frames at the GOP's dims (4 B/px: the format byte may not
+    // be known here). Without it a 255-frame GOP could demand up to 4 GiB.
+    let max_video =
+        crate::max_gop_video_uncompressed(gop_width, gop_height, 4, u32::from(frame_count_u16));
+    if u64::from(video_uncompressed) > max_video {
+        return Err(ZmbzError::GopInnerByteRangeInvalid {
+            keyframe_decompressed,
+            gop_video_uncompressed: video_uncompressed,
+        });
+    }
+
     // §3.2 / parser-safety sanity: find the remaining bytes in the stream to prevent huge allocations for malformed files.
     let current_pos = reader.stream_position()?;
     let end_pos = reader.seek(SeekFrom::End(0))?;
@@ -1044,6 +1056,30 @@ mod tests {
     fn read_gop_block_rejects_keyframe_above_physical_bound() {
         let err = read_with_keyframe(8, 8, 1 + 768 + 8 * 8 * 4 + 1)
             .expect_err("a keyframe larger than a raw 32bpp frame + palette must be rejected");
+        assert!(
+            matches!(err, ZmbzError::GopInnerByteRangeInvalid { .. }),
+            "expected GopInnerByteRangeInvalid, got {err:?}"
+        );
+    }
+
+    /// D7: the GOP stream itself is bounded by `frame_count` worst-case
+    /// frames. 320×200 all-RAW 32bpp deltas (65 B per 4×4 block) exceed a
+    /// raw frame + palette, so the bound must admit them — and nothing more.
+    #[test]
+    fn read_gop_block_bounds_gop_video_uncompressed() {
+        let read = |video: u32| {
+            let (v, k) = build_synthetic_gop_video();
+            let block = GopBlock::with_audio(k, v, GopAudioStream::default(), 8, 8, 0xFF);
+            let mut buf = Vec::new();
+            block.write(&mut buf).unwrap();
+            buf[0x05..0x09].copy_from_slice(&video.to_le_bytes());
+            buf[0x17..0x19].copy_from_slice(&320u16.to_le_bytes());
+            buf[0x19..0x1B].copy_from_slice(&200u16.to_le_bytes());
+            read_gop_block(Cursor::new(&buf), 0, false, false)
+        };
+        let worst = 3 * (1 + 80 * 50 * 65); // k = 3 all-RAW frames
+        read(worst).expect("the encoder worst case must parse");
+        let err = read(worst + 1).expect_err("one byte past the worst case is a bomb");
         assert!(
             matches!(err, ZmbzError::GopInnerByteRangeInvalid { .. }),
             "expected GopInnerByteRangeInvalid, got {err:?}"

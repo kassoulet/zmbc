@@ -205,18 +205,7 @@ impl PlayerApp {
             return Err("file contains no frames".into());
         }
 
-        let audio = AudioEngine::new(
-            &frames,
-            header.audio_codec,
-            header.framerate,
-            header.compression,
-            header.audio_sample_rate,
-            header.audio_channels.into(),
-            // §R.9: raw-audio files carry FLAC/Opus payloads verbatim
-            // (no zlib/zstd wrapper) — see `FLAG_AUDIO_PAYLOAD_RAW`.
-            header.flags.has_audio_payload_raw(),
-            verbose,
-        );
+        let audio = AudioEngine::new(&frames, &header, verbose);
 
         // Build keyframe_indices as cumulative frame offsets where each
         // keyframe-bearing unit begins. Each GOP pushes one entry
