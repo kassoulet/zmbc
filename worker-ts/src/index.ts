@@ -26,7 +26,7 @@ import {
   adminStats
 } from './admin';
 import { requireAdmin } from './admin_auth';
-import { adminReport, runReport } from './report';
+import { adminReport, runReport, sweepStaging } from './report';
 
 const app = new Hono<{ Bindings: Env }>();
 
@@ -108,8 +108,14 @@ app.post('/api/admin/report', async (c) => adminReport(c.req.raw, c.env));
 
 export default {
   fetch: app.fetch,
-  // Daily operator report: bucket sweep + digest mail (report.ts).
+  // Daily: stale-staging cleanup, then the operator report (bucket sweep +
+  // digest mail, report.ts). A failed cleanup must not cost the report.
   async scheduled(_event: ScheduledController, env: Env, ctx: ExecutionContext): Promise<void> {
-    ctx.waitUntil(runReport(env, Math.floor(Date.now() / 1000), true));
+    const now = Math.floor(Date.now() / 1000);
+    ctx.waitUntil(
+      sweepStaging(env, now)
+        .catch((e) => console.error('staging sweep failed', e))
+        .then(() => runReport(env, now, true))
+    );
   },
 };

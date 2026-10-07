@@ -1,7 +1,8 @@
 // register(): short opaque user ids + unique (case-insensitive) usernames.
 
-import { describe, it, expect } from 'vitest';
-import { register, generateUserId } from '../login';
+import { describe, it, expect, vi, afterEach } from 'vitest';
+import { register, generateUserId, DUMMY_HASH } from '../login';
+import { verifyPassword, PBKDF2_ITERATIONS } from '../auth';
 import { FakeD1, makeEnv, jsonRequest } from './helpers';
 
 const BODY = { email: 'a@example.com', password: 'correct horse battery', name: 'Kassoulet' };
@@ -58,5 +59,31 @@ describe('register', () => {
 
   it('generateUserId is u + 8 lowercase hex', () => {
     for (let i = 0; i < 50; i++) expect(generateUserId()).toMatch(/^u[0-9a-f]{8}$/);
+  });
+});
+
+describe('S3 anti-enumeration dummy hash', () => {
+  afterEach(() => vi.restoreAllMocks());
+
+  it('runs a full-cost PBKDF2 (an undecodable dummy bailed out before it)', async () => {
+    const derive = vi.spyOn(crypto.subtle, 'deriveBits');
+    expect(await verifyPassword('correct horse battery', DUMMY_HASH)).toBe(false);
+    expect(derive).toHaveBeenCalledTimes(1);
+    const [params, , bits] = derive.mock.calls[0] as unknown as [{ iterations: number; salt: Uint8Array }, CryptoKey, number];
+    expect(params.iterations).toBe(PBKDF2_ITERATIONS);
+    expect(params.salt.byteLength).toBe(16);
+    expect(bits).toBe(256);
+  });
+
+  it('is paid by register for an already-registered email', async () => {
+    const derive = vi.spyOn(crypto.subtle, 'deriveBits');
+    const db = new FakeD1({
+      routes: [
+        { match: /FROM users WHERE name = \?1 COLLATE NOCASE/, rows: [] },
+        { match: /FROM users WHERE email = \?1/, rows: [{ user_id: 'u00000001' }] },
+      ],
+    });
+    expect((await call(db)).status).toBe(409);
+    expect(derive).toHaveBeenCalledTimes(1);
   });
 });

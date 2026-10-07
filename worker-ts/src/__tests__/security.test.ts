@@ -2,11 +2,17 @@
 // S10, S11, S13–S15). One focused check per finding.
 
 import { describe, it, expect } from 'vitest';
-import { generateJWT, authenticate } from '../auth';
+// Node builtins for the S11 real-SQLite test.
+import { readFileSync } from 'node:fs';
+import { createRequire } from 'node:module';
+// via require: vite 5 does not know `node:sqlite` and strips the prefix.
+const { DatabaseSync } = createRequire(import.meta.url)('node:sqlite');
+import { generateJWT, authenticate, getJWTSecret } from '../auth';
 import { register, login, logout } from '../login';
 import { uploadComplete } from '../upload_complete';
 import { getCatalog } from '../catalog';
-import { updateVideoVisibility } from '../admin';
+import { updateVideoVisibility, deleteVideo } from '../admin';
+import { updateMetadata } from '../update_metadata';
 import { metadataError } from '../metadata';
 import { rateLimit } from '../ratelimit';
 import { ipKey, stagingKey } from '../utils';
@@ -20,6 +26,7 @@ import {
   SQL,
   USER_A,
   TEST_ORIGIN,
+  TEST_JWT_SECRET,
 } from './helpers';
 
 const P = 'lowres-stream/';
@@ -163,20 +170,110 @@ describe('S10 catalog listing', () => {
 });
 
 describe('S11 admin moderation sticks', () => {
-  it('sets catalog.hidden, which owners cannot touch', async () => {
+  // Real SQLite running docs/schema.sql (alone, then with migration 0004 on
+  // top): the catalog_public view is the enforcement point, so a SQL router
+  // cannot test it.
+  const sql = (rel: string): string => readFileSync(new URL(rel, import.meta.url), 'utf8');
+
+  /** The D1 surface the handlers use, over a real SQLite database. */
+  function sqliteD1(db: any) {
+    const stmt = (q: string, params: unknown[] = []): any => ({
+      bind: (...p: unknown[]) => stmt(q, p),
+      first: async () => db.prepare(q).get(...params) ?? null,
+      all: async () => ({ results: db.prepare(q).all(...params) }),
+      run: async () => {
+        if (/^\s*SELECT/i.test(q)) return { success: true, results: db.prepare(q).all(...params) };
+        return { success: true, results: [], meta: { changes: Number(db.prepare(q).run(...params).changes) } };
+      },
+    });
+    return { prepare: (q: string) => stmt(q), batch: async (ss: any[]) => Promise.all(ss.map((x) => x.run())) };
+  }
+
+  const ADMIN = 'u-admin';
+  const schema = '../../../docs/schema.sql';
+  // [view source, migrations on top, admin-unlisted still served by exact key]
+  const views: [string, string[], number][] = [
+    ['docs/schema.sql', [], 1],
+    ['migration 0004', ['../../migrations/0004_moderation_ceiling.sql'], 1],
+    // Code deployed before 0004 is applied: over-hides, never leaks.
+    ['migration 0003', ['../../migrations/0003_moderation_sessions.sql'], 0],
+  ];
+
+  describe.each(views)('catalog_public from %s', (_name, files, unlistedByKey) => {
+    async function world() {
+      const db = new DatabaseSync(':memory:');
+      db.exec(sql(schema));
+      // Migrations: only their view (their ALTERs are already in schema.sql).
+      for (const f of files) db.exec(sql(f).slice(sql(f).indexOf('DROP VIEW IF EXISTS catalog_public')));
+      db.exec(`INSERT INTO users (user_id, email, name, password_hash, admin, created_at, updated_at) VALUES
+                 ('${ADMIN}', 'adm@x.test', 'Adm', 'x', 1, 0, 0), ('${USER_A}', 'a@x.test', 'Alice', 'x', 0, 0, 0);
+               INSERT INTO catalog (object_key, status, owner_id) VALUES ('${KEY}', 'done', '${USER_A}');
+               INSERT INTO catalog_meta (object_key, title, visibility) VALUES ('${KEY}', 't', 'public');`);
+      const env = makeEnv({ d1: sqliteD1(db) as unknown as FakeD1 });
+      const admin = await generateJWT(env, ADMIN, 'adm@x.test', 'Adm', true);
+      const owner = await generateJWT(env, USER_A, 'a@x.test', 'Alice');
+      const patch = (token: string, visibility: string) =>
+        bearer(token, { method: 'PATCH', body: JSON.stringify({ visibility }) });
+      return {
+        adminSets: (v: string) => updateVideoVisibility(patch(admin, v), env, { key: KEY }),
+        ownerSets: (v: string) => updateMetadata(patch(owner, v), env, { key: KEY }),
+        /** [listed in browse, served by exact key] */
+        served: async () => {
+          const count = async (q: string) =>
+            ((await (await getCatalog(new Request(`https://api.lowres.stream/api/catalog${q}`), env)).json()) as { total: number }).total;
+          return [await count(''), await count(`?key=${encodeURIComponent(KEY)}`)];
+        },
+      };
+    }
+
+    it('an owner cannot re-publish after an admin unlists', async () => {
+      const w = await world();
+      expect((await w.adminSets('unlisted')).status).toBe(200);
+      expect((await w.ownerSets('public')).status).toBe(200);
+      expect(await w.served()).toEqual([0, unlistedByKey]);
+    });
+
+    it('an owner cannot re-publish after an admin sets private', async () => {
+      const w = await world();
+      await w.adminSets('private');
+      await w.ownerSets('public');
+      expect(await w.served()).toEqual([0, 0]);
+    });
+
+    it('only an admin making it public again lifts the moderation', async () => {
+      const w = await world();
+      await w.adminSets('private');
+      await w.adminSets('public');
+      expect(await w.served()).toEqual([1, 1]);
+    });
+  });
+});
+
+describe('S2 moderation delete', () => {
+  it('removes the video and every sidecar, nothing else', async () => {
+    const stem = KEY.slice(0, -'.zmbc'.length);
+    const bucket = new FakeR2();
+    const keys = [KEY, `${stem}-thumbgrid.avif`, `${stem}.meta.json`, `${stem}.thumb.avif`, `${P}u/${USER_A}/other.zmbc`];
+    for (const k of keys) bucket.put(k, new Uint8Array(1));
     const d1 = new FakeD1({
       routes: [
         { match: /SELECT admin, token_version FROM users/, rows: [{ admin: 1, token_version: 0 }] },
-        { match: /UPDATE catalog SET hidden/, rows: [] },
-        { match: /UPDATE catalog_meta SET visibility/, rows: [] },
+        { match: /INSERT OR REPLACE INTO moderation_tombstones/, rows: [] },
+        { match: /DELETE FROM catalog/, rows: [] },
       ],
     });
-    const env = makeEnv({ d1 });
-    d1.batch = async (stmts) => stmts.map(() => ({ success: true, meta: { changes: 1 } }));
+    const env = makeEnv({ d1, bucket });
     const token = await generateJWT(env, USER_A, 'a@x.test', 'Alice', true);
-    const req = bearer(token, { method: 'PATCH', body: JSON.stringify({ visibility: 'private' }) });
-    const res = await updateVideoVisibility(req, env, { key: KEY });
-    expect(res.status).toBe(200);
+    expect((await deleteVideo(bearer(token, { method: 'DELETE' }), env, { key: KEY })).status).toBe(200);
+    expect([...bucket.objects.keys()]).toEqual([keys[4]]);
+  });
+});
+
+describe('F2 JWT secret', () => {
+  it('refuses the placeholder secret published in the frontend source', () => {
+    const env = { JWT_SECRET: 'zmbc-auth-secret-change-in-production' } as Parameters<typeof getJWTSecret>[0];
+    expect(() => getJWTSecret(env)).toThrow(/placeholder/);
+    expect(getJWTSecret(makeEnv({ d1: new FakeD1({ routes: [] }) }))).toBe(TEST_JWT_SECRET);
   });
 });
 

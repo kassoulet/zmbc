@@ -6,7 +6,11 @@
 //   `.thumb.avif`, the catalog_meta `thumbnail`), the manifest, or an
 //   upload still in flight (unexpired pending grant). Anything else is an
 //   orphan (e.g. a PUT whose upload-complete failed). Catalogued videos whose
-//   object is gone are reported as `missing`. Report only — never deletes.
+//   object is gone are reported as `missing`. Report only — never deletes,
+//   except the staging sweep below.
+// - Staging sweep (S1): `incoming/` objects older than any grant's
+//   completion window are deleted — a PUT whose upload-complete never came
+//   (or was refused before it could clean up) would otherwise stay forever.
 // - Digest: users, videos and removals since the previous run.
 //
 // The latest report is stored in D1 (`operator_reports`, read by the admin
@@ -15,7 +19,7 @@
 // digest change, or — weekly, on Mondays — a non-empty sweep. No binding,
 // no mail; the stored report still updates.
 
-import { Env, jsonResponse, stagingKey } from './utils';
+import { Env, jsonResponse, stagingKey, PRESIGN_TTL_SECS, COMPLETE_WINDOW_SECS } from './utils';
 import { requireAdmin } from './admin_auth';
 import { verifyCSRF } from './auth';
 
@@ -36,7 +40,8 @@ export interface Report {
 }
 
 const DAY = 86400;
-const SIDECARS = ['-thumbgrid.avif', '.meta.json', '.thumb.avif'];
+/** Per-video sidecar suffixes (also deleted with the video, admin.ts S2). */
+export const SIDECARS = ['-thumbgrid.avif', '.meta.json', '.thumb.avif'];
 
 /** Every key the catalog accounts for. Pure — unit-tested. */
 export function registeredKeys(
@@ -76,15 +81,32 @@ export function digestText(r: Report, weekly: boolean): string {
   return lines.join('\n');
 }
 
-async function listBucket(env: Env): Promise<BucketObject[]> {
-  const out: BucketObject[] = [];
+async function listBucket(env: Env, prefix?: string): Promise<R2Object[]> {
+  const out: R2Object[] = [];
   let cursor: string | undefined;
   do {
-    const page = await env.ZMBC_BUCKET.list({ cursor, limit: 1000 });
-    for (const o of page.objects) out.push({ key: o.key, size: o.size });
+    const page = await env.ZMBC_BUCKET.list({ prefix, cursor, limit: 1000 });
+    out.push(...page.objects);
     cursor = page.truncated ? page.cursor : undefined;
   } while (cursor);
   return out;
+}
+
+/** A staged object this old is past every grant that could complete it:
+ *  the PUT starts within PRESIGN_TTL_SECS of the grant and upload-complete
+ *  must follow within COMPLETE_WINDOW_SECS; an hour of margin on top. */
+export const STAGING_MAX_AGE_SECS = PRESIGN_TTL_SECS + COMPLETE_WINDOW_SECS + 3600;
+
+/** Delete stale staging objects (S1); returns the deleted keys. */
+export async function sweepStaging(env: Env, nowSecs: number): Promise<string[]> {
+  const prefix = `${env.R2_PREFIX || 'lowres-stream/'}incoming/`;
+  const cutoffMs = (nowSecs - STAGING_MAX_AGE_SECS) * 1000;
+  const stale = (await listBucket(env, prefix))
+    .filter((o) => o.uploaded.getTime() < cutoffMs)
+    .map((o) => o.key);
+  // R2 deletes at most 1000 keys per call.
+  for (let i = 0; i < stale.length; i += 1000) await env.ZMBC_BUCKET.delete(stale.slice(i, i + 1000));
+  return stale;
 }
 
 export async function buildReport(env: Env, nowSecs: number): Promise<Report> {
@@ -98,7 +120,7 @@ export async function buildReport(env: Env, nowSecs: number): Promise<Report> {
   // created_at (unix secs). Either counts as "new".
   const sinceIso = new Date(since * 1000).toISOString().slice(0, 19);
 
-  const [objects, catalog, thumbs, inflight, users, videos, removed] = await Promise.all([
+  const [listed, catalog, thumbs, inflight, users, videos, removed] = await Promise.all([
     listBucket(env),
     db.prepare('SELECT object_key, status FROM catalog').all<{ object_key: string; status: string }>(),
     db.prepare('SELECT thumbnail FROM catalog_meta WHERE thumbnail IS NOT NULL').all<{ thumbnail: string }>(),
@@ -119,6 +141,7 @@ export async function buildReport(env: Env, nowSecs: number): Promise<Report> {
       .all<{ object_key: string }>(),
   ]);
 
+  const objects: BucketObject[] = listed.map((o) => ({ key: o.key, size: o.size }));
   const rows = catalog.results ?? [];
   const registered = registeredKeys(
     rows.map((r) => r.object_key),

@@ -57,6 +57,8 @@ export interface ZmbcSpec {
   zidxEntryCountOverride?: number;
   /** Bytes of GOP payload appended after the index. */
   gopBytes?: Uint8Array;
+  /** Per-entry keyframe block sizes written into ZIDX (default 64 each). */
+  entrySizes?: number[];
 }
 
 const te = new TextEncoder();
@@ -138,7 +140,7 @@ export function buildZmbc(spec: ZmbcSpec = {}): Uint8Array {
   const entryBytes: Uint8Array[] = [u32(entryCount)];
   const KEYFRAME_BYTES = 64;
   for (let i = 0; i < entryCount; i++) {
-    entryBytes.push(u32(KEYFRAME_BYTES));
+    entryBytes.push(u32(spec.entrySizes?.[i] ?? KEYFRAME_BYTES));
     entryBytes.push(new Uint8Array([framesPerGop & 0xff]));
   }
   const zidxContent = concat(entryBytes);

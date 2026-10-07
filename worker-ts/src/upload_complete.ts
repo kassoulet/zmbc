@@ -58,6 +58,11 @@ interface UploadCompleteResponse {
 
 const HEADER_CONTENT_SIZE = 32;
 const CHUNK_HEADER_SIZE = 12;
+/** D13: largest single GOP block an index entry may declare. The streaming
+ *  player fetches one GOP batch per Range request (capped at 8 MiB), so a
+ *  real GOP is far below this; one huge entry would make every viewer
+ *  download and buffer it whole. */
+const MAX_GOP_BLOCK_BYTES = 64 * 1024 * 1024;
 /** Bytes upload-complete reads: header chunk + a ZIDX of MAX_GOP_COUNT
  *  entries (u32 count + 5 B each). A larger index fails as 'truncated ZIDX',
  *  which MAX_GOP_COUNT would reject anyway. */
@@ -168,7 +173,9 @@ function parseZmbcStart(bytes: Uint8Array, fileSize: number): ParsedFile | strin
   let totalKeyframeBytes = 0;
   for (let i = 0; i < entryCount; i++) {
     const entryOff = zidxOff + CHUNK_HEADER_SIZE + 4 + i * 5;
-    totalKeyframeBytes += dv.getUint32(entryOff, true);
+    const blockSize = dv.getUint32(entryOff, true);
+    if (blockSize > MAX_GOP_BLOCK_BYTES) return 'ZIDX entry exceeds max GOP block size';
+    totalKeyframeBytes += blockSize;
   }
   // Against the whole object (`bytes` is only its head).
   const gopsAvailable = fileSize - (zidxOff + CHUNK_HEADER_SIZE + zidxLen);

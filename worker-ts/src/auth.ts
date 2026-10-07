@@ -36,6 +36,10 @@ export const JWT_AUDIENCE = 'lowres-stream-api';
 /** Minimum HMAC secret length — shorter secrets fail closed (W13). */
 const MIN_SECRET_LENGTH = 32;
 
+/** The placeholder hardcoded in the frontend's mock auth (F2): long enough
+ *  to pass the length check, but public — anyone could mint tokens. */
+const KNOWN_PUBLIC_SECRET = 'zmbc-auth-secret-change-in-production';
+
 /// Get the JWT signing secret from environment.
 /// In production, this MUST be set via `wrangler secret put JWT_SECRET`.
 /// Returns error if not configured or too short.
@@ -46,6 +50,9 @@ export function getJWTSecret(env: Env): string {
   }
   if (secret.length < MIN_SECRET_LENGTH) {
     throw new Error('JWT_SECRET too short (min 32 chars)');
+  }
+  if (secret === KNOWN_PUBLIC_SECRET) {
+    throw new Error('JWT_SECRET is the public placeholder from the frontend source');
   }
   return secret;
 }
@@ -280,9 +287,9 @@ const PBKDF2_KEY_LENGTH = 32; // 256 bits
 const PBKDF2_ALGORITHM = 'PBKDF2';
 const PBKDF2_HASH = 'SHA-256';
 
-/// Anti-enumeration dummy-verify cost must match the real hash cost (W11):
-/// the dummy hash embedded in login.ts pins 100000. Keep in sync there if
-/// this ever changes again — or better, generate the dummy via hashPassword().
+/// Floor for a stored hash's iteration count. login.ts DUMMY_HASH follows
+/// PBKDF2_ITERATIONS, so the anti-enumeration dummy verify (W11) always
+/// costs the current default.
 export const PBKDF2_MIN_ITERATIONS = 10_000;
 
 /// Hash password using PBKDF2 (Web Crypto API - works in Cloudflare Workers)

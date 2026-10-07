@@ -219,13 +219,15 @@ export async function login(req: Request, env: Env): Promise<Response> {
 
 // W11: dummy PBKDF2 hash — verified against when an email is unknown (or
 // already registered) so both paths cost the same. Uses the CURRENT default
-// iteration count (600k) so the dummy verify matches a modern real hash's
-// cost; pre-existing 100k user hashes verify cheaper, which is fine (the
-// dummy only needs to be ≥ the real cost, never an under-estimate of it).
-// The salt/hash segments are constant base64url — verifyPassword rejects
-// via constant-time compare before an attacker learns anything.
-const DUMMY_HASH_SEED = 'zmbc-dummy-hash-seed-';
-const DUMMY_HASH = `$pbkdf2-sha256$${PBKDF2_ITERATIONS}$${DUMMY_HASH_SEED}$${DUMMY_HASH_SEED}`;
+// iteration count so the dummy verify matches a modern real hash's cost;
+// pre-existing 100k user hashes verify cheaper, which is fine (the dummy
+// only needs to be ≥ the real cost, never an under-estimate of it).
+// S3: salt (16 B) and hash (32 B) MUST be valid base64url of the sizes
+// hashPassword() emits — an undecodable segment makes verifyPassword bail
+// out before PBKDF2 runs, which is exactly the timing oracle this exists to
+// close. The bytes are random; no password matches them.
+export const DUMMY_HASH =
+  `$pbkdf2-sha256$${PBKDF2_ITERATIONS}$9GogeEUNuMGBsvBWpax0KA$SrAgjnkzT4RQKVWsMkWhUOUUSOb_7v8ycxyXQQ_Vatg`;
 
 /** Log out everywhere (S14): bump token_version, which revokes every
  *  outstanding token of this user. Idempotent for an already-dead token. */

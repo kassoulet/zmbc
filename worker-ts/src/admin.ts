@@ -5,7 +5,7 @@
 //   not trusted from the 30-day JWT claim. A demoted admin loses access at
 //   once; a stolen token cannot be upgraded by editing its payload.
 // - W8: moderation delete removes the `catalog` row (meta cascades), the
-//   R2 object + its thumbgrid, and writes a tombstone so W3-style re-uploads
+//   R2 object + its sidecars, and writes a tombstone so W3-style re-uploads
 //   cannot resurrect the entry.
 // - W19: route params are percent-decoded; the users route is
 //   `/api/admin/users/:id/admin` to match the frontend.
@@ -13,6 +13,7 @@
 import { Env, jsonResponse } from './utils';
 import { verifyJWT, verifyCSRF } from './auth';
 import { requireAdmin } from './admin_auth';
+import { SIDECARS } from './report';
 
 interface AdminPayload {
   sub: string;
@@ -146,6 +147,9 @@ export async function listVideos(req: Request, env: Env): Promise<Response> {
   return jsonResponse(200, videos);
 }
 
+/** Admin visibility → `catalog.hidden` ceiling (S11; see catalog_public). */
+const ADMIN_HIDDEN: Record<string, number> = { public: 0, unlisted: 1, private: 2 };
+
 /// Update video visibility
 export async function updateVideoVisibility(req: Request, env: Env, params: Record<string, string>): Promise<Response> {
   const admin = await requireAdmin(env, req);
@@ -173,12 +177,14 @@ export async function updateVideoVisibility(req: Request, env: Env, params: Reco
   }
 
   // S11: an admin's choice is a moderation decision. `catalog.hidden` (which
-  // the public view honours and owners cannot touch) carries it, so an owner
-  // re-publishing via PATCH no longer undoes it; `visibility` mirrors it.
+  // the public view honours and owners cannot touch) carries it as a
+  // ceiling — 1 = at most unlisted, 2 = private — so an owner re-publishing
+  // via PATCH cannot undo it; only another admin call clears it (public → 0).
+  // `visibility` mirrors it.
   const db = env.ZMBC_D1;
   const [hide] = await db.batch([
     db.prepare('UPDATE catalog SET hidden = ?1 WHERE object_key = ?2')
-      .bind(body.visibility === 'private' ? 1 : 0, key),
+      .bind(ADMIN_HIDDEN[body.visibility], key),
     db.prepare('UPDATE catalog_meta SET visibility = ?1, catalog_version = catalog_version + 1 WHERE object_key = ?2')
       .bind(body.visibility, key),
   ]);
@@ -223,10 +229,7 @@ export async function deleteVideo(req: Request, env: Env, params: Record<string,
   // W8: remove the objects so a re-upload (W3-style) cannot resurrect the
   // content under an existing grant; failures are non-fatal (logged shape).
   const stem = key.endsWith('.zmbc') ? key.slice(0, -'.zmbc'.length) : key;
-  await Promise.allSettled([
-    bucket.delete(key),
-    bucket.delete(`${stem}-thumbgrid.avif`),
-  ]);
+  await Promise.allSettled([key, ...SIDECARS.map((s) => stem + s)].map((k) => bucket.delete(k)));
 
   return jsonResponse(200, { ok: true });
 }

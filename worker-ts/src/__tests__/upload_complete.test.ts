@@ -414,6 +414,16 @@ describe('W4 validation reads the file, not the request', () => {
     expect(json.reason).toMatch(/ZIDX/);
   });
 
+  it('rejects a single ZIDX entry over the 64 MiB GOP block cap (D13)', async () => {
+    // The sum fits inside the file, so only the per-entry cap catches it.
+    const big = 64 * 1024 * 1024 + 1;
+    const bytes = buildZmbc({ gopCount: 1, entrySizes: [big], gopBytes: new Uint8Array(big) });
+    const { env } = setup({ routes: happyRoutes(), objects: objectsFor(key, bytes) });
+    const { res, json } = await complete(env, { key, title: 'x' });
+    expect(res.status).toBe(422);
+    expect(json.reason).toBe('ZIDX entry exceeds max GOP block size');
+  });
+
   it('rejects an unsupported container version', async () => {
     const bytes = buildZmbc({ version: 2 });
     const { env } = setup({ routes: happyRoutes(), objects: objectsFor(key, bytes) });

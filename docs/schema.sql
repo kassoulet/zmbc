@@ -41,7 +41,7 @@ CREATE TABLE IF NOT EXISTS catalog (
     moderated        INTEGER NOT NULL DEFAULT 0,  -- 1 = server-verified (Worker validated)
     catalog_version  INTEGER NOT NULL DEFAULT 1,
     owner_id         TEXT REFERENCES users(user_id),  -- User who uploaded/owns this video
-    hidden           INTEGER NOT NULL DEFAULT 0  -- admin moderation switch (S11); owners cannot change it
+    hidden           INTEGER NOT NULL DEFAULT 0  -- admin visibility ceiling (S11): 1 = max unlisted, 2 = private; owners cannot change it
 );
 
 -- Manifest-facing metadata: one row per video, CASCADE-deleted with catalog row
@@ -168,7 +168,9 @@ SELECT
     m.rank_status,
     m.popularity,
     m.featured,
-    m.visibility,
+    -- S11: hidden = 1 caps the effective visibility at unlisted.
+    CASE WHEN c.hidden = 1 AND (m.visibility IS NULL OR m.visibility = 'public')
+         THEN 'unlisted' ELSE m.visibility END AS visibility,
     m.uploader,
     m.thumbnail_gop,
     m.thumbnail_keyframe,
@@ -176,5 +178,5 @@ SELECT
 FROM catalog c
 LEFT JOIN catalog_meta m ON m.object_key = c.object_key
 WHERE c.status IN ('done', 'validated', 'thumbnailed', 'processing')
-  AND c.hidden = 0
+  AND c.hidden < 2
   AND (m.visibility IS NULL OR m.visibility = 'public' OR m.visibility = 'unlisted');
