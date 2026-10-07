@@ -9,7 +9,7 @@
  * server-side rewrite requirements.
  */
 
-export type RouteHandler = (path: string, query: URLSearchParams) => void;
+export type RouteHandler = (path: string, query: URLSearchParams) => void | Promise<void>;
 
 class Router {
   private handlers: RouteHandler[] = [];
@@ -30,11 +30,15 @@ class Router {
     window.location.hash = hash;
   }
 
-  private emit(): void {
+  private async emit(): Promise<void> {
     const raw = window.location.hash.slice(1) || "/";
     const [path, search] = raw.split("?");
     const query = new URLSearchParams(search);
-    this.handlers.forEach((h) => h(path, query));
+    // Support both sync and async handlers by awaiting each.
+    for (const h of this.handlers) {
+      const result = h(path, query);
+      if (result instanceof Promise) await result;
+    }
   }
 }
 

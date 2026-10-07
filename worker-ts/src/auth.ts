@@ -96,7 +96,7 @@ function isOriginAllowed(origin: string, allowed: string[]): boolean {
 /// Returns the decoded payload if valid, null otherwise.
 /**
  * The caller of an authenticated route: a valid bearer JWT whose user still
- * exists with the same token_version (S14 — logout and a deleted account
+ * exists with the same token_version (S14 \u2014 logout and a deleted account
  * revoke every outstanding token). Returns the payload plus the user's
  * admin flag from D1 (never the JWT claim, W7), or null.
  */
@@ -108,12 +108,18 @@ export async function authenticate(
   if (!header?.startsWith('Bearer ')) return null;
   const payload = await verifyJWT(env, header.slice(7));
   if (!payload) return null;
-  const row = await env.ZMBC_D1
-    .prepare('SELECT admin, token_version FROM users WHERE user_id = ?1')
-    .bind(payload.sub)
-    .first<{ admin: number; token_version: number }>();
-  if (!row || Number(row.token_version ?? 0) !== (payload.tv ?? 0)) return null;
-  return { ...payload, isAdmin: Number(row.admin) === 1 };
+  try {
+    const row = await env.ZMBC_D1
+      .prepare('SELECT admin, token_version FROM users WHERE user_id = ?1')
+      .bind(payload.sub)
+      .first<{ admin: number; token_version: number }>();
+    if (!row || Number(row.token_version ?? 0) !== (payload.tv ?? 0)) return null;
+    return { ...payload, isAdmin: Number(row.admin) === 1 };
+  } catch (e) {
+    // Log D1 errors for debugging \u2014 don't expose internals to the client
+    console.error('[authenticate] D1 query failed:', e);
+    return null;
+  }
 }
 
 export async function verifyJWT(env: Env, token: string): Promise<JWTPayload | null> {

@@ -193,6 +193,8 @@ async function handleMessage(e: MessageEvent): Promise<void> {
 
       // ── Full-file load ──────────────────────────────────────────────
       case "loadFromArrayBuffer": {
+        // Free any previous decoder (P9: avoid WASM memory leak on reload).
+        stateful?.free();
         const buf = new Uint8Array(data.buffer);
         stateful = new wasm.ZmbcWasmDecoder(buf);
         await enablePassthrough();
@@ -212,6 +214,8 @@ async function handleMessage(e: MessageEvent): Promise<void> {
 
       // ── Streaming load ──────────────────────────────────────────────
       case "loadStreaming": {
+        // Free any previous decoder (P9: avoid WASM memory leak on reload).
+        stateful?.free();
         const hb = new Uint8Array(data.headerBytes);
         const entries = data.indexEntries as FooterIndexEntry[];
         stateful = wasm.ZmbcWasmDecoder.newStreaming(hb, entries);
@@ -385,6 +389,8 @@ async function handleMessage(e: MessageEvent): Promise<void> {
 
       // ── Reset streaming state (seek) ────────────────────────────────
       case "resetState": {
+        // Free the previous decoder's WASM memory before replacing it (P9).
+        stateful?.free();
         const hb = new Uint8Array(data.headerBytes);
         const entries = data.indexEntries as FooterIndexEntry[];
         stateful = wasm.ZmbcWasmDecoder.newStreaming(hb, entries);

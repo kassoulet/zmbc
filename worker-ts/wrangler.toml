@@ -82,7 +82,7 @@ crons = ["0 6 * * *"]
 name = "DIGEST_EMAIL"
 
 [observability]
-enabled = false
+enabled = true
 
 # Environment variables (can be overridden by secrets)
 [vars]

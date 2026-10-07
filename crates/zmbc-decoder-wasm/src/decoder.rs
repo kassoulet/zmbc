@@ -398,6 +398,15 @@ pub struct ZmbcWasmDecoder {
     replay: Option<(u32, crate::gop_stream::GopStream)>,
 }
 
+impl Drop for ZmbcWasmDecoder {
+    fn drop(&mut self) {
+        // Implementing Drop causes wasm-bindgen to generate a `free()`
+        // method on the JavaScript side, which allows explicit release
+        // of the decoder's WASM linear memory. The fields (including
+        // the inner `ZmbzDecoder`) are dropped automatically.
+    }
+}
+
 /// If `bytes` begins with a fourcc `GOP\0` chunk header, return the
 /// payload inside the chunk after checking its length and CRC-32C.
 /// Bytes without the `GOP\0` name are returned unchanged (the raw-block API

@@ -12,14 +12,7 @@ import { router, navigate } from "./router";
 import { loadEntryById } from "./manifest";
 import { renderBrowse, type BrowseUrlFilters } from "./browse";
 import { renderWatch } from "./watch";
-import { renderEncode } from "./encode";
-import { renderStudio } from "./studio";
-import { renderUpload } from "./upload";
 import { Player } from "./simple-player";
-import { renderStress } from "./stress";
-import { renderAbout } from "./about";
-import { renderAdmin } from "./admin";
-import { renderLanding } from "./landing";
 import { toggleTheme, getCurrentTheme } from "zmbc-web-player-shared/theme";
 import { resolveFetchPolicy } from "zmbc-web-player-shared/fetch-policy";
 import { initColour, getCurrentColour, setColour, VALID_PRESETS, PRESET_LABELS, PRESET_SWATCH } from "zmbc-web-player-shared/colour";
@@ -29,6 +22,45 @@ import { isCrtEnabled, isUploadEnabled, isStudioEnabled, isLandingMode } from ".
 import { getCurrentUser } from "./auth";
 import { apiBase } from "./media-base";
 import { crtOptionsHtml, scaleOptionsHtml } from "zmbc-web-player-shared/display-controls";
+
+// Lazy-loaded route modules (P8: bundle splitting by route).
+// These are only imported when the user navigates to the corresponding route.
+let encodeModule: typeof import("./encode") | null = null;
+let studioModule: typeof import("./studio") | null = null;
+let uploadModule: typeof import("./upload") | null = null;
+let stressModule: typeof import("./stress") | null = null;
+let aboutModule: typeof import("./about") | null = null;
+let adminModule: typeof import("./admin") | null = null;
+let landingModule: typeof import("./landing") | null = null;
+
+async function loadEncode(): Promise<typeof import("./encode")> {
+  if (!encodeModule) encodeModule = await import("./encode");
+  return encodeModule;
+}
+async function loadStudio(): Promise<typeof import("./studio")> {
+  if (!studioModule) studioModule = await import("./studio");
+  return studioModule;
+}
+async function loadUpload(): Promise<typeof import("./upload")> {
+  if (!uploadModule) uploadModule = await import("./upload");
+  return uploadModule;
+}
+async function loadStress(): Promise<typeof import("./stress")> {
+  if (!stressModule) stressModule = await import("./stress");
+  return stressModule;
+}
+async function loadAbout(): Promise<typeof import("./about")> {
+  if (!aboutModule) aboutModule = await import("./about");
+  return aboutModule;
+}
+async function loadAdmin(): Promise<typeof import("./admin")> {
+  if (!adminModule) adminModule = await import("./admin");
+  return adminModule;
+}
+async function loadLanding(): Promise<typeof import("./landing")> {
+  if (!landingModule) landingModule = await import("./landing");
+  return landingModule;
+}
 
 /** Track the active simple-player instance for cleanup on route change. */
 let activeSimplePlayer: Player | null = null;
@@ -169,7 +201,7 @@ function renderBrowseRoute(query: URLSearchParams): void {
   });
 }
 
-router.onRoute((path, query) => {
+router.onRoute(async (path, query) => {
   destroySimplePlayer();
   // Call cleanup for any view that registered one (browse, encode, studio,
   // upload, watch, about, stress).
@@ -216,7 +248,7 @@ router.onRoute((path, query) => {
     }
   } else if (path === "/encode") {
     root.classList.add("encode-page");
-    renderEncode(root).catch((e) => {
+    (await loadEncode()).renderEncode(root).catch((e) => {
       root.innerHTML = `<div class="encode-page"><div class="encode-status error">Error: ${escapeHtml(String(e?.message ?? e))}</div></div>`;
     });
   } else if (path === "/studio") {
@@ -233,16 +265,16 @@ router.onRoute((path, query) => {
     }
     root.classList.add("studio-page");
     if (url) {
-      renderStudio(root, url).catch((e) => {
+      (await loadStudio()).renderStudio(root, url).catch((e) => {
         root.innerHTML = `<div class="studio-page"><div class="studio-status error">Error: ${escapeHtml(String(e?.message ?? e))}</div></div>`;
       });
     } else {
       // Route by stable video id: resolve through the catalog manifest.
       loadEntryById(id!)
-        .then((entry) => {
+        .then(async (entry) => {
           if (!root.classList.contains("studio-page")) return;
           if (entry) {
-            renderStudio(root, entry.url).catch((e) => {
+            (await loadStudio()).renderStudio(root, entry.url).catch((e) => {
               root.innerHTML = `<div class="studio-page"><div class="studio-status error">Error: ${escapeHtml(String(e?.message ?? e))}</div></div>`;
             });
           } else {
@@ -265,20 +297,20 @@ router.onRoute((path, query) => {
       return;
     }
     root.classList.add("upload-page");
-    renderUpload(root).catch((e) => {
+    (await loadUpload()).renderUpload(root).catch((e) => {
       root.innerHTML = `<div class="upload-page"><div class="upload-status error">Error: ${escapeHtml(String(e?.message ?? e))}</div></div>`;
     });
   } else if (path === "/stress") {
     root.classList.add("stress");
-    renderStress(root).catch((e) => {
+    (await loadStress()).renderStress(root).catch((e) => {
       root.innerHTML = `<div class="stress"><div class="stress-error">Error: ${escapeHtml(String(e?.message ?? e))}</div></div>`;
     });
   } else if (path === "/about") {
     root.classList.add("about");
-    renderAbout(root);
+    (await loadAbout()).renderAbout(root);
   } else if (path === "/admin") {
     root.classList.add("admin");
-    renderAdmin(root);
+    (await loadAdmin()).renderAdmin(root);
   } else if (path === "/player") {
     renderSimplePlayer(query);
   } else if (path === "/browse") {
@@ -289,7 +321,7 @@ router.onRoute((path, query) => {
     // Landing mode (GitHub Pages): the default route presents ZMBC with
     // embedded player + encoder. No gallery/playlist in this deployment.
     root.classList.add("landing-page");
-    renderLanding(root);
+    (await loadLanding()).renderLanding(root);
   } else {
     // Default route — the browse grid (also honours #/?page=N).
     renderBrowseRoute(query);

@@ -141,7 +141,9 @@ export async function presignUpload(req: Request, env: Env): Promise<Response> {
     return jsonResponse(401, { error: 'missing bearer token' });
   }
 
+  console.log('[presignUpload] JWT received, calling authenticate...');
   const payload = await authenticate(env, req);
+  console.log('[presignUpload] authenticate returned:', payload ? 'OK' : 'null');
   if (!payload) {
     return jsonResponse(401, { error: 'invalid or expired token' });
   }

@@ -97,34 +97,44 @@ export async function checkUploadRateLimit(userId: string, env: Env): Promise<bo
   const dayStart = now - (now % 86400);
 
   // Check hourly limit
-  const hourly = await db
-    .prepare(
-      `INSERT INTO rate_limits (user_id, action, window_start, count)
-       VALUES (?1, 'upload', ?2, 1)
-       ON CONFLICT(user_id, action, window_start) DO UPDATE SET count = count + 1
-       RETURNING count`
-    )
-    .bind(userId, hourStart)
-    .first<{ count: number }>();
+  try {
+    const hourly = await db
+      .prepare(
+        `INSERT INTO rate_limits (user_id, action, window_start, count)
+         VALUES (?1, 'upload', ?2, 1)
+         ON CONFLICT(user_id, action, window_start) DO UPDATE SET count = count + 1
+         RETURNING count`
+      )
+      .bind(userId, hourStart)
+      .first<{ count: number }>();
 
-  if (hourly?.count !== undefined && hourly.count > 10) {
+    if (hourly?.count !== undefined && hourly.count > 10) {
+      return false;
+    }
+  } catch (e) {
+    console.error('[checkUploadRateLimit] D1 hourly query failed:', e);
     return false;
   }
   // Auth-gated: on D1 error this fails closed (fall through to return true
   // only on the success path).
 
   // Check daily limit
-  const daily = await db
-    .prepare(
-      `INSERT INTO rate_limits (user_id, action, window_start, count)
-       VALUES (?1, 'upload_daily', ?2, 1)
-       ON CONFLICT(user_id, action, window_start) DO UPDATE SET count = count + 1
-       RETURNING count`
-    )
-    .bind(userId, dayStart)
-    .first<{ count: number }>();
+  try {
+    const daily = await db
+      .prepare(
+        `INSERT INTO rate_limits (user_id, action, window_start, count)
+         VALUES (?1, 'upload_daily', ?2, 1)
+         ON CONFLICT(user_id, action, window_start) DO UPDATE SET count = count + 1
+         RETURNING count`
+      )
+      .bind(userId, dayStart)
+      .first<{ count: number }>();
 
-  if (daily?.count !== undefined && daily.count > 50) {
+    if (daily?.count !== undefined && daily.count > 50) {
+      return false;
+    }
+  } catch (e) {
+    console.error('[checkUploadRateLimit] D1 daily query failed:', e);
     return false;
   }
 
