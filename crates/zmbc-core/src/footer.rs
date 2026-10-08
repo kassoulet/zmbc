@@ -48,7 +48,9 @@ pub const ZIDX_AT_START_COUNT_SIZE: usize = 4;
 /// at-start ZIDX chunk failed CRC (bogus index). Trusts the ZIDX chunk
 /// header length (outside the CRC-covered content) to skip over it.
 /// Returns `None` when the chunk at `FIRST_GOP_OFFSET` is not a ZIDX
-/// header or the buffer is too short.
+/// header, the buffer is too short, or the declared length runs past the
+/// buffer (D6: callers slice `buffer[base..]`, and a bad-CRC ZIDX declaring
+/// `0x7FFFFFF0` bytes panicked the wasm full-buffer seek).
 pub fn zidx_gop_base_from_buffer(buffer: &[u8]) -> Option<u64> {
     use crate::chunk::CHUNK_HEADER_SIZE;
     use crate::header::FIRST_GOP_OFFSET;
@@ -61,6 +63,7 @@ pub fn zidx_gop_base_from_buffer(buffer: &[u8]) -> Option<u64> {
     }
     let length = u32::from_le_bytes(buffer[base + 4..base + 8].try_into().ok()?);
     Some(FIRST_GOP_OFFSET + CHUNK_HEADER_SIZE as u64 + length as u64)
+        .filter(|&end| end <= buffer.len() as u64)
 }
 
 // ── IndexEntry ─────────────────────────────────────────────────────────────
@@ -772,6 +775,14 @@ mod tests {
         };
         assert_eq!(single.prefix_sum(0), 42);
         assert_eq!(single.stream_end(), single.gop_base + 42);
+    }
+
+    #[test]
+    fn zidx_gop_base_from_buffer_rejects_a_length_past_the_buffer() {
+        let mut buf = build_chunked_zmbc_at_start(&[10, 20], &[5, 5]);
+        let len_at = crate::header::FIRST_GOP_OFFSET as usize + 4;
+        buf[len_at..len_at + 4].copy_from_slice(&0x7FFF_FFF0u32.to_le_bytes());
+        assert_eq!(zidx_gop_base_from_buffer(&buf), None);
     }
 
     #[test]

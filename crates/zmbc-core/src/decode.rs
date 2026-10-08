@@ -662,6 +662,48 @@ impl ZmbzDecoder {
         keyframe_decompressed: u32,
         n_minus_one: u32,
     ) -> Result<Vec<DecodedFrame>, ZmbzError> {
+        let decompressed = self.decompress_gop(
+            compressed_gop_video,
+            compression,
+            gop_video_uncompressed,
+            keyframe_decompressed,
+            n_minus_one,
+        )?;
+        let mut stream =
+            GopStreamDecoder::new(self, &decompressed, keyframe_decompressed, n_minus_one);
+        let mut frames = Vec::with_capacity(n_minus_one as usize + 1);
+        while let Some(frame) = stream.try_next()? {
+            frames.push(frame);
+        }
+        #[cfg(feature = "memory-budget-assert")]
+        {
+            const MEMORY_BUDGET_WARN_BYTES: u64 = 1 << 30; // 1 GiB
+            let pixel_memory =
+                (frames.len() as u64) * (self.width as u64) * (self.height as u64) * 4;
+            if pixel_memory > MEMORY_BUDGET_WARN_BYTES {
+                eprintln!(
+                    "[zmbc-core] WARNING: GOP decoded pixel buffer ({}) exceeds memory budget ({})",
+                    pixel_memory, MEMORY_BUDGET_WARN_BYTES
+                );
+            }
+        }
+        Ok(frames)
+    }
+
+    /// The validation + decompression half of [`Self::decode_gop_atomic`]:
+    /// returns the GOP's inner stream for a [`GopStreamDecoder`] to walk one
+    /// frame at a time. D7: callers that only consume frames in order
+    /// (`verify`, `pack`, `seek_to_frame`) use this instead of
+    /// `decode_gop_atomic`, so peak memory is one RGBA frame, not
+    /// `frame_count` of them (~2 GiB for a 255-frame 4K 32bpp GOP).
+    pub fn decompress_gop(
+        &self,
+        compressed_gop_video: &[u8],
+        compression: CompressionType,
+        gop_video_uncompressed: u32,
+        keyframe_decompressed: u32,
+        n_minus_one: u32,
+    ) -> Result<Vec<u8>, ZmbzError> {
         // Validate uncompressed size does not exceed the absolute physical limit for the frame count
         let max_possible_gop_uncompressed = max_gop_video_uncompressed(
             self.width,
@@ -697,25 +739,7 @@ impl ZmbzDecoder {
                 got: decompressed.len(),
             });
         }
-        let mut stream =
-            GopStreamDecoder::new(self, &decompressed, keyframe_decompressed, n_minus_one);
-        let mut frames = Vec::with_capacity(n_minus_one as usize + 1);
-        while let Some(frame) = stream.try_next()? {
-            frames.push(frame);
-        }
-        #[cfg(feature = "memory-budget-assert")]
-        {
-            const MEMORY_BUDGET_WARN_BYTES: u64 = 1 << 30; // 1 GiB
-            let pixel_memory =
-                (frames.len() as u64) * (self.width as u64) * (self.height as u64) * 4;
-            if pixel_memory > MEMORY_BUDGET_WARN_BYTES {
-                eprintln!(
-                    "[zmbc-core] WARNING: GOP decoded pixel buffer ({}) exceeds memory budget ({})",
-                    pixel_memory, MEMORY_BUDGET_WARN_BYTES
-                );
-            }
-        }
-        Ok(frames)
+        Ok(decompressed)
     }
 
     /// Decode ONE inner-ZMBV keyframe body from
@@ -952,6 +976,12 @@ impl<'a> GopStreamDecoder<'a> {
             total_frames: frames_remaining + 1,
             frames_remaining,
         }
+    }
+
+    /// The palette the most recently yielded frame was decoded against
+    /// (a delta frame may update it, §6.15 `0x02`).
+    pub fn palette(&self) -> &[u8; 768] {
+        self.decoder.palette()
     }
 
     /// `(cursor, frames_remaining)` — everything [`Self::resume`] needs.

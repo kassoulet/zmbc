@@ -34,8 +34,8 @@ use indicatif::ProgressStyle;
 use zmbc_core::chunk::write_chunk;
 use zmbc_core::{
     compute_pcm_frame_offsets, cumulative_samples, decompress_audio, AudioCodec, CompressionType,
-    ContainerBlock, Framerate, GopAudioStream, GopBlock, GopOpusPackets, GopTimeAudio, PixelFormat,
-    SeekableZmbcReader, ZmbzDecoder, HEADER_SIZE,
+    ContainerBlock, Framerate, GopAudioStream, GopBlock, GopOpusPackets, GopStreamDecoder,
+    GopTimeAudio, PixelFormat, SeekableZmbcReader, ZmbzDecoder, HEADER_SIZE,
 };
 
 /// Which pal8 palette each re-encoded frame belongs to.
@@ -1516,8 +1516,11 @@ fn run_encode_from_zmbc(
                     gop_pf.bpp()
                 )
             })?;
-        let decoded = gop_decoder
-            .decode_gop_atomic(
+        // D7: stream the GOP one frame at a time and convert each frame to
+        // the target format as it comes out, so the decode never holds a
+        // whole GOP of RGBA (~2 GiB for 255 frames of 4K 32bpp).
+        let body = gop_decoder
+            .decompress_gop(
                 &g.video.gop_video_payload,
                 src_compression,
                 g.video.gop_video_uncompressed,
@@ -1525,26 +1528,33 @@ fn run_encode_from_zmbc(
                 k.saturating_sub(1),
             )
             .map_err(|e| format!("decode GOP #{gop_idx}: {e}"))?;
-
-        // This GOP's palette (decoder state carries the palette from the
-        // keyframe that opened the GOP).
-        let gop_palette = (gop_pf == PixelFormat::Pal8).then(|| *gop_decoder.palette());
+        let mut stream = GopStreamDecoder::new(
+            &mut gop_decoder,
+            &body,
+            g.video.keyframe_decompressed,
+            k.saturating_sub(1),
+        );
 
         // Convert every frame's RGBA to the re-encode target format.
-        // pal8 targets quantize against THIS GOP's palette — the RGBA came
-        // out of it, so every pixel is an exact match; quantizing a later
-        // GOP against the first GOP's palette is what used to fail (or
-        // silently remap) on multi-palette sources. All other targets use
-        // the native byte-order conversion.
+        // pal8 targets quantize against the palette the frame was decoded
+        // with (the GOP's, set by its keyframe) — the RGBA came out of it,
+        // so every pixel is an exact match; quantizing a later GOP against
+        // the first GOP's palette is what used to fail (or silently remap)
+        // on multi-palette sources. All other targets use the native
+        // byte-order conversion.
         let target = target_pf.expect("target_pf set after first GOP");
-        for frame in decoded {
+        while let Some(frame) = stream
+            .try_next()
+            .map_err(|e| format!("decode GOP #{gop_idx}: {e}"))?
+        {
             let native = if target == PixelFormat::Pal8 {
-                let pal = gop_palette.as_ref().ok_or_else(|| {
-                    format!(
+                if gop_pf != PixelFormat::Pal8 {
+                    return Err(format!(
                         "GOP #{gop_idx}: pal8 re-encode target but this GOP is \
                          {gop_pf:?}, which carries no palette"
-                    )
-                })?;
+                    ));
+                }
+                let pal = stream.palette();
                 let quantized = quantize_rgba_to_pal8(&frame.pixels, pal)
                     .map_err(|e| format!("quantize GOP #{gop_idx}: {e}"))?;
                 palettes.push_frame(pal);
@@ -2071,12 +2081,15 @@ fn write_zmbc_reencode(
     // start frame is carried so each GOP can seed the Opus resampler's phase
     // from its own position — the worker pool below has no sequential thread
     // to carry a resampler along, so the phase must be derivable per GOP.
-    type GopChunk = (Vec<Vec<u8>>, Vec<Vec<u8>>, usize, usize, Option<[u8; 768]>);
+    // Video frames are borrowed, not copied: the scoped workers below can
+    // read `raw_frames` directly, and two whole-file copies of it (here and
+    // per worker) tripled pack's peak memory.
+    type GopChunk<'a> = (&'a [Vec<u8>], Vec<Vec<u8>>, usize, usize, Option<[u8; 768]>);
     let gop_chunks: Vec<GopChunk> = gop_bounds
         .iter()
         .map(|&(gop_start_frame, gop_end)| {
             let frame_count = gop_end - gop_start_frame;
-            let frame_refs: Vec<Vec<u8>> = raw_frames[gop_start_frame..gop_end].to_vec();
+            let frame_refs = &raw_frames[gop_start_frame..gop_end];
             let chunk_audio: Vec<Vec<u8>> = {
                 let start = gop_start_frame.min(audio_slices.len());
                 let end = gop_end.min(audio_slices.len());
@@ -2129,9 +2142,9 @@ fn write_zmbc_reencode(
                 break;
             }
 
-            type WorkerChunk = (
+            type WorkerChunk<'a> = (
                 usize,
-                Vec<Vec<u8>>,
+                &'a [Vec<u8>],
                 Vec<Vec<u8>>,
                 usize,
                 usize,
@@ -2139,8 +2152,8 @@ fn write_zmbc_reencode(
             );
             let worker_chunks: Vec<WorkerChunk> = (start..end)
                 .map(|i| {
-                    let (ref r, ref a, fc, sf, pal) = gop_chunks[i];
-                    (i, r.clone(), a.clone(), fc, sf, pal)
+                    let (r, ref a, fc, sf, pal) = gop_chunks[i];
+                    (i, r, a.clone(), fc, sf, pal)
                 })
                 .collect();
 

@@ -2385,7 +2385,7 @@ fn metadata_to_json(meta: &zmbc_core::Metadata) -> String {
         }
         json.push('"');
         json.push_str(&json_escape(key));
-        json.push_str(":\"");
+        json.push_str("\":\"");
         json.push_str(&json_escape(value));
         json.push('"');
     }
@@ -2857,5 +2857,15 @@ mod hardening_tests {
         g.frame_count = 255;
         assert_eq!(gop_rgba_bytes(&g).unwrap() as u64, 640 * 480 * 4 * 255);
         const { assert!((640 * 480 * 4 * 255) < MAX_GOP_BYTES) };
+    }
+
+    /// D11: the key's closing quote was missing (`{"title:"Demo"}`).
+    #[test]
+    fn metadata_to_json_is_valid_json() {
+        let meta = zmbc_core::Metadata::from_pairs(&[("title", "De\"mo\n"), ("author", "A\\B")]);
+        let v: serde_json::Value = serde_json::from_str(&super::metadata_to_json(&meta))
+            .expect("metadata_to_json must emit valid JSON");
+        assert_eq!(v["title"], "De\"mo\n");
+        assert_eq!(v["author"], "A\\B");
     }
 }

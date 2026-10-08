@@ -91,12 +91,19 @@ pub const FOOTER_MAGIC_ZSTD: [u8; 4] = FOOTER_MAGIC;
 /// For the per-frame slice, callers use
 /// `cumulative_samples(n+1, fr, sample_rate) - cumulative_samples(n, fr, sample_rate)`.
 ///
-/// Returns 0 for invalid framerates (num == 0 or den == 0).
+/// Returns 0 for invalid framerates (num == 0 or den == 0), and saturates at
+/// `usize::MAX` rather than truncating (D6: on wasm32 the `as usize` cast
+/// wrapped a large count to a small one).
 pub fn cumulative_samples(frame_n: usize, fr: Framerate, sample_rate: u32) -> usize {
     if fr.num == 0 || fr.den == 0 {
         return 0;
     }
-    ((sample_rate as u128 * fr.den as u128 * frame_n as u128) / fr.num as u128) as usize
+    // An overflowing product is ≥ 2^128, so even divided by a u32 `num` it
+    // exceeds any usize.
+    (fr.den as u128 * frame_n as u128)
+        .checked_mul(sample_rate as u128)
+        .and_then(|p| usize::try_from(p / fr.num as u128).ok())
+        .unwrap_or(usize::MAX)
 }
 
 /// Partition `total_samples` interleaved PCM samples into per-video-frame
@@ -129,4 +136,28 @@ pub fn compute_pcm_frame_offsets(
         last.1 = total_samples;
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cumulative_samples_saturates_instead_of_truncating() {
+        let fr = Framerate {
+            num: 1,
+            den: u32::MAX,
+        };
+        // (2^32 − 1)^3 ≈ 2^96: past usize on every target.
+        assert_eq!(
+            cumulative_samples(u32::MAX as usize, fr, u32::MAX),
+            usize::MAX
+        );
+        assert_eq!(cumulative_samples(usize::MAX, fr, u32::MAX), usize::MAX);
+        let ntsc = Framerate {
+            num: 30_000,
+            den: 1001,
+        };
+        assert_eq!(cumulative_samples(3, ntsc, 48_000), 4804);
+    }
 }

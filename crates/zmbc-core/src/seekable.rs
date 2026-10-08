@@ -297,18 +297,26 @@ impl<R: Read + Seek> SeekableZmbcReader<R> {
         };
         let mut decoder = ZmbzDecoder::new_with_pixel_format(gop.gop_width, gop.gop_height, gop_pf);
 
-        let frames = decoder.decode_gop_atomic(
+        // D7: walk the GOP one frame at a time and stop at the target, so
+        // peak memory is one RGBA frame rather than the whole GOP.
+        let n_minus_one = k.saturating_sub(1) as u32;
+        let body = decoder.decompress_gop(
             &gop.video.gop_video_payload,
             self.header.compression,
             gop.video.gop_video_uncompressed,
             gop.video.keyframe_decompressed,
-            k.saturating_sub(1) as u32,
+            n_minus_one,
         )?;
-
-        Ok(frames
-            .get(offset_in_gop)
-            .cloned()
-            .unwrap_or_else(|| frames.last().cloned().unwrap()))
+        let mut stream = crate::decode::GopStreamDecoder::new(
+            &mut decoder,
+            &body,
+            gop.video.keyframe_decompressed,
+            n_minus_one,
+        );
+        for _ in 0..offset_in_gop {
+            stream.try_next()?;
+        }
+        stream.try_next()?.ok_or(ZmbzError::EmptyFrame)
     }
 
     /// Read per-GOP stats from each GopBlock lead-in on disk.

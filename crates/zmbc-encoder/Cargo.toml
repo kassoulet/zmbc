@@ -28,3 +28,4 @@ serde_json = "1"
 opus = "0.3"
 
 [dev-dependencies]
+libc = "0.2"

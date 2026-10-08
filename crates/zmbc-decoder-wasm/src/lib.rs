@@ -869,6 +869,18 @@ mod wasm_tests {
         Uint8Array::new(&dec.decode_frame(frame).unwrap())
     }
 
+    /// D6: a bad-CRC ZIDX whose chunk length runs past the buffer used to
+    /// panic the full-buffer seek (`buffer[gop_base..]`); it must error.
+    #[wasm_bindgen_test]
+    fn full_buffer_seek_with_an_oversized_bogus_zidx_errors_not_panics() {
+        let (mut data, _offsets) = build_test_zmbc_multi_gop_with_footer_chunked();
+        let at = zmbc_core::FIRST_GOP_OFFSET as usize + 4;
+        data[at..at + 4].copy_from_slice(&0x7FFF_FFF0u32.to_le_bytes());
+        if let Ok(mut dec) = ZmbcWasmDecoder::new(&data) {
+            assert!(dec.decode_frame(3).is_err());
+        }
+    }
+
     #[wasm_bindgen_test]
     fn multi_gop_frame_3_comes_from_second_gop_not_keyframe_stuck() {
         let (data, _offsets) = build_test_zmbc_multi_gop_with_footer_chunked();

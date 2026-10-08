@@ -1,7 +1,10 @@
 use std::collections::VecDeque;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::mpsc::{sync_channel, Receiver};
+use std::sync::Arc;
 use std::thread;
 
-use zmbc_core::{CompressionType, PixelFormat, ZmbzDecoder};
+use zmbc_core::{CompressionType, GopStreamDecoder, PixelFormat, ZmbzDecoder};
 
 /// A single observation of the GOP cache state at a point in time.
 /// Used by the stats-for-nerds time-series overlay.
@@ -11,47 +14,106 @@ use zmbc_core::{CompressionType, PixelFormat, ZmbzDecoder};
 #[allow(dead_code)]
 pub(crate) struct GopCacheSnapshot {
     pub(crate) hit_rate: f64,
-    pub(crate) front_frames: usize,
-    pub(crate) back_frames: usize,
     pub(crate) prefetching: bool,
     pub(crate) total_hits: u64,
     pub(crate) total_misses: u64,
 }
 
-/// Manages the double-buffered GOP decode cache for smooth playback.
+/// Decoded frames a [`GopStream`] may queue ahead of the player.
 ///
-/// The front buffer serves the currently-playing GOP; the back buffer is
-/// pre-decoded by a background thread for the next GOP, enabling
-/// non-blocking GOP boundary transitions (swap instead of inline decode).
+/// D7 (OPUS.md): the cache used to hold two whole decoded GOPs (front +
+/// back, up to 2 × 255 × w·h·4 bytes — 4 GiB at 4K 32bpp). A stream holds
+/// at most this many frames, plus the one its worker is decoding.
+pub(crate) const STREAM_AHEAD_FRAMES: usize = 8;
+
+/// One GOP decoded frame by frame on a worker thread, delivered in order
+/// through a bounded channel. Dropping it stops the worker at its next send.
+#[derive(Debug)]
+pub(crate) struct GopStream {
+    rx: Receiver<Result<Vec<u8>, String>>,
+    /// Decoded frames the worker holds or has queued (F1 dashboard).
+    pub(crate) buffered: Arc<AtomicUsize>,
+    /// GOP offset of the frame the next [`Self::next_frame`] returns.
+    pub(crate) next: usize,
+}
+
+impl GopStream {
+    /// Start decoding `g` (sized to its own dims) on a worker thread.
+    pub(crate) fn spawn(
+        g: &zmbc_core::GopBlock,
+        pixel_format: PixelFormat,
+        compression: CompressionType,
+    ) -> Self {
+        let (tx, rx) = sync_channel(STREAM_AHEAD_FRAMES);
+        let buffered = Arc::new(AtomicUsize::new(0));
+        let count = Arc::clone(&buffered);
+        let (w, h) = (g.gop_width, g.gop_height);
+        let n_minus_one = u32::from(g.frame_count).saturating_sub(1);
+        let kf = g.video.keyframe_decompressed;
+        let declared = g.video.gop_video_uncompressed;
+        let payload = g.video.gop_video_payload.clone();
+        thread::spawn(move || {
+            let mut decoder = ZmbzDecoder::new_with_pixel_format(w, h, pixel_format);
+            let body =
+                match decoder.decompress_gop(&payload, compression, declared, kf, n_minus_one) {
+                    Ok(b) => b,
+                    Err(e) => {
+                        let _ = tx.send(Err(e.to_string()));
+                        return;
+                    }
+                };
+            let mut stream = GopStreamDecoder::new(&mut decoder, &body, kf, n_minus_one);
+            loop {
+                let item = match stream.try_next() {
+                    Ok(Some(f)) => Ok(f.pixels),
+                    Ok(None) => return,
+                    Err(e) => Err(e.to_string()),
+                };
+                let last = item.is_err();
+                count.fetch_add(1, Ordering::Relaxed);
+                if tx.send(item).is_err() || last {
+                    return;
+                }
+            }
+        });
+        Self {
+            rx,
+            buffered,
+            next: 0,
+        }
+    }
+
+    /// The next frame, blocking until the worker has decoded it.
+    pub(crate) fn next_frame(&mut self) -> Result<Vec<u8>, String> {
+        let item = self
+            .rx
+            .recv()
+            .map_err(|_| "GOP stream ended early".to_string())?;
+        self.buffered.fetch_sub(1, Ordering::Relaxed);
+        self.next += 1;
+        item
+    }
+}
+
+/// Streams the playing GOP and prefetches the next one, so a GOP boundary
+/// swaps in a stream that is already decoding instead of blocking on an
+/// inline decode.
 ///
-/// # Invariants
-///
-/// * `front_unit` and `back_unit` are `usize::MAX` when the corresponding
-///   buffer is invalid (empty). No decoded frame data can have index
-///   `usize::MAX`, so the sentinel is unambiguous.
-/// * `prefetch_handle` is `Some` while a background decode is in flight,
-///   `None` otherwise. The handle is consumed (joined or dropped) before
-///   a new decode is kicked, so at most one background decode runs at a time.
+/// `front_unit` / `back_unit` are `usize::MAX` when the corresponding
+/// stream is absent.
 #[derive(Debug)]
 pub(crate) struct GopCache {
-    /// Front buffer: decoded RGBA pixel buffers for the currently-playing GOP.
-    pub(crate) front: Vec<Vec<u8>>,
-    /// Unit index of the block whose decoded frames are in the front buffer.
-    /// `usize::MAX` means the cache is invalid.
+    /// Stream of the currently-playing GOP.
+    pub(crate) front: Option<GopStream>,
+    /// Unit index of the block `front` decodes. `usize::MAX` = none.
     pub(crate) front_unit: usize,
-    /// Back buffer: pre-decoded pixel buffers for the next GOP, filled by
-    /// a background thread while the front buffer plays.
-    pub(crate) back: Vec<Vec<u8>>,
-    /// Unit index of the block whose decoded frames are in the back buffer.
-    /// `usize::MAX` means no back buffer is ready.
+    /// Prefetch stream of the next GOP, decoding while `front` plays.
+    pub(crate) back: Option<GopStream>,
+    /// Unit index of the block `back` decodes. `usize::MAX` = none.
     pub(crate) back_unit: usize,
-    /// Handle for the background thread decoding the next GOP into the
-    /// back buffer. `None` when no decode is in flight or the decode
-    /// has already been consumed.
-    pub(crate) prefetch_handle: Option<thread::JoinHandle<Option<Vec<Vec<u8>>>>>,
-    /// Number of advances satisfied by the GOP cache (cache hits).
+    /// Number of frames served by continuing the front stream.
     pub(crate) hits: u64,
-    /// Number of advances that required a full GOP decode (cache misses).
+    /// Number of frames that had to (re)start a GOP stream.
     pub(crate) misses: u64,
     /// Ring buffer of recent cache-state snapshots for the stats-for-nerds
     /// time-series overlay. Pushed on every GOP advance or cache
@@ -63,50 +125,63 @@ impl GopCache {
     /// Create an empty, invalidated cache.
     pub(crate) fn new() -> Self {
         Self {
-            front: Vec::new(),
+            front: None,
             front_unit: usize::MAX,
-            back: Vec::new(),
+            back: None,
             back_unit: usize::MAX,
-            prefetch_handle: None,
             hits: 0,
             misses: 0,
             snapshot_history: VecDeque::with_capacity(240),
         }
     }
 
-    /// Check if the background decode has completed and move its result
-    /// into the back buffer. Called by `advance()` before checking for a
-    /// swap, so the back buffer is as fresh as possible when the GOP
-    /// boundary arrives.
-    pub(crate) fn poll_background_decode(&mut self) {
-        let Some(handle) = self.prefetch_handle.take() else {
-            return;
-        };
-        if !handle.is_finished() {
-            // Not done yet — put the handle back for the next poll cycle.
-            self.prefetch_handle = Some(handle);
-            return;
+    /// RGBA of frame `offset` in GOP `unit`.
+    ///
+    /// Continues the front stream when it has not passed `offset`;
+    /// otherwise (re)starts that GOP — taking the prefetched back stream
+    /// when it is the one — and prefetches the GOP after it.
+    pub(crate) fn frame(
+        &mut self,
+        unit: usize,
+        offset: usize,
+        frames: &[zmbc_core::ContainerBlock],
+        pixel_format: PixelFormat,
+        compression: CompressionType,
+    ) -> Result<Vec<u8>, String> {
+        let hit = self.front_unit == unit && self.front.as_ref().is_some_and(|s| s.next <= offset);
+        if hit {
+            self.hits += 1;
+        } else {
+            self.misses += 1;
+            let zmbc_core::ContainerBlock::Gop(g) = frames.get(unit).ok_or("no such GOP")?;
+            let prefetched = (self.back_unit == unit).then(|| self.back.take()).flatten();
+            self.front =
+                Some(prefetched.unwrap_or_else(|| GopStream::spawn(g, pixel_format, compression)));
+            self.front_unit = unit;
+            self.kick_decode(unit + 1, frames, pixel_format, compression);
         }
-        // Thread finished — collect result into back buffer.
-        if let Ok(Some(pixels)) = handle.join() {
-            self.back = pixels;
-            self.back_unit = self.front_unit.wrapping_add(1);
+        let stream = self.front.as_mut().expect("front stream set above");
+        loop {
+            let pixels = stream.next_frame();
+            if pixels.is_err() {
+                self.front = None;
+                self.front_unit = usize::MAX;
+                return pixels;
+            }
+            if stream.next > offset {
+                return pixels;
+            }
         }
-        // If thread returned None (decode error) or join failed,
-        // back buffer stays empty and the next cache miss will
-        // inline-decode.
     }
 
-    /// Invalidate both front and back caches and cancel any in-flight
-    /// background decode. Called on seek, retreat, and loop-wrap.
+    /// Invalidate both streams (their workers stop at their next send).
+    /// Called on seek, retreat, and loop-wrap.
     pub(crate) fn invalidate(&mut self) {
-        self.front.clear();
+        self.front = None;
         self.front_unit = usize::MAX;
-        self.back.clear();
+        self.back = None;
         self.back_unit = usize::MAX;
         self.snapshot_history.clear();
-        // Drop the handle; the thread will finish but its result is discarded.
-        self.prefetch_handle = self.prefetch_handle.take();
     }
 
     /// Record a snapshot of the current cache state for the stats-for-nerds
@@ -114,8 +189,6 @@ impl GopCache {
     pub(crate) fn record_snapshot(&mut self) {
         let snap = GopCacheSnapshot {
             hit_rate: self.hit_rate(),
-            front_frames: self.front.len(),
-            back_frames: self.back.len(),
             prefetching: self.is_prefetching(),
             total_hits: self.hits,
             total_misses: self.misses,
@@ -160,74 +233,26 @@ impl GopCache {
         self.hits as f64 / total as f64
     }
 
-    /// Is a background decode currently in flight (spawned by
-    /// `kick_decode` and not yet collected by `poll_background_decode`)?
-    /// The F1 debug dashboard's "Prefetch in flight" readout maps this
-    /// to a YES/no label so the user can see when the double buffer
-    /// is being filled.
-    ///
-    /// **Race-window caveat (read-only):** `JoinHandle::is_finished()`
-    /// is sampled without holding the handle, so this can return
-    /// `true` for one render cycle after the thread has actually
-    /// finished but before the next `poll_background_decode` collects
-    /// the result. Acceptable for a read-only debug overlay; not
-    /// authoritative — the next `poll_background_decode` is the
-    /// single source of truth for swap/collect timing.
+    /// Is a prefetch stream for the next GOP open? Read by the F1 debug
+    /// dashboard's "Prefetch in flight" readout.
     pub(crate) fn is_prefetching(&self) -> bool {
-        self.prefetch_handle
-            .as_ref()
-            .is_some_and(|h| !h.is_finished())
+        self.back.is_some()
     }
 
-    /// Cancel any stale in-flight decode, clear the back buffer, then
-    /// spawn a background thread to decode the GOP at `next_unit` into
-    /// pixel buffers. The `JoinHandle` is stored internally; call
-    /// `poll_background_decode()` to collect the result.
-    ///
-    /// Only GOP blocks are prefetched — `Frame` blocks are cheap enough
-    /// to decode inline. Silently returns when `next_unit` is out of
-    /// range or the block at that unit is not a `GopBlock`.
+    /// Replace the prefetch stream with one decoding the GOP at
+    /// `next_unit`. Silently clears it when `next_unit` is out of range.
     pub(crate) fn kick_decode(
         &mut self,
         next_unit: usize,
         frames: &[zmbc_core::ContainerBlock],
-        gop_width: u16,
-        gop_height: u16,
         pixel_format: PixelFormat,
         compression: CompressionType,
     ) {
-        // Cancel any stale in-flight decode — we're moving to a new unit.
-        self.prefetch_handle = self.prefetch_handle.take();
-        self.back.clear();
+        self.back = None;
         self.back_unit = usize::MAX;
-
-        if next_unit >= frames.len() {
-            return;
+        if let Some(zmbc_core::ContainerBlock::Gop(g)) = frames.get(next_unit) {
+            self.back = Some(GopStream::spawn(g, pixel_format, compression));
+            self.back_unit = next_unit;
         }
-        // Only prefetch GOP blocks.
-        let zmbc_core::ContainerBlock::Gop(g) = &frames[next_unit];
-        let n_minus_one = (g.frame_count as u32).saturating_sub(1);
-        let payload = g.video.gop_video_payload.clone();
-        let uncompressed = g.video.gop_video_uncompressed;
-        let keyframe_decompressed = g.video.keyframe_decompressed;
-        let handle = thread::spawn(move || -> Option<Vec<Vec<u8>>> {
-            let mut decoder =
-                ZmbzDecoder::new_with_pixel_format(gop_width, gop_height, pixel_format);
-            let result = decoder.decode_gop_atomic(
-                &payload,
-                compression,
-                uncompressed,
-                keyframe_decompressed,
-                n_minus_one,
-            );
-            match result {
-                Ok(frames) => {
-                    let pixels: Vec<Vec<u8>> = frames.into_iter().map(|f| f.pixels).collect();
-                    Some(pixels)
-                }
-                Err(_) => None,
-            }
-        });
-        self.prefetch_handle = Some(handle);
     }
 }

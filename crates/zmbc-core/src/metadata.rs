@@ -54,7 +54,7 @@ pub const TAG_THUMBNAIL: &str = "thumbnail_frame";
 ///
 /// The entries are ordered — the encoder writes them in insertion order and
 /// the parser preserves the order from the wire. Duplicate keys are allowed
-/// (last-write-wins semantics apply in consumers that index by key).
+/// (last-write-wins, as FORMAT.md specifies and [`Metadata::get`] applies).
 ///
 /// An empty `entries` vec is valid and round-trips as an empty (omitted) META
 /// chunk.
@@ -86,16 +86,18 @@ impl Metadata {
         }
     }
 
-    /// Get the value for a key (first occurrence, if any).
+    /// Get the value for a key. FORMAT.md: duplicate names are permitted
+    /// and the last occurrence wins (D16).
     pub fn get(&self, key: &str) -> Option<&str> {
         self.entries
             .iter()
-            .find(|(k, _)| k == key)
+            .rfind(|(k, _)| k == key)
             .map(|(_, v)| v.as_str())
     }
 
     /// Insert or replace a key-value pair. If the key already exists,
-    /// the first occurrence is replaced; otherwise the pair is appended.
+    /// the last (winning) occurrence is replaced; otherwise the pair is
+    /// appended.
     pub fn insert<K, V>(&mut self, key: K, value: V)
     where
         K: Into<String>,
@@ -103,7 +105,7 @@ impl Metadata {
     {
         let k = key.into();
         let v = value.into();
-        if let Some(pos) = self.entries.iter().position(|(ek, _)| ek == &k) {
+        if let Some(pos) = self.entries.iter().rposition(|(ek, _)| ek == &k) {
             self.entries[pos].1 = v;
         } else {
             self.entries.push((k, v));
@@ -382,11 +384,18 @@ mod tests {
         let bytes = b"title=First\0title=Second";
         let parsed = read_metadata(bytes).unwrap();
         assert_eq!(parsed.entries.len(), 2);
-        assert_eq!(parsed.get("title"), Some("First")); // first occurrence
+        assert_eq!(parsed.get("title"), Some("Second")); // FORMAT.md: last wins
     }
 
     #[test]
-    fn insert_replaces_first_occurrence() {
+    fn insert_replaces_the_winning_duplicate() {
+        let mut meta = read_metadata(b"title=First\0title=Second").unwrap();
+        meta.insert("title", "New");
+        assert_eq!(meta.get("title"), Some("New"));
+    }
+
+    #[test]
+    fn insert_replaces_existing_key() {
         let mut meta = Metadata::from_pairs(&[("title", "Old"), ("author", "Alice")]);
         meta.insert("title", "New");
         assert_eq!(meta.get("title"), Some("New"));

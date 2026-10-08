@@ -341,8 +341,11 @@ When the header's `HeaderFlags` bit 5 (`FLAG_PER_GOP_PIXEL_FORMAT`, `0x20`) is
 set, a **1-byte `gop_pixel_format` field follows `gop_par`** at lead-in offset
 `0x1C`, extending the lead-in to 29 bytes. The byte holds this GOP's
 `PixelFormat` value (same encoding as the header's byte at content offset
-`0x06` — e.g. `0x08` pal8, `0x10` RGB565). When the flag is clear the field is
-absent and every GOP uses the header's global `pixel_format`.
+`0x06` — e.g. `0x08` pal8, `0x10` RGB565), and an unknown value is
+hard-rejected with `UnknownPixelFormat` exactly like the header's byte
+(`read_gop_block`) — readers never fall back to the header format. When the
+flag is clear the field is absent and every GOP uses the header's global
+`pixel_format`.
 
 This is what the encoder's per-GOP pal8 auto-detection emits: a capture whose
 header is RGB565 but whose low-colour GOPs are cheaper as pal8. A decoder that

@@ -260,7 +260,11 @@ impl GopOpusPackets {
     /// and every decoder then zero-pads the hole: up to 6.5 ms of silence
     /// spliced in at the GOP boundary, heard as a click.
     pub fn packets_for_span(samples: usize, pre_skip: u16) -> usize {
-        (samples + pre_skip as usize).div_ceil(OPUS_PACKET_SAMPLES_48K)
+        // D6: saturating — `samples` comes off the wire as a u32, and on
+        // wasm32 (usize = u32) the sum wrapped to a tiny count in release.
+        samples
+            .saturating_add(pre_skip as usize)
+            .div_ceil(OPUS_PACKET_SAMPLES_48K)
     }
 
     /// Number of packets needed to carry `samples` samples per channel.
@@ -628,6 +632,12 @@ pub fn read_gop_block<R: Read + Seek>(
     let gop_pixel_format = if expect_per_gop_pixel_format {
         let mut buf = [0u8; 1];
         reader.read_exact(&mut buf)?;
+        // D15: FORMAT.md — the byte uses the header's `PixelFormat`
+        // encoding, whose unknown values the header reader rejects. Reject
+        // here too, once, rather than each decoder guessing (some fell back
+        // to the header format, pack errored).
+        crate::header::PixelFormat::try_from(buf[0])
+            .map_err(|_| ZmbzError::UnknownPixelFormat(buf[0]))?;
         Some(buf[0])
     } else {
         None
@@ -639,7 +649,20 @@ pub fn read_gop_block<R: Read + Seek>(
     // `stream_position()`, so it naturally accounts for these extra
     // bytes once this read has happened.
     let time_audio = if expect_time_audio {
-        Some(GopTimeAudio::read(&mut reader)?)
+        let ta = GopTimeAudio::read(&mut reader)?;
+        // D6: the per-GOP channel count is off the wire; hold it to the
+        // header's limits (≤ 32, Opus mono/stereo).
+        if ta.gop_audio_channels > 32
+            || (ta.gop_audio_codec == u8::from(crate::AudioCodec::Opus)
+                && ta.gop_audio_channels > 2)
+        {
+            return Err(ZmbzError::InvalidAudioParams {
+                channels: ta.gop_audio_channels,
+                sample_rate: ta.gop_audio_sample_rate,
+                bits: ta.gop_audio_bits_per_sample,
+            });
+        }
+        Some(ta)
     } else {
         None
     };
@@ -949,6 +972,14 @@ mod tests {
     /// `MAX_DIMENSION` but over the header's dims still sizes a framebuffer
     /// far larger than the header advertises, and `verify` waves it through
     /// as `[MULTI-RES]` because it only tests `!=`.
+    #[test]
+    fn packets_for_span_saturates_instead_of_wrapping() {
+        assert_eq!(
+            GopOpusPackets::packets_for_span(usize::MAX, 960),
+            usize::MAX.div_ceil(OPUS_PACKET_SAMPLES_48K)
+        );
+    }
+
     #[test]
     fn validate_against_header_rejects_a_gop_larger_than_the_header() {
         let (video, k) = build_synthetic_gop_video();
@@ -1374,6 +1405,50 @@ mod tests {
             .expect_err("contradictory packet count must be rejected");
         assert!(
             matches!(err, ZmbzError::GopOpusPacketCountMismatch { .. }),
+            "got {err:?}"
+        );
+    }
+
+    /// D6: per-GOP channels come off the wire — same limits as the header.
+    #[test]
+    fn read_gop_block_rejects_out_of_range_per_gop_channels() {
+        for (codec, channels) in [(crate::AudioCodec::Opus, 3), (crate::AudioCodec::Flac, 33)] {
+            let (video, k) = build_synthetic_gop_video();
+            let mut ta = sample_time_audio();
+            ta.gop_audio_codec = u8::from(codec);
+            ta.gop_audio_channels = channels;
+            let opus = (codec == crate::AudioCodec::Opus).then(|| GopOpusPackets {
+                pre_skip: 0,
+                gop_audio_samples: 960,
+                packet_lens: vec![1],
+            });
+            let block = GopBlock::with_audio(k, video, GopAudioStream::default(), 8, 8, 0xFF)
+                .with_time_audio(Some(ta))
+                .with_opus_packets(opus);
+            let mut buf = Vec::new();
+            block.write(&mut buf).unwrap();
+            let err = read_gop_block(Cursor::new(&buf), 0, false, true)
+                .expect_err("out-of-range per-GOP channel count must be rejected");
+            assert!(
+                matches!(err, ZmbzError::InvalidAudioParams { .. }),
+                "got {err:?}"
+            );
+        }
+    }
+
+    /// D15: an unknown per-GOP pixel format byte is rejected at read,
+    /// like the header's, so no decoder has to pick a fallback.
+    #[test]
+    fn read_gop_block_rejects_an_unknown_per_gop_pixel_format() {
+        let (video, k) = build_synthetic_gop_video();
+        let block = GopBlock::with_audio(k, video, GopAudioStream::default(), 8, 8, 0xFF)
+            .with_per_gop_pixel_format(Some(0x77));
+        let mut buf = Vec::new();
+        block.write(&mut buf).unwrap();
+        let err = read_gop_block(Cursor::new(&buf), 0, true, false)
+            .expect_err("unknown per-GOP pixel format must be rejected");
+        assert!(
+            matches!(err, ZmbzError::UnknownPixelFormat(0x77)),
             "got {err:?}"
         );
     }

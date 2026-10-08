@@ -198,19 +198,19 @@ impl PlayerApp {
                 } else {
                     format!("#{}", gop.back_unit)
                 };
-                let front_bytes: usize = gop.front.iter().map(Vec::len).sum();
-                let back_bytes: usize = gop.back.iter().map(Vec::len).sum();
+                let buffered = |s: &Option<crate::cache::GopStream>| {
+                    s.as_ref()
+                        .map_or(0, |s| s.buffered.load(std::sync::atomic::Ordering::Relaxed))
+                };
                 ui.label(format!(
-                    "Front:            {} ({} frames, {:.1} KiB)",
+                    "Front:            {} ({} frames buffered)",
                     front_unit,
-                    gop.front.len(),
-                    front_bytes as f64 / 1024.0
+                    buffered(&gop.front)
                 ));
                 ui.label(format!(
-                    "Back:             {} ({} frames, {:.1} KiB)",
+                    "Back:             {} ({} frames buffered)",
                     back_unit,
-                    gop.back.len(),
-                    back_bytes as f64 / 1024.0
+                    buffered(&gop.back)
                 ));
                 ui.label(format!("Hits/misses:      {} / {}", gop.hits, gop.misses));
                 ui.label(format!("Hit rate:         {:.1}%", gop.hit_rate() * 100.0));

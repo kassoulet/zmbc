@@ -838,6 +838,15 @@ fn decode_raw_opus(
     // decoder (`zmbc_core::opus`); only the codec call below differs, because
     // that build cannot link libopus.
     let packets = zmbc_core::split_opus_packets(payload, table)?;
+    // D9: the span sizes this GOP's PCM; hold it to the same 30 s ceiling as
+    // the wasm decoder (`fit_opus_gop`) — a 255-frame GOP at 1 fps would
+    // otherwise claim 255 s.
+    let max_span = zmbc_core::MAX_GOP_AUDIO_SECONDS as usize * OPUS_DECODE_RATE as usize;
+    if expected_span > max_span {
+        return Err(format!(
+            "GOP audio span {expected_span} samples exceeds the {max_span}-sample ceiling"
+        ));
+    }
     let fit = zmbc_core::GopSpanFit::from_span(table, expected_span);
     if !fit.is_fittable() {
         return Err(format!(
@@ -1149,6 +1158,22 @@ mod tests {
             total * 2,
             "output is sized by the R.8 span, not the declared count"
         );
+    }
+
+    /// D9: a table consistent with a 31 s span is still refused — the
+    /// ceiling, not the fit, bounds what one GOP may allocate.
+    #[test]
+    fn decode_raw_opus_rejects_a_span_above_the_ceiling() {
+        let span = 31 * OPUS_DECODE_RATE as usize;
+        let count = zmbc_core::GopOpusPackets::packets_for_span(span, 0);
+        let table = zmbc_core::GopOpusPackets {
+            pre_skip: 0,
+            gop_audio_samples: span as u32,
+            packet_lens: vec![1; count],
+        };
+        let err = decode_raw_opus(&vec![0; count], &table, OpusChannels::Stereo, false, span)
+            .expect_err("a 31 s span must be rejected");
+        assert!(err.contains("ceiling"), "got: {err}");
     }
 
     #[test]

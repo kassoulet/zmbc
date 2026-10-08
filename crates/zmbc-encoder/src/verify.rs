@@ -19,8 +19,8 @@ use std::io::{BufReader, Cursor, Write};
 
 use zmbc_core::{
     chunk::{read_chunk, read_chunk_header, read_chunk_payload, verify_chunk_crc},
-    decompress_audio, read_container_block, AudioCodec, ContainerBlock, PixelFormat, ZmbcHeader,
-    ZmbzDecoder, ZmbzError,
+    decompress_audio, read_container_block, AudioCodec, ContainerBlock, GopStreamDecoder,
+    PixelFormat, ZmbcHeader, ZmbzDecoder, ZmbzError,
 };
 
 use crate::info::{compression_name, emit, pixel_format_name};
@@ -255,16 +255,31 @@ pub(crate) fn run_verify_with_writer<W: Write>(
                 let mut decoder =
                     ZmbzDecoder::new_with_pixel_format(g.gop_width, g.gop_height, gop_pf);
                 let frame_rgba_bytes = g.gop_width as usize * g.gop_height as usize * 4;
-                let video_ok = match decoder.decode_gop_atomic(
+                // D7: walk the GOP one frame at a time — peak memory is one
+                // RGBA frame, not the whole GOP (~2 GiB at 4K 32bpp).
+                let n_minus_one = k.saturating_sub(1) as u32;
+                let video_ok = match decoder.decompress_gop(
                     &g.video.gop_video_payload,
                     header.compression,
                     g.video.gop_video_uncompressed,
                     g.video.keyframe_decompressed,
-                    k.saturating_sub(1) as u32,
+                    n_minus_one,
                 ) {
-                    Ok(frames) => {
-                        frames.len() == k as usize
-                            && frames.iter().all(|f| f.pixels.len() == frame_rgba_bytes)
+                    Ok(body) => {
+                        let mut stream = GopStreamDecoder::new(
+                            &mut decoder,
+                            &body,
+                            g.video.keyframe_decompressed,
+                            n_minus_one,
+                        );
+                        let mut n = 0usize;
+                        loop {
+                            match stream.try_next() {
+                                Ok(Some(f)) if f.pixels.len() == frame_rgba_bytes => n += 1,
+                                Ok(None) => break n == k as usize,
+                                _ => break false,
+                            }
+                        }
                     }
                     Err(_) => false,
                 };
