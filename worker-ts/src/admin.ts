@@ -11,7 +11,7 @@
 //   `/api/admin/users/:id/admin` to match the frontend.
 
 import { Env, jsonResponse } from './utils';
-import { verifyJWT, verifyCSRF } from './auth';
+import { verifyCSRF } from './auth';
 import { requireAdmin } from './admin_auth';
 import { SIDECARS } from './report';
 import { readJsonObject } from './metadata';
@@ -236,20 +236,19 @@ export async function adminStats(req: Request, env: Env): Promise<Response> {
     return jsonResponse(403, { error: 'origin verification failed' });
   }
 
+  // P10: the four aggregates run concurrently, not one round trip each.
   const db = env.ZMBC_D1;
-  const totalUsers =
-    (await db.prepare('SELECT COUNT(*) as count FROM users').first<{ count: number }>())?.count || 0;
-  const totalVideos =
-    (await db.prepare("SELECT COUNT(*) as count FROM catalog WHERE status = 'done'").first<{ count: number }>())?.count || 0;
-  const totalStorage =
-    (await db.prepare("SELECT SUM(size) as total FROM catalog WHERE status = 'done'").first<{ total: number }>())?.total || 0;
-  const moderatedVideos =
-    (await db.prepare('SELECT COUNT(*) as count FROM catalog WHERE moderated = 1').first<{ count: number }>())?.count || 0;
+  const [users, videos, storage, moderated] = await Promise.all([
+    db.prepare('SELECT COUNT(*) as count FROM users').first<{ count: number }>(),
+    db.prepare("SELECT COUNT(*) as count FROM catalog WHERE status = 'done'").first<{ count: number }>(),
+    db.prepare("SELECT SUM(size) as total FROM catalog WHERE status = 'done'").first<{ total: number }>(),
+    db.prepare('SELECT COUNT(*) as count FROM catalog WHERE moderated = 1').first<{ count: number }>(),
+  ]);
 
   return jsonResponse(200, {
-    totalUsers,
-    totalVideos,
-    totalStorageBytes: totalStorage,
-    moderatedVideos,
+    totalUsers: users?.count || 0,
+    totalVideos: videos?.count || 0,
+    totalStorageBytes: storage?.total || 0,
+    moderatedVideos: moderated?.count || 0,
   });
 }

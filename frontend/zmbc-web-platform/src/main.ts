@@ -19,7 +19,7 @@ import { initColour, getCurrentColour, setColour, VALID_PRESETS, PRESET_LABELS, 
 import { escapeHtml } from "zmbc-web-player-shared/dom";
 import { gitCommit, gitCommitUrl, appVersion } from "virtual:zmbc-versions";
 import { isCrtEnabled, isUploadEnabled, isStudioEnabled, isLandingMode } from "./features";
-import { getCurrentUser } from "./auth";
+import { apiFetch, getCurrentUser } from "./auth";
 import { apiBase } from "./media-base";
 import { crtOptionsHtml, scaleOptionsHtml } from "zmbc-web-player-shared/display-controls";
 
@@ -511,9 +511,7 @@ async function openSettingsPopup(): Promise<void> {
     try {
       const base = apiBase();
       if (base) {
-        const response = await fetch(`${base}/api/admin/check`, {
-          headers: { Authorization: `Bearer ${localStorage.getItem("zmbc-auth-token")}` },
-        });
+        const response = await apiFetch(`${base}/api/admin/check`);
         isAdmin = response.ok;
       }
     } catch {

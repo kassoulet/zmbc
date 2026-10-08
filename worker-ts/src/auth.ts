@@ -3,10 +3,16 @@
 // Reads JWT secret from environment variable `JWT_SECRET` (set via
 // `wrangler secret put JWT_SECRET`). In production this MUST be set.
 //
-// CSRF Protection:
-// - Double-submit cookie pattern: CSRF token in cookie + header
-// - Origin/Referer validation for same-origin requests
-// - CSRF token issued on login, validated on state-changing requests
+// Session transport (F3): an HttpOnly `__Host-zmbc_session` cookie set by
+// login/register, so page JS never holds the JWT. `Authorization: Bearer`
+// still works for non-browser tooling.
+//
+// CSRF: the cookie is ambient, so it authenticates a state-changing request
+// only when that request carries an allowlisted Origin — a missing Origin
+// does not count (browsers always send it on a cross-origin fetch, and the
+// SPA is cross-origin to the API). Every mutating route authenticates
+// through `authenticate()`, so the rule cannot be forgotten per route;
+// `verifyCSRF` additionally rejects a mismatching Origin/Referer.
 
 import { Env } from './utils';
 
@@ -28,6 +34,17 @@ export interface JWTPayload {
 
 /** Session lifetime (S14: was 30 days, with no way to revoke). */
 const JWT_TTL_SECS = 7 * 86400;
+
+/** Session cookie (F3). `__Host-` forces Secure + Path=/ + no Domain, so it
+ *  is host-only on api.lowres.stream. lowres.stream and api.lowres.stream
+ *  are same-site, so SameSite=Strict still rides the SPA's credentialed
+ *  fetches but never a cross-site request. */
+export const SESSION_COOKIE = '__Host-zmbc_session';
+
+/** `Set-Cookie` value carrying a session token; `null` clears it. */
+export function sessionCookie(token: string | null): string {
+  return `${SESSION_COOKIE}=${token ?? ''}; Max-Age=${token ? JWT_TTL_SECS : 0}; Path=/; Secure; HttpOnly; SameSite=Strict`;
+}
 
 /** Token issuer/audience pinned by this Worker (W13). */
 export const JWT_ISSUER = 'lowres-stream';
@@ -99,10 +116,26 @@ function isOriginAllowed(origin: string, allowed: string[]): boolean {
   return allowed.some(a => a === origin);
 }
 
-/// Verify a JWT token using the secret from environment.
-/// Returns the decoded payload if valid, null otherwise.
+/** True when `origin` is on the W14 allowlist — shared with CORS (index.ts). */
+export function isAllowedOrigin(env: Env, origin: string | null): boolean {
+  return !!origin && isOriginAllowed(origin, getAllowedOrigins(env));
+}
+
+/** The session token a request presents: the cookie (F3) — on an unsafe
+ *  method only with an allowlisted Origin, see the header — else a Bearer
+ *  header. */
+function requestToken(env: Env, req: Request): string | null {
+  const cookie = req.headers.get('Cookie') ?? '';
+  const m = cookie.match(new RegExp(`(?:^|;\\s*)${SESSION_COOKIE}=([^;]+)`));
+  const safe = req.method === 'GET' || req.method === 'HEAD';
+  if (m && (safe || isAllowedOrigin(env, req.headers.get('Origin')))) return m[1];
+  const header = req.headers.get('Authorization');
+  return header?.startsWith('Bearer ') ? header.slice(7) : null;
+}
+
 /**
- * The caller of an authenticated route: a valid bearer JWT whose user still
+ * The caller of an authenticated route: a valid session JWT (cookie or
+ * Bearer, see `requestToken`) whose user still
  * exists with the same token_version (S14 \u2014 logout and a deleted account
  * revoke every outstanding token). Returns the payload plus the user's
  * admin flag from D1 (never the JWT claim, W7), or null.
@@ -111,9 +144,9 @@ export async function authenticate(
   env: Env,
   req: Request
 ): Promise<(JWTPayload & { isAdmin: boolean }) | null> {
-  const header = req.headers.get('Authorization');
-  if (!header?.startsWith('Bearer ')) return null;
-  const payload = await verifyJWT(env, header.slice(7));
+  const token = requestToken(env, req);
+  if (!token) return null;
+  const payload = await verifyJWT(env, token);
   if (!payload) return null;
   try {
     const row = await env.ZMBC_D1
@@ -137,6 +170,23 @@ export async function verifyJWT(env: Env, token: string): Promise<JWTPayload | n
   }
 }
 
+/** The imported HMAC key, cached per isolate (P10: was re-imported on every
+ *  sign and verify). Keyed by the secret so a rotated secret re-imports. */
+let hmacKey: { secret: string; key: Promise<CryptoKey> } | null = null;
+function jwtKey(secret: string): Promise<CryptoKey> {
+  if (hmacKey?.secret !== secret) {
+    const key = crypto.subtle.importKey(
+      'raw',
+      new TextEncoder().encode(secret),
+      { name: 'HMAC', hash: 'SHA-256' },
+      false,
+      ['sign', 'verify']
+    );
+    hmacKey = { secret, key };
+  }
+  return hmacKey.key;
+}
+
 async function verifyHMAC(env: Env, token: string): Promise<JWTPayload> {
   const secret = getJWTSecret(env);
 
@@ -148,14 +198,7 @@ async function verifyHMAC(env: Env, token: string): Promise<JWTPayload> {
   const [headerB64, payloadB64, sigB64] = parts;
   const signingInput = `${headerB64}.${payloadB64}`;
 
-  const keyData = new TextEncoder().encode(secret);
-  const cryptoKey = await crypto.subtle.importKey(
-    'raw',
-    keyData,
-    { name: 'HMAC', hash: 'SHA-256' },
-    false,
-    ['verify']
-  );
+  const cryptoKey = await jwtKey(secret);
 
   const sigBytes = base64urlDecode(sigB64);
   const data = new TextEncoder().encode(signingInput);
@@ -185,12 +228,10 @@ async function verifyHMAC(env: Env, token: string): Promise<JWTPayload> {
 
 /// Verify request origin (W14).
 ///
-/// The old double-submit CSRF check (cookie + X-CSRF-Token header) could
-/// never pass: the cookie is HttpOnly, so page JS cannot echo it, and the
-/// frontend never sent the header. It is dropped. Bearer-token auth is not
-/// a CSRF target — browsers never attach an Authorization header cross-site
-/// — so an exact-match Origin/Referer check is the right defence here,
-/// defending token-bearing pages against confused-deputy posts.
+/// An exact-match Origin/Referer check. With the session in a cookie (F3)
+/// the request-level half of the CSRF rule lives in `authenticate()` (a
+/// cookie authenticates a mutation only with an allowlisted Origin); this
+/// rejects a mismatching header on any request, Bearer ones included.
 export function verifyCSRF(env: Env, req: Request): void {
   verifyOrigin(env, req);
 }
@@ -251,14 +292,7 @@ export async function generateJWT(
   const payloadB64 = base64urlEncode(new TextEncoder().encode(JSON.stringify(payload)));
   const signingInput = `${headerB64}.${payloadB64}`;
 
-  const keyData = new TextEncoder().encode(secret);
-  const cryptoKey = await crypto.subtle.importKey(
-    'raw',
-    keyData,
-    { name: 'HMAC', hash: 'SHA-256' },
-    false,
-    ['sign']
-  );
+  const cryptoKey = await jwtKey(secret);
 
   const data = new TextEncoder().encode(signingInput);
   const sig = await crypto.subtle.sign('HMAC', cryptoKey, data);

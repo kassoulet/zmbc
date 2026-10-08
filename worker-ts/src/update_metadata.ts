@@ -42,12 +42,7 @@ export async function updateMetadata(req: Request, env: Env, params: Record<stri
     return jsonResponse(400, { error: 'missing key parameter' });
   }
 
-  // Verify JWT
-  const authHeader = req.headers.get('Authorization');
-  if (!authHeader || !authHeader.startsWith('Bearer ')) {
-    return jsonResponse(401, { error: 'missing bearer token' });
-  }
-
+  // Verify the session (cookie or Bearer, F3)
   const payload = await authenticate(env, req);
   if (!payload) {
     return jsonResponse(401, { error: 'invalid or expired token' });

@@ -3,7 +3,7 @@
  */
 
 import { escapeHtml } from "zmbc-web-player-shared/dom";
-import { getCurrentUser, requireAuth } from "./auth";
+import { apiFetch, getCurrentUser, requireAuth } from "./auth";
 import { apiBase } from "./media-base";
 import { navigate } from "./router";
 
@@ -12,7 +12,7 @@ interface AdminUser {
   user_id: string;
   email: string;
   name: string;
-  is_admin: boolean;
+  admin: boolean;
   created_at: number;
 }
 
@@ -135,9 +135,7 @@ async function checkAdminStatus(userId: string): Promise<boolean> {
   try {
     const base = apiBase();
     if (!base) return false;
-    const response = await fetch(`${base}/api/admin/check`, {
-      headers: { Authorization: `Bearer ${localStorage.getItem("zmbc-auth-token")}` },
-    });
+    const response = await apiFetch(`${base}/api/admin/check`);
     return response.ok;
   } catch {
     return false;
@@ -153,9 +151,7 @@ async function loadUsers(container: HTMLElement): Promise<void> {
     const base = apiBase();
     if (!base) throw new Error("API base not configured");
 
-    const response = await fetch(`${base}/api/admin/users`, {
-      headers: { Authorization: `Bearer ${localStorage.getItem("zmbc-auth-token")}` },
-    });
+    const response = await apiFetch(`${base}/api/admin/users`);
 
     if (!response.ok) throw new Error("Failed to load users");
 
@@ -179,11 +175,11 @@ async function loadUsers(container: HTMLElement): Promise<void> {
               <td><code>${escapeHtml(u.user_id)}</code></td>
               <td>${escapeHtml(u.email)}</td>
               <td>${escapeHtml(u.name)}</td>
-              <td><span class="admin-badge ${u.is_admin ? "badge-admin" : "badge-user"}">${u.is_admin ? "Admin" : "User"}</span></td>
+              <td><span class="admin-badge ${u.admin ? "badge-admin" : "badge-user"}">${u.admin ? "Admin" : "User"}</span></td>
               <td>${new Date(u.created_at * 1000).toLocaleDateString()}</td>
               <td>
-                <button class="admin-btn admin-btn-sm admin-btn-toggle-admin" data-user-id="${escapeHtml(u.user_id)}" data-current="${u.is_admin}">
-                  ${u.is_admin ? "Revoke Admin" : "Make Admin"}
+                <button class="admin-btn admin-btn-sm admin-btn-toggle-admin" data-user-id="${escapeHtml(u.user_id)}" data-current="${u.admin}">
+                  ${u.admin ? "Revoke Admin" : "Make Admin"}
                 </button>
               </td>
             </tr>
@@ -216,9 +212,7 @@ async function loadVideos(container: HTMLElement): Promise<void> {
     const base = apiBase();
     if (!base) throw new Error("API base not configured");
 
-    const response = await fetch(`${base}/api/admin/videos`, {
-      headers: { Authorization: `Bearer ${localStorage.getItem("zmbc-auth-token")}` },
-    });
+    const response = await apiFetch(`${base}/api/admin/videos`);
 
     if (!response.ok) throw new Error("Failed to load videos");
 
@@ -297,9 +291,7 @@ async function loadStats(container: HTMLElement): Promise<void> {
     const base = apiBase();
     if (!base) throw new Error("API base not configured");
 
-    const response = await fetch(`${base}/api/admin/stats`, {
-      headers: { Authorization: `Bearer ${localStorage.getItem("zmbc-auth-token")}` },
-    });
+    const response = await apiFetch(`${base}/api/admin/stats`);
 
     if (!response.ok) throw new Error("Failed to load stats");
 
@@ -336,9 +328,8 @@ async function loadStats(container: HTMLElement): Promise<void> {
  *  GET shows the stored one; "Run now" POSTs a fresh sweep (never mailed). */
 export async function loadReport(el: HTMLElement, method: "GET" | "POST"): Promise<void> {
   try {
-    const response = await fetch(`${apiBase()}/api/admin/report`, {
+    const response = await apiFetch(`${apiBase()}/api/admin/report`, {
       method,
-      headers: { Authorization: `Bearer ${localStorage.getItem("zmbc-auth-token")}` },
     });
     if (!response.ok) throw new Error(`HTTP ${response.status}`);
     const r = await response.json();
@@ -365,11 +356,10 @@ export async function loadReport(el: HTMLElement, method: "GET" | "POST"): Promi
 async function toggleAdmin(userId: string, makeAdmin: boolean): Promise<void> {
   const base = apiBase();
   if (!base) return;
-  await fetch(`${base}/api/admin/users/${userId}/admin`, {
+  await apiFetch(`${base}/api/admin/users/${encodeURIComponent(userId)}/admin`, {
     method: "PATCH",
     headers: {
       "Content-Type": "application/json",
-      Authorization: `Bearer ${localStorage.getItem("zmbc-auth-token")}`,
     },
     body: JSON.stringify({ admin: makeAdmin }),
   });
@@ -378,11 +368,10 @@ async function toggleAdmin(userId: string, makeAdmin: boolean): Promise<void> {
 async function updateVideoVisibility(key: string, visibility: string): Promise<void> {
   const base = apiBase();
   if (!base) return;
-  await fetch(`${base}/api/admin/videos/${encodeURIComponent(key)}/visibility`, {
+  await apiFetch(`${base}/api/admin/videos/${encodeURIComponent(key)}/visibility`, {
     method: "PATCH",
     headers: {
       "Content-Type": "application/json",
-      Authorization: `Bearer ${localStorage.getItem("zmbc-auth-token")}`,
     },
     body: JSON.stringify({ visibility }),
   });
@@ -391,9 +380,8 @@ async function updateVideoVisibility(key: string, visibility: string): Promise<v
 async function deleteVideo(key: string): Promise<void> {
   const base = apiBase();
   if (!base) return;
-  await fetch(`${base}/api/admin/videos/${encodeURIComponent(key)}`, {
+  await apiFetch(`${base}/api/admin/videos/${encodeURIComponent(key)}`, {
     method: "DELETE",
-    headers: { Authorization: `Bearer ${localStorage.getItem("zmbc-auth-token")}` },
   });
 }
 

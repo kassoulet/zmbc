@@ -21,7 +21,7 @@ import { formatSize } from "zmbc-web-player-shared/dom-helpers";
 import { Decoder, HeaderInfo } from "zmbc-web-player-shared/decoder";
 import { pixelFormatLabel, audioLabel, compressionLabel } from "zmbc-web-player-shared/format-helpers";
 import { navigate } from "./router";
-import { autoLoginStudioEditor, configuredStudioEditor, requireAuth, getCurrentUser, renderAuthButton } from "./auth";
+import { apiFetch, autoLoginStudioEditor, configuredStudioEditor, requireAuth, renderAuthButton } from "./auth";
 import { linkBase, mediaBase, uploadEndpoint, apiBase, objectKeyFromUrl } from "./media-base";
 import { PouetSearch, type PouetCandidate } from "zmbc-web-player-shared/pouet";
 import {
@@ -1179,9 +1179,6 @@ async function saveMeta(): Promise<void> {
     
     statusEl.textContent = "Saving metadata to catalog…";
     
-    const user = await getCurrentUser();
-    const authHeader = user ? `Bearer ${localStorage.getItem("zmbc-auth-token")}` : "";
-    
     // Prepare the update payload for Worker API
     const updatePayload: Record<string, unknown> = {};
     if (payload.title !== undefined) updatePayload.title = payload.title;
@@ -1206,12 +1203,10 @@ async function saveMeta(): Promise<void> {
     if (payload.thumbnail !== undefined) updatePayload.thumbnail = payload.thumbnail;
     if (payload.pouet_id !== undefined) updatePayload.pouet_id = payload.pouet_id;
     
-    const resp = await fetch(`${api}/api/catalog/${encodeURIComponent(fullKey)}`, {
+    // The session cookie authenticates (F3); apiFetch sends it.
+    const resp = await apiFetch(`${api}/api/catalog/${encodeURIComponent(fullKey)}`, {
       method: "PATCH",
-      headers: {
-        "Content-Type": "application/json",
-        ...(authHeader ? { Authorization: authHeader } : {}),
-      },
+      headers: { "Content-Type": "application/json" },
       body: JSON.stringify(updatePayload),
       signal: AbortSignal.timeout(TIMEOUT_S3_PRESIGNED),
     });

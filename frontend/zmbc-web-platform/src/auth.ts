@@ -1,7 +1,9 @@
 /**
- * JWT authentication module — local email/password auth for lowres.stream.
+ * Authentication module — local email/password auth for lowres.stream.
  *
- * Provides login/register with HMAC-SHA256 JWTs stored in localStorage.
+ * F3/F-D: the session is an HttpOnly cookie the Worker sets on
+ * login/register; page JS never holds the JWT. Identity comes from
+ * `GET /api/auth/me` and is cached in memory only (a reload asks again).
  * No external OAuth dependencies.
  */
 
@@ -11,15 +13,12 @@ import { apiBase, turnstileSiteKey } from "./media-base";
 // ── Constants ──────────────────────────────────────────────────────────
 
 /**
- * F2 (OPUS.md 2026-09-28): the mock-auth signing secret used to ship in the
- * production bundle — anyone could forge a token the UI would trust, and a
- * matching string in production would let them forge Worker JWTs too. The
- * entire mock-auth machinery (secret, sign/verify, localStorage user DB,
- * mock login button) is now compiled in ONLY for `vite dev`
- * (`import.meta.env.DEV`), and `isMockAuthEnabled` additionally requires
- * an explicit `VITE_MOCK_AUTH=true` opt-in.
+ * F2 (OPUS.md 2026-09-28): the mock-auth machinery (localStorage user DB,
+ * mock login button, mock identity in sessionStorage) is compiled in ONLY
+ * for `vite dev` (`import.meta.env.DEV`), and `isMockAuthEnabled`
+ * additionally requires an explicit `VITE_MOCK_AUTH=true` opt-in. Mock mode
+ * mints no token: it only ever talked to the Worker with a forgeable one.
  */
-const JWT_SECRET = "zmbc-auth-secret-change-in-production";
 
 /** Use Worker API for auth (true in production, false on localhost). */
 function useWorkerAuth(): boolean {
@@ -33,14 +32,15 @@ function useWorkerAuth(): boolean {
 const MOCK_MACHINERY_ACTIVE: boolean =
   import.meta.env.DEV === true && import.meta.env.VITE_MOCK_AUTH === "true";
 
-/** localStorage key for the JWT token. */
-const SESSION_KEY = "zmbc-auth-token";
+/** Pre-F3 builds kept the JWT in localStorage; drop it so no token lingers
+ *  (the user signs in once more). */
+try { localStorage.removeItem("zmbc-auth-token"); } catch {}
+
+/** sessionStorage key for the dev mock identity (compiled out of production). */
+const MOCK_SESSION_KEY = "zmbc-mock-user";
 
 /** localStorage key for user database (email -> {passwordHash, name, createdAt}). */
 const USER_DB_KEY = "zmbc-user-db";
-
-/** TTL for tokens: 30 days in seconds. */
-const TOKEN_TTL_SEC = 30 * 86400;
 
 /** Build-time studio editor identity JSON — injected by Vite's `define`
  *  from `ZMBC_STUDIO_EDITOR` (studio install only). Absent in plain
@@ -82,13 +82,8 @@ export async function autoLoginStudioEditor(): Promise<boolean> {
   if (!MOCK_MACHINERY_ACTIVE) return false;
   const identity = configuredStudioEditor();
   if (!identity) return false;
-  try {
-    const token = await generateMockToken(identity);
-    setSession(token);
-    return true;
-  } catch {
-    return false;
-  }
+  setMockSession(identity);
+  return true;
 }
 
 // ── Types ──────────────────────────────────────────────────────────────
@@ -100,21 +95,6 @@ export interface ZmbcUser {
   username: string;
   email: string;
   avatar: string;
-}
-
-/** Shape of the decoded JWT payload. */
-interface JwtPayload {
-  sub: string;
-  name: string;
-  preferred_username?: string;
-  email?: string;
-  picture?: string;
-  avatar?: string;
-  iat?: number;
-  exp: number;
-  admin?: boolean;
-  iss?: string;
-  aud?: string;
 }
 
 /** Mock identity presets for the mock login modal (dev only). */
@@ -171,7 +151,7 @@ function saveUserDb(db: Map<string, StoredUser>): void {
   }
 }
 
-// ── JWT Helpers (Web Crypto API) ──────────────────────────────────────
+// ── Mock password hashing (dev only, Web Crypto API) ──────────────────
 
 function base64urlEncode(data: Uint8Array): string {
   const base64 = btoa(String.fromCharCode(...data));
@@ -191,29 +171,6 @@ function strToBytes(s: string): Uint8Array {
   const bytes = new Uint8Array(s.length);
   for (let i = 0; i < s.length; i++) bytes[i] = s.charCodeAt(i);
   return bytes;
-}
-
-async function hmacSign(data: BufferSource): Promise<Uint8Array> {
-  const key = await crypto.subtle.importKey(
-    "raw",
-    strToBytes(JWT_SECRET) as BufferSource,
-    { name: "HMAC", hash: "SHA-256" },
-    false,
-    ["sign"],
-  );
-  const sig = await crypto.subtle.sign("HMAC", key, data);
-  return new Uint8Array(sig);
-}
-
-async function hmacVerify(data: BufferSource, signature: BufferSource): Promise<boolean> {
-  const key = await crypto.subtle.importKey(
-    "raw",
-    strToBytes(JWT_SECRET) as BufferSource,
-    { name: "HMAC", hash: "SHA-256" },
-    false,
-    ["verify"],
-  );
-  return crypto.subtle.verify("HMAC", key, signature, data);
 }
 
 // PBKDF2 password hashing - returns combined string "hash:salt"
@@ -253,100 +210,64 @@ async function verifyPassword(password: string, combinedHash: string): Promise<b
   return base64urlEncode(new Uint8Array(hashBits)) === hash;
 }
 
-// ── JWT Operations ────────────────────────────────────────────────────
+// ── Session (F3/F-D) ──────────────────────────────────────────────────
 
-export async function generateMockToken(identity: MockIdentity): Promise<string> {
-  const header = { alg: "HS256", typ: "JWT" };
-  const now = Math.floor(Date.now() / 1000);
-  const payload: JwtPayload = {
-    sub: identity.id,
-    name: identity.name,
-    preferred_username: identity.username,
-    email: identity.email,
-    picture: identity.avatar,
-    iat: now,
-    exp: now + TOKEN_TTL_SEC,
-  };
-  const headerB64 = base64urlEncode(strToBytes(JSON.stringify(header)));
-  const payloadB64 = base64urlEncode(strToBytes(JSON.stringify(payload)));
-  const signingInput = strToBytes(`${headerB64}.${payloadB64}`);
-  const sig = await hmacSign(signingInput as BufferSource);
-  return `${headerB64}.${payloadB64}.${base64urlEncode(sig)}`;
+/** The signed-in user from `/api/auth/me` — non-secret display data, in
+ *  memory only. undefined = not asked yet, null = signed out. */
+let currentUser: ZmbcUser | null | undefined;
+let meRequest: Promise<ZmbcUser | null> | null = null;
+
+/** The Worker's `{ id, name, email }` as a ZmbcUser. */
+function toUser(u: { id?: unknown; name?: unknown; email?: unknown }): ZmbcUser {
+  const name = String(u.name ?? "");
+  const email = String(u.email ?? "");
+  return { id: String(u.id ?? ""), name, username: email || name, email, avatar: "👤" };
 }
 
-async function generateUserToken(user: StoredUser): Promise<string> {
-  const header = { alg: "HS256", typ: "JWT" };
-  const now = Math.floor(Date.now() / 1000);
-  const payload: JwtPayload = {
-    sub: user.email,
-    name: user.name,
-    preferred_username: user.username,
-    email: user.email,
-    picture: user.avatar,
-    iat: now,
-    exp: now + TOKEN_TTL_SEC,
-  };
-  const headerB64 = base64urlEncode(strToBytes(JSON.stringify(header)));
-  const payloadB64 = base64urlEncode(strToBytes(JSON.stringify(payload)));
-  const signingInput = strToBytes(`${headerB64}.${payloadB64}`);
-  const sig = await hmacSign(signingInput as BufferSource);
-  return `${headerB64}.${payloadB64}.${base64urlEncode(sig)}`;
+function setMockSession(user: ZmbcUser): void {
+  try { sessionStorage.setItem(MOCK_SESSION_KEY, JSON.stringify(user)); } catch {}
 }
 
-export async function verifyToken(token: string): Promise<JwtPayload | null> {
+export function clearSession(): void {
+  currentUser = null;
+  try { sessionStorage.removeItem(MOCK_SESSION_KEY); } catch {}
+}
+
+/** fetch() for the Worker API: sends the session cookie, and a 401 drops
+ *  the client session state (expired, revoked, or logged out elsewhere). */
+export async function apiFetch(url: string, init: RequestInit = {}): Promise<Response> {
+  const resp = await fetch(url, { ...init, credentials: "include" });
+  if (resp.status === 401) {
+    const wasSignedIn = !!currentUser;
+    currentUser = null;
+    if (wasSignedIn) window.dispatchEvent(new CustomEvent("zmbc-auth-changed", { detail: { action: "logout" } }));
+  }
+  return resp;
+}
+
+/** Ask the Worker who the cookie belongs to. A 401 caches "signed out"; a
+ *  network or server error answers null uncached, so the next call retries. */
+async function fetchMe(): Promise<ZmbcUser | null> {
+  const base = apiBase();
+  if (!base) return (currentUser = null);
   try {
-    const parts = token.split(".");
-    if (parts.length !== 3) return null;
-    const [, payloadB64] = parts;
-    const payloadJson = new TextDecoder().decode(base64urlDecode(payloadB64));
-    const payload: JwtPayload = JSON.parse(payloadJson);
-    const now = Math.floor(Date.now() / 1000);
-    if (payload.exp < now) return null;
-    // Worker JWT uses 'name' and 'email', map to expected fields
-    if (!payload.sub || !payload.name) return null;
-    const result: JwtPayload = {
-      sub: payload.sub,
-      name: payload.name,
-      preferred_username: payload.preferred_username || payload.email || payload.name,
-      email: payload.email || "",
-      picture: payload.picture || payload.avatar || "👤",
-      iat: payload.iat || 0,
-      exp: payload.exp,
-    };
-    return result;
+    const resp = await apiFetch(`${base}/api/auth/me`);
+    return resp.ok ? (currentUser = toUser(await resp.json())) : null;
   } catch {
     return null;
   }
 }
 
-// ── Session Management ────────────────────────────────────────────────
-
-export function setSession(token: string): void {
-  try { localStorage.setItem(SESSION_KEY, token); } catch {}
-}
-
-export function clearSession(): void {
-  try { localStorage.removeItem(SESSION_KEY); } catch {}
-}
-
 export async function getCurrentUser(): Promise<ZmbcUser | null> {
-  try {
-    const token = localStorage.getItem(SESSION_KEY);
-    if (!token) return null;
-    const payload = await verifyToken(token);
-    if (!payload) { clearSession(); return null; }
-    return {
-      id: payload.sub,
-      name: payload.name,
-      username: payload.preferred_username || payload.name,
-      email: payload.email || "",
-      avatar: payload.picture || "👤",
-    };
-  } catch { return null; }
-}
-
-export function hasSessionToken(): boolean {
-  try { return localStorage.getItem(SESSION_KEY) !== null; } catch { return false; }
+  if (MOCK_MACHINERY_ACTIVE && !useWorkerAuth()) {
+    try {
+      const raw = sessionStorage.getItem(MOCK_SESSION_KEY);
+      return raw ? (JSON.parse(raw) as ZmbcUser) : null;
+    } catch { return null; }
+  }
+  if (currentUser !== undefined) return currentUser;
+  meRequest ??= fetchMe().finally(() => { meRequest = null; });
+  return meRequest;
 }
 
 // ── Auth Actions ──────────────────────────────────────────────────────
@@ -370,10 +291,10 @@ export async function registerUser(email: string, password: string, name: string
   };
   db.set(normalizedEmail, user);
   saveUserDb(db);
-  
-  const token = await generateUserToken(user);
-  setSession(token);
-  return { id: user.email, name: user.name, username: user.username, email: user.email, avatar: user.avatar };
+
+  const session = { id: user.email, name: user.name, username: user.username, email: user.email, avatar: user.avatar };
+  setMockSession(session);
+  return session;
 }
 
 export async function loginUser(email: string, password: string): Promise<ZmbcUser | null> {
@@ -384,18 +305,19 @@ export async function loginUser(email: string, password: string): Promise<ZmbcUs
   
   const valid = await verifyPassword(password, user.passwordHash);
   if (!valid) throw new Error("Invalid email or password");
-  
-  const token = await generateUserToken(user);
-  setSession(token);
-  return { id: user.email, name: user.name, username: user.username, email: user.email, avatar: user.avatar };
+
+  const session = { id: user.email, name: user.name, username: user.username, email: user.email, avatar: user.avatar };
+  setMockSession(session);
+  return session;
 }
 
-/** Login via Worker API — used in production. */
+/** Login via Worker API — used in production. The Worker answers with the
+ *  user and sets the HttpOnly session cookie (F3); no token reaches JS. */
 export async function loginWithWorker(email: string, password: string): Promise<ZmbcUser | null> {
   const base = apiBase();
   if (!base) throw new Error("API base not configured");
   
-  const response = await fetch(`${base}/api/auth/login`, {
+  const response = await apiFetch(`${base}/api/auth/login`, {
     method: "POST",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify({ email, password }),
@@ -407,9 +329,7 @@ export async function loginWithWorker(email: string, password: string): Promise<
   }
   
   const data = await response.json();
-  const token = data.token;
-  setSession(token);
-  return data.user;
+  return (currentUser = toUser(data.user ?? {}));
 }
 
 /** Register via Worker API — used in production. The Worker enforces the
@@ -420,7 +340,7 @@ export async function registerWithWorker(email: string, password: string, name: 
   const base = apiBase();
   if (!base) throw new Error("API base not configured");
 
-  const response = await fetch(`${base}/api/auth/register`, {
+  const response = await apiFetch(`${base}/api/auth/register`, {
     method: "POST",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify({ email, password, name, turnstile_token: turnstileToken }),
@@ -432,17 +352,16 @@ export async function registerWithWorker(email: string, password: string, name: 
   }
 
   const data = await response.json();
-  setSession(data.token);
-  return data.user;
+  return (currentUser = toUser(data.user ?? {}));
 }
 
-export function logoutUser(): void {
+export async function logoutUser(): Promise<void> {
   // Revoke server-side first (S14: bumps token_version, killing every
-  // session of this user). Fire-and-forget: local logout never waits on it.
-  const token = localStorage.getItem(SESSION_KEY);
+  // session of this user; F3: clears the HttpOnly cookie, which only the
+  // server can do). Then drop local state, whatever the server said.
   const base = apiBase();
-  if (token && base && useWorkerAuth()) {
-    fetch(`${base}/api/auth/logout`, { method: "POST", headers: { Authorization: `Bearer ${token}` } }).catch(() => {});
+  if (base && useWorkerAuth()) {
+    await apiFetch(`${base}/api/auth/logout`, { method: "POST" }).catch(() => {});
   }
   clearSession();
   window.dispatchEvent(new CustomEvent("zmbc-auth-changed", { detail: { action: "logout" } }));
@@ -634,9 +553,8 @@ export async function showAuthModal(
       // Dev mock login (compiled out of production, see above)
       if (MOCK_MACHINERY_ACTIVE) backdrop.querySelector("#auth-dev-mock")?.addEventListener("click", async () => {
         const mockUser = MOCK_USERS[0];
-        const token = await generateMockToken(mockUser);
-        setSession(token);
-        settle({ id: mockUser.id, name: mockUser.name, username: mockUser.username, email: mockUser.email, avatar: mockUser.avatar });
+        setMockSession(mockUser);
+        settle({ ...mockUser });
       });
 
       // Cancel on backdrop click
@@ -750,7 +668,7 @@ export function renderAuthButton(headerEl: HTMLElement): void {
       dropdown.className = "auth-dropdown";
       dropdown.innerHTML = `
         <button class="auth-avatar-btn" id="auth-avatar-btn" title="Signed in as ${escapeHtml(user.name)}">
-          <span class="auth-avatar-icon">${user.avatar}</span>
+          <span class="auth-avatar-icon">${escapeHtml(user.avatar)}</span>
           <span class="auth-avatar-name">${escapeHtml(user.name)}</span>
           <span class="auth-avatar-arrow">▾</span>
         </button>
@@ -784,9 +702,9 @@ export function renderAuthButton(headerEl: HTMLElement): void {
       };
       document.addEventListener("click", outsideClickHandler);
 
-      dropdown.querySelector("#auth-logout-btn")?.addEventListener("click", () => {
-        logoutUser();
+      dropdown.querySelector("#auth-logout-btn")?.addEventListener("click", async () => {
         closeDropdown();
+        await logoutUser();
         updateButton();
       });
     } else {

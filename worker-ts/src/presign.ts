@@ -134,25 +134,13 @@ function badRequest(error: string, extra: Record<string, unknown> = {}): Respons
 }
 
 export async function presignUpload(req: Request, env: Env): Promise<Response> {
-  // ── 1. Verify JWT ──────────────────────────────────────────────────
-  const authHeader = req.headers.get('Authorization');
-  if (!authHeader) {
-    return jsonResponse(401, { error: 'missing bearer token' });
-  }
-
-  if (!authHeader.startsWith('Bearer ')) {
-    return jsonResponse(401, { error: 'missing bearer token' });
-  }
-
-  console.log('[presignUpload] JWT received, calling authenticate...');
+  // ── 1. Verify the session (cookie or Bearer, F3) ───────────────────
   const payload = await authenticate(env, req);
-  console.log('[presignUpload] authenticate returned:', payload ? 'OK' : 'null');
   if (!payload) {
     return jsonResponse(401, { error: 'invalid or expired token' });
   }
 
-  // ── Origin check (W14 — Bearer auth is not CSRF-prone, but a confused
-  //    deputy post from an attacker page must not carry our token). ──────
+  // ── Origin check (W14/F3 — see verifyCSRF). ─────────────────────────
   try {
     verifyCSRF(env, req);
   } catch {

@@ -95,6 +95,12 @@ enabled = true
 # D1 schema: only ever changed by `wrangler d1 migrations apply` (migrations/,
 # S18) — CI runs it before each deploy. See scripts/d1-migrations-bootstrap.sh.
 
+# Sessions (F3): login/register set the HttpOnly `__Host-zmbc_session`
+# cookie (no token in the body); the SPA sends it with credentials:'include'
+# and CORS answers allowlisted origins with Allow-Credentials. Bearer is still
+# accepted for tooling. Local dev: `wrangler dev --var ENVIRONMENT:development`
+# allows the localhost:5173 origin (docs/ARCHITECTURE.md §4.5).
+
 # Environment variables (can be overridden by secrets)
 [vars]
 R2_PREFIX = "lowres-stream/"

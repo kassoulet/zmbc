@@ -73,8 +73,8 @@ api.pouet.net\nmetadata search"]
     %% Auth flows
     WEB -->|"OAuth login"| SCENEID
     STUDIO -->|"OAuth login"| SCENEID
-    WEB -->|"Bearer JWT"| JWT
-    STUDIO -->|"Bearer JWT"| JWT
+    WEB -->|"session cookie"| JWT
+    STUDIO -->|"session cookie"| JWT
     JWT -->|"verify signature"| SCENEID
 
     %% Upload flow
@@ -86,8 +86,8 @@ api.pouet.net\nmetadata search"]
 
     %% Data flows — the Worker is the ONLY public D1 client; no DB credential
     %% ever reaches a browser.
-    WEB -->|"HTTP + Bearer JWT"| WORKER
-    STUDIO -->|"HTTP + Bearer JWT"| WORKER
+    WEB -->|"HTTP + session cookie"| WORKER
+    STUDIO -->|"HTTP + session cookie"| WORKER
     JWT -->|"write-through on valid upload
 (service credential)"| WORKER
     WORKER -->|"D1 binding"| D1
@@ -364,6 +364,17 @@ either way, and the choice is expressed entirely by whether
    `Content-Range`, `Content-Length` and `Accept-Ranges`, or Range-based seeking
    breaks. The upstream `lowres.stream` instance uses this topology.
 
+**Content-Security-Policy.** One policy (`frontend/zmbc-web-platform/scripts/csp.mjs`)
+ships as the build-injected `<meta>`, the `_headers` literal and the nginx
+`add_header`; where both header and meta apply, both are enforced. `script-src`
+has no `'unsafe-inline'` and no nonce. Cloudflare's Web Analytics beacon is an
+external script and is allowed by origin. Cloudflare **JS detections** (always on
+under Bot Fight Mode) inject an inline per-request loader that only a
+header nonce could admit, so it is CSP-blocked by design: JS detections are
+treated as **off**. Turn off Bot Fight Mode (Security → Settings → Bot traffic →
+"Bot fight mode") to stop the injection; enabling them for real needs a Worker
+in front of `index.html` minting per-request nonces (F-E).
+
 Nothing above is provider-specific: any S3-compatible store works for media, and
 any static host works for the bundle. See `docs/DOWNSTREAM.md` §4.5 and §5 for
 the per-provider details.
@@ -455,7 +466,7 @@ JWT + rate-limited"]
 
     %% Auth
     PLAYER -->|"OAuth redirect"| SCENEID
-    PLAYER -->|"Bearer JWT"| WORKER
+    PLAYER -->|"session cookie"| WORKER
 
     %% Upload
     UPLOAD2 -->|"POST /api/presign-upload"| PRESIGN
@@ -465,7 +476,7 @@ JWT + rate-limited"]
     UPLOAD --->|"moved"| MEDIA
 
     %% One API — the browser holds no DB credential; the Worker owns all SQL
-    PLAYER -->|"HTTP + Bearer JWT"| WORKER
+    PLAYER -->|"HTTP + session cookie"| WORKER
     UPLOAD2 -->|"POST /api/upload-complete"| VALIDATE
     VALIDATE -->|"sheets (R2 binding)"| MEDIA
     WORKER -->|"D1 binding — the only public client"| D1
@@ -555,6 +566,29 @@ and R2 `zmbc-media`.
 - **Identity.** A user is identified by a username, unique case-insensitively
   (`idx_users_name`, `COLLATE NOCASE`; a taken name answers 409). `user_id` is
   an opaque `u` + 8 hex handle used in keys and URLs.
+- **Session (F3/F-D).** Login/register set an HttpOnly cookie
+  `__Host-zmbc_session` (`Secure; HttpOnly; SameSite=Strict; Path=/`, no
+  `Domain` → host-only on `api.lowres.stream`, `Max-Age` = the 7-day JWT TTL);
+  the response body carries the user, never the token. `lowres.stream` and
+  `api.lowres.stream` are same-site, so the SPA's `credentials: 'include'`
+  fetches send it. The SPA holds no token (a pre-F3 `zmbc-auth-token` in
+  localStorage is deleted on load) and learns its identity from
+  `GET /api/auth/me` (`{id, name, email, admin}`), cached in memory only; any
+  401 drops it. Logout (`POST /api/auth/logout`) bumps `token_version`
+  (revoking every session, S14) and clears the cookie. `Authorization: Bearer`
+  is still accepted for non-browser tooling.
+- **CSRF / CORS.** The cookie authenticates a GET/HEAD from anywhere it is
+  sent, but a state-changing request only when it carries an allowlisted
+  `Origin` (exact match; a missing Origin does not count) — enforced once in
+  `authenticate()`, which every mutating route goes through; `verifyCSRF`
+  also rejects a mismatching Origin/Referer, login and register included.
+  CORS answers allowlisted origins only, always with the exact `Origin` and
+  `Access-Control-Allow-Credentials: true`, never `*`. Local dev: vite
+  `localhost:5173` → `wrangler dev` `localhost:8787` (with
+  `ENVIRONMENT=development`) is same-site, and Chromium accepts a `Secure`
+  `__Host-` cookie on `http://localhost`; other browsers may drop it — then
+  use Chromium or `wrangler dev --local-protocol https`. Use `localhost` (not
+  `127.0.0.1`) on both sides, or the two are cross-site.
 - **Upload keys** are server-derived: `{prefix}u/<user_id>/<6 hex>-<name>.zmbc`.
   A drawn key that was ever granted or catalogued is redrawn, never reused.
   Keys issued before 2026-10-06 (`u/user_<32 hex>/<uuid>-…`) stay valid.

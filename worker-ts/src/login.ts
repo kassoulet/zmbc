@@ -1,9 +1,10 @@
 // POST /api/auth/register — register new user with email/password.
-// POST /api/auth/login — email/password login, returns JWT + sets CSRF cookie.
-// POST /api/auth/logout — clears session (client-side token removal).
+// POST /api/auth/login — email/password login; sets the session cookie (F3).
+// POST /api/auth/logout — revokes every session (S14) and clears the cookie.
+// GET  /api/auth/me — the caller's identity, for the SPA (F-D).
 
 import { Env, jsonResponse, checkLoginRateLimit, checkRegisterRateLimit, recordLoginFailure, getClientIP, randomHex } from './utils';
-import { hashPassword, verifyPassword, needsRehash, generateJWT, authenticate, verifyCSRF, PBKDF2_ITERATIONS } from './auth';
+import { hashPassword, verifyPassword, needsRehash, generateJWT, authenticate, verifyCSRF, sessionCookie, PBKDF2_ITERATIONS } from './auth';
 
 const MIN_PASSWORD_LENGTH = 8;
 
@@ -48,13 +49,22 @@ interface LoginRequest {
   password: string;
 }
 
-interface AuthResponse {
-  token: string;
-  user: {
-    id: string;
-    email: string;
-    name: string;
-  };
+/** A signed-in answer: the user in the body, the JWT only in the HttpOnly
+ *  cookie (F3) — page JS never sees it. */
+function sessionResponse(status: number, token: string, user: { id: string; email: string; name: string }): Response {
+  const resp = jsonResponse(status, { user });
+  resp.headers.append('Set-Cookie', sessionCookie(token));
+  return resp;
+}
+
+/** W14/F3: a login or register from a foreign page (login CSRF) is refused. */
+function foreignOrigin(env: Env, req: Request): Response | null {
+  try {
+    verifyCSRF(env, req);
+    return null;
+  } catch {
+    return jsonResponse(403, { error: 'origin verification failed' });
+  }
 }
 
 /** Short opaque id for keys and URLs (`lowres-stream/u/<id>/…`): `u` + 8
@@ -81,6 +91,9 @@ function mixesConfusableScripts(name: string): boolean {
 }
 
 export async function register(req: Request, env: Env): Promise<Response> {
+  const foreign = foreignOrigin(env, req);
+  if (foreign) return foreign;
+
   // S4: throttle per network before any work (each account multiplies the
   // upload quotas, and each attempt costs a PBKDF2).
   if (!await checkRegisterRateLimit(getClientIP(req), env)) {
@@ -172,13 +185,13 @@ export async function register(req: Request, env: Env): Promise<Response> {
   // Generate JWT
   const token = await generateJWT(env, userId, email, name, false, 0);
 
-  return jsonResponse(201, {
-    token,
-    user: { id: userId, email, name },
-  });
+  return sessionResponse(201, token, { id: userId, email, name });
 }
 
 export async function login(req: Request, env: Env): Promise<Response> {
+  const foreign = foreignOrigin(env, req);
+  if (foreign) return foreign;
+
   let body: LoginRequest;
   try {
     body = await req.json();
@@ -250,10 +263,7 @@ export async function login(req: Request, env: Env): Promise<Response> {
   // Generate JWT
   const token = await generateJWT(env, userId, userEmail, userName, isAdmin, Number(user.token_version ?? 0));
 
-  return jsonResponse(200, {
-    token,
-    user: { id: userId, email: userEmail, name: userName },
-  });
+  return sessionResponse(200, token, { id: userId, email: userEmail, name: userName });
 }
 
 // W11: dummy PBKDF2 hash — verified against when an email is unknown (or
@@ -269,18 +279,32 @@ export const DUMMY_HASH =
   `$pbkdf2-sha256$${PBKDF2_ITERATIONS}$9GogeEUNuMGBsvBWpax0KA$SrAgjnkzT4RQKVWsMkWhUOUUSOb_7v8ycxyXQQ_Vatg`;
 
 /** Log out everywhere (S14): bump token_version, which revokes every
- *  outstanding token of this user. Idempotent for an already-dead token. */
+ *  outstanding token of this user, and clear the cookie (F3). Idempotent
+ *  for an already-dead token. */
 export async function logout(req: Request, env: Env): Promise<Response> {
+  const foreign = foreignOrigin(env, req);
+  if (foreign) return foreign;
   const user = await authenticate(env, req);
-  if (!user) return jsonResponse(200, { ok: true });
-  try {
-    verifyCSRF(env, req);
-  } catch {
-    return jsonResponse(403, { error: 'origin verification failed' });
+  if (user) {
+    await env.ZMBC_D1
+      .prepare('UPDATE users SET token_version = token_version + 1, updated_at = ?2 WHERE user_id = ?1')
+      .bind(user.sub, Math.floor(Date.now() / 1000))
+      .run();
   }
-  await env.ZMBC_D1
-    .prepare('UPDATE users SET token_version = token_version + 1, updated_at = ?2 WHERE user_id = ?1')
-    .bind(user.sub, Math.floor(Date.now() / 1000))
-    .run();
-  return jsonResponse(200, { ok: true });
+  const resp = jsonResponse(200, { ok: true });
+  resp.headers.append('Set-Cookie', sessionCookie(null));
+  return resp;
+}
+
+/** The caller's identity (F-D): the SPA asks the server instead of decoding
+ *  a token. Admin comes from D1 (W7), name/email from the signed JWT. A dead
+ *  session also clears its cookie. */
+export async function me(req: Request, env: Env): Promise<Response> {
+  const user = await authenticate(env, req);
+  if (!user) {
+    const resp = jsonResponse(401, { error: 'not signed in' });
+    resp.headers.append('Set-Cookie', sessionCookie(null));
+    return resp;
+  }
+  return jsonResponse(200, { id: user.sub, name: user.name, email: user.email, admin: user.isAdmin });
 }

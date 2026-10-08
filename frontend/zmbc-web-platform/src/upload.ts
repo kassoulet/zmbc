@@ -17,7 +17,7 @@ import { HeaderInfo } from "zmbc-web-player-shared/decoder";
 import { escapeHtml } from "zmbc-web-player-shared/dom";
 import { formatSize, setupDropZone } from "zmbc-web-player-shared/dom-helpers";
 import { navigate } from "./router";
-import { getCurrentUser, renderAuthButton, requireAuth } from "./auth";
+import { apiFetch, getCurrentUser, renderAuthButton, requireAuth } from "./auth";
 import { resolveLinkUrl, resolveMediaUrl, uploadEndpoint, uploadBucket, mediaBase, linkBase, apiBase } from "./media-base";
 import {
   audioCodecMode,
@@ -1568,10 +1568,12 @@ async function startUpload(): Promise<void> {
   // a second copy under a new key. "Upload another" resets the page.
   if (!state.file || state.uploading || state.result === "done") return;
 
-  // Require authentication for upload
+  // Require a session for a Worker upload. The local-dev relay (no API base)
+  // has its own token and never sees the user's session (F-G), and without
+  // a Worker there is no server to sign in against (F3: no client-side
+  // token to fake one with either).
   const uploadContent = document.getElementById("upload-content")!;
-  const allowed = await requireAuth(uploadContent, "upload videos");
-  if (!allowed) return;
+  if (apiBase() && !(await requireAuth(uploadContent, "upload videos"))) return;
 
   state.uploading = true;
   state.progress = 0;
@@ -1614,23 +1616,12 @@ async function startUpload(): Promise<void> {
 
 // ── S3 Upload (Presigned POST) ────────────────────────────────────────
 
-/** JWT from the auth session for the Worker presign endpoint. */
-function getAuthToken(): string | null {
-  try { return localStorage.getItem("zmbc-auth-token"); } catch { return null; }
-}
-
-/** `Authorization: Bearer <JWT>` header for the Worker presign endpoint. */
-function presignAuthHeaders(): Record<string, string> {
-  const token = getAuthToken();
-  dbg(`[upload] Auth token from localStorage: ${token ? token.slice(0, 20) + "..." : "(null)"}`);
-  return token ? { Authorization: `Bearer ${token}` } : {};
-}
-
-/** POST JSON to a Worker endpoint with the session JWT; throws on non-2xx. */
+/** POST JSON to a Worker endpoint with the session cookie (F3); throws on
+ *  non-2xx. */
 async function workerPost<T>(url: string, body: unknown): Promise<T> {
-  const resp = await fetch(url, {
+  const resp = await apiFetch(url, {
     method: "POST",
-    headers: { "Content-Type": "application/json", ...presignAuthHeaders() },
+    headers: { "Content-Type": "application/json" },
     body: JSON.stringify(body),
     signal: AbortSignal.timeout(TIMEOUT_S3_PRESIGNED),
   });
@@ -1791,12 +1782,12 @@ async function uploadToS3(): Promise<void> {
   let presignedFields: Record<string, string> = {};
 
   try {
-    const authHeaders = presignAuthHeaders();
-    dbg(`[upload] Request headers: ${JSON.stringify(authHeaders)}`);
+    // The dev relay authenticates with its own PRESIGN_API_TOKEN, never the
+    // user's session (F-G): no credentials go to it.
     dbg("[upload] Requesting presigned POST token…");
     const resp = await fetch(uploadUrl, {
       method: "POST",
-      headers: { "Content-Type": "application/json", ...authHeaders },
+      headers: { "Content-Type": "application/json" },
       body: JSON.stringify({
         filename: sanitizeFilename(fileName),
         fileSize,
@@ -2321,7 +2312,7 @@ async function uploadSidecarPresigned(
   // 1. Fetch presigned POST details
   const resp = await fetch(uploadUrl, {
     method: "POST",
-    headers: { "Content-Type": "application/json", ...presignAuthHeaders() },
+    headers: { "Content-Type": "application/json" },
     body: JSON.stringify({
       filename,
       fileSize: blob.size,

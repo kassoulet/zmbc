@@ -23,17 +23,6 @@ const KEY = "lowres-stream/u/user_x/abc-tiny_opus_8gops.zmbc";
 test("uploads through the Worker presign + upload-complete API", async ({ page }) => {
   test.setTimeout(90_000);
 
-  // Signed-in session: the upload view is auth-gated, and the frontend only
-  // decodes the JWT payload (the Worker verifies the signature).
-  await page.addInitScript(() => {
-    const b64 = (o: object) => btoa(JSON.stringify(o)).replace(/=+$/, "");
-    const exp = Math.floor(Date.now() / 1000) + 3600;
-    localStorage.setItem(
-      "zmbc-auth-token",
-      `${b64({ alg: "HS256" })}.${b64({ sub: "user_x", name: "Tester", exp })}.sig`,
-    );
-  });
-
   // Non-writable so a dev server's own injected value cannot override it
   // (see upload-direct-thumbgrid.spec.ts).
   await page.addInitScript(() => {
@@ -62,6 +51,15 @@ test("uploads through the Worker presign + upload-complete API", async ({ page }
           key: KEY,
           headers: { "Content-Type": String(body.content_type) },
         }),
+      });
+    }
+    // Signed-in session (F3/F-D): the HttpOnly cookie is the Worker's
+    // business; the SPA learns who it is from /api/auth/me.
+    if (path === "/api/auth/me") {
+      return route.fulfill({
+        status: 200,
+        contentType: "application/json",
+        body: JSON.stringify({ id: "user_x", name: "Tester", email: "t@x.test", admin: false }),
       });
     }
     if (path === "/api/upload-complete") {

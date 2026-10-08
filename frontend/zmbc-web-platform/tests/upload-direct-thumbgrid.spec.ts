@@ -45,17 +45,6 @@ test.describe("direct .zmbc upload thumbgrid", () => {
   }) => {
     test.setTimeout(90_000);
 
-    // Signed-in session: the upload view is auth-gated, and the frontend only
-    // decodes the JWT payload (the Worker verifies the signature).
-    await page.addInitScript(() => {
-      const b64 = (o: object) => btoa(JSON.stringify(o)).replace(/=+$/, "");
-      const exp = Math.floor(Date.now() / 1000) + 3600;
-      localStorage.setItem(
-        "zmbc-auth-token",
-        `${b64({ alg: "HS256" })}.${b64({ sub: "user_x", name: "Tester", exp })}.sig`,
-      );
-    });
-
     // Configure the presign relay before the app boots.
     //
     // Define the global as NON-WRITABLE: a Vite dev server started with

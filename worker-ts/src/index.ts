@@ -2,8 +2,9 @@
 // Cloudflare Worker with Hono router
 //
 // 2026-09-28 review fixes wired here:
-// - W14: an exact-origin CORS allowlist with OPTIONS preflight answers
-//   (Bearer auth needs no cookies, so credentials stay disabled).
+// - W14: an exact-origin CORS allowlist with OPTIONS preflight answers.
+//   F3: the session is an HttpOnly cookie, so allowlisted origins get
+//   `Allow-Credentials: true` (always with the exact Origin, never `*`).
 // - W19: `/api/admin/users/:id/admin` matches the frontend call.
 // - W2: `/api/process` is admin-gated and returns 501 — the Rust
 //   counterpart was an unauthenticated R2-writing decode oracle.
@@ -15,7 +16,7 @@ import { getCatalog } from './catalog';
 import { presignUpload } from './presign';
 import { uploadComplete } from './upload_complete';
 import { updateMetadata } from './update_metadata';
-import { register, login, logout } from './login';
+import { register, login, logout, me } from './login';
 import {
   adminCheck,
   listUsers,
@@ -26,28 +27,19 @@ import {
   adminStats
 } from './admin';
 import { requireAdmin } from './admin_auth';
+import { isAllowedOrigin } from './auth';
 import { adminReport, runReport, sweepStaging, pruneD1 } from './report';
 
 const app = new Hono<{ Bindings: Env }>();
 
 // ── CORS (W14) ─────────────────────────────────────────────────────────────
 // Exact-match allowlist shared with the origin checker in auth.ts.
-const ALLOWED_ORIGINS = new Set([
-  'https://lowres.stream',
-  'https://www.lowres.stream',
-]);
-
 function corsHeaders(req: Request, env: Env): Record<string, string> {
   const origin = req.headers.get('Origin');
-  const allowed =
-    (origin && ALLOWED_ORIGINS.has(origin)) ||
-    (env.ENVIRONMENT === 'development' &&
-      (origin === 'http://localhost:5173' ||
-        origin === 'http://127.0.0.1:5173' ||
-        (env.DEV_ORIGIN && origin === env.DEV_ORIGIN)));
-  if (!origin || !allowed) return {};
+  if (!origin || !isAllowedOrigin(env, origin)) return {};
   return {
     'Access-Control-Allow-Origin': origin,
+    'Access-Control-Allow-Credentials': 'true',
     'Access-Control-Allow-Methods': 'GET, POST, PATCH, DELETE, OPTIONS',
     'Access-Control-Allow-Headers': 'Authorization, Content-Type',
     'Access-Control-Max-Age': '86400',
@@ -78,8 +70,9 @@ app.get('/api/catalog', async (c) => getCatalog(c.req.raw, c.env));
 app.post('/api/auth/register', async (c) => register(c.req.raw, c.env));
 app.post('/api/auth/login', async (c) => login(c.req.raw, c.env));
 app.post('/api/auth/logout', async (c) => logout(c.req.raw, c.env));
+app.get('/api/auth/me', async (c) => me(c.req.raw, c.env));
 
-// Upload endpoints (JWT-gated)
+// Upload endpoints (session-gated)
 app.post('/api/presign-upload', async (c) => presignUpload(c.req.raw, c.env));
 app.post('/api/upload-complete', async (c) => uploadComplete(c.req.raw, c.env));
 app.patch('/api/catalog/:key', async (c) => updateMetadata(c.req.raw, c.env, c.req.param()));
