@@ -18,6 +18,26 @@ version. (`zmbc-worker` — the retired Rust Cloudflare Worker — was removed
 
 ### Fixed
 
+- **Session cookie instead of localStorage.**
+  The Worker sets `__Host-zmbc_session` (HttpOnly, Secure, SameSite=Strict);
+  no token is readable by page JS any more. A cookie only authenticates an
+  unsafe method with an allowlisted `Origin`; CORS echoes the exact origin
+  with credentials. The SPA gets identity from `GET /api/auth/me`, logout is
+  server-side, the avatar is escaped. Users log in once again after the
+  upgrade. The HMAC key is cached per isolate and admin stats run
+  concurrently. The admin page read `is_admin` (the Worker sends `admin`),
+  so the badge and the revoke toggle never worked; fixed.
+- **Escaping and CSP (OPUS F-I, F-E, 2026-10-08).** `formatMeta` output is
+  escaped, pouët API fields are type-coerced, admin URLs encode the user id.
+  Cloudflare JS Detections (Bot Fight Mode) needs `'unsafe-inline'` or a
+  per-request nonce, neither possible for the static SPA: documented as
+  "turn Bot Fight Mode off"; the CSP stays strict.
+- **Streaming recompress, faster encoder (OPUS D7, P8, P11, 2026-10-08).**
+  `encode --from-zmbc` re-encodes GOP by GOP (peak RSS e.g. 2556 → 308 MB,
+  output byte-identical in 11/11 runs). The encoder compresses each GOP once
+  at the target level and runs the PNG-Sub trial at zstd 3: 25–40% faster,
+  frames bit-exact, size within +0.09%. The player decodes each GOP with its
+  own pixel format. The encoder wasm gets release LTO (−2.8% gzip).
 - **Low-severity OPUS items + GOP ceiling (2026-10-08).** CSP `script-src`
   drops `'unsafe-inline'` (F-E; the inline theme script is hash-pinned);
   thumbnail backgrounds set via `setProperty` (F-F); `gop-stats` finds the
