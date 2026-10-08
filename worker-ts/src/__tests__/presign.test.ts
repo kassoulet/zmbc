@@ -446,6 +446,23 @@ describe('presign thumbgrid targeting', () => {
     expect(res.status).toBe(400);
   });
 
+  it('issues a capped card-poster key beside the video', async () => {
+    const videoKey = keyFor(USER_A);
+    const { env } = setup({ routes: [granted()] });
+    const ok = await post(env, { filename: videoKey, file_size: 20_000, content_type: 'image/avif', kind: 'poster' });
+    expect(ok.res.status).toBe(200);
+    expect(ok.json.key).toBe(`${videoKey.slice(0, -'.zmbc'.length)}.thumb.avif`);
+    const big = await post(env, { filename: videoKey, file_size: 256 * 1024 + 1, content_type: 'image/avif', kind: 'poster' });
+    expect(big.res.status).toBe(400);
+    expect(big.json.error).toBe('poster too large');
+  });
+
+  it('refuses a poster for a video with no pending grant', async () => {
+    const { env } = setup({ routes: [{ match: SQL.pendingGrantForThumbgrid, rows: [] }] });
+    const { res } = await post(env, { filename: keyFor(USER_A), file_size: 8192, content_type: 'image/avif', kind: 'poster' });
+    expect(res.status).toBe(403);
+  });
+
   it('does not let a thumbgrid request write outside the namespace', async () => {
     const videoKey = keyFor(USER_A);
     const { env } = setup({ routes: [granted()] });

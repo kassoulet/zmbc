@@ -1,7 +1,7 @@
 /**
  * Worker upload path: with ZMBC_API_BASE_URL set, `#/upload` must use the
  * Worker contract (W18) — POST /api/presign-upload → PUT the bytes to the
- * presigned R2 URL → presign + PUT the thumbgrid → POST /api/upload-complete
+ * presigned R2 URL → presign + PUT the thumbgrid and card poster → POST /api/upload-complete
  * — and never touch the presigned-POST relay.
  *
  * Run:
@@ -50,13 +50,14 @@ test("uploads through the Worker presign + upload-complete API", async ({ page }
     const path = new URL(req.url()).pathname;
     const body = (req.postDataJSON?.() ?? {}) as Record<string, unknown>;
     if (path === "/api/presign-upload") {
-      calls.push(`presign:${body.content_type}`);
+      calls.push(`presign:${body.content_type}${body.kind ? `:${body.kind}` : ""}`);
       const avif = body.content_type === "image/avif";
+      const target = !avif ? "zmbc" : body.kind === "poster" ? "poster" : "grid";
       return route.fulfill({
         status: 200,
         contentType: "application/json",
         body: JSON.stringify({
-          url: `https://r2.example/${avif ? "grid" : "zmbc"}`,
+          url: `https://r2.example/${target}`,
           method: "PUT",
           key: KEY,
           headers: { "Content-Type": String(body.content_type) },
@@ -92,6 +93,9 @@ test("uploads through the Worker presign + upload-complete API", async ({ page }
     "PUT:/zmbc",
     "presign:image/avif",
     "PUT:/grid",
+    // the 320×240 card poster rides the same grant.
+    "presign:image/avif:poster",
+    "PUT:/poster",
     `complete:${KEY}`,
   ]);
 });

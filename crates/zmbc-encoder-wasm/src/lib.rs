@@ -539,6 +539,15 @@ pub fn render_zmbc_thumbgrid(zmbc_bytes: &[u8]) -> Result<Vec<u8>, JsValue> {
     thumbgrid::render_zmbc_thumbgrid(zmbc_bytes).map_err(|e| JsValue::from_str(&e))
 }
 
+/// Render the browse-card poster `<stem>.thumb.avif`: GOP
+/// `gop`'s keyframe (clamped to the last GOP) as a 320×240 4:3 AVIF
+/// (15–55 KB measured vs ~0.3–0.8 MB sheets), so browse cards never
+/// download the whole thumbgrid sheet.
+#[wasm_bindgen]
+pub fn render_zmbc_poster(zmbc_bytes: &[u8], gop: u32) -> Result<Vec<u8>, JsValue> {
+    thumbgrid::render_zmbc_poster(zmbc_bytes, gop).map_err(|e| JsValue::from_str(&e))
+}
+
 /// Quick check whether the supplied bytes appear to be a valid
 /// ZMBV-encoded AVI file. Returns `true` if the AVI header is readable
 /// and the video stream uses the ZMBV fourcc.

@@ -37,6 +37,10 @@ const GRID_COLS: u32 = 8;
 const CELL_W: u32 = 160;
 /// Cell height in pixels.
 const CELL_H: u32 = 120;
+/// Card poster size (4:3, 2× the 160×120 card box for 2× DPR) — MUST match
+/// `zmbc-encoder` `CARD_POSTER_W/H` and the wasm `render_zmbc_poster`.
+const POSTER_W: u32 = 320;
+const POSTER_H: u32 = 240;
 /// Maximum cells in the grid contact sheet. Beyond this many GOPs the grid
 /// keeps every Nth keyframe (see [`grid_stride`]) so the sheet never
 /// exceeds 64 cells — keeping the grid small for very long videos.
@@ -69,13 +73,24 @@ fn grid_cell_count(gop_count: u32) -> u32 {
 /// Render `<input>.zmbc` → `<output>.avif`: one 160×120 cell per sampled
 /// GOP keyframe, 8 columns, **at most 64 cells** (every GOP up to 64,
 /// every Nth beyond — see [`grid_stride`]).
-pub(crate) fn run_thumbgrid(input: &str, output: Option<&str>) -> Result<(), String> {
+///
+/// `poster` = `(path, gop)`: also write the browse-card poster
+/// (`<stem>.thumb.avif`, ) — GOP `gop`'s keyframe (clamped to the
+/// last GOP) stretched to the fixed 4:3 [`POSTER_W`]×[`POSTER_H`]. The
+/// keyframe is already decoded for the grid, so it costs one small encode.
+pub(crate) fn run_thumbgrid(
+    input: &str,
+    output: Option<&str>,
+    poster: Option<(&str, u32)>,
+) -> Result<(), String> {
     let file = File::open(input).map_err(|e| format!("cannot open '{input}': {e}"))?;
     let mut reader = SeekableZmbcReader::new(file).map_err(|e| format!("invalid .zmbc: {e}"))?;
     let header = reader.header().clone();
 
     // ── Pass 1: extract one keyframe cell per GOP ────────────────────
     let mut cells: Vec<Vec<u8>> = Vec::new();
+    let mut poster_px: Option<Vec<u8>> = None;
+    let mut last_frame = None;
 
     let mut gop_index: usize = 0;
     while let Some(block) = reader
@@ -132,11 +147,24 @@ pub(crate) fn run_thumbgrid(input: &str, output: Option<&str>) -> Result<(), Str
         }
 
         cells.push(cell);
+        if poster.is_some_and(|(_, gop)| gop as usize == gop_index) {
+            poster_px = Some(poster_pixels(&df));
+        }
+        last_frame = Some(df);
         gop_index += 1;
     }
 
     if cells.is_empty() {
         return Err("no GOPs found — nothing to thumbnail".to_string());
+    }
+    if let Some((poster_path, _)) = poster {
+        let px = match poster_px {
+            Some(px) => px,
+            None => poster_pixels(last_frame.as_ref().expect("cells is non-empty")),
+        };
+        let avif = crate::render::encode_avif(&px, POSTER_W, POSTER_H)
+            .map_err(|e| format!("AVIF poster encode: {e}"))?;
+        std::fs::write(poster_path, &avif).map_err(|e| format!("write {poster_path}: {e}"))?;
     }
 
     // ── Cap: keep at most 64 cells ───────────────────────────────────
@@ -207,6 +235,17 @@ pub(crate) fn run_thumbgrid(input: &str, output: Option<&str>) -> Result<(), Str
         CELL_H
     );
     Ok(())
+}
+
+/// card poster: the keyframe stretched to the fixed 4:3 poster size.
+fn poster_pixels(df: &zmbc_core::DecodedFrame) -> Vec<u8> {
+    crate::render::stretch_to_cell(
+        &df.pixels,
+        df.width as u32,
+        df.height as u32,
+        POSTER_W,
+        POSTER_H,
+    )
 }
 
 /// Default output path: `<input-stem>-thumbgrid.avif`.
@@ -362,7 +401,7 @@ mod tests {
         let out = dir.join("zmbc-thumbgrid-cap.avif");
         let out_str = out.to_str().unwrap().to_string();
 
-        let result = run_thumbgrid(src.to_str().unwrap(), Some(&out_str));
+        let result = run_thumbgrid(src.to_str().unwrap(), Some(&out_str), None);
         assert!(result.is_ok(), "thumbgrid should succeed: {result:?}");
 
         let avif = std::fs::read(&out).unwrap();
@@ -391,7 +430,7 @@ mod tests {
         let out = dir.join("zmbc-thumbgrid-out.avif");
         let out_str = out.to_str().unwrap().to_string();
 
-        let result = run_thumbgrid(src.to_str().unwrap(), Some(&out_str));
+        let result = run_thumbgrid(src.to_str().unwrap(), Some(&out_str), None);
         assert!(result.is_ok(), "thumbgrid should succeed: {result:?}");
 
         let avif = std::fs::read(&out).unwrap();
@@ -424,7 +463,7 @@ mod tests {
         let out = dir.join("zmbc-thumbgrid-all.avif");
         let out_str = out.to_str().unwrap().to_string();
 
-        let result = run_thumbgrid(src.to_str().unwrap(), Some(&out_str));
+        let result = run_thumbgrid(src.to_str().unwrap(), Some(&out_str), None);
         assert!(
             result.is_ok(),
             "thumbgrid with all GOPs should succeed: {result:?}"
@@ -440,6 +479,39 @@ mod tests {
     }
 
     #[test]
+    fn thumbgrid_writes_requested_gop_poster_at_320x240() {
+        let bytes = build_gop_fixture(3);
+        let dir = std::env::temp_dir();
+        let src = dir.join("zmbc-thumbgrid-poster.zmbc");
+        std::fs::write(&src, &bytes).unwrap();
+        let out = dir.join("zmbc-thumbgrid-poster-grid.avif");
+        let out_str = out.to_str().unwrap().to_string();
+        let mut posters = Vec::new();
+        for gop in [0u32, 2, 99] {
+            // 99 is past the end: clamps to the last GOP.
+            let poster = dir.join(format!("zmbc-thumbgrid-poster-{gop}.thumb.avif"));
+            let poster_str = poster.to_str().unwrap().to_string();
+            run_thumbgrid(
+                src.to_str().unwrap(),
+                Some(&out_str),
+                Some((&poster_str, gop)),
+            )
+            .unwrap();
+            let avif = std::fs::read(&poster).unwrap();
+            assert_eq!(avif_grid_dims(&avif), Some((320, 240)), "gop {gop}");
+            std::fs::remove_file(&poster).ok();
+            posters.push(avif);
+        }
+        assert_ne!(posters[0], posters[1], "poster must show the requested GOP");
+        assert_eq!(
+            posters[1], posters[2],
+            "past-the-end clamps to the last GOP"
+        );
+        std::fs::remove_file(&src).ok();
+        std::fs::remove_file(&out).ok();
+    }
+
+    #[test]
     fn thumbgrid_rejects_empty_input_file() {
         let dir = std::env::temp_dir();
         let src = dir.join("zmbc-thumbgrid-empty.zmbc");
@@ -447,7 +519,7 @@ mod tests {
         let out = dir.join("zmbc-thumbgrid-empty.avif");
         let out_str = out.to_str().unwrap().to_string();
 
-        let result = run_thumbgrid(src.to_str().unwrap(), Some(&out_str));
+        let result = run_thumbgrid(src.to_str().unwrap(), Some(&out_str), None);
         assert!(result.is_err(), "empty file must fail");
 
         std::fs::remove_file(&src).ok();

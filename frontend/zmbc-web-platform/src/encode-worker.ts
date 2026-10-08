@@ -15,11 +15,13 @@
  *                     (direct uploads — the transcode flow renders the grid
  *                     inside the same wasm call below).
  *   Worker → Main:  { type: "progress", progress, phase?: "audio" | "mux" }
- *   Worker → Main:  { type: "result", zmbcBytes, thumbgridBytes? }
+ *   Worker → Main:  { type: "result", zmbcBytes, thumbgridBytes?, posterBytes? }
  *                                                       — success; the
  *                     per-GOP AVIF contact sheet (real AVIF via Rust ravif,
  *                     never canvas) rides along when rendering succeeded
- *   Worker → Main:  { type: "thumbgridResult", thumbgridBytes }
+ *   Worker → Main:  { type: "thumbgridResult", thumbgridBytes, posterBytes }
+ *                     (posterBytes: the 320×240 `<stem>.thumb.avif` browse-
+ *                     card poster of GOP 0, — null when it failed)
  *   Worker → Main:  { type: "thumbgridError", message }
  *   Worker → Main:  { type: "error", message }           — failure
  *
@@ -67,6 +69,17 @@ async function encoderModule(): Promise<any> {
   return mod;
 }
 
+/** the browse-card poster (GOP 0 — a fresh upload has no
+ *  thumbnail selection yet). Best-effort, like the grid. */
+function renderPoster(mod: any, zmbcBytes: Uint8Array): Uint8Array | null {
+  try {
+    return mod.render_zmbc_poster(zmbcBytes, 0) as Uint8Array;
+  } catch (e: any) {
+    console.warn("[encode-worker] Poster generation failed (non-fatal):", e?.message ?? String(e));
+    return null;
+  }
+}
+
 /**
  * Render a per-GOP AVIF contact sheet from an already-encoded .zmbc via
  * the Rust `render_zmbc_thumbgrid` (ravif — real AVIF in every browser,
@@ -87,7 +100,11 @@ async function handleThumbgridRequest(zmbcBytes: Uint8Array | undefined): Promis
     const mod = await encoderModule();
     const grid = mod.render_zmbc_thumbgrid(zmbcBytes);
     dbg(`[encode-worker] Thumbgrid rendered: ${grid.length.toLocaleString()} bytes AVIF`);
-    self.postMessage({ type: "thumbgridResult", thumbgridBytes: grid as Uint8Array });
+    self.postMessage({
+      type: "thumbgridResult",
+      thumbgridBytes: grid as Uint8Array,
+      posterBytes: renderPoster(mod, zmbcBytes),
+    });
   } catch (e: any) {
     console.error("[encode-worker] Thumbgrid generation failed:", e?.message ?? String(e));
     self.postMessage({ type: "thumbgridError", message: e?.message ?? String(e) });
@@ -210,7 +227,7 @@ self.onmessage = async (e: MessageEvent) => {
 
     // Transfer the result buffer to avoid copying back to the main thread.
     self.postMessage(
-      { type: "result", zmbcBytes: result, thumbgridBytes },
+      { type: "result", zmbcBytes: result, thumbgridBytes, posterBytes: renderPoster(mod, result) },
       { transfer: [result.buffer as ArrayBuffer] },
     );
   } catch (e: any) {

@@ -17,7 +17,7 @@
 //   `rank_status` / `uploader` / arbitrary `thumbnail`; visibility is an
 //   enum; catalog + meta are written in one `db.batch`.
 
-import { Env, jsonResponse, nowSecs, durationMS, MAX_UPLOAD_BYTES, MAX_THUMBGRID_BYTES, stagingKey } from './utils';
+import { Env, jsonResponse, nowSecs, durationMS, MAX_UPLOAD_BYTES, MAX_THUMBGRID_BYTES, MAX_POSTER_BYTES, posterKey, stagingKey } from './utils';
 import { authenticate, verifyCSRF } from './auth';
 import { metadataError, readJsonObject } from './metadata';
 
@@ -304,9 +304,11 @@ export async function uploadComplete(req: Request, env: Env): Promise<Response> 
   const staged = stagingKey(body.key, prefix);
   const finalGrid = `${body.key.slice(0, -'.zmbc'.length)}-thumbgrid.avif`;
   const stagedGrid = stagingKey(finalGrid, prefix);
+  const finalPoster = posterKey(body.key);
+  const stagedPoster = stagingKey(finalPoster, prefix);
   // S1: a rejected upload is deleted, never left on the public bucket.
   const reject = async (status: number, payload: unknown): Promise<Response> => {
-    await Promise.allSettled([bucket.delete(staged), bucket.delete(stagedGrid)]);
+    await Promise.allSettled([bucket.delete(staged), bucket.delete(stagedGrid), bucket.delete(stagedPoster)]);
     return jsonResponse(status, payload);
   };
 
@@ -372,6 +374,14 @@ export async function uploadComplete(req: Request, env: Env): Promise<Response> 
       httpMetadata: { contentType: 'image/avif', cacheControl: MEDIA_CACHE_CONTROL },
     });
     thumbnail = finalGrid;
+  }
+  // the browse-card poster. Optional — browse falls back to the
+  // grid when it 404s — and size-capped like the grid.
+  const poster = await bucket.get(stagedPoster);
+  if (poster && 'body' in poster && poster.size <= MAX_POSTER_BYTES) {
+    await bucket.put(finalPoster, await r2Body(poster), {
+      httpMetadata: { contentType: 'image/avif', cacheControl: MEDIA_CACHE_CONTROL },
+    });
   }
 
   // Derive a display uploader from the token's own identity — never accept
@@ -462,10 +472,10 @@ export async function uploadComplete(req: Request, env: Env): Promise<Response> 
     // Logged (visible in `wrangler tail`), never echoed — D1 messages leak schema.
     console.error('upload-complete catalog write failed', body.key, e);
     // Unpublish; staging stays so the client can simply retry.
-    await Promise.allSettled([bucket.delete(body.key), bucket.delete(finalGrid)]);
+    await Promise.allSettled([bucket.delete(body.key), bucket.delete(finalGrid), bucket.delete(finalPoster)]);
     return jsonResponse(500, { error: 'catalog write failed' });
   }
-  await Promise.allSettled([bucket.delete(staged), bucket.delete(stagedGrid)]);
+  await Promise.allSettled([bucket.delete(staged), bucket.delete(stagedGrid), bucket.delete(stagedPoster)]);
 
   const response: UploadCompleteResponse = {
     key: body.key,

@@ -577,6 +577,16 @@ describe("loadServerThumbgrid", () => {
     );
   }
 
+  it("skips the HEAD probe with probe: false (browse cards, )", async () => {
+    stubGridPresent();
+    const grid = await loadServerThumbgrid("https://x.example/np-thumbgrid.avif", {
+      gopCount: 3,
+      probe: false,
+    });
+    expect(grid?.thumbCount).toBe(3);
+    expect(vi.mocked(globalThis.fetch)).not.toHaveBeenCalled();
+  });
+
   it("builds a fixed 8-col grid from gopCount (no layout.json fetch)", async () => {
     stubGridPresent();
     const grid = await loadServerThumbgrid("https://x.example/v-thumbgrid.avif", {

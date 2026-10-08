@@ -76,7 +76,7 @@ vi.mock("zmbc-web-player-shared/decoder", () => ({
 
 // ── Imports ────────────────────────────────────────────────────────
 
-import { renderBrowse, BROWSE_PAGE_SIZE } from "../src/browse";
+import { renderBrowse, BROWSE_PAGE_SIZE, loadSheet, SheetPrefetcher } from "../src/browse";
 import { resetBrowsePreferences } from "zmbc-web-player-shared/user-preferences";
 
 // ── Helpers ────────────────────────────────────────────────────────
@@ -102,9 +102,9 @@ beforeEach(() => {
   // test (e.g. the multi-platform suite) cannot leak into the next test's
   // restore + applyFilters pass.
   resetBrowsePreferences();
-  // Cards render metadata straight from the manifest entry; the only network
-  // activity is the thumbgrid HEAD probe (mocked per-describe). Stub fetch
-  // so unit tests never touch the network.
+  // Cards render metadata straight from the manifest entry; thumbnails are
+  // <img>/Image loads (no fetch — dropped the HEAD probe). Stub
+  // fetch so unit tests never touch the network.
   vi.stubGlobal("fetch", vi.fn().mockResolvedValue({ ok: false }));
 });
 
@@ -639,20 +639,26 @@ describe("thumbgrid card display", () => {
   const GOP_COUNT = 10;
   const FRAME_COUNT = 1000;
 
+  /** `new Image()` double: records every sheet load; tests settle it. */
+  class FakeImage {
+    static made: FakeImage[] = [];
+    onload: (() => void) | null = null;
+    onerror: (() => void) | null = null;
+    decoding = "";
+    attrs: Record<string, string> = {};
+    src = "";
+    constructor() { FakeImage.made.push(this); }
+    setAttribute(k: string, v: string) { this.attrs[k] = v; }
+    decode() { return Promise.resolve(); }
+  }
+  const sheetLoads = (url: string) => FakeImage.made.filter((i) => i.src === url);
+
   let fetchMock: ReturnType<typeof vi.fn>;
 
   beforeEach(() => {
-    // The loader only HEAD-probes the grid AVIF (fixed geometry); no
-    // .layout.json is ever fetched.
-    fetchMock = vi.fn(async (url: string, init?: RequestInit) => {
-      if (init?.method === "HEAD") {
-        return { ok: true };
-      }
-      if (url.includes(".meta.json")) {
-        return { ok: false };
-      }
-      return { ok: false };
-    });
+    FakeImage.made = [];
+    vi.stubGlobal("Image", FakeImage);
+    fetchMock = vi.fn(async () => ({ ok: false }));
     vi.stubGlobal("fetch", fetchMock);
   });
 
@@ -660,12 +666,10 @@ describe("thumbgrid card display", () => {
     vi.unstubAllGlobals();
   });
 
-  // Each test uses a DISTINCT video URL: the thumbgrid + keyframe lookups
-  // are memoized per-URL module-level caches, so sharing a URL across tests
-  // with different fetch mocks would serve a stale cached promise.
+  // Each test uses DISTINCT URLs: the grid + sheet caches are module-level.
   async function renderThumbgridCard(
     thumbnail: string,
-    url = "https://x.com/v1.zmbc",
+    url: string,
     extra: Record<string, unknown> = {},
   ) {
     loadManifest.mockResolvedValue({
@@ -675,79 +679,170 @@ describe("thumbgrid card display", () => {
         gopCount: GOP_COUNT, frameCount: FRAME_COUNT, ...extra,
       }],
     });
+    document.body.innerHTML = ""; // views resolve ids document-wide
     const c = makeContainer();
     renderBrowse(c);
     await flush(6);
-    return c;
+    const card = c.querySelector(".card") as HTMLElement;
+    const thumb = c.querySelector(".card-thumb") as HTMLElement;
+    const poster = thumb.querySelector("img.card-poster") as HTMLImageElement | null;
+    return { c, card, thumb, poster };
   }
 
-  it("shows the FIRST cell by default (no keyframe configured)", async () => {
-    const c = await renderThumbgridCard("https://x.com/v-thumbgrid.avif", "https://x.com/v1.zmbc");
-    const thumb = c.querySelector(".card-thumb.thumbgrid") as HTMLElement;
-    expect(thumb).not.toBeNull();
+  it("shows the poster <img> and loads neither the sheet nor a HEAD probe", async () => {
+    const { thumb, poster } = await renderThumbgridCard("https://x.com/p1-thumbgrid.avif", "https://x.com/p1.zmbc");
+    expect(poster?.getAttribute("src")).toBe("https://x.com/p1.thumb.avif");
+    expect(poster?.getAttribute("loading")).toBe("lazy");
+    expect(poster?.getAttribute("decoding")).toBe("async");
+    expect([poster?.getAttribute("width"), poster?.getAttribute("height")]).toEqual(["320", "240"]);
+    expect(thumb.getAttribute("style")).toBeNull(); // no inline url() (F-F)
+    expect(FakeImage.made).toHaveLength(0);
+    expect(fetchMock).not.toHaveBeenCalled();
+  });
+
+  it("starts the sheet on pointerenter, keeps the poster until it decodes, then scrubs", async () => {
+    const sheet = "https://x.com/p2-thumbgrid.avif";
+    const { card, thumb } = await renderThumbgridCard(sheet, "https://x.com/p2.zmbc");
+    card.getBoundingClientRect = () =>
+      ({ left: 0, top: 0, width: 200, height: 100, right: 200, bottom: 100 } as DOMRect);
+
+    card.dispatchEvent(new Event("pointerenter"));
+    expect(sheetLoads(sheet)).toHaveLength(1); // before any pointermove
+    card.dispatchEvent(new MouseEvent("mousemove", { clientX: 130, clientY: 10 }));
+    expect(thumb.classList.contains("scrubbing")).toBe(false); // poster stays
+    expect(thumb.style.backgroundImage).toBe("");
+
+    sheetLoads(sheet)[0].onload!();
+    await flush(4);
+    expect(thumb.style.backgroundImage).toContain("p2-thumbgrid.avif");
     // 10 cells → 8 cols × 2 rows → 800% × 200% sheet; first cell at 0% 0%.
     expect(thumb.style.backgroundSize).toBe("800% 200%");
     expect(thumb.style.backgroundPosition).toBe("0% 0%");
-  });
 
-  it("shows the cell for the configured thumbnailKeyframe", async () => {
-    // GOP 3 covers frames 300-399 → cell col 3, row 0 → 3/7 → 42.857% 0%.
-    const c = await renderThumbgridCard(
-      "https://x.com/v-thumbgrid.avif", "https://x.com/v2.zmbc",
-      { thumbnailKeyframe: 350 },
-    );
-    const thumb = c.querySelector(".card-thumb.thumbgrid") as HTMLElement;
-    expect(thumb.style.backgroundPosition).toBe(`${(3 / 7) * 100}% 0%`);
-  });
-
-  it("shows the cell for the configured thumbnailGop (preferred over keyframe)", async () => {
-    // `thumbnailGop` maps 1:1 to a cell — GOP 5 → col 5, row 0 → 5/7 →
-    // 71.43% 0% — and wins over a legacy `thumbnailKeyframe`.
-    const c = await renderThumbgridCard(
-      "https://x.com/v-thumbgrid.avif", "https://x.com/v4.zmbc",
-      { thumbnailGop: 5, thumbnailKeyframe: 999 },
-    );
-    const thumb = c.querySelector(".card-thumb.thumbgrid") as HTMLElement;
-    expect(thumb.style.backgroundPosition).toBe(`${(5 / 7) * 100}% 0%`);
-  });
-
-  it("scrubs to a cell matching the horizontal hover position", async () => {
-    const c = await renderThumbgridCard("https://x.com/v-thumbgrid.avif", "https://x.com/v3.zmbc");
-    const thumb = c.querySelector(".card-thumb.thumbgrid") as HTMLElement;
-    const card = c.querySelector(".card") as HTMLElement;
-
-    // 1000 total frames, 100 per GOP. Hover at 65% width → frame 649 →
-    // GOP 6 (frames 600-699) → col 6, row 0 → 6/7 → 85.714% 0%.
-    card.getBoundingClientRect = () =>
-      ({ left: 0, top: 0, width: 200, height: 100, right: 200, bottom: 100 } as DOMRect);
+    // Hover at 65% width → frame 649 → GOP 6 → col 6 → 6/7 → 85.714% 0%.
     card.dispatchEvent(new MouseEvent("mousemove", { clientX: 130, clientY: 10 }));
+    expect(thumb.classList.contains("scrubbing")).toBe(true);
     expect(thumb.style.backgroundPosition).toBe(`${(6 / 7) * 100}% 0%`);
-
-    // mouseleave restores the default (first) cell.
     card.dispatchEvent(new MouseEvent("mouseleave"));
+    expect(thumb.classList.contains("scrubbing")).toBe(false);
     expect(thumb.style.backgroundPosition).toBe("0% 0%");
   });
 
-  it("falls back to whole-image cover when the grid is missing (404)", async () => {
-    fetchMock.mockImplementation(async () => ({ ok: false }));
-    const c = await renderThumbgridCard("https://x.com/plain.png", "https://x.com/plain.zmbc");
-    const thumb = c.querySelector(".card-thumb.thumbgrid") as HTMLElement;
-    // No grid: element keeps the CSS default (cover of whole image) and
-    // no cell sizing is applied.
-    expect(thumb.style.backgroundSize).toBe("");
-    expect(thumb.style.backgroundPosition).toBe("");
+  it("never fetches the same sheet twice (hover, focus, prefetch)", async () => {
+    const sheet = "https://x.com/p3-thumbgrid.avif";
+    const { card } = await renderThumbgridCard(sheet, "https://x.com/p3.zmbc");
+    card.dispatchEvent(new Event("pointerenter"));
+    card.dispatchEvent(new Event("focus"));
+    card.dispatchEvent(new Event("pointerenter"));
+    void loadSheet(sheet, true); // an idle prefetch of the same sheet
+    expect(sheetLoads(sheet)).toHaveLength(1);
   });
 
-  it("falls back to whole-image cover when the entry has no gopCount", async () => {
-    // Distinct thumbnail URL (the per-URL grid cache would otherwise
-    // serve the grid built by an earlier test).
-    const c = await renderThumbgridCard(
-      "https://x.com/nogop-thumbgrid.avif",
-      "https://x.com/nogop.zmbc",
-      { gopCount: undefined },
-    );
-    const thumb = c.querySelector(".card-thumb.thumbgrid") as HTMLElement;
+  it("uses the configured thumbnailGop / thumbnailKeyframe as the default cell", async () => {
+    for (const [i, extra, col] of [
+      [4, { thumbnailGop: 5, thumbnailKeyframe: 999 }, 5], // GOP wins over keyframe
+      [5, { thumbnailKeyframe: 350 }, 3], // frame 350 → GOP 3
+    ] as const) {
+      const sheet = `https://x.com/p${i}-thumbgrid.avif`;
+      const { card, thumb } = await renderThumbgridCard(sheet, `https://x.com/p${i}.zmbc`, extra);
+      card.dispatchEvent(new Event("pointerenter"));
+      sheetLoads(sheet)[0].onload!();
+      await flush(4);
+      expect(thumb.style.backgroundPosition).toBe(`${(col / 7) * 100}% 0%`);
+    }
+  });
+
+  it("falls back poster → sheet → placeholder", async () => {
+    const sheet = "https://x.com/p6-thumbgrid.avif";
+    const { thumb, poster } = await renderThumbgridCard(sheet, "https://x.com/p6.zmbc");
+    poster!.dispatchEvent(new Event("error")); // legacy: no poster yet
+    expect(thumb.querySelector("img")).toBeNull();
+    sheetLoads(sheet)[0].onload!();
+    await flush(4);
+    expect(thumb.style.backgroundSize).toBe("800% 200%");
+    expect(thumb.classList.contains("thumbgrid")).toBe(true);
+
+    const missing = "https://x.com/p7-thumbgrid.avif";
+    const r = await renderThumbgridCard(missing, "https://x.com/p7.zmbc");
+    r.poster!.dispatchEvent(new Event("error"));
+    sheetLoads(missing)[0].onerror!();
+    await flush(4);
+    expect(r.thumb.classList.contains("placeholder")).toBe(true);
+    expect(fetchMock).not.toHaveBeenCalled(); // no HEAD probe anywhere
+  });
+
+  it("legacy entry without gopCount shows the whole sheet (no cell sizing)", async () => {
+    const sheet = "https://x.com/p8-thumbgrid.avif";
+    const { thumb, poster } = await renderThumbgridCard(sheet, "https://x.com/p8.zmbc", { gopCount: undefined });
+    poster!.dispatchEvent(new Event("error"));
+    sheetLoads(sheet)[0].onload!();
+    await flush(4);
+    expect(thumb.style.backgroundImage).toContain("p8-thumbgrid.avif");
     expect(thumb.style.backgroundSize).toBe("");
+  });
+
+  describe("SheetPrefetcher", () => {
+    let ioCallback: IntersectionObserverCallback | null;
+    let idleQueue: Array<() => void>;
+    const runIdle = async () => {
+      while (idleQueue.length) idleQueue.shift()!();
+      await flush(4);
+    };
+    const see = (el: Element, isIntersecting: boolean) =>
+      ioCallback!([{ target: el, isIntersecting } as IntersectionObserverEntry], {} as IntersectionObserver);
+
+    beforeEach(() => {
+      ioCallback = null;
+      idleQueue = [];
+      vi.stubGlobal("IntersectionObserver", class {
+        constructor(cb: IntersectionObserverCallback) { ioCallback = cb; }
+        observe() {}
+        disconnect() {}
+      });
+      vi.stubGlobal("requestIdleCallback", (fn: () => void) => idleQueue.push(fn));
+    });
+    afterEach(() => {
+      Object.defineProperty(navigator, "connection", { value: undefined, configurable: true });
+    });
+
+    it("prefetches in-viewport sheets at low priority, at most 2 at a time", async () => {
+      const pf = new SheetPrefetcher();
+      const els = [0, 1, 2, 3].map(() => document.createElement("div"));
+      els.forEach((el, i) => pf.observe(el, `https://x.com/q${i}-thumbgrid.avif`));
+      els.forEach((el) => see(el, true));
+      await runIdle();
+      expect(FakeImage.made.map((i) => i.src)).toEqual([
+        "https://x.com/q0-thumbgrid.avif", "https://x.com/q1-thumbgrid.avif",
+      ]);
+      expect(FakeImage.made[0].attrs.fetchpriority).toBe("low");
+      see(els[3], false); // left the viewport while queued → skipped
+      FakeImage.made[0].onload!();
+      await flush(4);
+      await runIdle();
+      expect(FakeImage.made.map((i) => i.src)).toEqual([
+        "https://x.com/q0-thumbgrid.avif", "https://x.com/q1-thumbgrid.avif", "https://x.com/q2-thumbgrid.avif",
+      ]);
+      pf.stop(); // __browseCleanup: queued work is dropped
+      FakeImage.made[1].onload!();
+      await flush(4);
+      await runIdle();
+      expect(FakeImage.made).toHaveLength(3);
+    });
+
+    it("does nothing on Save-Data or slow connections", async () => {
+      for (const connection of [{ saveData: true }, { effectiveType: "3g" }, { effectiveType: "2g" }]) {
+        Object.defineProperty(navigator, "connection", { value: connection, configurable: true });
+        expect(SheetPrefetcher.allowed()).toBe(false);
+        ioCallback = null;
+        const pf = new SheetPrefetcher();
+        pf.observe(document.createElement("div"), "https://x.com/slow-thumbgrid.avif");
+        expect(ioCallback).toBeNull(); // no observer at all
+        await runIdle();
+      }
+      expect(FakeImage.made).toHaveLength(0);
+      Object.defineProperty(navigator, "connection", { value: { effectiveType: "4g" }, configurable: true });
+      expect(SheetPrefetcher.allowed()).toBe(true);
+    });
   });
 });
 

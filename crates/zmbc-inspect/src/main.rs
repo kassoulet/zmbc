@@ -72,6 +72,13 @@ enum Commands {
         /// Output AVIF grid path. Defaults to `<input-stem>-thumbgrid.avif`.
         #[arg(short, long)]
         output: Option<String>,
+        /// Also write the 320×240 browse-card poster (`<stem>.thumb.avif`)
+        /// of GOP `--poster-gop`'s keyframe to this path.
+        #[arg(long)]
+        poster: Option<String>,
+        /// GOP shown by `--poster` (clamped to the last GOP).
+        #[arg(long, default_value_t = 0)]
+        poster_gop: u32,
     },
 }
 
@@ -100,7 +107,16 @@ fn run(cli: &Cli) -> Result<(), String> {
             }
         }
         Commands::Validate { input, verbose } => validate::run_validate(input, *verbose),
-        Commands::Thumbgrid { input, output } => thumbgrid::run_thumbgrid(input, output.as_deref()),
+        Commands::Thumbgrid {
+            input,
+            output,
+            poster,
+            poster_gop,
+        } => thumbgrid::run_thumbgrid(
+            input,
+            output.as_deref(),
+            poster.as_deref().map(|p| (p, *poster_gop)),
+        ),
     }
 }
 

@@ -622,4 +622,25 @@ describe('upload-complete publish metadata', () => {
     }
     expect(MEDIA_CACHE_CONTROL).not.toContain('immutable'); // recompress rewrites keys in place
   });
+
+  it('publishes the card poster with the media Cache-Control, and drops an oversized one', async () => {
+    const poster = `${key.slice(0, -'.zmbc'.length)}.thumb.avif`;
+    const stagedPoster = stagingKey(poster, 'lowres-stream/');
+    for (const [size, published] of [[3, true], [256 * 1024 + 1, false]] as const) {
+      const { env, bucket } = setup({
+        routes: happyRoutes(),
+        objects: { ...objectsFor(key), [stagedPoster]: new Uint8Array(size) },
+      });
+      const puts = new Map<string, unknown>();
+      const put = bucket.put.bind(bucket);
+      bucket.put = (k, b, o) => (puts.set(k, o), put(k, b, o));
+      expect((await complete(env, { key, title: 'x' })).res.status).toBe(200);
+      if (published) {
+        expect(puts.get(poster)).toMatchObject({ httpMetadata: { contentType: 'image/avif', cacheControl: MEDIA_CACHE_CONTROL } });
+      } else {
+        expect(puts.has(poster), `size ${size}`).toBe(false);
+      }
+      expect(await bucket.get(stagedPoster), 'staging is cleaned up').toBeNull();
+    }
+  });
 });

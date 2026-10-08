@@ -170,9 +170,10 @@ async function loadThumbnail(url: string, imgEl: HTMLImageElement): Promise<Zmbc
 const _thumbgridCache = new Map<string, Promise<ThumbnailGrid | null>>();
 
 /**
- * Fetch + size the thumbgrid for a thumbnail URL (memoized per URL).
- * Returns null when the thumbnail is not a thumbgrid (no grid file, or
- * the entry carries no `gopCount` to size the fixed 8-col geometry).
+ * Size the thumbgrid for a thumbnail URL (memoized per URL). No network:
+ * the geometry derives from the manifest `gopCount` (probe: false — the
+ * sheet itself loads on demand via {@link loadSheet}, ). Returns
+ * null when the entry carries no `gopCount`.
  */
 async function loadThumbgrid(
   thumbUrl: string,
@@ -183,10 +184,120 @@ async function loadThumbgrid(
     cached = loadServerThumbgrid(thumbUrl, {
       gopCount: entry.gopCount,
       frameCount: entry.frameCount,
+      probe: false,
     });
     _thumbgridCache.set(thumbUrl, cached);
   }
   return cached;
+}
+
+// ── Sheet loading ────────────────────────────────────────────
+//
+// A card shows its small `<stem>.thumb.avif` poster; the whole sheet
+// (~56× the pixels) loads only when the card is about to be scrubbed —
+// on pointerenter/focus, or idle-prefetched for cards in the viewport.
+// One fetch per sheet URL, ever: hover and prefetch share `_sheetCache`.
+
+/** Sheet URL → resolves true once loaded AND decoded (false on error). */
+const _sheetCache = new Map<string, Promise<boolean>>();
+
+/** Load + decode a sheet once (memoized). `low` marks idle prefetches. */
+export function loadSheet(url: string, low = false): Promise<boolean> {
+  let p = _sheetCache.get(url);
+  if (!p) {
+    const img = new Image();
+    img.decoding = "async";
+    if (low) img.setAttribute("fetchpriority", "low");
+    p = new Promise<boolean>((resolve) => {
+      img.onload = () => resolve(true);
+      img.onerror = () => resolve(false);
+      img.src = url;
+    }).then((ok) =>
+      // Decode off the critical path so the first scrub frame never
+      // stutters; a decode() failure on a loaded image still shows it.
+      ok && typeof img.decode === "function" ? img.decode().then(() => true, () => true) : ok,
+    );
+    _sheetCache.set(url, p);
+  }
+  return p;
+}
+
+/** Idle prefetch of in-viewport sheets: ≤ 2 in flight, low priority,
+ *  never on Save-Data / slow links. One instance per rendered browse view
+ *  (`__browseCleanup` stops it). */
+export class SheetPrefetcher {
+  static readonly MAX_CONCURRENT = 2;
+  private queue: string[] = [];
+  private active = 0;
+  private stopped = false;
+  private observer: IntersectionObserver | null = null;
+  private urls = new WeakMap<Element, string>();
+
+  constructor() {
+    if (!SheetPrefetcher.allowed() || typeof IntersectionObserver === "undefined") return;
+    this.observer = new IntersectionObserver((entries) => {
+      for (const e of entries) {
+        const url = this.urls.get(e.target);
+        if (!url) continue;
+        if (e.isIntersecting) this.enqueue(url);
+        else this.queue = this.queue.filter((u) => u !== url); // left the viewport
+      }
+    });
+  }
+
+  /** Save-Data or a slow effective connection disables prefetch. */
+  static allowed(): boolean {
+    const c = (navigator as any).connection;
+    if (!c) return true;
+    return !c.saveData && !["slow-2g", "2g", "3g"].includes(c.effectiveType);
+  }
+
+  /** Watch a card; its sheet is queued while it intersects the viewport. */
+  observe(el: Element, url: string): void {
+    if (!this.observer) return;
+    this.urls.set(el, url);
+    this.observer.observe(el);
+  }
+
+  stop(): void {
+    this.stopped = true;
+    this.queue = [];
+    this.observer?.disconnect();
+  }
+
+  private enqueue(url: string): void {
+    if (this.stopped || _sheetCache.has(url) || this.queue.includes(url)) return;
+    this.queue.push(url);
+    this.pump();
+  }
+
+  private pump(): void {
+    if (this.stopped || this.active >= SheetPrefetcher.MAX_CONCURRENT || !this.queue.length) return;
+    this.active++;
+    idle(() => {
+      const url = this.queue.shift();
+      const done = () => {
+        this.active--;
+        this.pump();
+      };
+      if (this.stopped || !url) return done();
+      loadSheet(url, true).then(done);
+    });
+  }
+}
+
+/** requestIdleCallback with a setTimeout fallback (Safari). */
+function idle(fn: () => void): void {
+  if (typeof requestIdleCallback === "function") requestIdleCallback(fn, { timeout: 2000 });
+  else setTimeout(fn, 200);
+}
+
+/** The view's prefetcher (set by renderBrowse, stopped by its cleanup). */
+let _prefetcher: SheetPrefetcher | null = null;
+
+/** Browse-card poster URL: `<stem>.thumb.avif` beside the `.zmbc`. */
+function posterUrl(entry: ManifestEntry): string | null {
+  return /\.zmbc$/i.test(entry.url) ? entry.url.replace(/\.zmbc$/i, ".thumb.avif") : null;
 }
 
 /** CSS `background-size` (percent) so each cell fills the element exactly. */
@@ -201,10 +312,18 @@ function thumbgridCellPosition(grid: ThumbnailGrid, cell: { col: number; row: nu
   return `${x}% ${y}%`;
 }
 
+/** Turn a card thumb into the "▶" placeholder (poster and sheet failed). */
+function showPlaceholder(thumbEl: HTMLElement): void {
+  thumbEl.className = "card-thumb placeholder";
+  thumbEl.textContent = "▶";
+}
+
 /**
- * Upgrade a card's thumbnail element to show a single thumbgrid cell and
- * scrub cells on horizontal hover (YouTube-style, like the watch scrubber).
- * Falls back to the plain image (whole sheet) when no layout exists.
+ * Wire a card's thumbnail: the `<img>` poster shows at rest;
+ * the sheet loads on pointerenter/focus (or idle prefetch) and, once
+ * decoded, hover scrubs its cells (YouTube-style, like the watch
+ * scrubber). Fallback chain: poster → sheet (legacy, no poster yet) →
+ * placeholder. The sheet URL goes through `style.setProperty` (F-F).
  */
 async function setupThumbgridCard(
   card: HTMLElement,
@@ -212,16 +331,8 @@ async function setupThumbgridCard(
   thumbUrl: string,
   entry: ManifestEntry,
 ): Promise<void> {
+  const poster = thumbEl.querySelector("img.card-poster") as HTMLImageElement | null;
   const grid = await loadThumbgrid(thumbUrl, entry);
-  if (!grid || grid.thumbCount < 1) return; // keep whole-image fallback
-
-  // Background must repeat off — the sheet is sized to a multi-cell % and
-  // positioned so only one cell shows inside the element box. The URL is
-  // encodeURI'd like the inline style: a raw manifest value containing `"`
-  // or `)` would break the CSS url() string and kill the background.
-  thumbEl.style.backgroundImage = `url("${encodeURI(thumbUrl)}")`;
-  thumbEl.style.backgroundSize = thumbgridBackgroundSize(grid);
-  thumbEl.style.backgroundRepeat = "no-repeat";
 
   // Default cell: the configured thumbnail selection (from the manifest's
   // `thumbnailGop`/`thumbnailKeyframe`, best-effort) or the first cell.
@@ -229,31 +340,73 @@ async function setupThumbgridCard(
   // keyframe (floor(gop/stride) — cells beyond the sheet clamp to the last
   // one); legacy `thumbnailKeyframe` resolves via getGridCell, which clamps
   // past-the-end frames to the last cell itself.
+  let defaultCell = { col: 0, row: 0 };
   const sel = thumbnailSelection(entry);
-  let defaultCell: { col: number; row: number };
-  if (sel?.gop != null) {
+  if (grid && sel?.gop != null) {
     const stride = grid.gopStride ?? 1;
     const g = Math.min(Math.floor(sel.gop / stride), grid.thumbCount - 1);
     defaultCell = { col: g % grid.cols, row: Math.floor(g / grid.cols) };
-  } else if (sel?.frame != null) {
-    defaultCell = getGridCell(grid, Math.max(0, sel.frame)) ?? { col: 0, row: 0 };
-  } else {
-    defaultCell = { col: 0, row: 0 };
+  } else if (grid && sel?.frame != null) {
+    defaultCell = getGridCell(grid, Math.max(0, sel.frame)) ?? defaultCell;
   }
 
-  thumbEl.style.backgroundPosition = thumbgridCellPosition(grid, defaultCell);
+  // Sheet → the element background (sized to show one cell when the grid
+  // geometry is known; else the CSS default cover of the whole image).
+  let ready = false;
+  const showSheet = (): Promise<boolean> =>
+    loadSheet(thumbUrl).then((ok) => {
+      if (ok && !ready) {
+        ready = true;
+        thumbEl.style.setProperty("background-image", `url("${encodeURI(thumbUrl)}")`);
+        if (grid && grid.thumbCount >= 1) {
+          thumbEl.style.backgroundSize = thumbgridBackgroundSize(grid);
+          thumbEl.style.backgroundRepeat = "no-repeat";
+          thumbEl.style.backgroundPosition = thumbgridCellPosition(grid, defaultCell);
+        }
+      }
+      return ok;
+    });
 
+  if (poster) {
+    poster.addEventListener("error", () => {
+      // No poster (legacy video, not backfilled yet): the sheet is the
+      // rest image; no sheet either → placeholder.
+      poster.remove();
+      showSheet().then((ok) => {
+        if (!ok) showPlaceholder(thumbEl);
+      });
+    }, { once: true });
+    const src = posterUrl(entry);
+    if (src) {
+      poster.setAttribute("src", src);
+      // Prefetch only once the poster settled: visible posters paint first.
+      const settled = () => _prefetcher?.observe(card, thumbUrl);
+      poster.addEventListener("load", settled, { once: true });
+      poster.addEventListener("error", settled, { once: true });
+    } else {
+      poster.dispatchEvent(new Event("error"));
+    }
+  }
+
+  // Start the sheet fetch as the pointer arrives (not on the first move),
+  // so pointer travel hides the latency; the poster stays until it's ready.
+  card.addEventListener("pointerenter", () => void showSheet());
+  card.addEventListener("focus", () => void showSheet());
+
+  if (!grid || grid.thumbCount < 1) return; // whole-image fallback: no scrub
   // Hover: horizontal position across the card maps to a frame → cell.
   const onMove = (e: MouseEvent) => {
-    if (grid.frameCount < 1) return;
+    if (!ready || grid.frameCount < 1) return; // poster keeps showing
     const rect = card.getBoundingClientRect();
     if (rect.width <= 0) return;
     const fraction = Math.max(0, Math.min(1, (e.clientX - rect.left) / rect.width));
     const frame = Math.round(fraction * (grid.frameCount - 1));
+    thumbEl.classList.add("scrubbing");
     thumbEl.style.backgroundPosition = thumbgridCellPosition(grid, getGridCell(grid, frame)!);
   };
   const onLeave = () => {
-    thumbEl.style.backgroundPosition = thumbgridCellPosition(grid, defaultCell);
+    thumbEl.classList.remove("scrubbing");
+    if (ready) thumbEl.style.backgroundPosition = thumbgridCellPosition(grid, defaultCell);
   };
   card.addEventListener("mousemove", onMove);
   card.addEventListener("mouseleave", onLeave);
@@ -384,7 +537,12 @@ export function renderBrowse(
   // Stash the cleanup function so the router can call it when
   // navigating away (prevents blob URL leaks, stops featured auto-advance,
   // and clears card hover animation timers).
+  _prefetcher?.stop();
+  _prefetcher = new SheetPrefetcher();
+  const prefetcher = _prefetcher;
   (container as any).__browseCleanup = () => {
+    prefetcher.stop();
+    if (_prefetcher === prefetcher) _prefetcher = null;
     if (_featuredInterval) {
       clearInterval(_featuredInterval);
       _featuredInterval = null;
@@ -1235,13 +1393,12 @@ function makeManifestCard(entry: ManifestEntry): HTMLElement {
   const seen = hasWatched(entry.url);
   if (seen) card.classList.add("seen");
 
-  // Manifest `thumbnail` is a thumbgrid AVIF contact sheet: show a single
-  // cell (configured keyframe or first) instead of the whole sheet, and
-  // scrub cells on horizontal hover (see setupThumbgridCard). The layout
-  // sidecar may be missing (plain image) — the div then falls back to the
-  // whole image via `background-size: cover` in CSS.
+  // Manifest `thumbnail` is a thumbgrid AVIF contact sheet. the
+  // card shows the small `<stem>.thumb.avif` poster `<img>` (src set as an
+  // attribute in setupThumbgridCard — never interpolated, F-F; width/height
+  // reserve the 4:3 box) and loads the sheet only to scrub on hover.
   const thumbHtml = entry.thumbnail
-    ? `<div class="card-thumb thumbgrid" role="img" aria-label="${escapeHtml(entry.title)}" style="background-image:url(&quot;${encodeURI(entry.thumbnail)}&quot;)"></div>`
+    ? `<div class="card-thumb thumbgrid" role="img" aria-label="${escapeHtml(entry.title)}"><img class="card-poster" alt="" width="320" height="240" loading="lazy" decoding="async"></div>`
     : `<div class="card-thumb placeholder">▶</div>`;
 
   card.innerHTML = cardInnerHtml(entry, thumbHtml);

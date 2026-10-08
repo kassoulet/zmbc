@@ -97,6 +97,9 @@ interface UploadState {
    *  Null when rendering failed or was skipped (the relay's server-side
    *  grid then stands). */
   thumbgridAvif: Blob | null;
+  /** 320×240 browse-card poster (`<stem>.thumb.avif`, ), rendered
+   *  by the same worker call as `thumbgridAvif`. Null when not rendered. */
+  posterAvif: Blob | null;
   /** Blob URL of `thumbgridAvif` kept alive for the on-page transcode
    *  preview (revoked on reset / route teardown). */
   thumbgridPreviewUrl: string | null;
@@ -158,6 +161,7 @@ const DEFAULT_STATE: UploadState = {
   encodeProgress: 0,
   encodedZmbcBytes: null,
   thumbgridAvif: null,
+  posterAvif: null,
   thumbgridPreviewUrl: null,
   uploadGrant: "",
   worker: null,
@@ -251,6 +255,7 @@ export async function renderUpload(container: HTMLElement): Promise<void> {
     if (state.thumbgridPreviewUrl) URL.revokeObjectURL(state.thumbgridPreviewUrl);
     state.thumbgridPreviewUrl = null;
     state.thumbgridAvif = null;
+    state.posterAvif = null;
     if ((container as any).__uploadAbort) {
       (container as any).__uploadAbort.abort();
     }
@@ -395,6 +400,7 @@ export async function renderUpload(container: HTMLElement): Promise<void> {
     if (state.thumbgridPreviewUrl) URL.revokeObjectURL(state.thumbgridPreviewUrl);
     state.thumbgridPreviewUrl = null;
     state.thumbgridAvif = null;
+    state.posterAvif = null;
     state.encoding = false;
     state.encodeProgress = 0;
     state.result = "idle";
@@ -1399,7 +1405,11 @@ async function doTranscode(): Promise<void> {
         const resultKb = msg.zmbcBytes ? (msg.zmbcBytes.length / 1024).toFixed(0) : "?";
         const gridKb = msg.thumbgridBytes ? (msg.thumbgridBytes.length / 1024).toFixed(0) : "?";
         dbg(`[upload] [${t()}s] Transcode result received — ${(msg.zmbcBytes?.length || 0).toLocaleString()} bytes (${resultKb} KB)${gridKb !== "?" ? `, thumbgrid ${gridKb} KB` : ""}`);
-        finishAviTranscode(msg.zmbcBytes as Uint8Array, msg.thumbgridBytes as Uint8Array | null);
+        finishAviTranscode(
+          msg.zmbcBytes as Uint8Array,
+          msg.thumbgridBytes as Uint8Array | null,
+          msg.posterBytes as Uint8Array | null,
+        );
         break;
 
       case "error":
@@ -1454,7 +1464,11 @@ async function doTranscode(): Promise<void> {
   dbg(`[upload] [${t()}s] Worker posted — waiting for response…`);
 }
 
-function finishAviTranscode(zmbcBytes: Uint8Array, thumbgridBytes?: Uint8Array | null): void {
+function finishAviTranscode(
+  zmbcBytes: Uint8Array,
+  thumbgridBytes?: Uint8Array | null,
+  posterBytes?: Uint8Array | null,
+): void {
   state.worker?.terminate();
   state.worker = null;
   state.encoding = false;
@@ -1494,6 +1508,9 @@ function finishAviTranscode(zmbcBytes: Uint8Array, thumbgridBytes?: Uint8Array |
   // wait. Best-effort: a missing grid leaves the relay's grid canonical.
   if (thumbgridBytes && thumbgridBytes.length > 0) {
     state.thumbgridAvif = new Blob([thumbgridBytes as BlobPart], { type: "image/avif" });
+  }
+  if (posterBytes && posterBytes.length > 0) {
+    state.posterAvif = new Blob([posterBytes as BlobPart], { type: "image/avif" });
   }
 
   // Re-read the header from the encoded bytes (pure TS, head only — the
@@ -1694,6 +1711,22 @@ async function uploadViaWorker(api: string): Promise<void> {
       await putPresigned(g.url, g.headers, grid);
     } catch (e: any) {
       console.warn("[upload] Thumbgrid upload failed (non-fatal):", e.message);
+    }
+  }
+  // the browse-card poster rides the same pending grant;
+  // upload-complete publishes it next to the grid.
+  const poster = state.posterAvif;
+  if (poster) {
+    try {
+      const p = await workerPost<PresignGrant>(`${api}/api/presign-upload`, {
+        filename: grant.key,
+        file_size: poster.size,
+        content_type: "image/avif",
+        kind: "poster",
+      });
+      await putPresigned(p.url, p.headers, poster);
+    } catch (e: any) {
+      console.warn("[upload] Poster upload failed (non-fatal):", e.message);
     }
   }
 
@@ -2421,6 +2454,7 @@ async function renderThumbgridForUpload(): Promise<Blob | null> {
         dbg(
           `[upload] Thumbgrid: client grid rendered — ${(msg.thumbgridBytes.length / 1024).toFixed(0)} KB AVIF`,
         );
+        if (msg.posterBytes) state.posterAvif = new Blob([msg.posterBytes as BlobPart], { type: "image/avif" });
         finish(new Blob([msg.thumbgridBytes as BlobPart], { type: "image/avif" }));
       } else if (msg.type === "thumbgridError") {
         console.warn(

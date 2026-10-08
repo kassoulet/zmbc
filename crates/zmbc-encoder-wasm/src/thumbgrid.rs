@@ -28,10 +28,14 @@ use std::io::Cursor;
 use ravif::{Encoder, Img};
 use rgb::FromSlice;
 use zmbc_core::{
-    decompress_prefix, resample_bilinear, ContainerBlock, GopStreamDecoder, PixelFormat,
-    SeekableZmbcReader, ZmbzDecoder,
+    decompress_prefix, resample_bilinear, ContainerBlock, DecodedFrame, GopStreamDecoder,
+    PixelFormat, SeekableZmbcReader, ZmbzDecoder,
 };
 
+/// Card poster size (4:3, 2× the 160×120 card box) — MUST match
+/// `zmbc-encoder` `CARD_POSTER_W/H` and `zmbc-inspect` `POSTER_W/H`.
+const POSTER_W: u32 = 320;
+const POSTER_H: u32 = 240;
 /// Grid columns — fixed at 8 so consumers can rely on the geometry without
 /// a sidecar descriptor. MUST stay in sync with `zmbc-inspect/src/thumbgrid.rs`.
 const GRID_COLS: u32 = 8;
@@ -122,36 +126,7 @@ pub fn render_zmbc_thumbgrid(zmbc_bytes: &[u8]) -> Result<Vec<u8>, String> {
         let ContainerBlock::Gop(g) = block;
 
         if sampled.contains(&gop_index) && cells.len() < cell_count {
-            // keyframe early-stop: decompress only
-            // [0..keyframe_decompressed].
-            let prefix = decompress_prefix(
-                &g.video.gop_video_payload,
-                header.compression,
-                g.video.keyframe_decompressed as usize,
-            )
-            .map_err(|e| format!("keyframe early-stop GOP #{gop_index}: {e}"))?;
-            if prefix.len() < g.video.keyframe_decompressed as usize {
-                return Err(format!(
-                    "GOP #{gop_index}: keyframe stream shorter than declared \
-                     keyframe_decompressed={} (got {})",
-                    g.video.keyframe_decompressed,
-                    prefix.len()
-                ));
-            }
-
-            // Decode exactly the keyframe (n_minus_one = 0 → one frame).
-            // /honor the GOP's own pixel format when the file
-            // carries per-GOP formats (the header holds the greedy max).
-            let gop_pf = g
-                .gop_pixel_format
-                .and_then(|raw| PixelFormat::try_from(raw).ok())
-                .unwrap_or(header.pixel_format);
-            let mut decoder = ZmbzDecoder::new_with_pixel_format(g.gop_width, g.gop_height, gop_pf);
-            let mut stream = GopStreamDecoder::new(&mut decoder, &prefix, prefix.len() as u32, 0);
-            let df = stream
-                .try_next()
-                .map_err(|e| format!("decode keyframe GOP #{gop_index}: {e}"))?
-                .ok_or_else(|| format!("GOP #{gop_index}: empty keyframe"))?;
+            let df = decode_keyframe(&header, &g, gop_index)?;
 
             // stretch the keyframe to the fixed cell (160×120 = 4:3)
             // so cells always fill the browse-card box.
@@ -203,6 +178,81 @@ pub fn render_zmbc_thumbgrid(zmbc_bytes: &[u8]) -> Result<Vec<u8>, String> {
         .map_err(|e| format!("AVIF grid encode: {e}"))?;
 
     Ok(encoded.avif_file)
+}
+
+/// Decode exactly a GOP's keyframe: the early-stop over
+/// `[0..keyframe_decompressed]` (no delta decoding), honoring the GOP's
+/// own pixel format.
+/// Shared by the grid cells and the card poster.
+fn decode_keyframe(
+    header: &zmbc_core::ZmbcHeader,
+    g: &zmbc_core::GopBlock,
+    gop_index: u64,
+) -> Result<DecodedFrame, String> {
+    let prefix = decompress_prefix(
+        &g.video.gop_video_payload,
+        header.compression,
+        g.video.keyframe_decompressed as usize,
+    )
+    .map_err(|e| format!("keyframe early-stop GOP #{gop_index}: {e}"))?;
+    if prefix.len() < g.video.keyframe_decompressed as usize {
+        return Err(format!(
+            "GOP #{gop_index}: keyframe stream shorter than declared \
+             keyframe_decompressed={} (got {})",
+            g.video.keyframe_decompressed,
+            prefix.len()
+        ));
+    }
+    let gop_pf = g
+        .gop_pixel_format
+        .and_then(|raw| PixelFormat::try_from(raw).ok())
+        .unwrap_or(header.pixel_format);
+    let mut decoder = ZmbzDecoder::new_with_pixel_format(g.gop_width, g.gop_height, gop_pf);
+    let mut stream = GopStreamDecoder::new(&mut decoder, &prefix, prefix.len() as u32, 0);
+    stream
+        .try_next()
+        .map_err(|e| format!("decode keyframe GOP #{gop_index}: {e}"))?
+        .ok_or_else(|| format!("GOP #{gop_index}: empty keyframe"))
+}
+
+/// Render the browse-card poster (`<stem>.thumb.avif`, ): GOP
+/// `gop`'s keyframe (clamped to the last GOP) stretched to the fixed 4:3
+/// 320×240 card size — the same convention as `zmbc-encoder`'s
+/// card thumbnail and `zmbc-inspect thumbgrid --poster`. One keyframe
+/// decode; earlier GOPs are only read, never decompressed.
+pub fn render_zmbc_poster(zmbc_bytes: &[u8], gop: u32) -> Result<Vec<u8>, String> {
+    let mut reader = SeekableZmbcReader::new(Cursor::new(zmbc_bytes))
+        .map_err(|e| format!("invalid .zmbc: {e}"))?;
+    let header = reader.header().clone();
+    let mut last = None;
+    let mut gop_index: u64 = 0;
+    while let Some(ContainerBlock::Gop(g)) = reader
+        .next_frame()
+        .map_err(|e| format!("read GOP #{gop_index}: {e}"))?
+    {
+        let reached = gop_index == gop as u64;
+        last = Some((g, gop_index));
+        if reached {
+            break;
+        }
+        gop_index += 1;
+    }
+    let (g, idx) = last.ok_or("no GOPs found — nothing to thumbnail")?;
+    let df = decode_keyframe(&header, &g, idx)?;
+    let px = resample_bilinear(
+        &df.pixels,
+        df.width as u32,
+        df.height as u32,
+        POSTER_W,
+        POSTER_H,
+    );
+    let img = Img::new(px.as_rgba(), POSTER_W as usize, POSTER_H as usize);
+    Encoder::new()
+        .with_quality(AVIF_QUALITY)
+        .with_speed(AVIF_SPEED)
+        .encode_rgba(img)
+        .map(|e| e.avif_file)
+        .map_err(|e| format!("AVIF poster encode: {e}"))
 }
 
 #[cfg(test)]
@@ -419,6 +469,28 @@ mod tests {
         assert_eq!(header.frame_count, 66 * 4);
         let (w, h) = avif_grid_dims(&avif).unwrap();
         assert_eq!((w, h), (1280, 600));
+    }
+
+    #[test]
+    fn poster_is_one_320x240_avif_for_any_gop() {
+        let avi = build_avi(3, 2);
+        let opts = EncodeOptions {
+            compression: CompressionType::Zlib,
+            gop_size: 2,
+            ..Default::default()
+        };
+        let zmbc = crate::encoder::encode_avi(&avi, &opts, None).unwrap();
+        for gop in [0, 2, 99] {
+            // 99 is past the end: clamps to the last GOP instead of failing.
+            let avif = render_zmbc_poster(&zmbc, gop).unwrap();
+            assert_eq!(avif_grid_dims(&avif), Some((320, 240)), "gop {gop}");
+        }
+        assert_ne!(
+            render_zmbc_poster(&zmbc, 0).unwrap(),
+            render_zmbc_poster(&zmbc, 2).unwrap(),
+            "the poster must show the requested GOP's keyframe"
+        );
+        assert!(render_zmbc_poster(b"", 0).is_err());
     }
 
     #[test]

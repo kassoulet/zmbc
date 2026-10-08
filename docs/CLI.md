@@ -163,6 +163,9 @@ zmbc-encoder encode --from-video capture.avi -o out.zmbc --thumbgrid
 # separate card thumbnail (`<stem>.thumb.avif`, the first-keyframe poster) is
 # likewise stretched to the fixed 4:3 poster (320×240) — cells and poster
 # always fill the browse-card box.
+# zmbc-inspect thumbgrid in.zmbc -o in-thumbgrid.avif --poster in.thumb.avif --poster-gop 3
+# writes the same 320×240 card poster for GOP 3 (clamped to the last GOP)
+# in the grid's pass — catalog-sync's poster backfill.
 #
 # In no-concat mode, bare --thumbgrid writes one grid + card per input.
 zmbc-encoder encode --from-video a.avi b.avi -o outdir/ --no-concat --thumbgrid

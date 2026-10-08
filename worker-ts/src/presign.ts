@@ -17,9 +17,10 @@
 //   finalised for the key this endpoint actually granted.
 //
 // The policy allows one content-type (application/octet-stream for .zmbc);
-// thumbgrids are requested with their own presign call (image/avif).
+// thumbgrids and card posters are requested
+// with their own presign call (image/avif).
 
-import { Env, jsonResponse, sanitizeStem, randomHex, stagingKey, MAX_THUMBGRID_BYTES, checkUploadRateLimit, PRESIGN_TTL_SECS, COMPLETE_WINDOW_SECS, MAX_UPLOAD_BYTES, MIN_FILE_SIZE } from './utils';
+import { Env, jsonResponse, sanitizeStem, randomHex, stagingKey, MAX_THUMBGRID_BYTES, MAX_POSTER_BYTES, posterKey, checkUploadRateLimit, PRESIGN_TTL_SECS, COMPLETE_WINDOW_SECS, MAX_UPLOAD_BYTES, MIN_FILE_SIZE } from './utils';
 import { authenticate, verifyCSRF } from './auth';
 
 interface PresignRequest {
@@ -28,6 +29,8 @@ interface PresignRequest {
   fileSize?: number;
   content_type?: string;
   contentType?: string;
+  /** image/avif only: 'thumbgrid' (default) or 'poster'. */
+  kind?: string;
 }
 
 interface PresignResponse {
@@ -207,6 +210,12 @@ export async function presignUpload(req: Request, env: Env): Promise<Response> {
       .first();
     if (!granted) {
       return jsonResponse(403, { error: 'no pending upload for this key' });
+    }
+    if (body.kind === 'poster') {
+      if (fileSize > MAX_POSTER_BYTES) {
+        return badRequest('poster too large', { max: MAX_POSTER_BYTES });
+      }
+      return jsonResponse(200, await grant(env, bucket, posterKey(videoKey), userId, contentType, fileSize));
     }
     if (fileSize > MAX_THUMBGRID_BYTES) {
       return badRequest('thumbgrid too large', { max: MAX_THUMBGRID_BYTES });

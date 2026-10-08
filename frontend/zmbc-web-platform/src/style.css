@@ -696,14 +696,25 @@ html.colour-rainbow {
   object-fit: cover;
 }
 
-/* Thumbgrid thumbnails: the manifest thumbnail is a contact sheet, and
-   setupThumbgridCard shows a single cell via background-position. While
-   the layout loads (or when the thumbnail is a plain image), fall back to
-   a cover of the whole image. */
+/* Thumbgrid thumbnails: the <img> poster covers the box at
+   rest; while scrubbing, setupThumbgridCard shows one cell of the contact
+   sheet via background-position. A legacy video without a poster shows
+   the sheet's default cell (or a cover of the whole image). */
 .card-thumb.thumbgrid {
   background-position: center;
   background-size: cover;
   background-repeat: no-repeat;
+}
+
+.card-poster {
+  display: block;
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+}
+
+.card-thumb.scrubbing > .card-poster {
+  visibility: hidden;
 }
 
 

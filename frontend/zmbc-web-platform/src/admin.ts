@@ -334,7 +334,7 @@ async function loadStats(container: HTMLElement): Promise<void> {
 
 /** The daily operator report (Worker report.ts): bucket sweep + digest.
  *  GET shows the stored one; "Run now" POSTs a fresh sweep (never mailed). */
-async function loadReport(el: HTMLElement, method: "GET" | "POST"): Promise<void> {
+export async function loadReport(el: HTMLElement, method: "GET" | "POST"): Promise<void> {
   try {
     const response = await fetch(`${apiBase()}/api/admin/report`, {
       method,
@@ -342,14 +342,16 @@ async function loadReport(el: HTMLElement, method: "GET" | "POST"): Promise<void
     });
     if (!response.ok) throw new Error(`HTTP ${response.status}`);
     const r = await response.json();
-    const list = (title: string, items: string[]) =>
-      `<h4>${title} (${items.length})</h4>` +
+    // The report caps the stored lists (200); the *_count fields hold the
+    // real totals (older stored reports lack them).
+    const list = (title: string, items: string[], total = items.length) =>
+      `<h4>${title} (${total})</h4>` +
       (items.length ? `<ul>${items.map((i) => `<li><code>${escapeHtml(i)}</code></li>`).join("")}</ul>` : "");
     el.innerHTML = `
       <h3>Bucket sweep</h3>
       <p>${r ? `Last run ${new Date(r.run_at * 1000).toLocaleString()} · ${r.scanned} object(s) scanned` : "Never run yet."}
         <button class="admin-btn admin-btn-sm admin-report-run">Run now</button></p>
-      ${r ? list("Unregistered files", r.orphans.map((o: { key: string; size: number }) => `${o.key} (${formatBytes(o.size)})`)) + list("Catalogued but missing", r.missing) : ""}
+      ${r ? list("Unregistered files", r.orphans.map((o: { key: string; size: number }) => `${o.key} (${formatBytes(o.size)})`), r.orphan_count ?? r.orphans.length) + list("Catalogued but missing", r.missing, r.missing_count ?? r.missing.length) : ""}
     `;
   } catch (err: any) {
     el.innerHTML = `<p class="admin-error">Failed to load the bucket sweep: ${escapeHtml(err.message)}</p>`;

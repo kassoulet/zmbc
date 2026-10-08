@@ -103,6 +103,11 @@ export interface ServerThumbgridOptions {
    *  ZIDX index) — the most faithful frame→cell mapping. When absent,
    *  `frameCount` is distributed evenly across the GOPs. */
   gopFrameCounts?: number[];
+  /** HEAD-probe the sheet before returning a grid (default true). Browse
+   *  cards pass false: they show the poster first and load the
+   *  sheet itself on demand through an `<img>`, so a missing sheet surfaces
+   *  as `onerror` there — one request per card instead of a HEAD + GET. */
+  probe?: boolean;
 }
 
 /**
@@ -129,7 +134,7 @@ export async function loadServerThumbgrid(
 
   // Probe that the grid actually exists (a missing/404 grid must fall
   // back to label-only previews, exactly like the old layout.json fetch).
-  try {
+  if (opts?.probe !== false) try {
     const resp = await fetch(avifUrl, {
       method: "HEAD",
       signal: AbortSignal.timeout(TIMEOUT_CATALOG),
