@@ -159,8 +159,16 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "703d5c7ef118737c72f1af64ad2f6f8c5e1921f818cdcb97b8fe6fc69bf66214"
 
 [[package]]
+name = "zmbc-avi"
+version = "0.3.0"
+dependencies = [
+ "byteorder",
+ "zmbc-core",
+]
+
+[[package]]
 name = "zmbc-core"
-version = "0.1.0"
+version = "0.3.0"
 dependencies = [
  "byteorder",
  "crc32c",
@@ -173,6 +181,16 @@ name = "zmbc-core-fuzz"
 version = "0.0.0"
 dependencies = [
  "libfuzzer-sys",
+ "zmbc-avi",
+ "zmbc-core",
+ "zmbv-decoder",
+]
+
+[[package]]
+name = "zmbv-decoder"
+version = "0.3.0"
+dependencies = [
+ "flate2",
  "zmbc-core",
 ]
 

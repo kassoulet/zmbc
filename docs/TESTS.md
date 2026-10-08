@@ -28,7 +28,7 @@ how to run them. Last updated 2026-07-19.
 
 | Crate | Unit tests (inline) | Integration tests | E2E tests | Fuzz |
 |-------|--------------------|--------------------|-----------|------|
-| `zmbc-core` | ~134 | 9 files, 27 tests | — | 3 targets |
+| `zmbc-core` | ~134 | 9 files, 27 tests | — | 6 targets (CI) |
 | `zmbc-encoder` | ~120 | 5 files, 20 tests | 19-fixture matrix | — |
 | `zmbc-inspect` | ~25 | — | — | — |
 | `zmbc-player` | ~21 | — | — | — |
@@ -56,9 +56,10 @@ cargo test -p zmbc-core
 cargo test -p zmbc-encoder
 
 # Fuzz (requires nightly + cargo-fuzz):
-cd zmbc-core/fuzz && cargo +nightly fuzz run fuzz_header
-cd zmbc-core/fuzz && cargo +nightly fuzz run fuzz_gop_block
-cd zmbc-core/fuzz && cargo +nightly fuzz run fuzz_seekable_reader
+(cd crates/zmbc-core/fuzz && cargo +nightly run --example gen_seeds)   # seeds
+cd crates/zmbc-core && cargo +nightly fuzz run fuzz_decode_file \
+  fuzz/corpus/fuzz_decode_file fuzz/seeds/fuzz_decode_file -- \
+  -max_total_time=60 -rss_limit_mb=2048 -max_len=65536
 ```
 
 ---
@@ -299,18 +300,40 @@ This rewrites all `.zmbc` + `.rgba` files in `tests/vectors/`. Then commit the c
 
 ### zmbc-core — fuzz targets
 
-Located in `zmbc-core/fuzz/fuzz_targets/`. Use `cargo-fuzz` (requires nightly).
+Located in `crates/zmbc-core/fuzz/fuzz_targets/` (its own workspace, outside
+the main one). Needs nightly + `cargo install cargo-fuzz`. CI's `fuzz` job runs
+every target for 60 s on each push/PR with `-rss_limit_mb=2048`, so an
+attacker-sized allocation fails like a panic does.
 
 | Target | What it fuzzes | Corpus |
 |--------|---------------|--------|
+| `fuzz_decode_file` | Whole-file decode: `SeekableZmbcReader` → every GOP → keyframe early-stop (`decompress_prefix`), full GOP via `decompress` + `GopStreamDecoder` `new`/`resume` (the wasm `GopStream` path), audio via `gop_audio_cap` → `decompress_audio` → `split_opus_packets` / `fit_gop_span` / `gop_frame_spans` / `compute_pcm_frame_offsets`, META `read_metadata`, then `seek_to_frame` (×3). Chunk CRCs are recomputed before parsing so mutations get past them | generated |
+| `fuzz_avi` | `AviReader::open` + every `movi` chunk, video chunks into `zmbv_decoder::Decoder` (the `native_avi.rs` walk) | generated |
+| `fuzz_zmbv` | `zmbv_decoder::Decoder` alone: `[w u16][h u16]` (mod 1024) then `[len u16][chunk]…` | generated |
 | `fuzz_header` | `ZmbcHeader::read` — random 40+ byte buffers; must reject invalid headers with `ZmbzError`, never panic | 5 seeds |
 | `fuzz_gop_block` | `read_gop_block` — random bytes after a valid 28-byte lead-in; must handle truncated/corrupt payloads | 1 seed |
 | `fuzz_seekable_reader` | `SeekableZmbcReader::new` + `seek_to_frame` — random byte sequences; must reject invalid inputs, never panic | 15 seeds |
 
-Run (e.g.):
+"generated" seeds come from `fuzz/examples/gen_seeds.rs` into the gitignored
+`fuzz/seeds/<target>/`: the conformance vectors, synthesized 13×11 files
+(FLAC / Opus §6.35 / PCM-in-zlib audio, per-GOP pixel formats, META), and the
+first 4 frames of `pal8_zmbv_native_fixture.avi` (as AVI and as zmbv chunks).
+No binaries are committed. New corpus entries and crashes land in the
+gitignored `fuzz/corpus/` and `fuzz/artifacts/`.
+
 ```bash
-cd zmbc-core/fuzz && cargo +nightly fuzz run fuzz_header -- -max_total_time=60
+cd crates/zmbc-core/fuzz && cargo +nightly run --example gen_seeds
+cd crates/zmbc-core
+for t in $(cargo +nightly fuzz list); do
+  mkdir -p fuzz/corpus/$t fuzz/seeds/$t
+  cargo +nightly fuzz run $t fuzz/corpus/$t fuzz/seeds/$t -- \
+    -max_total_time=60 -rss_limit_mb=2048 -max_len=65536
+done
+cargo +nightly fuzz run <target> fuzz/artifacts/<target>/<crash-file>   # replay
 ```
+
+A crash's minimised reproducer (`cargo +nightly fuzz tmin <target> <file>`)
+belongs in a regular unit test in the crate that owns the bug.
 
 ---
 
@@ -854,9 +877,10 @@ cargo test -p zmbc-encoder --test e2e_verify_all_fixtures -- --ignored --nocaptu
 cargo test -p zmbc-core --test gop_cache_benchmark --release -- --ignored --nocapture
 
 # ── Fuzz ────────────────────────────────────────────────────
-cd zmbc-core/fuzz && cargo +nightly fuzz run fuzz_header
-cd zmbc-core/fuzz && cargo +nightly fuzz run fuzz_gop_block
-cd zmbc-core/fuzz && cargo +nightly fuzz run fuzz_seekable_reader
+(cd crates/zmbc-core/fuzz && cargo +nightly run --example gen_seeds)   # seeds
+cd crates/zmbc-core && cargo +nightly fuzz run fuzz_decode_file \
+  fuzz/corpus/fuzz_decode_file fuzz/seeds/fuzz_decode_file -- \
+  -max_total_time=60 -rss_limit_mb=2048 -max_len=65536
 
 # ── TypeScript ──────────────────────────────────────────────
 cd zmbc-web-platform && npx vitest run
@@ -878,7 +902,12 @@ CI (`.github/workflows/ci.yml`) enforces fail-fast ordering:
 3. **build** — `cargo build --workspace --all-targets`
 4. **test** — `cargo test --workspace`
 
-Two further jobs run in parallel:
+Three further jobs run in parallel:
+
+- **`fuzz`** — pinned nightly (via `RUSTUP_TOOLCHAIN`, this job only), cached
+  `cargo-fuzz`, regenerates seeds, runs every target 60 s with
+  `-rss_limit_mb=2048`; crash reproducers are uploaded as the `fuzz-artifacts`
+  artifact.
 
 - **`web`** — the platform app: wasm builds, `tsc --noEmit`, vite build, vitest,
   Playwright (chromium + the `@matrix` cross-browser guard), then native-verify
@@ -892,7 +921,6 @@ Two further jobs run in parallel:
   disappeared `RATE_LIMITER` fails the job instead of production.
 
 E2E tests are `#[ignore]`d in CI — they require ffmpeg + generated fixtures.
-Fuzz targets are not run in CI (require nightly toolchain).
 
 ## Deploy workflows
 
@@ -903,13 +931,14 @@ cannot publish broken code.
 | Workflow | Trigger | Publishes | Pre-publish gates |
 |---|---|---|---|
 | `deploy-web-platform.yml` | `frontend/**`, wasm crate paths | Cloudflare Pages | vite build + `tsc --noEmit` + Playwright; fails loudly if `PAGES_PROJECT` / `ZMBC_MEDIA_BASE_URL` are unset |
-| `deploy-worker.yml` | `worker-ts/**`, `docs/schema.sql` | the **production Cloudflare Worker** (`lowres-stream`) | `tsc --noEmit`, the 85 vitest tests, and `wrangler deploy --dry-run` with a hard assertion that `RATE_LIMITER` is among the resolved bindings |
+| `deploy-worker.yml` | `worker-ts/**` (incl. `migrations/`), `docs/schema.sql` | the **production Cloudflare Worker** (`lowres-stream`) | `tsc --noEmit`, the 85 vitest tests, and `wrangler deploy --dry-run` with a hard assertion that `RATE_LIMITER` is among the resolved bindings |
 
-`deploy-worker.yml` also applies `docs/schema.sql` with `d1 execute --remote`
-**before** publishing — `upload-complete` returns 500 without `pending_uploads`
-and `moderation_tombstones` (W3/W8). The file is idempotent (zero `ALTER`,
-zero `DROP`, every `CREATE` is `IF NOT EXISTS`), so re-running it per deploy is
-a no-op on an up-to-date database.
+`deploy-worker.yml` also runs `wrangler d1 migrations list` then
+`d1 migrations apply --remote` **before** publishing (S18), so new code never
+serves against a schema missing its columns; a failed migration fails the
+deploy. `worker-ts/migrations/` starts at `0000_baseline.sql`, and
+`migrations.test.ts` asserts that a fresh database migrated `0000..NNNN` equals
+`docs/schema.sql` (columns, FKs, indexes, view and trigger SQL).
 
 Both use `concurrency` with `cancel-in-progress: false` so two deploys can never
 race for the same environment or half-apply a schema.
