@@ -1,9 +1,12 @@
-// GET /api/catalog — paginated public catalog list.
+// GET /api/catalog — public catalog list.
 //
-// Returns catalog entries from the `catalog_public` view with pagination.
+// Returns catalog entries from the `catalog_public` view.
 // Query params:
+// - `all` — "1": the whole listing (up to ALL_CAP rows) in ONE request with
+//   no COUNT (P3); `limit`/`offset` are ignored and `total` = entries.length
 // - `limit` (default 50, max 200)
 // - `offset` (default 0)
+// - `id` — exact stable video id (`#/watch?id=`); public only, like listings
 // - `q` — search query (title, description, tags, groups, platforms, object_key)
 // - `key` — exact object_key match (use this, not `q`, to look up one video)
 // - `tag` — exact tag match
@@ -16,12 +19,17 @@ import { Env, jsonResponse, getClientIP, checkCatalogRateLimit } from './utils';
 
 const DEFAULT_LIMIT = 50;
 const MAX_LIMIT = 200;
+// P3: `?all=1` row cap. A full response (entries.length === ALL_CAP) means
+// there may be more: the client pages the rest with limit/offset.
+const ALL_CAP = 5000;
 // D1 caps LIKE/GLOB patterns at 50 bytes ("pattern too complex" past that).
 const MAX_LIKE_PATTERN_BYTES = 50;
 
 interface CatalogQuery {
   limit?: string;
   offset?: string;
+  all?: string;
+  id?: string;
   q?: string;
   key?: string;
   tag?: string;
@@ -90,17 +98,49 @@ function parseOptionalNumber(s: string | null): number | undefined {
   return isNaN(n) ? undefined : n;
 }
 
-/** Edge cache for the public catalog (S12): the response is the same for
- *  every visitor, so a hit costs no D1 read and no rate-limit token. Edits
- *  show up within CACHE_SECS. Absent outside the Workers runtime (tests). */
-const CACHE_SECS = 60;
+/** Edge cache for the public catalog (S12/P3): the response never depends
+ *  on the caller (no Authorization, no cookies are read), so a hit costs no
+ *  D1 read and no rate-limit token. Edits show up within CACHE_SECS at the
+ *  edge plus CACHE_SECS in the browser. Absent outside the Workers runtime. */
+const CACHE_SECS = 30;
+const CACHE_CONTROL = `public, max-age=${CACHE_SECS}, stale-while-revalidate=${CACHE_SECS}`;
+const CACHE_PARAMS = ['all', 'featured', 'id', 'key', 'limit', 'offset', 'platform', 'q', 'status', 'tag'];
+
+/** Cache key: only the parameters the handler reads, in a fixed order, so
+ *  junk or reordered query strings share one entry instead of each costing
+ *  a D1 read. */
+function cacheKeyUrl(url: URL): string {
+  const key = new URL(url.origin + url.pathname);
+  for (const p of CACHE_PARAMS) {
+    const v = url.searchParams.get(p);
+    if (v !== null) key.searchParams.set(p, v);
+  }
+  return key.toString();
+}
+
+/** ETag = digest of the body: exact for every change (the per-row
+ *  catalog_version MAX misses edits to non-max rows, inserts and deletes). */
+async function bodyEtag(body: string): Promise<string> {
+  const d = new Uint8Array(await crypto.subtle.digest('SHA-256', new TextEncoder().encode(body)));
+  return `"${Array.from(d.subarray(0, 16), (b) => b.toString(16).padStart(2, '0')).join('')}"`;
+}
+
+/** 304 when the client already holds `etag`, else `res` as-is. */
+function conditional(req: Request, etag: string | null, res: Response): Response {
+  const inm = req.headers.get('If-None-Match');
+  if (etag && inm && inm.split(',').some((t) => t.trim().replace(/^W\//, '') === etag)) {
+    return new Response(null, { status: 304, headers: { ETag: etag, 'Cache-Control': CACHE_CONTROL } });
+  }
+  return res;
+}
 
 export async function getCatalog(req: Request, env: Env): Promise<Response> {
   const url = new URL(req.url);
   const cache = typeof caches !== 'undefined' ? (caches as unknown as { default: Cache }).default : undefined;
-  const cacheKey = new Request(url.toString(), { method: 'GET' });
+  const cacheKey = new Request(cacheKeyUrl(url), { method: 'GET' });
   const hit = await cache?.match(cacheKey);
-  if (hit) return new Response(hit.body, hit); // mutable copy: CORS is added later
+  // Mutable copy: CORS is added later.
+  if (hit) return conditional(req, hit.headers.get('ETag'), new Response(hit.body, hit));
 
   const clientIP = getClientIP(req);
   if (!await checkCatalogRateLimit(clientIP, env)) {
@@ -135,6 +175,12 @@ export async function getCatalog(req: Request, env: Env): Promise<Response> {
   if (params.key) {
     whereParts.push('object_key = ?');
     bindValues.push(params.key);
+  }
+
+  // Served by idx_catalog_meta_id (migration 0005): 4 rows read, not a scan.
+  if (params.id) {
+    whereParts.push('id = ?');
+    bindValues.push(params.id);
   }
 
   if (params.tag) {
@@ -172,17 +218,21 @@ export async function getCatalog(req: Request, env: Env): Promise<Response> {
 
   const whereClause = whereParts.length > 0 ? ` WHERE ${whereParts.join(' AND ')}` : '';
 
-  // Count, page and version in ONE round trip (S12); MAX(catalog_version)
-  // is served by idx_catalog_meta_version (migration 0003).
+  // ONE round trip (S12); MAX(catalog_version) is served by
+  // idx_catalog_meta_version (migration 0003). `all` skips the COUNT and the
+  // OFFSET (P3): a browse load is one query instead of three per 200 rows.
+  const all = params.all === '1';
+  const pageStmt = db
+    .prepare(`SELECT * FROM catalog_public${whereClause} ORDER BY last_modified DESC LIMIT ? OFFSET ?`)
+    .bind(...bindValues, all ? ALL_CAP : limit, all ? 0 : offset);
+  const versionStmt = db.prepare('SELECT MAX(catalog_version) as catalog_version FROM catalog_meta');
   const countStmt = db.prepare(`SELECT COUNT(*) as total FROM catalog_public${whereClause}`);
-  const [countRes, entriesRows, versionRes] = await db.batch([
-    bindValues.length > 0 ? countStmt.bind(...bindValues) : countStmt,
-    db
-      .prepare(`SELECT * FROM catalog_public${whereClause} ORDER BY last_modified DESC LIMIT ? OFFSET ?`)
-      .bind(...bindValues, limit, offset),
-    db.prepare('SELECT MAX(catalog_version) as catalog_version FROM catalog_meta'),
-  ]) as [D1Result<{ total: number }>, D1Result<Record<string, unknown>>, D1Result<{ catalog_version: number }>];
-  const total = countRes.results?.[0]?.total || 0;
+  const results = await db.batch(
+    all ? [pageStmt, versionStmt] : [pageStmt, versionStmt, bindValues.length > 0 ? countStmt.bind(...bindValues) : countStmt]
+  );
+  const [entriesRows, versionRes, countRes] = results as [
+    D1Result<Record<string, unknown>>, D1Result<{ catalog_version: number }>, D1Result<{ total: number }>?,
+  ];
 
   const entries: CatalogEntry[] = (entriesRows.results || []).map(row => ({
     object_key: String(row.object_key || ''),
@@ -224,16 +274,18 @@ export async function getCatalog(req: Request, env: Env): Promise<Response> {
 
   const response: CatalogResponse = {
     entries,
-    total,
-    limit,
-    offset,
+    total: all ? entries.length : countRes?.results?.[0]?.total || 0,
+    limit: all ? ALL_CAP : limit,
+    offset: all ? 0 : offset,
     catalog_version: catalogVersion,
   };
 
-  const res = new Response(JSON.stringify(response), {
+  const body = JSON.stringify(response);
+  const etag = await bodyEtag(body);
+  const res = new Response(body, {
     status: 200,
-    headers: { 'Content-Type': 'application/json', 'Cache-Control': `public, max-age=${CACHE_SECS}` },
+    headers: { 'Content-Type': 'application/json', 'Cache-Control': CACHE_CONTROL, ETag: etag },
   });
   if (cache) await cache.put(cacheKey, res.clone());
-  return res;
+  return conditional(req, etag, res);
 }

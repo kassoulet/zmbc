@@ -348,6 +348,47 @@ describe("loadManifest (Worker catalog)", () => {
     expect(entry.type).toBe("64k");
   });
 
+  it("loads the whole catalog in one `?all=1` request (P3)", async () => {
+    (window as any).ZMBC_API_BASE_URL = "https://api.example";
+    stubFetch({ total: 1, limit: 5000, offset: 0, catalog_version: 1, entries: [{ object_key: "a.zmbc", title: "a", visibility: "public" }] });
+    expect((await loadManifest()).entries).toHaveLength(1);
+    expect(fetch).toHaveBeenCalledTimes(1);
+    expect(vi.mocked(fetch).mock.calls[0][0]).toBe("https://api.example/api/catalog?all=1");
+  });
+
+  it("pages past a `?all=1` response that fills the server cap", async () => {
+    (window as any).ZMBC_API_BASE_URL = "https://api.example";
+    const row = (k: string) => ({ object_key: k, title: k, visibility: "public" });
+    const pages = [
+      { total: 2, limit: 2, offset: 0, catalog_version: 1, entries: [row("a.zmbc"), row("b.zmbc")] },
+      { total: 3, limit: 200, offset: 2, catalog_version: 1, entries: [row("c.zmbc")] },
+    ];
+    vi.stubGlobal("fetch", vi.fn(async () => ({ ok: true, status: 200, json: async () => pages.shift() })));
+    expect((await loadManifest()).entries.map((e) => e.title)).toEqual(["a.zmbc", "b.zmbc", "c.zmbc"]);
+    expect(vi.mocked(fetch).mock.calls.map((c) => c[0])).toEqual([
+      "https://api.example/api/catalog?all=1",
+      "https://api.example/api/catalog?limit=200&offset=2",
+    ]);
+  });
+
+  it("resolves `#/watch?id=` with one `?id=` lookup, not the whole catalog (P3)", async () => {
+    (window as any).ZMBC_API_BASE_URL = "https://api.example";
+    stubFetch({ total: 1, limit: 1, offset: 0, catalog_version: 1, entries: [{ object_key: "a.zmbc", id: "vid-a", title: "A", visibility: "public" }] });
+    expect((await loadEntryById("vid-a"))?.title).toBe("A");
+    expect(fetch).toHaveBeenCalledTimes(1);
+    expect(vi.mocked(fetch).mock.calls[0][0]).toBe("https://api.example/api/catalog?id=vid-a&limit=1");
+  });
+
+  it("falls back to the catalog when the `?id=` lookup misses (legacy derived id)", async () => {
+    (window as any).ZMBC_API_BASE_URL = "https://api.example";
+    const legacy = { object_key: "lowres-stream/demo.zmbc", title: "My Demo", visibility: "public" };
+    // A Worker without `?id=` support lists instead: the id check rejects it.
+    stubFetch({ total: 1, limit: 5000, offset: 0, catalog_version: 1, entries: [legacy] });
+    const derived = entryId({ url: `${window.location.origin}/${legacy.object_key}`, title: legacy.title });
+    expect((await loadEntryById(derived))?.title).toBe("My Demo");
+    expect(fetch).toHaveBeenCalledTimes(2);
+  });
+
   it("stops on an empty page even when `total` claims more", async () => {
     (window as any).ZMBC_API_BASE_URL = "https://api.example";
     stubFetch({ total: 1_000_000, catalog_version: 1, entries: [] });

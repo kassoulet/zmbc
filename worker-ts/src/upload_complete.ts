@@ -205,6 +205,24 @@ function jsonStr(v: unknown, fallback = '[]'): string {
   return JSON.stringify(v.map(x => String(x)));
 }
 
+/** Stable `#/watch?id=` key: `<title-slug>-<4 hex>`, FNV-1a 32 over the
+ *  object key. Same algorithm as catalog-sync's `make_media_id()` and the
+ *  player's `titleSlug()`, so every writer assigns the same id (P3). */
+export function makeMediaId(title: string, key: string): string {
+  const slug = title.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '')
+    .slice(0, 48).replace(/-+$/g, '') || 'video';
+  let h = 0x811c9dc5;
+  for (const b of new TextEncoder().encode(key)) h = Math.imul(h ^ b, 0x01000193) >>> 0;
+  return `${slug}-${(h & 0xffff).toString(16).padStart(4, '0')}`;
+}
+
+/** P5: browser + edge TTL for published media (the edge honours it via the
+ *  Cache Rule in scripts/cf-media-cache-rule.sh). NOT `immutable`:
+ *  catalog-sync's recompress rewrites a key in place and purges the edge, so
+ *  one day bounds how long a browser may still hold Range responses of the
+ *  old bytes (per-GOP CRC-32C catches a mix), while replays stay free. */
+export const MEDIA_CACHE_CONTROL = 'public, max-age=86400';
+
 /** An R2 object's content as a `put()` body: streamed with its known length
  *  in the Workers runtime (no buffering of a 1 GiB upload), buffered in
  *  tests (no FixedLengthStream there). */
@@ -345,12 +363,14 @@ export async function uploadComplete(req: Request, env: Env): Promise<Response> 
     return reject(409, { error: 'upload changed during validation — upload again' });
   }
   const published = await bucket.put(body.key, await r2Body(full), {
-    httpMetadata: { contentType: 'application/octet-stream' },
+    httpMetadata: { contentType: 'application/octet-stream', cacheControl: MEDIA_CACHE_CONTROL },
   });
   const grid = await bucket.get(stagedGrid);
   let thumbnail = '';
   if (grid && 'body' in grid && grid.size <= MAX_THUMBGRID_BYTES) {
-    await bucket.put(finalGrid, await r2Body(grid), { httpMetadata: { contentType: 'image/avif' } });
+    await bucket.put(finalGrid, await r2Body(grid), {
+      httpMetadata: { contentType: 'image/avif', cacheControl: MEDIA_CACHE_CONTROL },
+    });
     thumbnail = finalGrid;
   }
 
@@ -390,9 +410,10 @@ export async function uploadComplete(req: Request, env: Env): Promise<Response> 
     INSERT INTO catalog_meta
         (object_key, title, description, tags, groups, pouet_id,
          platforms, type, release_date, release_party, compo,
-         visibility, uploader, thumbnail_gop, thumbnail_keyframe, thumbnail, catalog_version)
-     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, 1)
+         visibility, uploader, thumbnail_gop, thumbnail_keyframe, thumbnail, catalog_version, id)
+     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, 1, ?17)
      ON CONFLICT(object_key) DO UPDATE SET
+         id = COALESCE(catalog_meta.id, excluded.id),
          title = excluded.title,
          description = excluded.description,
          tags = excluded.tags,
@@ -426,6 +447,7 @@ export async function uploadComplete(req: Request, env: Env): Promise<Response> 
     body.thumbnail_gop !== undefined ? String(Math.max(0, Math.floor(Number(body.thumbnail_gop) || 0))) : '0',
     body.thumbnail_keyframe !== undefined ? String(Math.max(0, Math.floor(Number(body.thumbnail_keyframe) || 0))) : '0',
     thumbnail,
+    makeMediaId(body.title, body.key),
   ];
 
   // Catalog + meta + grant consumption in ONE atomic batch (W3/W9): a

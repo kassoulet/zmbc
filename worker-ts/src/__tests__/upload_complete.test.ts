@@ -15,7 +15,7 @@
 // integrity checks, which are asserted against an independent bitwise oracle.
 
 import { describe, it, expect, beforeEach } from 'vitest';
-import { uploadComplete } from '../upload_complete';
+import { uploadComplete, makeMediaId, MEDIA_CACHE_CONTROL } from '../upload_complete';
 import { MAX_UPLOAD_BYTES, stagingKey } from '../utils';
 import { generateJWT } from '../auth';
 import {
@@ -588,5 +588,38 @@ describe('upload-complete object handling', () => {
     expect(res.status).toBe(400);
     expect(json.error).toBe('invalid tags');
     expect(d1.batches).toHaveLength(0);
+  });
+});
+
+// ── P3 stable id + P5 media Cache-Control ─────────────────────────────────
+
+describe('upload-complete publish metadata', () => {
+  const key = keyFor(USER_A);
+
+  it('assigns the same `#/watch?id=` id as catalog-sync, and never replaces one', async () => {
+    // Reference values from catalog-sync's make_media_id() (sync.py).
+    expect(makeMediaId('Second Reality!', key)).toBe('second-reality-1897');
+    expect(makeMediaId('Ünïcode — État', key)).toBe('n-code-tat-1897');
+    const { env, d1 } = setup({ routes: happyRoutes(), objects: objectsFor(key) });
+    await complete(env, { key, title: 'Second Reality!' });
+    const meta = d1.batches[0].find((s) => SQL.catalogMetaInsert.test(s.sql)) as ExecutedStatement;
+    expect(meta.params[16]).toBe('second-reality-1897');
+    expect(meta.sql).toContain('id = COALESCE(catalog_meta.id, excluded.id)');
+  });
+
+  it('publishes the .zmbc and its thumbgrid with a Cache-Control (P5)', async () => {
+    const grid = `${key.slice(0, -'.zmbc'.length)}-thumbgrid.avif`;
+    const { env, bucket } = setup({
+      routes: happyRoutes(),
+      objects: { ...objectsFor(key), [stagingKey(grid, 'lowres-stream/')]: new Uint8Array([1, 2, 3]) },
+    });
+    const puts = new Map<string, unknown>();
+    const put = bucket.put.bind(bucket);
+    bucket.put = (k, b, o) => (puts.set(k, o), put(k, b, o));
+    expect((await complete(env, { key, title: 'x' })).res.status).toBe(200);
+    for (const k of [key, grid]) {
+      expect(puts.get(k), k).toMatchObject({ httpMetadata: { cacheControl: MEDIA_CACHE_CONTROL } });
+    }
+    expect(MEDIA_CACHE_CONTROL).not.toContain('immutable'); // recompress rewrites keys in place
   });
 });

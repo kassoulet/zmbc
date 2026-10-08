@@ -199,15 +199,31 @@ export function entryId(entry: ManifestEntry): string {
 }
 
 /**
- * Find a catalog entry by its video id, loading the (memoized) manifest.
- * Matches the persisted `id` or the deterministic `entryId()` derivation,
- * so `#/watch?id=` resolves even against legacy manifests without ids.
+ * Find a catalog entry by its video id. With a Worker API, asks it for that
+ * one id first (P3: a deep link no longer waits for the whole catalog);
+ * otherwise, or when the server has no such persisted id, scans the
+ * (memoized) manifest, matching the persisted `id` or the deterministic
+ * `entryId()` derivation so legacy entries without ids still resolve.
  *
  * @throws If the manifest cannot be fetched (same as `loadManifest`).
  */
 export async function loadEntryById(
   id: string,
 ): Promise<ManifestEntry | undefined> {
+  if (apiBase()) {
+    try {
+      const url = `${resolveApiBase()}/api/catalog?id=${encodeURIComponent(id)}&limit=1`;
+      const resp = await fetch(url, { signal: AbortSignal.timeout(TIMEOUT_CATALOG) });
+      traceFetch({ kind: "catalog", url, status: resp.status });
+      if (resp.ok) {
+        const hit = ((await resp.json()) as WorkerCatalogResponse).entries?.[0];
+        // `id` check: a Worker predating `?id=` ignores it and lists.
+        if (hit?.id === id) return toManifestEntry(hit, mediaBase() || window.location.origin);
+      }
+    } catch {
+      // Fall back to the full catalog below.
+    }
+  }
   const manifest = await loadManifest();
   return manifest.entries.find((e) => entryId(e) === id);
 }
@@ -272,12 +288,46 @@ function resolveApiBase(): string {
   return "";
 }
 
+/** A Worker catalog row as a manifest entry; object keys are bucket-relative,
+ *  resolved against `base` (the media base). */
+function toManifestEntry(entry: WorkerCatalogEntry, base: string): ManifestEntry {
+  return {
+    url: join(base, entry.object_key),
+    id: entry.id,
+    title: entry.title,
+    description: entry.description,
+    thumbnail: entry.thumbnail ? join(base, entry.thumbnail) : undefined,
+    thumbnailGop: entry.thumbnail_gop,
+    thumbnailKeyframe: entry.thumbnail_keyframe,
+    tags: entry.tags,
+    width: entry.object_key.includes(".zmbc") ? undefined : undefined, // Will be loaded from video if needed
+    height: undefined,
+    frameCount: entry.frame_count,
+    gopCount: entry.gop_count,
+    pouet_id: entry.pouet_id,
+    platform: entry.platform,
+    platforms: entry.platforms,
+    type: entry.type,
+    releaseDate: entry.release_date,
+    releaseParty: entry.release_party,
+    compo: entry.compo,
+    ranked: entry.ranked,
+    rankStatus: entry.rank_status as "disqualified" | "n/a" | "not shown" | undefined,
+    popularity: entry.popularity,
+    featured: entry.featured,
+    visibility: entry.visibility as "public" | "private" | "unlisted",
+    uploader: entry.uploader,
+    uploadedAt: entry.last_modified,
+  };
+}
+
 /** Page cap for `fetchWorkerCatalog` (200 entries/page → 20 000 entries). */
 const MAX_CATALOG_PAGES = 100;
 
 /**
- * Load catalog from Worker API (paginated, fetches all pages).
- * This replaces the static manifest.json for production deployments.
+ * Load catalog from Worker API: ONE `?all=1` request (P3; edge-cached and
+ * ETag'd by the Worker). A response that fills the server's cap is followed
+ * by limit/offset pages. Replaces the static manifest.json in production.
  */
 async function fetchWorkerCatalog(): Promise<Manifest> {
   const apiBase = resolveApiBase();
@@ -293,8 +343,8 @@ async function fetchWorkerCatalog(): Promise<Manifest> {
   // like fetchManifest does, or a same-origin SPA fallback (HTML) is fetched.
   const base = mediaBase() || window.location.origin;
   
+  let url = `${catalogUrl}?all=1`;
   do {
-    const url = `${catalogUrl}?limit=${limit}&offset=${offset}`;
     const resp = await fetch(url, { signal: AbortSignal.timeout(TIMEOUT_CATALOG) });
     traceFetch({ kind: "catalog", url, status: resp.status });
     if (!resp.ok) {
@@ -310,45 +360,18 @@ async function fetchWorkerCatalog(): Promise<Manifest> {
       if (entry.visibility !== "public" && entry.visibility !== "unlisted") {
         continue;
       }
-      
-      // Convert Worker entry to ManifestEntry
-      const manifestEntry: ManifestEntry = {
-        url: join(base, entry.object_key),
-        id: entry.id,
-        title: entry.title,
-        description: entry.description,
-        thumbnail: entry.thumbnail ? join(base, entry.thumbnail) : undefined,
-        thumbnailGop: entry.thumbnail_gop,
-        thumbnailKeyframe: entry.thumbnail_keyframe,
-        tags: entry.tags,
-        width: entry.object_key.includes(".zmbc") ? undefined : undefined, // Will be loaded from video if needed
-        height: undefined,
-        frameCount: entry.frame_count,
-        gopCount: entry.gop_count,
-        pouet_id: entry.pouet_id,
-        platform: entry.platform,
-        platforms: entry.platforms,
-        type: entry.type,
-        releaseDate: entry.release_date,
-        releaseParty: entry.release_party,
-        compo: entry.compo,
-        ranked: entry.ranked,
-        rankStatus: entry.rank_status as "disqualified" | "n/a" | "not shown" | undefined,
-        popularity: entry.popularity,
-        featured: entry.featured,
-        visibility: entry.visibility as "public" | "private" | "unlisted",
-        uploader: entry.uploader,
-        uploadedAt: entry.last_modified,
-      };
-      allEntries.push(manifestEntry);
+      allEntries.push(toManifestEntry(entry, base));
     }
     
-    // Advance by what the server actually returned and stop on an empty page
-    // or at the page cap: `total` is untrusted, a page-loop must terminate.
+    // Advance by what the server actually returned and stop on an empty or
+    // short page or at the page cap: `total` is untrusted, a page-loop must
+    // terminate. A short `?all=1` response is the whole catalog.
     offset += data.entries.length;
     pages++;
-    if (data.entries.length === 0 || pages >= MAX_CATALOG_PAGES) break;
-  } while (offset < total);
+    if (data.entries.length === 0 || !(data.entries.length >= data.limit) || pages >= MAX_CATALOG_PAGES) break;
+    url = `${catalogUrl}?limit=${limit}&offset=${offset}`;
+    // `?all=1` reports total = its own length: always page past a full one.
+  } while (offset < total || pages === 1);
   
   return {
     version: MANIFEST_VERSION,

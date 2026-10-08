@@ -1,7 +1,10 @@
 -- D1 schema for zmbc catalog
 -- Mirrors the local SQLite schema from catalog-sync/db.py
--- Apply to an EXISTING database with wrangler d1 MIGRATIONS (new tables only;
--- CREATE TABLE IF NOT EXISTS never alters an existing table — W18):
+-- Reference + local schema: worker-ts/migrations/0000_baseline.sql + every
+-- later migration, in order (enforced by worker-ts migrations.test.ts). D1 is
+-- only ever changed through `wrangler d1 migrations apply` (S18) — never run
+-- this file against an existing database: CREATE TABLE IF NOT EXISTS never
+-- adds a column. A schema change = a new migration + the same edit here.
 
 -- Users table for authentication
 CREATE TABLE IF NOT EXISTS users (
@@ -81,6 +84,7 @@ CREATE INDEX IF NOT EXISTS idx_catalog_meta_pouet_id ON catalog_meta(pouet_id);
 CREATE INDEX IF NOT EXISTS idx_catalog_meta_visibility ON catalog_meta(visibility);
 CREATE INDEX IF NOT EXISTS idx_catalog_meta_featured ON catalog_meta(featured);
 CREATE INDEX IF NOT EXISTS idx_catalog_meta_version ON catalog_meta(catalog_version);
+CREATE INDEX IF NOT EXISTS idx_catalog_meta_id ON catalog_meta(id);  -- `?id=` lookup (P3, migration 0005)
 
 -- Trigger to maintain catalog_version on catalog_meta changes
 CREATE TRIGGER IF NOT EXISTS trg_catalog_meta_version
