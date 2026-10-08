@@ -269,20 +269,15 @@ export async function generateJWT(
 
 /// PBKDF2 parameters for password hashing (using Web Crypto API)
 ///
-/// W12 (OPUS.md 2026-09-28): cost raised from 100k (the value OWASP's
-/// 2023 guidance supersedes) to 600k for SHA-256. The iterations count is
-/// stored IN the hash string and `verifyPassword` derives from the hash's
-/// own value, so existing 100k hashes keep verifying unchanged — new
-/// registrations and password changes simply cost more to attack.
-///
-/// Worker CPU envelope: a 600k PBKDF2-SHA256 derivation costs roughly
-/// 150-300 ms of wall time but only a few ms of actual CPU (Web Crypto
-/// deriveBits runs off the isolate's CPU accounting), which stays inside
-/// both the Free-plan 10 ms CPU limit and the 30 s wall-clock budget. The
-/// Rust worker's Argon2id (19 MiB × 2 passes of pure wasm CPU) is the
-/// variant that cannot be made to fit — another reason the TS worker is
-/// the deploy target (W18).
-export const PBKDF2_ITERATIONS = 600_000;
+/// P6 (OPUS.md 2026-10-06): 100k iterations — Cloudflare's own guidance for
+/// Workers, and a fraction of the Free plan's 10 ms CPU budget (600k measured
+/// ~66 ms locally). The site is not a high-value target; the per-network and
+/// per-email login limits (S5) bound online guessing far more than the
+/// iteration count does. The count is stored IN the hash string and
+/// `verifyPassword` honours it, so older 600k hashes keep verifying; login
+/// re-hashes them at this cost (`needsRehash`) so every account converges
+/// on the dummy hash's cost (W11 timing parity).
+export const PBKDF2_ITERATIONS = 100_000;
 const PBKDF2_KEY_LENGTH = 32; // 256 bits
 const PBKDF2_ALGORITHM = 'PBKDF2';
 const PBKDF2_HASH = 'SHA-256';
@@ -318,6 +313,12 @@ export async function hashPassword(password: string): Promise<string> {
   const saltB64 = base64urlEncode(salt);
   const hashB64 = base64urlEncode(new Uint8Array(derivedBits));
   return `$pbkdf2-sha256$${PBKDF2_ITERATIONS}$${saltB64}$${hashB64}`;
+}
+
+/// True when a stored hash uses another iteration count than the current
+/// default — login re-hashes it after a successful verify.
+export function needsRehash(hash: string): boolean {
+  return hash.split('$')[2] !== String(PBKDF2_ITERATIONS);
 }
 
 /// Verify password against PBKDF2 hash.

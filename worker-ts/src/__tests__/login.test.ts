@@ -1,8 +1,8 @@
 // register(): short opaque user ids + unique (case-insensitive) usernames.
 
 import { describe, it, expect, vi, afterEach } from 'vitest';
-import { register, generateUserId, DUMMY_HASH } from '../login';
-import { verifyPassword, PBKDF2_ITERATIONS } from '../auth';
+import { register, login, generateUserId, DUMMY_HASH } from '../login';
+import { verifyPassword, hashPassword, needsRehash, PBKDF2_ITERATIONS } from '../auth';
 import { FakeD1, makeEnv, jsonRequest } from './helpers';
 
 const BODY = { email: 'a@example.com', password: 'correct horse battery', name: 'Kassoulet' };
@@ -146,5 +146,51 @@ describe('S4 Turnstile on register', () => {
     const r = await withCaptcha(undefined, ok(false), null);
     expect(r.status).toBe(201);
     expect(r.fetch).not.toHaveBeenCalled();
+  });
+});
+
+/** A `$pbkdf2-sha256$` hash of `password` at `iterations` (an older cost). */
+async function hashAt(password: string, iterations: number): Promise<string> {
+  const salt = new Uint8Array(16);
+  const key = await crypto.subtle.importKey('raw', new TextEncoder().encode(password), 'PBKDF2', false, ['deriveBits']);
+  const bits = await crypto.subtle.deriveBits({ name: 'PBKDF2', salt, iterations, hash: 'SHA-256' }, key, 256);
+  const b64 = (b: Uint8Array) => btoa(String.fromCharCode(...b)).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+  return `$pbkdf2-sha256$${iterations}$${b64(salt)}$${b64(new Uint8Array(bits))}`;
+}
+
+describe('P6 login re-hashes an older-cost hash', () => {
+  async function loginWith(stored: string) {
+    const updates: unknown[][] = [];
+    const db = new FakeD1({
+      lenient: true,
+      routes: [
+        {
+          match: /FROM users WHERE email = \?1/,
+          rows: [{ user_id: 'u1', email: BODY.email, name: 'K', password_hash: stored, admin: 0, token_version: 0 }],
+        },
+        { match: /^UPDATE users SET password_hash/, rows: (p) => (updates.push(p), []) },
+      ],
+    });
+    const resp = await login(
+      jsonRequest('/api/auth/login', { token: null, body: { email: BODY.email, password: BODY.password } }),
+      makeEnv({ d1: db })
+    );
+    return { status: resp.status, updates };
+  }
+
+  it('stores a current-cost hash after logging in with a 600k one', async () => {
+    const { status, updates } = await loginWith(await hashAt(BODY.password, 600_000));
+    expect(status).toBe(200);
+    expect(updates).toHaveLength(1);
+    const [newHash, userId] = updates[0] as [string, string];
+    expect(userId).toBe('u1');
+    expect(needsRehash(newHash)).toBe(false);
+    expect(await verifyPassword(BODY.password, newHash)).toBe(true);
+  });
+
+  it('leaves a current-cost hash alone', async () => {
+    const { status, updates } = await loginWith(await hashPassword(BODY.password));
+    expect(status).toBe(200);
+    expect(updates).toHaveLength(0);
   });
 });

@@ -18,6 +18,10 @@ version. (`zmbc-worker` — the retired Rust Cloudflare Worker — was removed
 
 ### Fixed
 
+- **Lighter password hashing.** PBKDF2 drops from 600k
+  to 100k iterations (~66 ms → ~12 ms locally; the Free plan allows 10 ms
+  CPU). Existing hashes keep verifying at their own cost and are re-hashed at
+  100k on the next successful login.
 - **D1 schema ships through migrations in CI.** The
   Worker deploy runs `wrangler d1 migrations apply --remote` before publishing
   (it ran `schema.sql`, whose `CREATE … IF NOT EXISTS` never adds a column, so

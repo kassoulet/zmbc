@@ -3,7 +3,7 @@
 // POST /api/auth/logout — clears session (client-side token removal).
 
 import { Env, jsonResponse, checkLoginRateLimit, checkRegisterRateLimit, recordLoginFailure, getClientIP, randomHex } from './utils';
-import { hashPassword, verifyPassword, generateJWT, authenticate, verifyCSRF, PBKDF2_ITERATIONS } from './auth';
+import { hashPassword, verifyPassword, needsRehash, generateJWT, authenticate, verifyCSRF, PBKDF2_ITERATIONS } from './auth';
 
 const MIN_PASSWORD_LENGTH = 8;
 
@@ -227,6 +227,19 @@ export async function login(req: Request, env: Env): Promise<Response> {
     return jsonResponse(401, { error: 'Invalid credentials' });
   }
 
+  // P6: move a hash made at another cost to the current one, so it costs
+  // the same as the dummy (W11). Best effort — the login still succeeds.
+  if (needsRehash(passwordHash)) {
+    try {
+      await db
+        .prepare('UPDATE users SET password_hash = ?1 WHERE user_id = ?2')
+        .bind(await hashPassword(password), user.user_id)
+        .run();
+    } catch (e) {
+      console.error('login rehash failed', user.user_id, e);
+    }
+  }
+
   const userId = user.user_id;
   const userEmail = user.email;
   const userName = user.name;
@@ -243,9 +256,9 @@ export async function login(req: Request, env: Env): Promise<Response> {
 
 // W11: dummy PBKDF2 hash — verified against when an email is unknown (or
 // already registered) so both paths cost the same. Uses the CURRENT default
-// iteration count so the dummy verify matches a modern real hash's cost;
-// pre-existing 100k user hashes verify cheaper, which is fine (the dummy
-// only needs to be ≥ the real cost, never an under-estimate of it).
+// iteration count so the dummy verify matches a current real hash's cost;
+// older 600k hashes cost more until their owner's next login re-hashes them
+// (P6, `needsRehash`).
 // S3: salt (16 B) and hash (32 B) MUST be valid base64url of the sizes
 // hashPassword() emits — an undecodable segment makes verifyPassword bail
 // out before PBKDF2 runs, which is exactly the timing oracle this exists to
