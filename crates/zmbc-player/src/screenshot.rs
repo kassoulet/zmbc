@@ -93,8 +93,11 @@ pub(crate) fn decode_to_png(input: &Path, output: &Path, frame_idx: u64) -> Resu
             let zmbc_core::ContainerBlock::Gop(g) = block;
             out_w = g.gop_width;
             out_h = g.gop_height;
-            let mut decoder =
-                ZmbzDecoder::new_with_pixel_format(g.gop_width, g.gop_height, header.pixel_format);
+            let mut decoder = ZmbzDecoder::new_with_pixel_format(
+                g.gop_width,
+                g.gop_height,
+                g.pixel_format(header.pixel_format),
+            );
             let n_minus_one = (g.frame_count as u32).saturating_sub(1);
             let data = decompress(
                 &g.video.gop_video_payload,

@@ -42,11 +42,9 @@
 //! [`CompressionType`] (Zlib or Zstd) before emission.
 
 use byteorder::{LittleEndian, WriteBytesExt};
-use flate2::read::ZlibDecoder as ReadZlibDecoder;
 use flate2::write::ZlibEncoder;
 use flate2::Compression;
-use std::io::{Read, Write};
-use zstd::stream::read::Decoder as ReadZstdDecoder;
+use std::io::Write;
 
 use crate::decode::{block_dims_for_bpp, copy_block_raw, INNER_FLAG_SKIP_FRAME};
 use crate::error::ZmbzError;
@@ -88,6 +86,11 @@ pub const DELTA_MARKER: u8 = 0x00;
 /// Bit 2 of the inner keyframe flags byte — the planar body is PNG-Sub filtered
 /// (per-row `diff = byte − left`). The decoder reverses this before de-planarizing.
 pub const SUB_FILTER_FLAG: u8 = 0x04;
+
+/// zstd level of the keyframe PNG-Sub trial (P11). It only picks the
+/// smaller of the plain and sub-filtered bodies; the winner is compressed
+/// once, with its GOP, at the encoder's target level.
+const SUB_TRIAL_ZSTD_LEVEL: i32 = 3;
 
 /// Pixel formats that use planar layout for keyframes (byte-per-channel:
 /// R, G, B planes). Packed formats (RGB555, RGB565) and pal8 are unchanged;
@@ -211,64 +214,6 @@ pub fn sort_palette_by_luma_with_map(palette: &[u8; 768]) -> ([u8; 768], [u8; 25
     (sorted, map_arr)
 }
 
-/// Inverse of [`ZmbzEncoder::compress`] (the `compress` impl method
-/// below): decompress a single inner-ZMBV chunk — the compressed
-/// output of `encode_keyframe` or `encode_delta` — back into its raw
-/// inner bytes. Used by [`ZmbzEncoder::encode_gop_atomic_video`] to
-/// gather per-frame compressed chunks, decompress them, concatenate
-/// uncompressed-byte-for-byte, then re-compress the whole GOP
-/// sequence with one shared zlib/zstd dictionary (per O.9b
-/// [`docs/FORMAT.md`] GOP Block Layout).
-///
-/// Caps the decompressed output at `max_output` bytes: this is the
-/// §3.2 decompression-bomb guard. Any output strictly larger than
-/// the cap is rejected as `InvalidData` (the caller — usually
-/// `encode_gop_atomic_video` — picks the cap to cover the
-/// worst-case `keyframe_decompressed + (K − 1) × framebuffer × 4`,
-/// or some smaller bound such as `chunk.len() × 64`).
-fn decompress_inner_zmbz_chunk(
-    data: &[u8],
-    compression: CompressionType,
-    max_output: usize,
-) -> Result<Vec<u8>, ZmbzError> {
-    match compression {
-        CompressionType::Zlib => {
-            // Read at most max_output+1 bytes so we can detect a
-            // decompression bomb cleanly (output > max_output → reject).
-            let decoder = ReadZlibDecoder::new(data);
-            let mut out = Vec::new();
-            decoder
-                .take(max_output as u64 + 1)
-                .read_to_end(&mut out)
-                .map_err(ZmbzError::Io)?;
-            if out.len() > max_output {
-                return Err(ZmbzError::Io(std::io::Error::new(
-                    std::io::ErrorKind::InvalidData,
-                    format!("decompressed output exceeds {max_output} byte limit"),
-                )));
-            }
-            Ok(out)
-        }
-        CompressionType::Zstd => {
-            let decoder = ReadZstdDecoder::new(data).map_err(|e| {
-                ZmbzError::Io(std::io::Error::new(std::io::ErrorKind::InvalidData, e))
-            })?;
-            let mut out = Vec::new();
-            decoder
-                .take(max_output as u64 + 1)
-                .read_to_end(&mut out)
-                .map_err(ZmbzError::Io)?;
-            if out.len() > max_output {
-                return Err(ZmbzError::Io(std::io::Error::new(
-                    std::io::ErrorKind::InvalidData,
-                    format!("decompressed output exceeds {max_output} byte limit"),
-                )));
-            }
-            Ok(out)
-        }
-    }
-}
-
 // ── ZmbzEncoder ───────────────────────────────────────────────────────────
 
 /// Stateful ZMBV encoder tracking previous frame + 8 bpp palette.
@@ -301,6 +246,12 @@ pub struct ZmbzEncoder {
     /// across the browser encoder and the farm). `None` for zlib encoders
     /// or until first use.
     zstd_ctx: Option<zstd::bulk::Compressor<'static>>,
+    /// P11: held-open [`SUB_TRIAL_ZSTD_LEVEL`] context for the keyframe
+    /// PNG-Sub decision.
+    trial_ctx: Option<zstd::bulk::Compressor<'static>>,
+    /// Bytes handed to the target-level compressor (P11 regression test).
+    #[cfg(test)]
+    compressed_input_bytes: usize,
 }
 
 impl ZmbzEncoder {
@@ -329,6 +280,9 @@ impl ZmbzEncoder {
             zstd_level: 19,
             zlib_level: 6,
             zstd_ctx: None,
+            trial_ctx: None,
+            #[cfg(test)]
+            compressed_input_bytes: 0,
         }
     }
 
@@ -379,8 +333,8 @@ impl ZmbzEncoder {
     }
 
     /// One GOP's worth of compressed video bytes — the inner-ZMBV
-    /// per-frame chunks (1 keyframe + `K − 1` deltas) are decompressed,
-    /// concatenated uncompressed-byte-for-byte, and re-compressed with
+    /// per-frame bodies (1 keyframe + `K − 1` deltas) are concatenated
+    /// uncompressed and compressed once with
     /// the encoder's [`CompressionType`] so the entire GOP shares one
     /// zlib/zstd dictionary — typically 12–25% tighter than per-frame
     /// compression on screencast content (see [`docs/FORMAT.md`](../docs/FORMAT.md)
@@ -419,93 +373,70 @@ impl ZmbzEncoder {
             return Err(ZmbzError::EmptyFrame);
         }
 
-        // 1. Encode each frame individually via the existing per-frame
-        //    pipeline; collect the compressed inner-ZMBV chunks.
-        let mut compressed_chunks: Vec<Vec<u8>> = Vec::with_capacity(frames.len());
-        for (i, &frame) in frames.iter().enumerate() {
-            let chunk = if i == 0 {
-                self.encode_keyframe(frame, palette)?
-            } else if frame == self.prev_frame.as_slice() {
-                // §6.15 SKIP-frame: this frame's pixel buffer is
-                // byte-identical to the prior decoded buffer. Emit a
-                // 1-byte inner chunk (`[INNER_FLAG_SKIP_FRAME]`,
-                // wrapped in this encoder's `CompressionType`). The
-                // decoder early-returns on this byte pattern without
-                // walking the per-block opcode stream, so a fully
-                // static run of N frames costs one per-frame
-                // compressor-stream slot in `gop_video_payload`
-                // (typically ~5-25 B after zlib amortises the
-                // per-zlib-stream overhead over the entire GOP body)
-                // instead of `K × OP_SKIP` per-frame + per-block
-                // compressor overhead. The byte-equality check
-                // delegates to memcmp (SIMD-accelerated) and runs in
-                // <1 ms even at 1920×1080×4B.
-                self.encode_skip_frame()?
-            } else {
-                self.encode_delta(frame)?
-            };
-            compressed_chunks.push(chunk);
+        let mut raw_gop = Vec::new();
+        let mut keyframe_decompressed = 0u32;
+        for &frame in frames {
+            self.push_gop_frame(&mut raw_gop, frame, palette)?;
+            if keyframe_decompressed == 0 {
+                keyframe_decompressed = raw_gop.len() as u32;
+            }
         }
+        self.compress_gop(&raw_gop, keyframe_decompressed)
+    }
 
-        // 2. Decompress each chunk back to its raw inner bytes. The
-        //    decompressed bytes ARE the per-frame inner-ZMBV body
-        //    (keyframe body has flags + optional palette + pixels;
-        //    delta body has flags + opcode stream). Boundaries
-        //    between adjacent frames' bodies are subsequently walked
-        //    by [`crate::ZmbzDecoder::decode_gop_atomic`].
-        let mut raw_frames: Vec<Vec<u8>> = Vec::with_capacity(compressed_chunks.len());
-        for (i, chunk) in compressed_chunks.iter().enumerate() {
-            // §3.2 bomb cap: docs-declared worst-case per inner-ZMBV chunk is
-            // `framebuffer × 4` (a delta with raw-block fallbacks or a planar
-            // keyframe body). Anything strictly larger than the cap is rejected
-            // as `InvalidData`. The previous cap (`chunk.len() × 64.max(1 MB)`)
-            // was the old per-chunk cap — it rejected valid high-res
-            // deltas (e.g. 1920×1080 pal8 → ~8 MB).
-            //
-            // The cap is per-frame: keyframes (i == 0) carry a 1-byte flags
-            // prefix plus, for pal8, a 768-byte palette. We add those to the
-            // framebuffer worst case and take the max with the framebuffer × 4
-            // worst case (which covers raw-block-fallback deltas at any
-            // resolution). The +768 is gated by the palette-present branch
-            // (`i == 0 && pixel_format == Pal8`); for all other frames the cap
-            // reduces to `(1 + framebuffer).max(framebuffer * 4)`, which equals
-            // `framebuffer * 4` for any realistic framebuffer size. This is
-            // O.6a — it unblocks `e2e_lavfi_pal8_pack_decode_round_trip` and
-            // any other small-resolution pal8 keyframe the encoder used to
-            // reject with a false-positive decompression-bomb error.
-            let framebuffer = (self.width as usize) * (self.height as usize) * self.bppb;
-            let palette_overhead = if i == 0 && self.pixel_format == PixelFormat::Pal8 {
-                768
-            } else {
-                0
-            };
-            let max_output = (1 + palette_overhead + framebuffer).max(framebuffer * 4);
-            raw_frames.push(decompress_inner_zmbz_chunk(
-                chunk,
-                self.compression,
-                max_output,
-            )?);
-        }
+    /// Append one frame's inner-ZMBV body to `raw_gop`, the uncompressed
+    /// GOP stream [`Self::compress_gop`] compresses — the frame-at-a-time
+    /// half of [`Self::encode_gop_atomic_video`], for callers that cannot
+    /// hold a whole GOP of raw frames (D7: `encode --from-zmbc`).
+    ///
+    /// An empty `raw_gop` starts the GOP: the frame is a keyframe
+    /// (`palette` required for pal8) and its body length is the GOP's
+    /// `keyframe_decompressed`. Later frames are deltas against the
+    /// running state, or a §6.15 SKIP frame when byte-identical to it.
+    pub fn push_gop_frame(
+        &mut self,
+        raw_gop: &mut Vec<u8>,
+        frame: &[u8],
+        palette: Option<&[u8; 768]>,
+    ) -> Result<(), ZmbzError> {
+        let body = if raw_gop.is_empty() {
+            self.keyframe_body(frame, palette)?
+        } else if frame == self.prev_frame.as_slice() {
+            // §6.15 SKIP-frame: this frame's pixel buffer is
+            // byte-identical to the prior decoded buffer. Emit a
+            // 1-byte inner body (`[INNER_FLAG_SKIP_FRAME]`). The
+            // decoder early-returns on this byte pattern without
+            // walking the per-block opcode stream, so a fully
+            // static run of N frames costs one byte per frame in
+            // the GOP body instead of `K × OP_SKIP` per-frame. The
+            // byte-equality check delegates to memcmp
+            // (SIMD-accelerated) and runs in <1 ms even at
+            // 1920×1080×4B. `prev_frame` is already the reference
+            // for the next delta.
+            vec![INNER_FLAG_SKIP_FRAME]
+        } else {
+            self.delta_body(frame)?
+        };
+        // P11: the body goes into the GOP stream uncompressed — the whole
+        // GOP is compressed once by `compress_gop`, so a per-frame
+        // compress → decompress round trip would only burn time.
+        raw_gop.extend_from_slice(&body);
+        Ok(())
+    }
 
-        // 3. Compute keyframe_decompressed + concatenate uncompressed-
-        //    byte-for-byte into the GOP-atomic raw buffer.
-        let keyframe_decompressed = raw_frames[0].len() as u32;
-        let total_uncompressed: usize = raw_frames.iter().map(|v| v.len()).sum();
-        let mut raw_gop = Vec::with_capacity(total_uncompressed);
-        for raw in &raw_frames {
-            raw_gop.extend_from_slice(raw);
-        }
-        let gop_video_uncompressed = raw_gop.len() as u32;
-
-        // 4. Re-compress the concatenation with the encoder's
-        //    [`CompressionType`] so the entire GOP shares one
-        //    zlib/zstd dictionary.
-        let gop_video_payload = self.compress(&raw_gop)?;
-        let gop_video_compressed = gop_video_payload.len() as u32;
-
+    /// Compress a GOP stream built by [`Self::push_gop_frame`] with the
+    /// encoder's [`CompressionType`], so the entire GOP shares one
+    /// zlib/zstd dictionary. `keyframe_decompressed` is the length of the
+    /// first frame's body.
+    pub fn compress_gop(
+        &mut self,
+        raw_gop: &[u8],
+        keyframe_decompressed: u32,
+    ) -> Result<crate::gop_block::GopVideoStream, ZmbzError> {
+        let gop_video_payload = self.compress(raw_gop)?;
         Ok(crate::gop_block::GopVideoStream {
-            gop_video_compressed,
-            gop_video_uncompressed,
+            gop_video_compressed: gop_video_payload.len() as u32,
+            gop_video_uncompressed: raw_gop.len() as u32,
             keyframe_decompressed,
             gop_video_payload,
         })
@@ -523,6 +454,10 @@ impl ZmbzEncoder {
     /// 12–25% larger than zlib on real captures (see ZSTD.md,
     /// since replaced by the OPUS.md-removal follow-ups in ).
     fn compress(&mut self, raw: &[u8]) -> Result<Vec<u8>, ZmbzError> {
+        #[cfg(test)]
+        {
+            self.compressed_input_bytes += raw.len();
+        }
         match self.compression {
             CompressionType::Zlib => {
                 let lvl = if self.zlib_level == 0 {
@@ -576,46 +511,43 @@ impl ZmbzEncoder {
         raw_pixels: &[u8],
         palette: Option<&[u8; 768]>,
     ) -> Result<Vec<u8>, ZmbzError> {
+        let body = self.keyframe_body(raw_pixels, palette)?;
+        self.compress(&body)
+    }
+
+    /// Uncompressed inner-ZMBV keyframe body (flags + optional palette +
+    /// pixels); see [`Self::encode_keyframe`].
+    fn keyframe_body(
+        &mut self,
+        raw_pixels: &[u8],
+        palette: Option<&[u8; 768]>,
+    ) -> Result<Vec<u8>, ZmbzError> {
         self.validate_input(raw_pixels)?;
 
         let planar = uses_planar_layout(self.pixel_format);
-        let n = self.width as usize * self.height as usize;
+        let (w, h) = (self.width as usize, self.height as usize);
+        let n = w * h;
 
-        if self.pixel_format == PixelFormat::Pal8 {
+        let body = if self.pixel_format == PixelFormat::Pal8 {
             let pal = palette.ok_or(ZmbzError::EmptyFrame)?; // 8 bpp keyframe needs palette.
             self.palette.copy_from_slice(pal);
 
             // pal8: single plane (identity), try sub on/off.
-            let body = raw_pixels.to_vec();
-            let mut body_sub = raw_pixels.to_vec();
-            sub_filter_plane(&mut body_sub, self.width as usize, self.height as usize);
-
-            let chunk_no_sub = {
-                let mut inner = Vec::with_capacity(1 + 768 + n);
-                inner.push(KEYFRAME_PLUS_PALETTE_MARKER);
-                inner.extend_from_slice(pal);
-                inner.extend_from_slice(&body);
-                self.compress(&inner)?
-            };
-            let chunk_sub = {
-                let mut inner = Vec::with_capacity(1 + 768 + n);
-                inner.push(KEYFRAME_PLUS_PALETTE_MARKER | SUB_FILTER_FLAG);
-                inner.extend_from_slice(pal);
-                inner.extend_from_slice(&body_sub);
-                self.compress(&inner)?
-            };
-
-            self.prev_frame.copy_from_slice(raw_pixels);
-            self.have_keyframe = true;
-            Ok(if chunk_sub.len() < chunk_no_sub.len() {
-                chunk_sub
-            } else {
-                chunk_no_sub
-            })
+            let mut inner = Vec::with_capacity(1 + 768 + n);
+            inner.push(KEYFRAME_PLUS_PALETTE_MARKER);
+            inner.extend_from_slice(pal);
+            inner.extend_from_slice(raw_pixels);
+            let mut inner_sub = inner.clone();
+            inner_sub[0] |= SUB_FILTER_FLAG;
+            sub_filter_plane(&mut inner_sub[1 + 768..], w, h);
+            self.smaller_after_trial(inner, inner_sub)?
         } else if planar {
             // RGB888 or XRGB8888: planarize R,G,B, then try sub on/off.
-            let body = planarize_pixels(raw_pixels, self.bppb);
-            let mut body_sub = body.clone();
+            let mut inner = Vec::with_capacity(1 + 3 * n);
+            inner.push(KEYFRAME_MARKER);
+            inner.extend_from_slice(&planarize_pixels(raw_pixels, self.bppb));
+            let mut inner_sub = inner.clone();
+            inner_sub[0] |= SUB_FILTER_FLAG;
             // PNG-Sub per-row on EACH plane separately — each plane
             // is `n = width × height` bytes and walks `height` rows of
             // `width` bytes, so `sub_filter_plane` cannot be called on
@@ -625,70 +557,45 @@ impl ZmbzEncoder {
             // The decoder reverses sub on R, G, B individually
             // (`decode.rs::decode_keyframe`), so the encoder must
             // match that and produce sub-filtered planes consistently.
-            sub_filter_plane(
-                &mut body_sub[0..n],
-                self.width as usize,
-                self.height as usize,
-            );
-            sub_filter_plane(
-                &mut body_sub[n..2 * n],
-                self.width as usize,
-                self.height as usize,
-            );
-            sub_filter_plane(
-                &mut body_sub[2 * n..3 * n],
-                self.width as usize,
-                self.height as usize,
-            );
-
-            let chunk_no_sub = {
-                let mut inner = Vec::with_capacity(1 + body.len());
-                inner.push(KEYFRAME_MARKER);
-                inner.extend_from_slice(&body);
-                self.compress(&inner)?
-            };
-            let chunk_sub = {
-                let mut inner = Vec::with_capacity(1 + body_sub.len());
-                inner.push(KEYFRAME_MARKER | SUB_FILTER_FLAG);
-                inner.extend_from_slice(&body_sub);
-                self.compress(&inner)?
-            };
-
-            self.prev_frame.copy_from_slice(raw_pixels);
-            self.have_keyframe = true;
-            Ok(if chunk_sub.len() < chunk_no_sub.len() {
-                chunk_sub
-            } else {
-                chunk_no_sub
-            })
+            for plane in inner_sub[1..].chunks_exact_mut(n) {
+                sub_filter_plane(plane, w, h);
+            }
+            self.smaller_after_trial(inner, inner_sub)?
         } else {
             // Packed formats (RGB555, RGB565): no planar, no sub.
             let mut inner = Vec::with_capacity(1 + raw_pixels.len());
             inner.push(KEYFRAME_MARKER);
             inner.extend_from_slice(raw_pixels);
-            self.prev_frame.copy_from_slice(raw_pixels);
-            self.have_keyframe = true;
-            self.compress(&inner)
-        }
+            inner
+        };
+
+        self.prev_frame.copy_from_slice(raw_pixels);
+        self.have_keyframe = true;
+        Ok(body)
     }
 
-    /// Emit a §6.15 SKIP-frame inner ZMBV chunk — a 1-byte inner
-    /// flags byte (`INNER_FLAG_SKIP_FRAME`) wrapped in the encoder's
-    /// [`CompressionType`]. The encoder's `prev_frame` is already
-    /// byte-equal to the most recent frame from the byte-equality
-    /// check in [`Self::encode_gop_atomic_video`], and is NOT
-    /// touched by this call — `prev_frame` remains valid as the
-    /// reference for the next iteration's delta check.
-    ///
-    /// Wire shape: `[INNER_FLAG_SKIP_FRAME]` zlib/zstd-compressed.
-    /// After decompression the decoder-side [`crate::decode::INNER_FLAG_SKIP_FRAME`]
-    /// advances past the 1-byte flags and returns without walking
-    /// opcodes — pixel buffer reused as-is from `prev_frame`.
-    fn encode_skip_frame(&mut self) -> Result<Vec<u8>, ZmbzError> {
-        // 1-byte inner chunk body: the inner flags byte set to
-        // `INNER_FLAG_SKIP_FRAME`. After compression it serialises
-        // to ~5-25 B depending on the encoder's `CompressionType`.
-        self.compress(&[INNER_FLAG_SKIP_FRAME])
+    /// The PNG-Sub decision: whichever of `plain` / `sub` compresses
+    /// smaller at [`SUB_TRIAL_ZSTD_LEVEL`] (ties keep `plain`). P11: the
+    /// trial only decides — the winner is compressed once, at the target
+    /// level, as part of its GOP.
+    fn smaller_after_trial(&mut self, plain: Vec<u8>, sub: Vec<u8>) -> Result<Vec<u8>, ZmbzError> {
+        if self.trial_ctx.is_none() {
+            self.trial_ctx = Some(
+                zstd::bulk::Compressor::new(SUB_TRIAL_ZSTD_LEVEL)
+                    .map_err(|e| ZmbzError::Io(std::io::Error::other(e)))?,
+            );
+        }
+        let ctx = self.trial_ctx.as_mut().expect("just initialised");
+        let mut trial = |data: &[u8]| {
+            ctx.compress(data)
+                .map(|v| v.len())
+                .map_err(|e| ZmbzError::Io(std::io::Error::other(e)))
+        };
+        Ok(if trial(&sub)? < trial(&plain)? {
+            sub
+        } else {
+            plain
+        })
     }
 
     /// Emit a delta frame against the most-recently-decoded `prev_frame`.
@@ -702,6 +609,13 @@ impl ZmbzEncoder {
     /// 2. Eliminates per-pixel division/modulo (`pi % bw`, `pi / bw`) and per-pixel row address math
     ///    by using nested row/column loops with pre-computed row offsets in the XOR diff search.
     pub fn encode_delta(&mut self, raw_pixels: &[u8]) -> Result<Vec<u8>, ZmbzError> {
+        let body = self.delta_body(raw_pixels)?;
+        self.compress(&body)
+    }
+
+    /// Uncompressed inner-ZMBV delta body (flags + opcode stream); see
+    /// [`Self::encode_delta`].
+    fn delta_body(&mut self, raw_pixels: &[u8]) -> Result<Vec<u8>, ZmbzError> {
         if !self.have_keyframe {
             return Err(ZmbzError::NoKeyframeYet);
         }
@@ -819,11 +733,11 @@ impl ZmbzEncoder {
             }
         }
 
-        // Prepend frame flags byte for delta + compress.
+        // Prepend frame flags byte for delta.
         let mut framed = Vec::with_capacity(1 + inner.len());
         framed.push(DELTA_MARKER);
         framed.extend_from_slice(&inner);
-        self.compress(&framed)
+        Ok(framed)
     }
 
     /// Compute the best motion vector + emission decision for the block
@@ -1145,6 +1059,33 @@ mod tests {
             enc.encode_delta(&pixels),
             Err(ZmbzError::NoKeyframeYet)
         ));
+    }
+
+    /// P11: a GOP goes through the target-level compressor exactly once —
+    /// no per-frame compress (→ decompress → recompress), and the keyframe's
+    /// PNG-Sub trial runs at the fast trial level, not the target level.
+    #[test]
+    fn gop_is_compressed_once_at_the_target_level() {
+        for pf in [
+            PixelFormat::Pal8,
+            PixelFormat::Xrgb8888,
+            PixelFormat::Rgb565,
+        ] {
+            let (w, h) = (32u16, 32u16);
+            let n = w as usize * h as usize * pf.bpp_bytes();
+            let f0: Vec<u8> = (0..n).map(|i| (i * 7 % 251) as u8).collect();
+            let mut f1 = f0.clone();
+            f1[..64].fill(0xAA);
+            let palette = [0x11u8; 768];
+            let mut enc = ZmbzEncoder::new(w, h, pf, CompressionType::Zstd);
+            let gop = enc
+                .encode_gop_atomic_video(&[&f0, &f1, &f1], Some(&palette))
+                .unwrap();
+            assert_eq!(
+                enc.compressed_input_bytes, gop.gop_video_uncompressed as usize,
+                "{pf:?}: target-level compressor saw more than the GOP stream once"
+            );
+        }
     }
 
     // ── T.5b: empty raw_frames edge case ───────────────────────────────

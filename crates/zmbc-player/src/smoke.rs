@@ -68,8 +68,11 @@ pub(crate) fn smoke_decode(input: &Path, max_frames: u64) -> Result<(u64, u64), 
         }
 
         let ContainerBlock::Gop(g) = block;
-        let mut dec =
-            ZmbzDecoder::new_with_pixel_format(g.gop_width, g.gop_height, header.pixel_format);
+        let mut dec = ZmbzDecoder::new_with_pixel_format(
+            g.gop_width,
+            g.gop_height,
+            g.pixel_format(header.pixel_format),
+        );
         let data = decompress(
             &g.video.gop_video_payload,
             header.compression,

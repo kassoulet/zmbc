@@ -239,7 +239,11 @@ impl PlayerApp {
         // resolution and fail.
         let zmbc_core::ContainerBlock::Gop(first_gop) = &frames[0];
         let (first_w, first_h) = (first_gop.gop_width, first_gop.gop_height);
-        let decoder = ZmbzDecoder::new_with_pixel_format(first_w, first_h, header.pixel_format);
+        let decoder = ZmbzDecoder::new_with_pixel_format(
+            first_w,
+            first_h,
+            first_gop.pixel_format(header.pixel_format),
+        );
 
         // The first frame opens GOP 0's stream (and prefetches GOP 1), so
         // the first advance continues it instead of restarting the GOP.
@@ -467,12 +471,16 @@ impl PlayerApp {
         // decoder is created with the correct resolution for this GOP
         // (in v1 all GOPs share the same dimensions as the header, but
         // the wire format stores them per-GOP for future multi-res files).
-        let (kf_w, kf_h) = {
+        let (kf_w, kf_h, kf_pf) = {
             let (kf_unit, _) = self.frame_for_idx(kf_cum);
             let zmbc_core::ContainerBlock::Gop(kf_gop) = &self.frames[kf_unit];
-            (kf_gop.gop_width, kf_gop.gop_height)
+            (
+                kf_gop.gop_width,
+                kf_gop.gop_height,
+                kf_gop.pixel_format(self.pixel_format),
+            )
         };
-        self.decoder = ZmbzDecoder::new_with_pixel_format(kf_w, kf_h, self.pixel_format);
+        self.decoder = ZmbzDecoder::new_with_pixel_format(kf_w, kf_h, kf_pf);
 
         let compression = self.compression;
         let mut current_cum: u64 = kf_cum;
@@ -601,12 +609,16 @@ impl PlayerApp {
             .unwrap_or(0);
         // Per-GOP dimensions from the keyframe's block (v1: all GOPs
         // share header dimensions; stored per-GOP for future multi-res).
-        let (kf_w, kf_h) = {
+        let (kf_w, kf_h, kf_pf) = {
             let (kf_unit, _) = self.frame_for_idx(kf_cum);
             let zmbc_core::ContainerBlock::Gop(kf_gop) = &self.frames[kf_unit];
-            (kf_gop.gop_width, kf_gop.gop_height)
+            (
+                kf_gop.gop_width,
+                kf_gop.gop_height,
+                kf_gop.pixel_format(self.pixel_format),
+            )
         };
-        self.decoder = ZmbzDecoder::new_with_pixel_format(kf_w, kf_h, self.pixel_format);
+        self.decoder = ZmbzDecoder::new_with_pixel_format(kf_w, kf_h, kf_pf);
         let compression = self.compression;
 
         let mut current_cum: u64 = kf_cum;
@@ -820,7 +832,8 @@ impl PlayerApp {
         // Read per-GOP dimensions from the first unit's GopBlock.
         let zmbc_core::ContainerBlock::Gop(loop_first_gop) = &self.frames[0];
         let (fw, fh) = (loop_first_gop.gop_width, loop_first_gop.gop_height);
-        self.decoder = ZmbzDecoder::new_with_pixel_format(fw, fh, self.pixel_format);
+        let fpf = loop_first_gop.pixel_format(self.pixel_format);
+        self.decoder = ZmbzDecoder::new_with_pixel_format(fw, fh, fpf);
         let t0 = Instant::now();
         let frame = match self
             .gop_cache

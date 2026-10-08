@@ -3,9 +3,12 @@
 //! its frames as RGBA first — that is 255 × w·h·4 bytes per GOP (~2 GiB at 4K
 //! 32bpp) from a file of a few KB of SKIP deltas.
 //!
-//! The fixture is one 255-frame 480×360 pal8 GOP of identical frames: a whole
-//! GOP of RGBA is 176 MB, one frame 0.7 MB, the whole file in pal8 44 MB. The
-//! child's peak RSS is read back with `wait4`.
+//! Recompress must also stream across GOPs: decode a GOP, re-encode it, write
+//! it, drop it — not hold every frame of the file in native format.
+//!
+//! The fixture is 6 GOPs of 255 identical 480×360 pal8 frames: a whole GOP
+//! of RGBA is 176 MB, one frame 0.7 MB, one GOP in pal8 44 MB and the whole
+//! file in pal8 264 MB. The child's peak RSS is read back with `wait4`.
 #![cfg(target_os = "linux")]
 
 use std::path::Path;
@@ -19,6 +22,7 @@ use zmbc_core::{
 const W: u16 = 480;
 const H: u16 = 360;
 const K: u16 = 255;
+const GOPS: u32 = 6;
 
 fn write_fixture(path: &Path) {
     let frame = vec![0u8; W as usize * H as usize];
@@ -40,21 +44,25 @@ fn write_fixture(path: &Path) {
         audio_channels: 0,
         audio_sample_rate: 0,
         framerate: Framerate { num: 60, den: 1 },
-        frame_count: u32::from(K),
+        frame_count: GOPS * u32::from(K),
         flags: HeaderFlags::EMPTY,
         audio_bits_per_sample: 0,
         display_aspect_ratio: PAR_SQUARE,
-        gop_count: 1,
+        gop_count: GOPS,
     };
     let mut header_bytes = Vec::new();
     header.write(&mut header_bytes).unwrap();
     let mut buf = Vec::new();
     write_chunk(&mut buf, b"ZMBC", &header_bytes[4..]).unwrap();
-    let mut zidx = 1u32.to_le_bytes().to_vec();
-    zidx.extend_from_slice(&((CHUNK_HEADER_SIZE + block.len()) as u32).to_le_bytes());
-    zidx.push(K as u8);
+    let mut zidx = GOPS.to_le_bytes().to_vec();
+    for _ in 0..GOPS {
+        zidx.extend_from_slice(&((CHUNK_HEADER_SIZE + block.len()) as u32).to_le_bytes());
+        zidx.push(K as u8);
+    }
     write_chunk(&mut buf, b"ZIDX", &zidx).unwrap();
-    write_chunk(&mut buf, b"GOP\0", &block).unwrap();
+    for _ in 0..GOPS {
+        write_chunk(&mut buf, b"GOP\0", &block).unwrap();
+    }
     std::fs::write(path, buf).unwrap();
 }
 
@@ -104,7 +112,7 @@ fn verify_and_recompress_stream_frames_instead_of_buffering_the_gop() {
 
     // A whole GOP of RGBA alone is 168 MiB.
     assert!(verify < 64, "verify peaked at {verify} MiB");
-    // Recompress keeps every frame of the file (44 MB of pal8) — but not a
-    // GOP of RGBA on top, nor extra copies of the file per encode worker.
+    // The whole file is 252 MiB of pal8 frames, one GOP 42 MiB: recompress
+    // holds a GOP's encoded stream per worker, never the file's frames.
     assert!(pack < 128, "recompress peaked at {pack} MiB");
 }

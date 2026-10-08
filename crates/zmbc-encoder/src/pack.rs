@@ -12,11 +12,12 @@
 //! - [`run_encode_from_flat`] — the surviving `--input` deep re-encode
 //!   path. Uses zstd (default) or zlib (with `--zlib`) via
 //!   [`write_zmbc_reencode`].
-//! - [`write_zmbc_reencode`] — parallel-GOP re-encode. COULD
-//!   route through `crate::encode_one_gop::encode_one_gop` but inlines
-//!   the same per-GOP pipeline locally for width-key/height-key caching
-//!   benefits (compounded `ZmbzEncoder::new` calls are avoided by
-//!   keeping the `enc` instance across all worker assigned GOPs).
+//! - [`write_zmbc_reencode`] / [`ReencodeWriter`] — streaming re-encode
+//!   (D7): frames are delta-encoded as they arrive and each sealed GOP is
+//!   compressed on a worker pool, so `--from-zmbc` never holds the whole
+//!   file. Inlines the per-GOP pipeline of
+//!   `crate::encode_one_gop::encode_one_gop` rather than calling it, since
+//!   that helper takes a GOP of raw frames.
 //!
 //! Private helpers (no fast-changing call sites; colocated for grep):
 //! - [`keyframe_interval_frames`], [`effective_audio_sample_rate`],
@@ -232,6 +233,28 @@ fn rgba_to_native(rgba: &[u8], pf: PixelFormat) -> Result<Vec<u8>, String> {
             Ok(out)
         }
     }
+}
+
+/// a decoder matching this GOP's format + dims, and the GOP's
+/// decompressed video body. Each GOP block is self-contained (starts with a
+/// keyframe), so a fresh decoder is safe — and required when formats vary.
+fn decompress_gop_video(
+    g: &GopBlock,
+    gop_pf: PixelFormat,
+    compression: CompressionType,
+) -> Result<(ZmbzDecoder, Vec<u8>), String> {
+    let decoder = ZmbzDecoder::try_new(g.gop_width, g.gop_height, gop_pf.bpp())
+        .ok_or_else(|| format!("unsupported pixel format bpp {}", gop_pf.bpp()))?;
+    let body = decoder
+        .decompress_gop(
+            &g.video.gop_video_payload,
+            compression,
+            g.video.gop_video_uncompressed,
+            g.video.keyframe_decompressed,
+            (g.frame_count as u32).saturating_sub(1),
+        )
+        .map_err(|e| e.to_string())?;
+    Ok((decoder, body))
 }
 
 use crate::audio::{
@@ -1422,10 +1445,14 @@ fn run_encode_from_zmbc(
     per_gop_time_audio: bool,
     thumbgrid_path: Option<&str>,
 ) -> Result<u64, String> {
-    let file = File::open(input_path).map_err(|e| format!("cannot open '{input_path}': {e}"))?;
-    let mut reader = SeekableZmbcReader::new(BufReader::new(file))
-        .map_err(|e| format!("read '{input_path}': {e}"))?;
-    let header = reader.header().clone();
+    let open = || -> Result<SeekableZmbcReader<BufReader<File>>, String> {
+        let file =
+            File::open(input_path).map_err(|e| format!("cannot open '{input_path}': {e}"))?;
+        SeekableZmbcReader::new(BufReader::new(file))
+            .map_err(|e| format!("read '{input_path}': {e}"))
+    };
+
+    let header = open()?.header().clone();
 
     let width = header.width;
     let height = header.height;
@@ -1447,10 +1474,12 @@ fn run_encode_from_zmbc(
         header.frame_count,
     );
 
-    // Walk all GOPs, decode frames + audio.
-    let mut raw_frames: Vec<Vec<u8>> = Vec::new();
-    let mut audio_slices: Vec<Vec<u8>> = Vec::new();
-
+    // Pass 1 — the output GOP layout. D7: frames are re-encoded as they are
+    // decoded (pass 2) and never held for the whole file, but §E.7 reserves
+    // the at-start ZIDX at its exact size before the first GOP is written,
+    // and the layout depends on the frame count and, for pal8, on every
+    // frame's palette. Only a pal8 target needs a decode here.
+    //
     // For pal8 sources, capture each source GOP's palette. A ZMBC GOP
     // carries its palette in its opening keyframe and every delta frame in
     // the GOP decodes against it, so the palette is constant within a GOP
@@ -1468,30 +1497,18 @@ fn run_encode_from_zmbc(
     // target — the first GOP's effective format (the farm's common case:
     // all GOPs share it), falling back to the header format.
     let mut target_pf: Option<PixelFormat> = None;
-
+    let mut total_frames: usize = 0;
+    let mut scan = open()?;
     let mut gop_idx: usize = 0;
-    let mut abs_frame: u32 = 0;
     loop {
-        let block = match reader.next_frame() {
+        let block = match scan.next_frame() {
             Ok(Some(b)) => b,
             Ok(None) => break,
             Err(e) => return Err(format!("read GOP #{gop_idx}: {e}")),
         };
         let ContainerBlock::Gop(g) = &block;
-        let k = g.frame_count as u32;
-
-        // Effective pixel format for THIS GOP's payload: its own stamp
-        // wins (files with HeaderFlags::PER_GOP_PIXEL_FORMAT), else the
-        // header's global format.
-        let gop_pf = match g.gop_pixel_format {
-            Some(fmt) => PixelFormat::try_from(fmt).map_err(|_| {
-                format!("GOP #{gop_idx}: invalid per-GOP pixel format byte 0x{fmt:02X}")
-            })?,
-            None => pixel_format,
-        };
-        if target_pf.is_none() {
-            target_pf = Some(gop_pf);
-        }
+        let gop_pf = g.pixel_format(pixel_format);
+        let target = *target_pf.get_or_insert(gop_pf);
 
         // §6.34: per-GOP dimension variants (multi-res concat) are not
         // re-encodable by this path — every frame re-encodes to the
@@ -1505,66 +1522,99 @@ fn run_encode_from_zmbc(
                 g.gop_width, g.gop_height, width, height,
             ));
         }
-
-        // decode with a decoder matching this GOP's format + dims.
-        // Each GOP block is self-contained (starts with a keyframe), so a
-        // fresh decoder is safe — and required when formats vary.
-        let mut gop_decoder = ZmbzDecoder::try_new(g.gop_width, g.gop_height, gop_pf.bpp())
-            .ok_or_else(|| {
-                format!(
-                    "GOP #{gop_idx}: unsupported pixel format bpp {}",
-                    gop_pf.bpp()
-                )
-            })?;
-        // D7: stream the GOP one frame at a time and convert each frame to
-        // the target format as it comes out, so the decode never holds a
-        // whole GOP of RGBA (~2 GiB for 255 frames of 4K 32bpp).
-        let body = gop_decoder
-            .decompress_gop(
-                &g.video.gop_video_payload,
-                src_compression,
-                g.video.gop_video_uncompressed,
+        if target == PixelFormat::Pal8 {
+            if gop_pf != PixelFormat::Pal8 {
+                return Err(format!(
+                    "GOP #{gop_idx}: pal8 re-encode target but this GOP is \
+                     {gop_pf:?}, which carries no palette"
+                ));
+            }
+            let (mut gop_decoder, body) = decompress_gop_video(g, gop_pf, src_compression)
+                .map_err(|e| format!("decode GOP #{gop_idx}: {e}"))?;
+            let k = g.frame_count as u32;
+            let mut stream = GopStreamDecoder::new(
+                &mut gop_decoder,
+                &body,
                 g.video.keyframe_decompressed,
                 k.saturating_sub(1),
-            )
-            .map_err(|e| format!("decode GOP #{gop_idx}: {e}"))?;
-        let mut stream = GopStreamDecoder::new(
-            &mut gop_decoder,
-            &body,
-            g.video.keyframe_decompressed,
-            k.saturating_sub(1),
-        );
-
-        // Convert every frame's RGBA to the re-encode target format.
-        // pal8 targets quantize against the palette the frame was decoded
-        // with (the GOP's, set by its keyframe) — the RGBA came out of it,
-        // so every pixel is an exact match; quantizing a later GOP against
-        // the first GOP's palette is what used to fail (or silently remap)
-        // on multi-palette sources. All other targets use the native
-        // byte-order conversion.
-        let target = target_pf.expect("target_pf set after first GOP");
-        while let Some(frame) = stream
-            .try_next()
-            .map_err(|e| format!("decode GOP #{gop_idx}: {e}"))?
-        {
-            let native = if target == PixelFormat::Pal8 {
-                if gop_pf != PixelFormat::Pal8 {
-                    return Err(format!(
-                        "GOP #{gop_idx}: pal8 re-encode target but this GOP is \
-                         {gop_pf:?}, which carries no palette"
-                    ));
-                }
-                let pal = stream.palette();
-                let quantized = quantize_rgba_to_pal8(&frame.pixels, pal)
-                    .map_err(|e| format!("quantize GOP #{gop_idx}: {e}"))?;
-                palettes.push_frame(pal);
-                quantized
-            } else {
-                rgba_to_native(&frame.pixels, target)
-                    .map_err(|e| format!("convert frame GOP #{gop_idx}: {e}"))?
-            };
-            raw_frames.push(native);
+            );
+            while stream
+                .try_next()
+                .map_err(|e| format!("decode GOP #{gop_idx}: {e}"))?
+                .is_some()
+            {
+                palettes.push_frame(stream.palette());
+            }
         }
+        total_frames += g.frame_count as usize;
+        gop_idx += 1;
+    }
+    drop(scan);
+
+    eprintln!(
+        "[zmbc-encoder] re-encoding {total_frames} frames from {input_path} with {}/{}",
+        compression_name(compression),
+        audio_codec_name(audio_codec),
+    );
+
+    let interval = keyframe_interval_frames(keyframe_interval, framerate);
+    let has_audio = audio_codec_has_audio(audio_codec) && src_audio_has_audio;
+    // Output format: the first GOP's effective format when the source
+    // carried per-GOP formats (farm files), else the header format. When
+    // the source GOPs are all pal8 under an Xrgb8888 header (farm 
+    // concat), this keeps the tighter format — re-compression must never
+    // balloon a pal8 capture to 32 bpp.
+    let out_pixel_format = target_pf.unwrap_or(pixel_format);
+    if !palettes.is_empty() && palettes.distinct() > 1 {
+        eprintln!(
+            "[zmbc-encoder] pal8 re-encode: {} distinct palettes across {} frame(s) \
+             — output GOPs split at each palette change",
+            palettes.distinct(),
+            total_frames
+        );
+    }
+    let mut out = ReencodeWriter::new(
+        output_path,
+        total_frames,
+        width,
+        height,
+        framerate,
+        out_pixel_format,
+        compression,
+        if has_audio {
+            audio_codec
+        } else {
+            AudioCodec::None
+        },
+        emit_footer,
+        interval,
+        force_keyframes,
+        if has_audio { src_sample_rate } else { 0 },
+        if has_audio { src_channels } else { 0 },
+        &palettes,
+        zstd_level,
+        zlib_level,
+        per_gop_time_audio,
+        opus_bitrate,
+    )?;
+
+    // Pass 2 — decode each GOP and feed its frames straight to the writer.
+    let mut reader = open()?;
+    let target = out_pixel_format;
+    let mut gop_idx: usize = 0;
+    let mut abs_frame: u32 = 0;
+    loop {
+        let block = match reader.next_frame() {
+            Ok(Some(b)) => b,
+            Ok(None) => break,
+            Err(e) => return Err(format!("read GOP #{gop_idx}: {e}")),
+        };
+        let ContainerBlock::Gop(g) = &block;
+        let k = g.frame_count as u32;
+        let gop_pf = g.pixel_format(pixel_format);
+
+        // One audio slice per frame of this GOP.
+        let mut gop_audio: Vec<Vec<u8>> = Vec::with_capacity(k as usize);
 
         // Decode audio: decompress GOP audio → decode by SOURCE codec
         // (FLAC via claxon, Opus via raw §6.35 packets) → split into
@@ -1615,7 +1665,7 @@ fn run_encode_from_zmbc(
                             // PCM slices (the splice encodes them directly —
                             // no FLAC intermediate round trip).
                             if audio_codec == AudioCodec::Opus {
-                                audio_slices.push(pcm_bytes);
+                                gop_audio.push(pcm_bytes);
                             } else {
                                 let flac = crate::audio::encode_pcm_to_flac(
                                     &pcm_bytes,
@@ -1623,10 +1673,10 @@ fn run_encode_from_zmbc(
                                     src_channels,
                                 )
                                 .map_err(|e| format!("FLAC encode audio GOP #{gop_idx}: {e}"))?;
-                                audio_slices.push(flac);
+                                gop_audio.push(flac);
                             }
                         } else {
-                            audio_slices.push(Vec::new());
+                            gop_audio.push(Vec::new());
                         }
                     }
                 }
@@ -1662,7 +1712,7 @@ fn run_encode_from_zmbc(
                     };
                     for frame in frames {
                         if frame.is_empty() {
-                            audio_slices.push(Vec::new());
+                            gop_audio.push(Vec::new());
                             continue;
                         }
                         let pcm_bytes: Vec<u8> =
@@ -1670,7 +1720,7 @@ fn run_encode_from_zmbc(
                         // §opus-slices: an Opus target keeps raw s16le PCM
                         // slices (no FLAC intermediate round trip).
                         if audio_codec == AudioCodec::Opus {
-                            audio_slices.push(pcm_bytes);
+                            gop_audio.push(pcm_bytes);
                         } else {
                             let flac = crate::audio::encode_pcm_to_flac(
                                 &pcm_bytes,
@@ -1678,7 +1728,7 @@ fn run_encode_from_zmbc(
                                 src_channels,
                             )
                             .map_err(|e| format!("FLAC encode audio GOP #{gop_idx}: {e}"))?;
-                            audio_slices.push(flac);
+                            gop_audio.push(flac);
                         }
                     }
                 }
@@ -1693,68 +1743,54 @@ fn run_encode_from_zmbc(
                         other
                     );
                     for _ in 0..k {
-                        audio_slices.push(Vec::new());
+                        gop_audio.push(Vec::new());
                     }
                 }
             }
         } else {
             for _ in 0..k {
-                audio_slices.push(Vec::new());
+                gop_audio.push(Vec::new());
             }
+        }
+
+        let (mut gop_decoder, body) = decompress_gop_video(g, gop_pf, src_compression)
+            .map_err(|e| format!("decode GOP #{gop_idx}: {e}"))?;
+        // D7: stream the GOP one frame at a time and convert each frame to
+        // the target format as it comes out, so the decode never holds a
+        // whole GOP of RGBA (~2 GiB for 255 frames of 4K 32bpp).
+        let mut stream = GopStreamDecoder::new(
+            &mut gop_decoder,
+            &body,
+            g.video.keyframe_decompressed,
+            k.saturating_sub(1),
+        );
+
+        // Convert every frame's RGBA to the re-encode target format.
+        // pal8 targets quantize against the palette the frame was decoded
+        // with (the GOP's, set by its keyframe) — the RGBA came out of it,
+        // so every pixel is an exact match; quantizing a later GOP against
+        // the first GOP's palette is what used to fail (or silently remap)
+        // on multi-palette sources. All other targets use the native
+        // byte-order conversion.
+        let mut gop_audio = gop_audio.into_iter();
+        while let Some(frame) = stream
+            .try_next()
+            .map_err(|e| format!("decode GOP #{gop_idx}: {e}"))?
+        {
+            let native = if target == PixelFormat::Pal8 {
+                quantize_rgba_to_pal8(&frame.pixels, stream.palette())
+                    .map_err(|e| format!("quantize GOP #{gop_idx}: {e}"))?
+            } else {
+                rgba_to_native(&frame.pixels, target)
+                    .map_err(|e| format!("convert frame GOP #{gop_idx}: {e}"))?
+            };
+            out.push_frame(&native, gop_audio.next().unwrap_or_default())?;
         }
 
         abs_frame += k;
         gop_idx += 1;
     }
-
-    eprintln!(
-        "[zmbc-encoder] decoded {} frames from {input_path} → re-encoding with {}/{}",
-        raw_frames.len(),
-        compression_name(compression),
-        audio_codec_name(audio_codec),
-    );
-
-    let interval = keyframe_interval_frames(keyframe_interval, framerate);
-    let has_audio = audio_codec_has_audio(audio_codec) && src_audio_has_audio;
-    // Output format: the first GOP's effective format when the source
-    // carried per-GOP formats (farm files), else the header format. When
-    // the source GOPs are all pal8 under an Xrgb8888 header (farm 
-    // concat), this keeps the tighter format — re-compression must never
-    // balloon a pal8 capture to 32 bpp.
-    let out_pixel_format = target_pf.unwrap_or(pixel_format);
-    if !palettes.is_empty() && palettes.distinct() > 1 {
-        eprintln!(
-            "[zmbc-encoder] pal8 re-encode: {} distinct palettes across {} frame(s) \
-             — output GOPs split at each palette change",
-            palettes.distinct(),
-            raw_frames.len()
-        );
-    }
-    let n = write_zmbc_reencode(
-        output_path,
-        &raw_frames,
-        width,
-        height,
-        framerate,
-        out_pixel_format,
-        compression,
-        if has_audio {
-            audio_codec
-        } else {
-            AudioCodec::None
-        },
-        &audio_slices,
-        emit_footer,
-        interval,
-        force_keyframes,
-        if has_audio { src_sample_rate } else { 0 },
-        if has_audio { src_channels } else { 0 },
-        &palettes,
-        zstd_level,
-        zlib_level,
-        per_gop_time_audio,
-        opus_bitrate,
-    )?;
+    let n = out.finish()?;
     // thumbnails (per-GOP grid + layout.json + card) from the output.
     let card_path = derive_card_thumbnail_path(output_path);
     crate::thumbgrid::emit_thumbnails(output_path, thumbgrid_path, &card_path)?;
@@ -1963,18 +1999,13 @@ fn audio_codec_name(c: AudioCodec) -> &'static str {
 // deltas. The container keyframe bit is set from our own schedule —
 // no `peek_frame_type`.
 //
-// For `pal8` (8 bpp), `palette` carries the 256×RGB palette that is
-// emitted at every keyframe boundary (it is also implicitly the
-// palette used to decode every subsequent delta frame until the next
-// keyframe).  For all other pixel formats `palette` is `None` and
-// the encoder emits no palette in the keyframe body.
+// For `pal8` (8 bpp), `palettes` carries each frame's 256×RGB palette;
+// the GOP's is emitted in its keyframe (and governs every delta frame
+// after it). For all other pixel formats `palettes` is empty and the
+// encoder emits no palette in the keyframe body.
 //
-// Could route through `crate::encode_one_gop::encode_one_gop` but
-// inlines the same per-GOP logic locally: the parallel worker pool
-// keeps one `ZmbzEncoder` alive across all worker assigned GOPs (no
-// per-GOP `ZmbzEncoder::new`), and the audio/frame pairing math is
-// baked into the worker scope to avoid a separate `splice_gop_atomic_audio`
-// call per GOP (which `encode_one_gop` would do).
+// A thin whole-slice wrapper over [`ReencodeWriter`], which `--from-zmbc`
+// feeds one decoded frame at a time.
 #[allow(clippy::too_many_arguments)]
 fn write_zmbc_reencode(
     output_path: &str,
@@ -1989,12 +2020,6 @@ fn write_zmbc_reencode(
     emit_footer: bool,
     interval_frames: usize,
     forced_keyframes: &[usize],
-    // The rate the `audio_slices` PCM is actually at — NOT the rate that goes
-    // in the header. For Opus the stored stream is always 48 kHz
-    // (`effective_audio_sample_rate`, applied below) while the slices stay at
-    // the source rate and `encode_gop_opus_raw` resamples them; conflating the
-    // two handed 44.1 kHz PCM to a 48 kHz encoder as if it were already
-    // resampled, and the audio played ~8.8% fast.
     source_audio_sample_rate: u32,
     audio_channels: u8,
     palettes: &Pal8PaletteMap,
@@ -2003,321 +2028,438 @@ fn write_zmbc_reencode(
     per_gop_time_audio: bool,
     opus_bitrate: u32,
 ) -> Result<u64, String> {
-    let out_file =
-        File::create(output_path).map_err(|e| format!("cannot create '{output_path}': {e}"))?;
-    let mut writer = BufWriter::new(out_file);
-
-    // §6.35 Opus: raw per-frame packets live in the per-GOP time-audio
-    // block, so Opus files ALWAYS carry it (regardless of the CLI flag).
-    let emit_time_audio = per_gop_time_audio || audio_codec == AudioCodec::Opus;
-    let header = build_header(
+    let mut w = ReencodeWriter::new(
+        output_path,
+        raw_frames.len(),
         width,
         height,
+        framerate,
         pixel_format,
         compression,
         audio_codec,
-        audio_channels,
-        effective_audio_sample_rate(audio_codec, source_audio_sample_rate),
-        framerate,
-        raw_frames.len() as u32,
         emit_footer,
-        emit_time_audio,
-        emit_time_audio,
-    );
-    // ZIDX index entries carry per-GOP frame counts. §E.7: the ZIDX
-    // chunk is reserved right after the header and rewritten in place once
-    // all GOPs are written. The entry count prefix + 5-byte entries (u32
-    // size | u8 frame_count) make the index readable from the file start;
-    // the GOP stream end is computed from the Σ of entry sizes. The header
-    // `gop_count` u24 is back-patched at finalize.
-    if emit_footer {
-        // gop_count is unknown until finalize (back-patched then).
-    }
-    // wrap header content (36 bytes = 40-byte header minus 4-byte MAGIC)
-    // in a ZMBC chunk. The MAGIC is now the chunk fourcc at byte 0.
-    let mut header_bytes = Vec::new();
-    header
-        .write(&mut header_bytes)
-        .map_err(|e| format!("serialize header: {e}"))?;
-    let header_content = &header_bytes[4..]; // strip 4-byte MAGIC
-    write_chunk(&mut writer, b"ZMBC", header_content)
-        .map_err(|e| format!("write header chunk: {e}"))?;
-
-    let time_audio: Option<GopTimeAudio> = emit_time_audio.then(|| GopTimeAudio {
-        gop_framerate_num: header.framerate.num,
-        gop_framerate_den: header.framerate.den,
-        gop_audio_codec: u8::from(header.audio_codec),
-        gop_audio_channels: header.audio_channels,
-        gop_audio_sample_rate: header.audio_sample_rate,
-        gop_audio_bits_per_sample: header.audio_bits_per_sample,
-    });
-
-    let mut header_seed = [0u8; HEADER_SIZE];
-    header
-        .write(std::io::Cursor::new(&mut header_seed[..]))
-        .map_err(|e| format!("serialize header for CRC seed: {e}"))?;
-    let mut footer = FooterIndexTracker::new(header_seed, emit_footer, output_path);
-    let interval = interval_frames.max(1);
-    let total_frames = raw_frames.len();
-    let forced = normalize_forced_keyframes(forced_keyframes, total_frames);
-
-    let gop_bounds = pal8_aware_gop_bounds(total_frames, interval, palettes, &forced);
-
-    // §E.7: reserve the ZIDX chunk, sized from the layout just computed —
-    // palette splits can push the GOP count above ceil(total/interval), so
-    // deriving the reservation from the interval alone would under-reserve.
-    if emit_footer {
-        // §E.7: from-zmbc always knows the exact GOP layout (`gop_bounds`
-        // was just computed from the parsed file), so the reservation is
-        // exact — `finalize` must find `entries.len() == gop_bounds.len()`.
-        footer
-            .reserve_index_at_start(&mut writer, gop_bounds.len() as u32, true)
-            .map_err(|e| format!("reserve index: {e}"))?;
-    }
-
-    let encode_start = Instant::now();
-
-    // (frames, audio slices, frame_count, absolute start frame, palette). The
-    // start frame is carried so each GOP can seed the Opus resampler's phase
-    // from its own position — the worker pool below has no sequential thread
-    // to carry a resampler along, so the phase must be derivable per GOP.
-    // Video frames are borrowed, not copied: the scoped workers below can
-    // read `raw_frames` directly, and two whole-file copies of it (here and
-    // per worker) tripled pack's peak memory.
-    type GopChunk<'a> = (&'a [Vec<u8>], Vec<Vec<u8>>, usize, usize, Option<[u8; 768]>);
-    let gop_chunks: Vec<GopChunk> = gop_bounds
-        .iter()
-        .map(|&(gop_start_frame, gop_end)| {
-            let frame_count = gop_end - gop_start_frame;
-            let frame_refs = &raw_frames[gop_start_frame..gop_end];
-            let chunk_audio: Vec<Vec<u8>> = {
-                let start = gop_start_frame.min(audio_slices.len());
-                let end = gop_end.min(audio_slices.len());
-                let mut chunk: Vec<Vec<u8>> = audio_slices[start..end].to_vec();
-                chunk.resize(frame_count, Vec::new());
-                chunk
-            };
-            // Every frame in the GOP shares a palette by construction above.
-            let gop_palette = palettes.for_frame(gop_start_frame).copied();
-            (
-                frame_refs,
-                chunk_audio,
-                frame_count,
-                gop_start_frame,
-                gop_palette,
-            )
-        })
-        .collect();
-
-    let gop_count = gop_chunks.len();
-    let align_note = if forced.is_empty() {
-        String::new()
-    } else {
-        let list = forced
-            .iter()
-            .map(|f| f.to_string())
-            .collect::<Vec<_>>()
-            .join(", ");
-        format!(" (keyframes aligned at {list})")
-    };
-    eprintln!(
-        "[zmbc-encoder] encoding {total_frames} frames across {gop_count} GOPs in parallel{align_note}"
-    );
-
-    let ncpu = std::thread::available_parallelism()
-        .map(|n| n.get())
-        .unwrap_or(4);
-    let n_workers = ncpu.min(gop_count.max(1)).max(1);
-
-    type GopWorkerResult = Result<Vec<(usize, GopBlock)>, String>;
-    let worker_results: Vec<GopWorkerResult> = std::thread::scope(|scope| {
-        let chunk_size = gop_count.div_ceil(n_workers).max(1);
-        let mut handles: Vec<std::thread::ScopedJoinHandle<'_, GopWorkerResult>> =
-            Vec::with_capacity(n_workers);
-
-        for worker_idx in 0..n_workers {
-            let start = worker_idx * chunk_size;
-            let end = (start + chunk_size).min(gop_count);
-            if start >= end {
-                break;
-            }
-
-            type WorkerChunk<'a> = (
-                usize,
-                &'a [Vec<u8>],
-                Vec<Vec<u8>>,
-                usize,
-                usize,
-                Option<[u8; 768]>,
-            );
-            let worker_chunks: Vec<WorkerChunk> = (start..end)
-                .map(|i| {
-                    let (r, ref a, fc, sf, pal) = gop_chunks[i];
-                    (i, r, a.clone(), fc, sf, pal)
-                })
-                .collect();
-
-            let has_audio = audio_codec_has_audio(audio_codec);
-            let w_zlib = zlib_level;
-
-            handles.push(scope.spawn(move || -> GopWorkerResult {
-                let mut enc = zmbc_core::ZmbzEncoder::new(width, height, pixel_format, compression);
-                enc.set_zstd_level(zstd_level);
-                enc.set_zlib_level(w_zlib);
-
-                let mut blocks = Vec::with_capacity(worker_chunks.len());
-                for (gop_idx, frame_data, audio_data, frame_count, gop_start_frame, gop_palette) in
-                    &worker_chunks
-                {
-                    let frame_refs: Vec<&[u8]> = frame_data.iter().map(|v| v.as_slice()).collect();
-
-                    let video_stream = enc
-                        .encode_gop_atomic_video(&frame_refs, gop_palette.as_ref())
-                        .map_err(|e| format!("GOP {gop_idx}: encode_gop_atomic_video: {e}"))?;
-
-                    let (audio_stream, opus_packets) = if has_audio {
-                        // Source-rate samples preceding this GOP: seeds the Opus
-                        // resampler so a GOP encoded on any worker matches a
-                        // single file-spanning pass.
-                        let opus_timing = OpusGopTiming {
-                            source_frames_before: cumulative_samples(
-                                *gop_start_frame,
-                                framerate,
-                                source_audio_sample_rate,
-                            ) as u64,
-                            // R.8 span of this GOP's frames at 48 kHz — the
-                            // slot the player will schedule for it.
-                            target_samples: cumulative_samples(
-                                *gop_start_frame + *frame_count,
-                                framerate,
-                                OPUS_SAMPLE_RATE,
-                            )
-                            .saturating_sub(cumulative_samples(
-                                *gop_start_frame,
-                                framerate,
-                                OPUS_SAMPLE_RATE,
-                            )),
-                        };
-                        splice_gop_atomic_audio(
-                            audio_data,
-                            source_audio_sample_rate,
-                            audio_channels,
-                            AUDIO_BITS_PER_SAMPLE,
-                            audio_codec,
-                            opus_bitrate,
-                            opus_timing,
-                        )
-                        .map_err(|e| format!("GOP {gop_idx}: splice_gop_atomic_audio: {e}"))?
-                    } else {
-                        (GopAudioStream::default(), None)
-                    };
-
-                    blocks.push((
-                        *gop_idx,
-                        GopBlock::with_audio(
-                            *frame_count as u16,
-                            video_stream,
-                            audio_stream,
-                            width,
-                            height,
-                            0xFF,
-                        )
-                        .with_time_audio(time_audio)
-                        .with_opus_packets(opus_packets),
-                    ));
-                }
-                Ok(blocks)
-            }));
-        }
-
-        handles
-            .into_iter()
-            .map(|h| {
-                h.join()
-                    .unwrap_or_else(|_| Err("GOP worker thread panicked".to_string()))
-            })
-            .collect()
-    });
-
-    let mut gop_blocks: Vec<(usize, GopBlock)> = Vec::with_capacity(gop_count);
-    for result in &worker_results {
-        match result {
-            Ok(blocks) => gop_blocks.extend_from_slice(blocks),
-            Err(e) => return Err(e.clone()),
-        }
-    }
-    gop_blocks.sort_by_key(|(idx, _)| *idx);
-
-    let pb = if total_frames > 1 {
-        let bar = indicatif::ProgressBar::new(total_frames as u64);
-        bar.set_style(
-            ProgressStyle::default_bar()
-                .template("[{elapsed_precise}] {bar:40.cyan/blue} {pos}/{len} frames ({eta})")
-                .unwrap()
-                .progress_chars("##-"),
-        );
-        bar.set_message("writing");
-        Some(bar)
-    } else {
-        None
-    };
-    let mut gop_total_bytes: usize = 0;
-    for (chunk_idx, (_, block)) in gop_blocks.iter().enumerate() {
-        footer
-            .record_gop_block(block)
-            .map_err(|e| format!("GOP {chunk_idx}: footer record: {e}"))?;
-        // wrap GOP in a GOP\0 chunk.
-        let mut gop_bytes = Vec::new();
-        block
-            .write(&mut gop_bytes)
-            .map_err(|e| format!("serialize GOP {chunk_idx}: {e}"))?;
-        write_chunk(&mut writer, b"GOP\0", &gop_bytes)
-            .map_err(|e| format!("write GOP {chunk_idx} chunk: {e}"))?;
-        gop_total_bytes += block.video.gop_video_compressed as usize;
-
-        if let Some(ref bar) = pb {
-            let frames_done = ((chunk_idx + 1) * interval).min(total_frames);
-            bar.set_position(frames_done as u64);
-        }
-    }
-    let elapsed = encode_start.elapsed();
-    if let Some(bar) = pb {
-        bar.finish_and_clear();
-    }
-
-    let raw_size: usize = raw_frames.iter().map(|r| r.len()).sum();
-    let packed_bytes = gop_total_bytes;
-    let ratio = if raw_size > 0 {
-        format!("{:.1}%", packed_bytes as f64 * 100.0 / raw_size as f64)
-    } else {
-        "N/A".to_string()
-    };
-    let mean_gop_bytes = gop_total_bytes
-        .checked_div(gop_count)
-        .map(|v| format!("{v} B"))
-        .unwrap_or_else(|| "N/A".to_string());
-    eprintln!(
-        "[zmbc-encoder] encode stats: {:.1}s elapsed, {total_frames} frames (across {gop_count} GOPs), \
-         raw {raw_size} B → packed {packed_bytes} B ({ratio}), \
-         mean KF {mean_gop_bytes}, mean DF  ",
-        elapsed.as_secs_f64(),
-    );
-
-    let actual_count = reconcile_written_frame_count(
-        &mut writer,
-        &mut footer,
-        raw_frames.len() as u32,
-        false, // no per-GOP pixel format auto-detection in re-encode path
+        interval_frames,
+        forced_keyframes,
+        source_audio_sample_rate,
+        audio_channels,
+        palettes,
+        zstd_level,
+        zlib_level,
+        per_gop_time_audio,
+        opus_bitrate,
     )?;
+    for (i, frame) in raw_frames.iter().enumerate() {
+        w.push_frame(frame, audio_slices.get(i).cloned().unwrap_or_default())?;
+    }
+    w.finish()
+}
 
-    // The return value (compacted padding bytes) is 0 here: the --from-zmbc
-    // path reserves the index from the source layout (gop_bounds), so the
-    // reservation is always exact — no report to surface it in anyway.
-    footer
-        .finalize(&mut writer)
-        .map_err(|e| format!("footer finalize: {e}"))?;
-    writer.flush().map_err(|e| format!("flush output: {e}"))?;
-    Ok(actual_count as u64)
+/// One sealed output GOP handed to an encode worker: (GOP index, its
+/// uncompressed inner-ZMBV stream, `keyframe_decompressed`, per-frame audio
+/// slices, absolute start frame).
+type ReencodeJob = (usize, Vec<u8>, u32, Vec<Vec<u8>>, usize);
+
+/// Streaming `.zmbc` re-encode writer (D7).
+///
+/// Frames arrive one at a time ([`Self::push_frame`]) and are delta-encoded
+/// on the spot into the current output GOP's uncompressed stream
+/// ([`ZmbzEncoder::push_gop_frame`]), so no raw frame outlives its push. A
+/// sealed GOP goes to a worker pool for the expensive part — the GOP-wide
+/// zstd/zlib pass and the audio splice — and blocks are written in file
+/// order as they come back. Peak memory is O(GOP × workers), not O(file).
+///
+/// The output GOP layout must be known up front: §E.7 reserves the
+/// at-start ZIDX at its exact size before the first GOP is written, the
+/// same as the `--from-video` path.
+struct ReencodeWriter {
+    writer: BufWriter<File>,
+    footer: FooterIndexTracker,
+    total_frames: usize,
+    /// `[start, end)` frame range of every output GOP.
+    gop_bounds: Vec<(usize, usize)>,
+    /// The pal8 palette each output GOP's keyframe carries.
+    gop_palettes: Vec<Option<[u8; 768]>>,
+    /// Delta encoder for the GOP being filled (a keyframe resets it).
+    enc: zmbc_core::ZmbzEncoder,
+    raw_gop: Vec<u8>,
+    keyframe_decompressed: u32,
+    gop_audio: Vec<Vec<u8>>,
+    next_frame: usize,
+    job_tx: Option<std::sync::mpsc::SyncSender<ReencodeJob>>,
+    result_rx: std::sync::mpsc::Receiver<(usize, Result<GopBlock, String>)>,
+    workers: Vec<std::thread::JoinHandle<()>>,
+    /// Encoded blocks waiting for their predecessors to be written.
+    done: std::collections::BTreeMap<usize, GopBlock>,
+    next_write: usize,
+    raw_size: usize,
+    gop_total_bytes: usize,
+    encode_start: Instant,
+    pb: Option<indicatif::ProgressBar>,
+}
+
+impl ReencodeWriter {
+    #[allow(clippy::too_many_arguments)]
+    fn new(
+        output_path: &str,
+        total_frames: usize,
+        width: u16,
+        height: u16,
+        framerate: Framerate,
+        pixel_format: PixelFormat,
+        compression: CompressionType,
+        audio_codec: AudioCodec,
+        emit_footer: bool,
+        interval_frames: usize,
+        forced_keyframes: &[usize],
+        // The rate the audio slices' PCM is actually at — NOT the rate that
+        // goes in the header. For Opus the stored stream is always 48 kHz
+        // (`effective_audio_sample_rate`, applied below) while the slices
+        // stay at the source rate and `encode_gop_opus_raw` resamples them;
+        // conflating the two handed 44.1 kHz PCM to a 48 kHz encoder as if it
+        // were already resampled, and the audio played ~8.8% fast.
+        source_audio_sample_rate: u32,
+        audio_channels: u8,
+        palettes: &Pal8PaletteMap,
+        zstd_level: i32,
+        zlib_level: i32,
+        per_gop_time_audio: bool,
+        opus_bitrate: u32,
+    ) -> Result<Self, String> {
+        let out_file =
+            File::create(output_path).map_err(|e| format!("cannot create '{output_path}': {e}"))?;
+        let mut writer = BufWriter::new(out_file);
+
+        // §6.35 Opus: raw per-frame packets live in the per-GOP time-audio
+        // block, so Opus files ALWAYS carry it (regardless of the CLI flag).
+        let emit_time_audio = per_gop_time_audio || audio_codec == AudioCodec::Opus;
+        let header = build_header(
+            width,
+            height,
+            pixel_format,
+            compression,
+            audio_codec,
+            audio_channels,
+            effective_audio_sample_rate(audio_codec, source_audio_sample_rate),
+            framerate,
+            total_frames as u32,
+            emit_footer,
+            emit_time_audio,
+            emit_time_audio,
+        );
+        // wrap header content (36 bytes = 40-byte header minus 4-byte
+        // MAGIC) in a ZMBC chunk. The MAGIC is now the chunk fourcc at byte 0.
+        // The header `gop_count` u24 is back-patched at finalize.
+        let mut header_bytes = Vec::new();
+        header
+            .write(&mut header_bytes)
+            .map_err(|e| format!("serialize header: {e}"))?;
+        let header_content = &header_bytes[4..]; // strip 4-byte MAGIC
+        write_chunk(&mut writer, b"ZMBC", header_content)
+            .map_err(|e| format!("write header chunk: {e}"))?;
+
+        let time_audio: Option<GopTimeAudio> = emit_time_audio.then(|| GopTimeAudio {
+            gop_framerate_num: header.framerate.num,
+            gop_framerate_den: header.framerate.den,
+            gop_audio_codec: u8::from(header.audio_codec),
+            gop_audio_channels: header.audio_channels,
+            gop_audio_sample_rate: header.audio_sample_rate,
+            gop_audio_bits_per_sample: header.audio_bits_per_sample,
+        });
+
+        let mut header_seed = [0u8; HEADER_SIZE];
+        header
+            .write(std::io::Cursor::new(&mut header_seed[..]))
+            .map_err(|e| format!("serialize header for CRC seed: {e}"))?;
+        let mut footer = FooterIndexTracker::new(header_seed, emit_footer, output_path);
+        let interval = interval_frames.max(1);
+        let forced = normalize_forced_keyframes(forced_keyframes, total_frames);
+
+        let gop_bounds = pal8_aware_gop_bounds(total_frames, interval, palettes, &forced);
+        // Every frame in a GOP shares a palette by construction above.
+        let gop_palettes = gop_bounds
+            .iter()
+            .map(|&(start, _)| palettes.for_frame(start).copied())
+            .collect();
+
+        // §E.7: reserve the ZIDX chunk, sized from the layout just computed —
+        // palette splits can push the GOP count above ceil(total/interval), so
+        // deriving the reservation from the interval alone would under-reserve.
+        // The layout is exact, so `finalize` must find
+        // `entries.len() == gop_bounds.len()`.
+        if emit_footer {
+            footer
+                .reserve_index_at_start(&mut writer, gop_bounds.len() as u32, true)
+                .map_err(|e| format!("reserve index: {e}"))?;
+        }
+
+        let gop_count = gop_bounds.len();
+        let align_note = if forced.is_empty() {
+            String::new()
+        } else {
+            let list = forced
+                .iter()
+                .map(|f| f.to_string())
+                .collect::<Vec<_>>()
+                .join(", ");
+            format!(" (keyframes aligned at {list})")
+        };
+        eprintln!(
+            "[zmbc-encoder] encoding {total_frames} frames across {gop_count} GOPs in parallel{align_note}"
+        );
+
+        let ncpu = std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(4);
+        let n_workers = ncpu.min(gop_count.max(1)).max(1);
+        // Rendezvous: a sealed GOP is handed over only when a worker is free,
+        // so at most `n_workers` GOP streams wait on the pool.
+        let (job_tx, job_rx) = std::sync::mpsc::sync_channel::<ReencodeJob>(0);
+        let job_rx = std::sync::Arc::new(std::sync::Mutex::new(job_rx));
+        let (result_tx, result_rx) = std::sync::mpsc::channel();
+        let has_audio = audio_codec_has_audio(audio_codec);
+        let workers = (0..n_workers)
+            .map(|_| {
+                let job_rx = job_rx.clone();
+                let result_tx = result_tx.clone();
+                std::thread::spawn(move || {
+                    let mut enc =
+                        zmbc_core::ZmbzEncoder::new(width, height, pixel_format, compression);
+                    enc.set_zstd_level(zstd_level);
+                    enc.set_zlib_level(zlib_level);
+                    loop {
+                        let job = job_rx.lock().expect("worker mutex poisoned").recv();
+                        let Ok((gop_idx, raw_gop, keyframe_decompressed, audio, start)) = job
+                        else {
+                            break; // writer finished or dropped
+                        };
+                        let frame_count = audio.len();
+                        let block = (|| -> Result<GopBlock, String> {
+                            let video_stream = enc
+                                .compress_gop(&raw_gop, keyframe_decompressed)
+                                .map_err(|e| format!("GOP {gop_idx}: compress_gop: {e}"))?;
+                            drop(raw_gop);
+                            let (audio_stream, opus_packets) = if has_audio {
+                                // Source-rate samples preceding this GOP: seeds
+                                // the Opus resampler so a GOP encoded on any
+                                // worker matches a single file-spanning pass.
+                                let opus_timing = OpusGopTiming {
+                                    source_frames_before: cumulative_samples(
+                                        start,
+                                        framerate,
+                                        source_audio_sample_rate,
+                                    )
+                                        as u64,
+                                    // R.8 span of this GOP's frames at 48 kHz —
+                                    // the slot the player will schedule for it.
+                                    target_samples: cumulative_samples(
+                                        start + frame_count,
+                                        framerate,
+                                        OPUS_SAMPLE_RATE,
+                                    )
+                                    .saturating_sub(cumulative_samples(
+                                        start,
+                                        framerate,
+                                        OPUS_SAMPLE_RATE,
+                                    )),
+                                };
+                                splice_gop_atomic_audio(
+                                    &audio,
+                                    source_audio_sample_rate,
+                                    audio_channels,
+                                    AUDIO_BITS_PER_SAMPLE,
+                                    audio_codec,
+                                    opus_bitrate,
+                                    opus_timing,
+                                )
+                                .map_err(|e| {
+                                    format!("GOP {gop_idx}: splice_gop_atomic_audio: {e}")
+                                })?
+                            } else {
+                                (GopAudioStream::default(), None)
+                            };
+                            Ok(GopBlock::with_audio(
+                                frame_count as u16,
+                                video_stream,
+                                audio_stream,
+                                width,
+                                height,
+                                0xFF,
+                            )
+                            .with_time_audio(time_audio)
+                            .with_opus_packets(opus_packets))
+                        })();
+                        if result_tx.send((gop_idx, block)).is_err() {
+                            break;
+                        }
+                    }
+                })
+            })
+            .collect();
+
+        let pb = (total_frames > 1).then(|| {
+            let bar = indicatif::ProgressBar::new(total_frames as u64);
+            bar.set_style(
+                ProgressStyle::default_bar()
+                    .template("[{elapsed_precise}] {bar:40.cyan/blue} {pos}/{len} frames ({eta})")
+                    .unwrap()
+                    .progress_chars("##-"),
+            );
+            bar
+        });
+
+        let mut enc = zmbc_core::ZmbzEncoder::new(width, height, pixel_format, compression);
+        enc.set_zstd_level(zstd_level);
+        enc.set_zlib_level(zlib_level);
+        Ok(Self {
+            writer,
+            footer,
+            total_frames,
+            gop_bounds,
+            gop_palettes,
+            enc,
+            raw_gop: Vec::new(),
+            keyframe_decompressed: 0,
+            gop_audio: Vec::new(),
+            next_frame: 0,
+            job_tx: Some(job_tx),
+            result_rx,
+            workers,
+            done: std::collections::BTreeMap::new(),
+            next_write: 0,
+            raw_size: 0,
+            gop_total_bytes: 0,
+            encode_start: Instant::now(),
+            pb,
+        })
+    }
+
+    /// Delta-encode the next frame (native pixel format) into the current
+    /// output GOP, with its audio slice; hands the GOP to the pool once it
+    /// is complete.
+    fn push_frame(&mut self, frame: &[u8], audio: Vec<u8>) -> Result<(), String> {
+        let gop = self
+            .gop_bounds
+            .partition_point(|&(_, end)| end <= self.next_frame);
+        let Some(&(start, end)) = self.gop_bounds.get(gop) else {
+            return Err(format!(
+                "re-encode received more than the {} frames it was laid out for",
+                self.total_frames
+            ));
+        };
+        self.enc
+            .push_gop_frame(&mut self.raw_gop, frame, self.gop_palettes[gop].as_ref())
+            .map_err(|e| format!("GOP {gop}: encode frame {}: {e}", self.next_frame))?;
+        if self.next_frame == start {
+            self.keyframe_decompressed = self.raw_gop.len() as u32;
+        }
+        self.gop_audio.push(audio);
+        self.raw_size += frame.len();
+        self.next_frame += 1;
+        if let Some(bar) = &self.pb {
+            bar.set_position(self.next_frame as u64);
+        }
+        if self.next_frame == end {
+            let job = (
+                gop,
+                std::mem::take(&mut self.raw_gop),
+                self.keyframe_decompressed,
+                std::mem::take(&mut self.gop_audio),
+                start,
+            );
+            self.job_tx
+                .as_ref()
+                .expect("job channel open until finish")
+                .send(job)
+                .map_err(|_| "GOP worker thread panicked".to_string())?;
+            while let Ok((idx, block)) = self.result_rx.try_recv() {
+                self.done.insert(idx, block?);
+            }
+            self.write_ready()?;
+        }
+        Ok(())
+    }
+
+    /// Write every encoded block whose predecessors are all on disk.
+    fn write_ready(&mut self) -> Result<(), String> {
+        while let Some(block) = self.done.remove(&self.next_write) {
+            let chunk_idx = self.next_write;
+            self.footer
+                .record_gop_block(&block)
+                .map_err(|e| format!("GOP {chunk_idx}: footer record: {e}"))?;
+            // wrap GOP in a GOP\0 chunk.
+            let mut gop_bytes = Vec::new();
+            block
+                .write(&mut gop_bytes)
+                .map_err(|e| format!("serialize GOP {chunk_idx}: {e}"))?;
+            write_chunk(&mut self.writer, b"GOP\0", &gop_bytes)
+                .map_err(|e| format!("write GOP {chunk_idx} chunk: {e}"))?;
+            self.gop_total_bytes += block.video.gop_video_compressed as usize;
+            self.next_write += 1;
+        }
+        Ok(())
+    }
+
+    /// Drain the pool, then reconcile the header and finalize the index.
+    fn finish(mut self) -> Result<u64, String> {
+        if self.next_frame != self.total_frames {
+            return Err(format!(
+                "re-encode received {} of the {} frames it was laid out for",
+                self.next_frame, self.total_frames
+            ));
+        }
+        drop(self.job_tx.take());
+        while let Ok((idx, block)) = self.result_rx.recv() {
+            self.done.insert(idx, block?);
+            self.write_ready()?;
+        }
+        for w in std::mem::take(&mut self.workers) {
+            let _ = w.join();
+        }
+        let gop_count = self.gop_bounds.len();
+        if self.next_write != gop_count {
+            return Err("GOP worker thread panicked".to_string());
+        }
+        let elapsed = self.encode_start.elapsed();
+        if let Some(bar) = self.pb.take() {
+            bar.finish_and_clear();
+        }
+
+        let total_frames = self.total_frames;
+        let raw_size = self.raw_size;
+        let packed_bytes = self.gop_total_bytes;
+        let ratio = if raw_size > 0 {
+            format!("{:.1}%", packed_bytes as f64 * 100.0 / raw_size as f64)
+        } else {
+            "N/A".to_string()
+        };
+        let mean_gop_bytes = packed_bytes
+            .checked_div(gop_count)
+            .map(|v| format!("{v} B"))
+            .unwrap_or_else(|| "N/A".to_string());
+        eprintln!(
+            "[zmbc-encoder] encode stats: {:.1}s elapsed, {total_frames} frames (across {gop_count} GOPs), \
+             raw {raw_size} B → packed {packed_bytes} B ({ratio}), \
+             mean KF {mean_gop_bytes}, mean DF  ",
+            elapsed.as_secs_f64(),
+        );
+
+        let actual_count = reconcile_written_frame_count(
+            &mut self.writer,
+            &mut self.footer,
+            total_frames as u32,
+            false, // no per-GOP pixel format auto-detection in re-encode path
+        )?;
+
+        // The return value (compacted padding bytes) is 0 here: the layout
+        // is known up front, so the reservation is always exact.
+        self.footer
+            .finalize(&mut self.writer)
+            .map_err(|e| format!("footer finalize: {e}"))?;
+        self.writer
+            .flush()
+            .map_err(|e| format!("flush output: {e}"))?;
+        Ok(actual_count as u64)
+    }
 }
 
 #[cfg(test)]

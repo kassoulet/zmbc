@@ -936,3 +936,64 @@ fn zmbz_decoder_prev_frame_capacity_matches_w_h_bppb() {
     let dec = ZmbzDecoder::new(16, 16, 32);
     assert_eq!(dec.prev_frame_capacity(), 1024);
 }
+
+/// in a file with per-GOP pixel formats every GOP decodes with its
+/// own format. A PAL8 GOP inside an XRGB8888 file decoded at 32 bpp reads
+/// 4 bytes per 1-byte index and fails (or shows garbage).
+#[test]
+fn gop_cache_decodes_each_gop_with_its_own_pixel_format() {
+    let (w, h) = (8u16, 8u16);
+    let n = w as usize * h as usize;
+    let xrgb: Vec<u8> = (0..n * 4).map(|i| (i * 7) as u8).collect();
+    let mut palette = [0u8; 768];
+    for (i, c) in palette.iter_mut().enumerate() {
+        *c = (i / 3) as u8 ^ 0x5A;
+    }
+    let idx: Vec<u8> = (0..n).map(|i| (i * 3) as u8).collect();
+
+    let gop = |pf: PixelFormat, frame: &[u8], pal: Option<&[u8; 768]>| {
+        let video = ZmbzEncoder::new(w, h, pf, CompressionType::Zstd)
+            .encode_gop_atomic_video(&[frame, frame], pal)
+            .unwrap();
+        zmbc_core::ContainerBlock::Gop(
+            GopBlock::with_audio(2, video, GopAudioStream::default(), w, h, 0xFF)
+                .with_per_gop_pixel_format(Some(u8::from(pf))),
+        )
+    };
+    let blocks = vec![
+        gop(PixelFormat::Xrgb8888, &xrgb, None),
+        gop(PixelFormat::Pal8, &idx, Some(&palette)),
+    ];
+    let mut expect = Vec::new();
+    for b in &blocks {
+        let zmbc_core::ContainerBlock::Gop(g) = b;
+        let pf = PixelFormat::try_from(g.gop_pixel_format.unwrap()).unwrap();
+        let frames = ZmbzDecoder::new_with_pixel_format(w, h, pf)
+            .decode_gop_atomic(
+                &g.video.gop_video_payload,
+                CompressionType::Zstd,
+                g.video.gop_video_uncompressed,
+                g.video.keyframe_decompressed,
+                1,
+            )
+            .unwrap();
+        expect.extend(frames.into_iter().map(|f| f.pixels));
+    }
+
+    let mut cache = GopCache::new();
+    for (t, want) in expect.iter().enumerate() {
+        let got = cache
+            .frame(
+                t / 2,
+                t % 2,
+                &blocks,
+                PixelFormat::Xrgb8888, // the header's global format
+                CompressionType::Zstd,
+            )
+            .unwrap_or_else(|e| panic!("frame {t}: {e}"));
+        assert!(
+            got == *want,
+            "frame {t} decoded with the wrong pixel format"
+        );
+    }
+}

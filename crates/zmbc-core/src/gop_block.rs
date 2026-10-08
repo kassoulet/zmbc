@@ -407,6 +407,18 @@ pub struct GopBlock {
 }
 
 impl GopBlock {
+    /// the pixel format this GOP's video payload is encoded in — its
+    /// own stamp when the file carries per-GOP formats, else `header_pf`
+    /// (the header's global format). Decoders must be sized from this, not
+    /// from the header: a PAL8 GOP inside an XRGB8888 file is 1 byte/pixel.
+    /// `read_gop_block` rejects unknown stamps, so the fallback only covers
+    /// blocks built in memory.
+    pub fn pixel_format(&self, header_pf: crate::PixelFormat) -> crate::PixelFormat {
+        self.gop_pixel_format
+            .and_then(|b| crate::PixelFormat::try_from(b).ok())
+            .unwrap_or(header_pf)
+    }
+
     /// Combine a [`GopVideoStream`] with [`GopAudioStream`] (and
     /// `frame_count`). The resulting
     /// `gop_video_compressed` / `gop_audio_compressed` /

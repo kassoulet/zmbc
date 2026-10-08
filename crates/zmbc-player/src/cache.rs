@@ -48,12 +48,14 @@ impl GopStream {
         let buffered = Arc::new(AtomicUsize::new(0));
         let count = Arc::clone(&buffered);
         let (w, h) = (g.gop_width, g.gop_height);
+        // the GOP's own pixel format, not the header's.
+        let pf = g.pixel_format(pixel_format);
         let n_minus_one = u32::from(g.frame_count).saturating_sub(1);
         let kf = g.video.keyframe_decompressed;
         let declared = g.video.gop_video_uncompressed;
         let payload = g.video.gop_video_payload.clone();
         thread::spawn(move || {
-            let mut decoder = ZmbzDecoder::new_with_pixel_format(w, h, pixel_format);
+            let mut decoder = ZmbzDecoder::new_with_pixel_format(w, h, pf);
             let body =
                 match decoder.decompress_gop(&payload, compression, declared, kf, n_minus_one) {
                     Ok(b) => b,
