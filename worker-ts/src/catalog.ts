@@ -149,8 +149,17 @@ export async function getCatalog(req: Request, env: Env): Promise<Response> {
 
   const params: CatalogQuery = Object.fromEntries(url.searchParams) as CatalogQuery;
 
-  const limit = Math.min(Math.max(parseInt(params.limit || String(DEFAULT_LIMIT), 10), 1), MAX_LIMIT);
-  const offset = Math.max(parseInt(params.offset || '0', 10), 0);
+  // S20: validate numeric query params — parseInt returns NaN for 'abc',
+  // which would bind as NaN and break the query.
+  const rawLimit = params.limit || String(DEFAULT_LIMIT);
+  const rawOffset = params.offset || '0';
+  const parsedLimit = parseInt(rawLimit, 10);
+  const parsedOffset = parseInt(rawOffset, 10);
+  if (!Number.isInteger(parsedLimit) || !Number.isInteger(parsedOffset)) {
+    return jsonResponse(400, { error: 'limit and offset must be integers' });
+  }
+  const limit = Math.min(Math.max(parsedLimit, 1), MAX_LIMIT);
+  const offset = Math.max(parsedOffset, 0);
 
   const db = env.ZMBC_D1;
 

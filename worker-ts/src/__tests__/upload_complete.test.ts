@@ -373,7 +373,8 @@ describe('W4 validation reads the file, not the request', () => {
   const key = keyFor(USER_A);
 
   it('ignores client-supplied counts', async () => {
-    const bytes = buildZmbc({ gopCount: 4, frameCount: 500, width: 640, height: 480 });
+    // gopCount=4, framesPerGop=100 (default) → frameCount=400 to match index sum
+    const bytes = buildZmbc({ gopCount: 4, frameCount: 400, width: 640, height: 480 });
     const { env } = setup({ routes: happyRoutes(), objects: objectsFor(key, bytes) });
     const { json } = await complete(env, {
       key,
@@ -385,7 +386,7 @@ describe('W4 validation reads the file, not the request', () => {
       duration_ms: 1,
     });
     expect(json.total_gops).toBe(4);
-    expect(json.frame_count).toBe(500);
+    expect(json.frame_count).toBe(400);
     expect(json.width).toBe(640);
     expect(json.height).toBe(480);
   });
@@ -414,9 +415,9 @@ describe('W4 validation reads the file, not the request', () => {
     expect(json.reason).toMatch(/ZIDX/);
   });
 
-  it('rejects a single ZIDX entry over the 64 MiB GOP block cap (D13)', async () => {
+  it('rejects a single ZIDX entry over the 256 MiB GOP block cap (D13)', async () => {
     // The sum fits inside the file, so only the per-entry cap catches it.
-    const big = 64 * 1024 * 1024 + 1;
+    const big = 256 * 1024 * 1024 + 1;
     const bytes = buildZmbc({ gopCount: 1, entrySizes: [big], gopBytes: new Uint8Array(big) });
     const { env } = setup({ routes: happyRoutes(), objects: objectsFor(key, bytes) });
     const { res, json } = await complete(env, { key, title: 'x' });

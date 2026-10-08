@@ -144,7 +144,7 @@ export function parseGopStats(bytes: Uint8Array, fileSize?: number): GopStatsRes
 
   // 3. Locate the first GOP chunk, which anchors the per-GOP offsets the ZIDX
   //    sizes accumulate from. Only needed once the index says GOPs exist.
-  const firstGopOffset = findFirstGop(bytes);
+  const firstGopOffset = findFirstGop(bytes, zidx);
   if (firstGopOffset === null) return null;
 
   // 4. Walk each GOP chunk to extract lead-in metadata. A GOP's lead-in sits
@@ -303,18 +303,18 @@ interface ZidxInfo {
   contentLen: number;
 }
 
-/** Find the first GOP chunk by scanning forward from after the header chunk. */
-function findFirstGop(bytes: Uint8Array): number | null {
-  // Start scanning at offset 12 (past the ZMBC header chunk's 12-byte envelope)
-  // + the header content size (32 bytes). The header chunk ends at 44.
-  const start = CHUNK_HEADER_SIZE + HEADER_CONTENT_SIZE;
-  const limit = bytes.length - 12;
-  for (let i = start; i <= limit; i++) {
-    // Look for "GOP\0" fourcc at a chunk boundary.
-    if (bytes[i] === 0x47 && bytes[i + 1] === 0x4F &&
-        bytes[i + 2] === 0x50 && bytes[i + 3] === 0x00) {
-      return i;
-    }
+/** Find the first GOP chunk using the ZIDX chunk's length (not byte search).
+ *  D12: byte-searching for "GOP\0" can match a ZIDX entry that happens to
+ *  contain those bytes, shifting every offset and skipping META stamping.
+ *  The ZIDX chunk's declared length lets us jump directly to the first GOP.
+ */
+function findFirstGop(bytes: Uint8Array, zidx: ZidxInfo): number | null {
+  const firstGopOffset = zidx.contentStart + zidx.contentLen;
+  if (firstGopOffset + CHUNK_HEADER_SIZE > bytes.length) return null;
+  // Verify it's actually a GOP chunk.
+  if (bytes[firstGopOffset] === 0x47 && bytes[firstGopOffset + 1] === 0x4F &&
+      bytes[firstGopOffset + 2] === 0x50 && bytes[firstGopOffset + 3] === 0x00) {
+    return firstGopOffset;
   }
   return null;
 }

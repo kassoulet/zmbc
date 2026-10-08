@@ -262,8 +262,9 @@ const ZIDX_AT_START_COUNT_SIZE = 4;
 const ZIDX_AT_START_ENTRY_SIZE = 5;
 /** D13: largest GOP block an index entry may declare. A single GOP is fetched
  *  and copied whole (the batch planner cannot split it), so an upload-sized
- *  GOP would cost gigabytes in the tab; real GOPs are a few MiB at most. */
-export const MAX_GOP_BLOCK_BYTES = 64 * 1024 * 1024;
+ *  GOP would cost gigabytes in the tab. Real high-entropy captures reach
+ *  ~134 MiB in a 255-frame GOP (hplus_003); keep in sync with the Worker. */
+export const MAX_GOP_BLOCK_BYTES = 256 * 1024 * 1024;
 
 /** CRC-32C (Castagnoli) — the chunk-header checksum used across the format
  *  (`crc32c` crate on the Rust side). A mismatch on the ZIDX chunk marks

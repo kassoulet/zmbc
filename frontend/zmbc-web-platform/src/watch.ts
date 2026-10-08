@@ -774,7 +774,7 @@ class WatchApp {
             previewGrid.style.display = "block";
             // encodeURI matches browse.ts — a filename containing `"` or `)`
             // would otherwise break the CSS url() string.
-            previewGrid.style.backgroundImage = `url("${encodeURI(grid.dataUrl)}")`;
+            previewGrid.style.setProperty("background-image", `url("${encodeURI(grid.dataUrl)}")`);
             previewGrid.style.backgroundPosition = `-${cell.x}px -${cell.y}px`;
             previewGrid.style.backgroundSize = `${grid.cols * grid.cellW}px ${grid.rows * grid.cellH}px`;
             previewGrid.style.width = `${grid.cellW}px`;

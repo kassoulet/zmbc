@@ -46,8 +46,11 @@ export function metadataError(body: Record<string, unknown>): string | null {
     }
   }
   const pouet = body.pouet_id;
-  if (pouet !== undefined && pouet !== null && pouet !== '' && !(Number.isInteger(pouet) && (pouet as number) > 0)) {
-    return 'invalid pouet_id';
+  if (pouet !== undefined && pouet !== null && pouet !== '') {
+    const n = Number(pouet);
+    if (!Number.isInteger(n) || n <= 0 || Number.isNaN(n)) {
+      return 'invalid pouet_id';
+    }
   }
   return null;
 }

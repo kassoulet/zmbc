@@ -93,9 +93,11 @@ export function buildCsp(extraSources = [], { turnstile = false } = {}) {
     "default-src 'self'",
     // `wasm-unsafe-eval` allows WebAssembly.instantiate from bytes only —
     // JS eval()/new Function() remain forbidden.
-    // 'unsafe-inline' + static.cloudflareinsights.com for Cloudflare Insights beacon
-    // (injected when [observability] enabled in Workers/Pages).
-    `script-src 'self' 'wasm-unsafe-eval' 'unsafe-inline' https://static.cloudflareinsights.com ${inlineScriptHashes().join(" ")}${turnstile ? ` ${TURNSTILE}` : ""}`,
+    // Inline scripts are pinned by SHA-256 hashes (index.html theme script).
+    // Cloudflare Insights beacon (static.cloudflareinsights.com) is only
+    // injected when [observability] is enabled in Workers/Pages; if it is,
+    // add its script hash to ZMBC_CSP_EXTRA_SOURCES or accept the CSP block.
+    `script-src 'self' 'wasm-unsafe-eval' https://static.cloudflareinsights.com ${inlineScriptHashes().join(" ")}${turnstile ? ` ${TURNSTILE}` : ""}`,
     // Vite's theme handling and the framework's own inline style attributes
     // need 'unsafe-inline'; remote stylesheets stay pinned to Google Fonts.
     "style-src 'self' 'unsafe-inline' https://fonts.googleapis.com",

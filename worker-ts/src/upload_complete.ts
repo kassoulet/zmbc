@@ -58,11 +58,11 @@ interface UploadCompleteResponse {
 
 const HEADER_CONTENT_SIZE = 32;
 const CHUNK_HEADER_SIZE = 12;
-/** D13: largest single GOP block an index entry may declare. The streaming
- *  player fetches one GOP batch per Range request (capped at 8 MiB), so a
- *  real GOP is far below this; one huge entry would make every viewer
- *  download and buffer it whole. */
-const MAX_GOP_BLOCK_BYTES = 64 * 1024 * 1024;
+/** D13: largest single GOP block an index entry may declare. A GOP is
+ *  fetched and buffered whole by every viewer, so one upload-sized entry
+ *  would cost gigabytes in the tab. Real high-entropy captures reach
+ *  ~134 MiB in a 255-frame GOP (hplus_003), hence 256 MiB, not 64. */
+const MAX_GOP_BLOCK_BYTES = 256 * 1024 * 1024;
 /** Bytes upload-complete reads: header chunk + a ZIDX of MAX_GOP_COUNT
  *  entries (u32 count + 5 B each). A larger index fails as 'truncated ZIDX',
  *  which MAX_GOP_COUNT would reject anyway. */
@@ -171,11 +171,19 @@ function parseZmbcStart(bytes: Uint8Array, fileSize: number): ParsedFile | strin
   // Sum of entry keyframe sizes must fit inside the remaining file — a cheap
   // whole-file consistency check that catches truncated/corrupt indices.
   let totalKeyframeBytes = 0;
+  let indexFrameCount = 0;
   for (let i = 0; i < entryCount; i++) {
     const entryOff = zidxOff + CHUNK_HEADER_SIZE + 4 + i * 5;
     const blockSize = dv.getUint32(entryOff, true);
     if (blockSize > MAX_GOP_BLOCK_BYTES) return 'ZIDX entry exceeds max GOP block size';
     totalKeyframeBytes += blockSize;
+    // S19: cross-check header frame_count against sum of per-GOP frame counts.
+    const gopFrameCount = dv.getUint8(entryOff + 4);
+    indexFrameCount += gopFrameCount;
+  }
+  // S19: if header declares a non-zero frame_count, it must match the index sum.
+  if (frame_count !== 0 && frame_count !== indexFrameCount) {
+    return 'header frame_count does not match ZIDX sum';
   }
   // Against the whole object (`bytes` is only its head).
   const gopsAvailable = fileSize - (zidxOff + CHUNK_HEADER_SIZE + zidxLen);
@@ -188,7 +196,7 @@ function parseZmbcStart(bytes: Uint8Array, fileSize: number): ParsedFile | strin
     framerate_den,
     gop_count: entryCount,
     // Header frame count: 0 = unknown; then cross-check against the index.
-    frame_count: frame_count,
+    frame_count: frame_count || indexFrameCount,
     pixel_format: dv.getUint8(CHUNK_HEADER_SIZE + 0x06),
     audio_codec: dv.getUint8(CHUNK_HEADER_SIZE + 0x08),
     compression: dv.getUint8(CHUNK_HEADER_SIZE + 0x07),

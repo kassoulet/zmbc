@@ -18,6 +18,15 @@ version. (`zmbc-worker` — the retired Rust Cloudflare Worker — was removed
 
 ### Fixed
 
+- **Low-severity OPUS items + GOP ceiling (2026-10-08).** CSP `script-src`
+  drops `'unsafe-inline'` (F-E; the inline theme script is hash-pinned);
+  thumbnail backgrounds set via `setProperty` (F-F); `gop-stats` finds the
+  first GOP from the ZIDX length instead of a byte search (D12);
+  upload-complete cross-checks the header `frame_count` against the index
+  (S19), `pouet_id` must be a positive integer, and `limit`/`offset` must be
+  integers (S20). The D13 per-GOP ceiling is raised from 64 to 256 MiB in
+  the Worker and the player: a real 255-frame high-entropy capture has a
+  134 MiB GOP, which 64 MiB rejected.
 - **Streaming decode in verify / pack / seek / player (OPUS D7, 2026-10-08).**
   These decode frame by frame instead of holding a whole GOP: verify peak RSS
   385 → 81 MB and pack (catalog-sync recompress) 5.44 → 2.47 GB on a 640×480

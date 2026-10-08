@@ -822,7 +822,7 @@ function showPreviewGop(gop: number): void {
     const cell = cellForGop(grid, g);
     const col = cell % grid.cols;
     const row = Math.floor(cell / grid.cols);
-    cellEl.style.backgroundImage = `url("${encodeURI(grid.dataUrl)}")`;
+    cellEl.style.setProperty("background-image", `url("${encodeURI(grid.dataUrl)}")`);
     cellEl.style.backgroundSize = `${grid.cols * 100}% ${grid.rows * 100}%`;
     cellEl.style.backgroundPosition =
       `${grid.cols > 1 ? (col / (grid.cols - 1)) * 100 : 0}% ` +

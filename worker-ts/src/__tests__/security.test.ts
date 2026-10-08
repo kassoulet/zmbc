@@ -58,7 +58,8 @@ async function completeWith(bucket: FakeR2, d1 = new FakeD1({ routes: completeRo
 describe('S1/S2 upload staging', () => {
   it('publishes the validated staging object to the final key, then clears staging', async () => {
     const bucket = new FakeR2();
-    bucket.put(stagingKey(KEY, P), buildZmbc({ gopCount: 2 }));
+    // gopCount=2, framesPerGop=100 (default) → frameCount=200 to match index sum
+    bucket.put(stagingKey(KEY, P), buildZmbc({ gopCount: 2, frameCount: 200 }));
     const { res } = await completeWith(bucket);
     expect(res.status).toBe(200);
     expect(bucket.objects.has(KEY)).toBe(true);
@@ -67,7 +68,7 @@ describe('S1/S2 upload staging', () => {
 
   it('refuses (409) when the staged object changes between validation and copy', async () => {
     const bucket = new FakeR2();
-    bucket.put(stagingKey(KEY, P), buildZmbc({ gopCount: 2 }));
+    bucket.put(stagingKey(KEY, P), buildZmbc({ gopCount: 2, frameCount: 200 }));
     const realGet = bucket.get.bind(bucket);
     let calls = 0;
     bucket.get = async (k: string, o?: Parameters<FakeR2['get']>[1]) => {
@@ -89,7 +90,7 @@ describe('S1/S2 upload staging', () => {
 
   it('unpublishes the copy when the catalog write fails, keeping staging for a retry', async () => {
     const bucket = new FakeR2();
-    bucket.put(stagingKey(KEY, P), buildZmbc({ gopCount: 2 }));
+    bucket.put(stagingKey(KEY, P), buildZmbc({ gopCount: 2, frameCount: 200 }));
     const { res } = await completeWith(bucket, new FakeD1({ routes: completeRoutes(), failBatch: true }));
     expect(res.status).toBe(500);
     expect(bucket.objects.has(KEY)).toBe(false);
