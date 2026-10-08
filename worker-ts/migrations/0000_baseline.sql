@@ -1,0 +1,165 @@
+-- Baseline (S18, 2026-10-07): the schema as it stood BEFORE 0001, so a
+-- fresh database is built by `wrangler d1 migrations apply` alone. Every
+-- statement is IF NOT EXISTS, so it is a no-op on prod (it is the same DDL CI
+-- ran on every deploy from docs/schema.sql). docs/schema.sql = this file +
+-- 0001..NNNN, enforced by src/__tests__/migrations.test.ts.
+
+-- Users table for authentication
+CREATE TABLE IF NOT EXISTS users (
+    user_id       TEXT PRIMARY KEY,
+    email         TEXT UNIQUE NOT NULL,
+    name          TEXT NOT NULL,
+    password_hash TEXT NOT NULL,  -- PBKDF2-SHA256 hash
+    admin         INTEGER NOT NULL DEFAULT 0,
+    created_at    INTEGER NOT NULL,
+    updated_at    INTEGER NOT NULL
+);
+
+-- Processing state: one row per video, keyed by S3/R2 object key
+CREATE TABLE IF NOT EXISTS catalog (
+    object_key       TEXT PRIMARY KEY,
+    status           TEXT NOT NULL DEFAULT 'unknown',
+    size             INTEGER NOT NULL DEFAULT 0,
+    etag             TEXT,
+    last_modified    TEXT,
+    first_seen       TEXT,
+    removed_at       TEXT,
+    local_path       TEXT,
+    thumbgrid        TEXT,
+    recompressed_from INTEGER,
+    error            TEXT,
+    frame_count      INTEGER,
+    gop_count        INTEGER,
+    meta_etag        TEXT,
+    has_sidecar      INTEGER,
+    updated_at       TEXT,
+    created_at       INTEGER,  -- unix secs; written by upload-complete, sorted by admin list
+    moderated        INTEGER NOT NULL DEFAULT 0,  -- 1 = server-verified (Worker validated)
+    catalog_version  INTEGER NOT NULL DEFAULT 1,
+    owner_id         TEXT REFERENCES users(user_id)  -- User who uploaded/owns this video
+);
+
+-- Manifest-facing metadata: one row per video, CASCADE-deleted with catalog row
+CREATE TABLE IF NOT EXISTS catalog_meta (
+    object_key         TEXT PRIMARY KEY REFERENCES catalog(object_key) ON DELETE CASCADE,
+    id                 TEXT,
+    title              TEXT,
+    description        TEXT,
+    tags               TEXT,
+    group_name         TEXT,
+    groups             TEXT,
+    pouet_id           TEXT,
+    platform           TEXT,
+    platforms          TEXT,
+    type               TEXT,
+    release_date       TEXT,
+    release_party      TEXT,
+    compo              TEXT,
+    ranked             TEXT,
+    popularity         TEXT,
+    featured           INTEGER,
+    visibility         TEXT,
+    uploader           TEXT,
+    rank_status        TEXT,
+    thumbnail_gop      INTEGER,
+    thumbnail_keyframe INTEGER,
+    thumbnail          TEXT,
+    catalog_version    INTEGER
+);
+
+-- Indexes for common query patterns
+CREATE INDEX IF NOT EXISTS idx_catalog_status ON catalog(status);
+CREATE INDEX IF NOT EXISTS idx_catalog_last_modified ON catalog(last_modified);
+CREATE INDEX IF NOT EXISTS idx_catalog_moderated ON catalog(moderated);
+CREATE INDEX IF NOT EXISTS idx_catalog_owner ON catalog(owner_id);
+CREATE INDEX IF NOT EXISTS idx_catalog_meta_pouet_id ON catalog_meta(pouet_id);
+CREATE INDEX IF NOT EXISTS idx_catalog_meta_visibility ON catalog_meta(visibility);
+CREATE INDEX IF NOT EXISTS idx_catalog_meta_featured ON catalog_meta(featured);
+
+-- Trigger to maintain catalog_version on catalog_meta changes
+CREATE TRIGGER IF NOT EXISTS trg_catalog_meta_version
+AFTER UPDATE ON catalog_meta
+WHEN NEW.catalog_version IS NULL OR NEW.catalog_version <= OLD.catalog_version
+BEGIN
+    UPDATE catalog_meta SET catalog_version = COALESCE(OLD.catalog_version, 0) + 1
+    WHERE object_key = NEW.object_key;
+END;
+
+-- Trigger to maintain catalog_version on catalog changes (status, moderated)
+CREATE TRIGGER IF NOT EXISTS trg_catalog_version
+AFTER UPDATE ON catalog
+WHEN NEW.moderated = 1 AND (OLD.moderated = 0 OR OLD.moderated IS NULL)
+BEGIN
+    UPDATE catalog_meta SET catalog_version = COALESCE(catalog_version, 0) + 1
+    WHERE object_key = NEW.object_key;
+END;
+
+-- Rate limits table: atomic upsert with RETURNING count
+CREATE TABLE IF NOT EXISTS rate_limits (
+    user_id      TEXT NOT NULL,
+    action       TEXT NOT NULL,  -- 'upload', 'upload_daily', 'login:email', etc.
+    window_start INTEGER NOT NULL,  -- unix timestamp of window start (hour/day)
+    count        INTEGER NOT NULL DEFAULT 1,
+    PRIMARY KEY (user_id, action, window_start)
+);
+
+-- Pending upload grants (W3/W5, 2026-09-28): one row per presign issued by
+-- /api/presign-upload. upload-complete requires an unconsumed, unexpired
+-- grant for the exact key before it will catalogue anything, so an upload
+-- can only ever be finalised for a key the granter issued to that user.
+CREATE TABLE IF NOT EXISTS pending_uploads (
+    key        TEXT PRIMARY KEY,
+    user_id    TEXT NOT NULL REFERENCES users(user_id),
+    created_at INTEGER NOT NULL,
+    expires_at INTEGER NOT NULL,
+    consumed   INTEGER NOT NULL DEFAULT 0
+);
+CREATE INDEX IF NOT EXISTS idx_pending_uploads_expiry ON pending_uploads(expires_at);
+
+-- Moderation tombstones (W8, 2026-09-28): deleted keys are recorded here so
+-- upload-complete can refuse to re-catalogue removed content.
+CREATE TABLE IF NOT EXISTS moderation_tombstones (
+    object_key TEXT PRIMARY KEY,
+    created_at INTEGER NOT NULL
+);
+
+-- View for the public catalog API (joins catalog + catalog_meta)
+CREATE VIEW IF NOT EXISTS catalog_public AS
+SELECT
+    c.object_key,
+    c.status,
+    c.size,
+    c.etag,
+    c.last_modified,
+    c.first_seen,
+    c.removed_at,
+    c.frame_count,
+    c.gop_count,
+    c.moderated,
+    c.catalog_version as catalog_version,
+    m.id,
+    m.title,
+    m.description,
+    m.tags,
+    m.group_name,
+    m.groups,
+    m.pouet_id,
+    m.platform,
+    m.platforms,
+    m.type,
+    m.release_date,
+    m.release_party,
+    m.compo,
+    m.ranked,
+    m.rank_status,
+    m.popularity,
+    m.featured,
+    m.visibility,
+    m.uploader,
+    m.thumbnail_gop,
+    m.thumbnail_keyframe,
+    m.thumbnail
+FROM catalog c
+LEFT JOIN catalog_meta m ON m.object_key = c.object_key
+WHERE c.status IN ('done', 'validated', 'thumbnailed', 'processing')
+  AND (m.visibility IS NULL OR m.visibility = 'public' OR m.visibility = 'unlisted');

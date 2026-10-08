@@ -8,6 +8,9 @@
 -- Without this migration a hidden = 1 row is simply not served (fail closed).
 --
 -- Apply: npx wrangler d1 migrations apply lowres-stream-metadata --remote
+-- NOT re-runnable: the UPDATE below would turn every admin "unlisted"
+-- ceiling into private. A database that got it by hand must be recorded
+-- first — scripts/d1-migrations-bootstrap.sh.
 
 -- Rows hidden under the old meaning (hidden = 1 was "admin set private")
 -- keep that meaning: move them to 2 before 1 starts meaning "unlisted".

@@ -11,6 +11,36 @@ interface RegisterRequest {
   email: string;
   password: string;
   name: string;
+  /** Cloudflare Turnstile response (S4); required when TURNSTILE_SECRET is set. */
+  turnstile_token?: string;
+}
+
+/** S4: one answer for a taken username AND a taken email, so register does
+ *  not say which (an email can't be fully hidden without verification). */
+const CONFLICT = 'username or email already in use';
+
+let warnedNoTurnstile = false;
+
+/** S4: verify a Turnstile token server-side. Fails closed: a missing token,
+ *  a network error or a non-success answer all reject. No secret = no
+ *  captcha (local dev), logged once per isolate. */
+async function turnstileOk(token: unknown, req: Request, env: Env): Promise<boolean> {
+  if (!env.TURNSTILE_SECRET) {
+    if (!warnedNoTurnstile) console.warn('TURNSTILE_SECRET unset: register has no captcha');
+    warnedNoTurnstile = true;
+    return true;
+  }
+  // Tokens are at most 2048 characters (Turnstile docs).
+  if (typeof token !== 'string' || !token || token.length > 2048) return false;
+  const form = new URLSearchParams({ secret: env.TURNSTILE_SECRET, response: token });
+  const ip = req.headers.get('CF-Connecting-IP');
+  if (ip) form.set('remoteip', ip);
+  try {
+    const res = await fetch('https://challenges.cloudflare.com/turnstile/v0/siteverify', { method: 'POST', body: form });
+    return ((await res.json()) as { success?: unknown }).success === true;
+  } catch {
+    return false;
+  }
 }
 
 interface LoginRequest {
@@ -92,29 +122,24 @@ export async function register(req: Request, env: Env): Promise<Response> {
     return jsonResponse(400, { error: 'Registration failed' });
   }
 
-  const db = env.ZMBC_D1;
-
-  // Usernames are public (shown as uploader), so saying it is taken leaks
-  // nothing — unlike the email check below. Checked before PBKDF2.
-  const nameTaken = await db
-    .prepare('SELECT 1 FROM users WHERE name = ?1 COLLATE NOCASE')
-    .bind(name)
-    .first();
-  if (nameTaken) {
-    return jsonResponse(409, { error: 'username already taken' });
+  // S4: captcha before any DB lookup or PBKDF2.
+  if (!await turnstileOk(body.turnstile_token, req, env)) {
+    return jsonResponse(403, { error: 'captcha check failed, please try again' });
   }
 
-  // W11: anti-enumeration. A known email pays the PBKDF2 cost; an unknown
-  // email pays a matching dummy-verify cost, and both paths return the same
-  // generic error.
-  const existing = await db
-    .prepare('SELECT user_id FROM users WHERE email = ?1')
-    .bind(email)
-    .first<{ user_id: string }>();
+  const db = env.ZMBC_D1;
 
-  if (existing) {
+  // W11/S4 anti-enumeration: a taken username or email gets one generic
+  // 409, after a dummy verify that costs what a new account's hashPassword
+  // does, so neither status, body nor timing says which one (or that the
+  // email exists).
+  const taken = await db
+    .prepare('SELECT 1 FROM users WHERE name = ?1 COLLATE NOCASE OR email = ?2')
+    .bind(name, email)
+    .first();
+  if (taken) {
     await verifyPassword(password, DUMMY_HASH);
-    return jsonResponse(409, { error: 'Registration failed' });
+    return jsonResponse(409, { error: CONFLICT });
   }
 
   // Hash password
@@ -122,7 +147,7 @@ export async function register(req: Request, env: Env): Promise<Response> {
   const now = Math.floor(Date.now() / 1000);
 
   // The unique indexes are the real guards (the checks above race): retry
-  // a short-id clash, map a name/email clash to the same 409s.
+  // a short-id clash, map a name/email clash to the same 409.
   let userId = '';
   for (let attempt = 0; !userId; attempt++) {
     const candidate = generateUserId();
@@ -137,8 +162,7 @@ export async function register(req: Request, env: Env): Promise<Response> {
     } catch (e) {
       const msg = String((e as Error)?.message ?? e);
       if (msg.includes('users.user_id') && attempt < 4) continue;
-      if (msg.includes('users.name')) return jsonResponse(409, { error: 'username already taken' });
-      if (msg.includes('users.email')) return jsonResponse(409, { error: 'Registration failed' });
+      if (msg.includes('users.name') || msg.includes('users.email')) return jsonResponse(409, { error: CONFLICT });
       throw e;
     }
   }

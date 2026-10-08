@@ -9,6 +9,8 @@
 -- S12: index for the per-request MAX(catalog_version).
 --
 -- Apply: npx wrangler d1 migrations apply lowres-stream-metadata --remote
+-- NOT re-runnable (SQLite has no ADD COLUMN IF NOT EXISTS): a database that
+-- got it by hand must be recorded first — scripts/d1-migrations-bootstrap.sh.
 
 ALTER TABLE catalog ADD COLUMN hidden INTEGER NOT NULL DEFAULT 0;
 ALTER TABLE users ADD COLUMN token_version INTEGER NOT NULL DEFAULT 0;

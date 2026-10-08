@@ -7,11 +7,15 @@ import { FakeD1, makeEnv, jsonRequest } from './helpers';
 
 const BODY = { email: 'a@example.com', password: 'correct horse battery', name: 'Kassoulet' };
 
-function d1(opts: { nameTaken?: boolean; insert?: (params: unknown[]) => void } = {}) {
+/** Users table holding 'Kassoulet' <a@example.com> when `taken`. */
+function d1(opts: { taken?: boolean; insert?: (params: unknown[]) => void } = {}) {
   return new FakeD1({
     routes: [
-      { match: /FROM users WHERE name = \?1 COLLATE NOCASE/, rows: opts.nameTaken ? [{ 1: 1 }] : [] },
-      { match: /FROM users WHERE email = \?1/, rows: [] },
+      {
+        match: /FROM users WHERE name = \?1 COLLATE NOCASE OR email = \?2/,
+        rows: ([name, email]) =>
+          opts.taken && (String(name).toLowerCase() === 'kassoulet' || email === 'a@example.com') ? [{ 1: 1 }] : [],
+      },
       { match: /^INSERT INTO users/, rows: (p) => (opts.insert?.(p), []) },
     ],
   });
@@ -29,15 +33,24 @@ describe('register', () => {
     expect(user.name).toBe('Kassoulet');
   });
 
-  it('refuses a username that is already taken', async () => {
-    const resp = await call(d1({ nameTaken: true }));
-    expect(resp.status).toBe(409);
-    expect(((await resp.json()) as { error: string }).error).toBe('username already taken');
+  it('S4: a taken username and a taken email get the identical 409', async () => {
+    const answer = async (body: object) => {
+      const r = await call(d1({ taken: true }), body);
+      return [r.status, await r.text()];
+    };
+    const byName = await answer({ ...BODY, name: 'KASSOULET', email: 'other@example.com' });
+    const byEmail = await answer({ ...BODY, name: 'Someone' });
+    expect(byName).toEqual([409, JSON.stringify({ error: 'username or email already in use' })]);
+    expect(byEmail).toEqual(byName);
   });
 
-  it('maps a racing duplicate username (unique index) to the same 409', async () => {
-    const db = d1({ insert: () => { throw new Error('UNIQUE constraint failed: users.name'); } });
-    expect((await call(db)).status).toBe(409);
+  it('S4: racing duplicates (unique index) map to that same 409', async () => {
+    const race = async (col: string) => {
+      const r = await call(d1({ insert: () => { throw new Error(`UNIQUE constraint failed: users.${col}`); } }));
+      return [r.status, await r.text()];
+    };
+    expect(await race('name')).toEqual([409, JSON.stringify({ error: 'username or email already in use' })]);
+    expect(await race('email')).toEqual(await race('name'));
   });
 
   it('retries a short-id collision with a fresh id', async () => {
@@ -75,15 +88,63 @@ describe('S3 anti-enumeration dummy hash', () => {
     expect(bits).toBe(256);
   });
 
-  it('is paid by register for an already-registered email', async () => {
+  it.each([
+    ['an already-registered email', { name: 'Someone' }],
+    ['a taken username', { email: 'other@example.com' }],
+  ])('is paid by register for %s', async (_what, over) => {
     const derive = vi.spyOn(crypto.subtle, 'deriveBits');
-    const db = new FakeD1({
-      routes: [
-        { match: /FROM users WHERE name = \?1 COLLATE NOCASE/, rows: [] },
-        { match: /FROM users WHERE email = \?1/, rows: [{ user_id: 'u00000001' }] },
-      ],
-    });
-    expect((await call(db)).status).toBe(409);
+    expect((await call(d1({ taken: true }), { ...BODY, ...over })).status).toBe(409);
     expect(derive).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe('S4 Turnstile on register', () => {
+  afterEach(() => vi.unstubAllGlobals());
+
+  /** register with TURNSTILE_SECRET set (unless null) and siteverify mocked. */
+  async function withCaptcha(token: unknown, verify: () => Promise<Response>, secret: string | null = 'ts-secret') {
+    const fetch = vi.fn(verify);
+    vi.stubGlobal('fetch', fetch);
+    const db = d1();
+    const req = jsonRequest('/api/auth/register', { token: null, body: { ...BODY, turnstile_token: token } });
+    req.headers.set('CF-Connecting-IP', '203.0.113.7');
+    const env = { ...makeEnv({ d1: db }), ...(secret ? { TURNSTILE_SECRET: secret } : {}) };
+    const resp = await register(req, env);
+    const usersQueried = db.executed.some((s) => /users/.test(s.sql));
+    return { status: resp.status, fetch, usersQueried };
+  }
+  const ok = (success: boolean) => async () => Response.json({ success });
+
+  it('rejects a missing token without calling siteverify or D1', async () => {
+    const r = await withCaptcha(undefined, ok(true));
+    expect(r.status).toBe(403);
+    expect(r.fetch).not.toHaveBeenCalled();
+    expect(r.usersQueried).toBe(false);
+  });
+
+  it('rejects a token siteverify refuses, before any users lookup', async () => {
+    const r = await withCaptcha('bad', ok(false));
+    expect(r.status).toBe(403);
+    expect(r.usersQueried).toBe(false);
+  });
+
+  it('fails closed when siteverify is unreachable or garbled', async () => {
+    expect((await withCaptcha('tok', async () => { throw new Error('network'); })).status).toBe(403);
+    expect((await withCaptcha('tok', async () => new Response('<html>'))).status).toBe(403);
+  });
+
+  it('accepts a verified token, sending secret, token and client IP', async () => {
+    const r = await withCaptcha('good-token', ok(true));
+    expect(r.status).toBe(201);
+    expect(r.usersQueried).toBe(true);
+    const [url, init] = r.fetch.mock.calls[0] as unknown as [string, { body: URLSearchParams }];
+    expect(url).toBe('https://challenges.cloudflare.com/turnstile/v0/siteverify');
+    expect(Object.fromEntries(init.body)).toEqual({ secret: 'ts-secret', response: 'good-token', remoteip: '203.0.113.7' });
+  });
+
+  it('is skipped when TURNSTILE_SECRET is unset (local dev)', async () => {
+    const r = await withCaptcha(undefined, ok(false), null);
+    expect(r.status).toBe(201);
+    expect(r.fetch).not.toHaveBeenCalled();
   });
 });

@@ -84,6 +84,17 @@ name = "DIGEST_EMAIL"
 [observability]
 enabled = true
 
+# Secrets (`wrangler secret put <NAME>`, never in this file):
+#   JWT_SECRET        >= 32 chars; the Worker fails closed without it (W13).
+#   TURNSTILE_SECRET  Cloudflare Turnstile secret key (S4). Set = register
+#                     requires a token verified with siteverify; unset = no
+#                     captcha (logged once). Pair it with the frontend's
+#                     ZMBC_TURNSTILE_SITE_KEY repo variable (deploy-web-platform).
+#   DIGEST_TO         operator digest address (see send_email above).
+#
+# D1 schema: only ever changed by `wrangler d1 migrations apply` (migrations/,
+# S18) — CI runs it before each deploy. See scripts/d1-migrations-bootstrap.sh.
+
 # Environment variables (can be overridden by secrets)
 [vars]
 R2_PREFIX = "lowres-stream/"

@@ -558,9 +558,10 @@ and R2 `zmbc-media`.
 - **Upload keys** are server-derived: `{prefix}u/<user_id>/<6 hex>-<name>.zmbc`.
   A drawn key that was ever granted or catalogued is redrawn, never reused.
   Keys issued before 2026-10-06 (`u/user_<32 hex>/<uuid>-…`) stay valid.
-- **Schema.** `docs/schema.sql` is the full schema; changes ship as numbered
-  files in `worker-ts/migrations/`, applied with
-  `wrangler d1 migrations apply lowres-stream-metadata --remote`.
+- **Schema.** `docs/schema.sql` is the full schema (= `migrations/0000_baseline.sql`
+  + every later migration, test-enforced); changes ship as numbered files in
+  `worker-ts/migrations/`, applied by the deploy workflow with
+  `wrangler d1 migrations apply lowres-stream-metadata --remote` (S18).
 - **Daily operator report** (`src/report.ts`, Cron Trigger `0 6 * * *`): sweeps
   the bucket against the catalog — **orphans** (objects that are no catalogued
   `.zmbc`, sidecar, thumbnail, manifest or in-flight upload) and **missing**

@@ -27,6 +27,10 @@ export interface Env {
   DIGEST_EMAIL?: SendEmail;
   DIGEST_FROM?: string;
   DIGEST_TO?: string;
+  /** Cloudflare Turnstile secret (S4, `wrangler secret put
+   *  TURNSTILE_SECRET`). Set = register requires a valid token; unset =
+   *  no captcha (local dev). */
+  TURNSTILE_SECRET?: string;
 }
 
 interface EdgeLimiter {

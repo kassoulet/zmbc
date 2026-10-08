@@ -67,6 +67,15 @@ describe("CSP construction (F3)", () => {
     );
   });
 
+  it("allows Turnstile's script and frame only when a site key is set (S4)", () => {
+    const off = cspFromEnv({});
+    expect(off).not.toContain("challenges.cloudflare.com");
+    const on = cspFromEnv({ ZMBC_TURNSTILE_SITE_KEY: "0x4AAA" });
+    expect(on).toMatch(/script-src [^;]* https:\/\/challenges\.cloudflare\.com(;|$)/);
+    expect(on).toContain("frame-src 'self' https://challenges.cloudflare.com");
+    expect(on).not.toMatch(/connect-src[^;]*challenges/);
+  });
+
   it("matches the literal policy shipped in public/_headers", () => {
     const headers = readFileSync(join(pkgRoot, "public/_headers"), "utf8");
     const shipped = headers.match(/^  Content-Security-Policy: (.+)$/m)?.[1];

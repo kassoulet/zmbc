@@ -47,6 +47,7 @@ declare global {
     ZMBC_SCENEID_TOKEN_URL?: string;
     ZMBC_SCENEID_USERINFO_URL?: string;
     ZMBC_SCENEID_SCOPES?: string;
+    ZMBC_TURNSTILE_SITE_KEY?: string;
   }
 }
 
@@ -59,6 +60,7 @@ declare const __ZMBC_CDN_BASE_URL__: string;
 declare const __ZMBC_S3_UPLOAD_URL__: string;
 declare const __ZMBC_S3_UPLOAD_BUCKET__: string;
 declare const __ZMBC_API_BASE_URL__: string;
+declare const __ZMBC_TURNSTILE_SITE_KEY__: string;
 
 /** Runtime `window` value if set, otherwise the build-time default. */
 function setting(runtime: string | undefined, buildTime: string): string {
@@ -151,6 +153,19 @@ export function apiBase(): string {
   const buildTime =
     typeof __ZMBC_API_BASE_URL__ === "string" ? __ZMBC_API_BASE_URL__ : "";
   return normalise(setting(window.ZMBC_API_BASE_URL, buildTime));
+}
+
+/**
+ * Cloudflare Turnstile site key for the register form (S4). Must match the
+ * Worker's `TURNSTILE_SECRET`; set it at BUILD time so scripts/csp.mjs
+ * allows challenges.cloudflare.com.
+ *
+ * @returns The site key, or `""` when no captcha is configured (local dev).
+ */
+export function turnstileSiteKey(): string {
+  const buildTime =
+    typeof __ZMBC_TURNSTILE_SITE_KEY__ === "string" ? __ZMBC_TURNSTILE_SITE_KEY__ : "";
+  return setting(window.ZMBC_TURNSTILE_SITE_KEY, buildTime);
 }
 
 /**

@@ -267,6 +267,7 @@ function devWindowInjection(): Plugin {
     "ZMBC_S3_UPLOAD_URL",
     "ZMBC_MEDIA_BASE_URL",
     "ZMBC_CDN_BASE_URL",
+    "ZMBC_TURNSTILE_SITE_KEY",
   ] as const) {
     const value = process.env[key];
     if (value) assigns.push(`window.${key} = ${JSON.stringify(value)};`);
@@ -320,6 +321,10 @@ export default defineConfig({
       JSON.stringify(process.env.ZMBC_API_BASE_URL || ""),
     __ZMBC_MEDIA_BASE_URL__:
       JSON.stringify(process.env.ZMBC_MEDIA_BASE_URL || ""),
+    // S4: Cloudflare Turnstile site key for the register form; also turns
+    // on the challenges.cloudflare.com CSP allowance (scripts/csp.mjs).
+    __ZMBC_TURNSTILE_SITE_KEY__:
+      JSON.stringify(process.env.ZMBC_TURNSTILE_SITE_KEY || ""),
     // Default/forced transcode settings, read through src/transcode-config.ts.
     // Each is an optional JSON string, e.g.
     //   ZMBC_TRANSCODE_DEFAULTS='{"compression":"zstd","zstdLevel":19,"gopSize":255}'

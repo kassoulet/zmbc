@@ -72,11 +72,16 @@ export function extraSourcesFromEnv(env = process.env) {
   return [...new Set(sources)];
 }
 
+/** Cloudflare Turnstile (S4 register captcha): its script and its iframe. */
+const TURNSTILE = "https://challenges.cloudflare.com";
+
 /**
  * The policy directive string. `extraSources` carries deployment-specific
- * media/API origins into `img-src`, `media-src` and `connect-src`.
+ * media/API origins into `img-src`, `media-src` and `connect-src`;
+ * `turnstile` (a site key is configured) allows the Turnstile script and
+ * frame — off by default, so the static `_headers`/nginx literals stay as is.
  */
-export function buildCsp(extraSources = []) {
+export function buildCsp(extraSources = [], { turnstile = false } = {}) {
   const extra = extraSources
     .flatMap((s) => s.trim().split(/\s+/))
     .filter(Boolean)
@@ -90,7 +95,7 @@ export function buildCsp(extraSources = []) {
     // JS eval()/new Function() remain forbidden.
     // 'unsafe-inline' + static.cloudflareinsights.com for Cloudflare Insights beacon
     // (injected when [observability] enabled in Workers/Pages).
-    `script-src 'self' 'wasm-unsafe-eval' 'unsafe-inline' https://static.cloudflareinsights.com ${inlineScriptHashes().join(" ")}`,
+    `script-src 'self' 'wasm-unsafe-eval' 'unsafe-inline' https://static.cloudflareinsights.com ${inlineScriptHashes().join(" ")}${turnstile ? ` ${TURNSTILE}` : ""}`,
     // Vite's theme handling and the framework's own inline style attributes
     // need 'unsafe-inline'; remote stylesheets stay pinned to Google Fonts.
     "style-src 'self' 'unsafe-inline' https://fonts.googleapis.com",
@@ -102,10 +107,11 @@ export function buildCsp(extraSources = []) {
     "base-uri 'none'",
     "form-action 'self'",
     "frame-ancestors 'self'",
+    ...(turnstile ? [`frame-src 'self' ${TURNSTILE}`] : []),
   ].join("; ");
 }
 
 /** The complete policy using origins from the process environment. */
 export function cspFromEnv(env = process.env) {
-  return buildCsp(extraSourcesFromEnv(env));
+  return buildCsp(extraSourcesFromEnv(env), { turnstile: Boolean(env && env.ZMBC_TURNSTILE_SITE_KEY) });
 }

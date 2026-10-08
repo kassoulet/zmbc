@@ -6,7 +6,7 @@
  */
 
 import { escapeHtml } from "zmbc-web-player-shared/dom";
-import { apiBase } from "./media-base";
+import { apiBase, turnstileSiteKey } from "./media-base";
 
 // ── Constants ──────────────────────────────────────────────────────────
 
@@ -413,15 +413,17 @@ export async function loginWithWorker(email: string, password: string): Promise<
 }
 
 /** Register via Worker API — used in production. The Worker enforces the
- *  unique (case-insensitive) username and answers 409 when it is taken. */
-export async function registerWithWorker(email: string, password: string, name: string): Promise<ZmbcUser | null> {
+ *  unique (case-insensitive) username and answers one generic 409 for a
+ *  taken username or email (S4), and 403 without a valid Turnstile token
+ *  when it has a TURNSTILE_SECRET. */
+export async function registerWithWorker(email: string, password: string, name: string, turnstileToken?: string): Promise<ZmbcUser | null> {
   const base = apiBase();
   if (!base) throw new Error("API base not configured");
 
   const response = await fetch(`${base}/api/auth/register`, {
     method: "POST",
     headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ email, password, name }),
+    body: JSON.stringify({ email, password, name, turnstile_token: turnstileToken }),
   });
 
   if (!response.ok) {
@@ -446,6 +448,37 @@ export function logoutUser(): void {
   window.dispatchEvent(new CustomEvent("zmbc-auth-changed", { detail: { action: "logout" } }));
 }
 
+// ── Turnstile (S4 register captcha) ───────────────────────────────────
+
+interface TurnstileApi {
+  render(el: HTMLElement, opts: { sitekey: string }): string | undefined;
+  getResponse(id: string): string | undefined;
+  reset(id: string): void;
+  remove(id: string): void;
+}
+declare global {
+  interface Window { turnstile?: TurnstileApi }
+}
+
+let turnstileLoad: Promise<TurnstileApi> | null = null;
+
+/** Load Turnstile's api.js once, on first need (the register form). */
+function loadTurnstile(): Promise<TurnstileApi> {
+  if (window.turnstile) return Promise.resolve(window.turnstile);
+  turnstileLoad ??= new Promise((resolve, reject) => {
+    const script = document.createElement("script");
+    script.src = "https://challenges.cloudflare.com/turnstile/v0/api.js?render=explicit";
+    script.onload = () => (window.turnstile ? resolve(window.turnstile) : reject(new Error("Captcha failed to load")));
+    script.onerror = () => {
+      turnstileLoad = null;
+      script.remove();
+      reject(new Error("Captcha failed to load — check your connection and retry"));
+    };
+    document.head.appendChild(script);
+  });
+  return turnstileLoad;
+}
+
 // ── Login/Register Modal ──────────────────────────────────────────────
 
 type AuthMode = "login" | "register";
@@ -459,8 +492,15 @@ export async function showAuthModal(
     let mode: AuthMode = initialMode;
     let keydownHandler: ((e: KeyboardEvent) => void) | null = null;
     let teardownObserver: MutationObserver | null = null;
+    // Register-form captcha widget (S4); only when a site key is configured.
+    let captcha: { api: TurnstileApi; id: string } | null = null;
+    const dropCaptcha = () => {
+      if (captcha) captcha.api.remove(captcha.id);
+      captcha = null;
+    };
 
     const cleanup = () => {
+      dropCaptcha();
       backdrop.remove();
       if (keydownHandler) document.removeEventListener("keydown", keydownHandler);
       teardownObserver?.disconnect();
@@ -474,7 +514,9 @@ export async function showAuthModal(
     };
 
     const renderModal = () => {
+      dropCaptcha();
       const isLogin = mode === "login";
+      const siteKey = !isLogin && useWorkerAuth() ? turnstileSiteKey() : "";
       backdrop.innerHTML = `
         <div class="auth-modal-backdrop">
           <div class="auth-modal" role="dialog" aria-label="${isLogin ? "Sign in" : "Create account"}">
@@ -504,6 +546,7 @@ export async function showAuthModal(
                   <input type="password" id="auth-confirm" class="auth-input" placeholder="Confirm password" required minlength="8" autocomplete="new-password" />
                 </div>
                 ` : ""}
+                ${siteKey ? `<div id="auth-turnstile" class="auth-field"></div>` : ""}
                 <div id="auth-error" class="auth-error" hidden></div>
                 <button type="submit" class="auth-btn auth-btn-primary auth-btn-lg auth-submit-btn">
                   ${isLogin ? "Sign in" : "Create account"}
@@ -524,6 +567,19 @@ export async function showAuthModal(
         </div>
       `;
 
+      if (siteKey) {
+        const slot = backdrop.querySelector("#auth-turnstile") as HTMLElement;
+        loadTurnstile().then((api) => {
+          // The modal may have switched mode or closed while loading.
+          if (!slot.isConnected) return;
+          const id = api.render(slot, { sitekey: siteKey });
+          if (id) captcha = { api, id };
+        }, (err: Error) => {
+          const errorEl = backdrop.querySelector("#auth-error") as HTMLElement | null;
+          if (errorEl && slot.isConnected) { errorEl.textContent = err.message; errorEl.hidden = false; }
+        });
+      }
+
       // Form submit
       const form = backdrop.querySelector("#auth-form") as HTMLFormElement;
       form.addEventListener("submit", async (e) => {
@@ -535,6 +591,7 @@ export async function showAuthModal(
         const email = (backdrop.querySelector("#auth-email") as HTMLInputElement).value.trim().toLowerCase();
         const password = (backdrop.querySelector("#auth-password") as HTMLInputElement).value;
 
+        let tokenSent = false;
         try {
           let user: ZmbcUser | null = null;
           // `MOCK_MACHINERY_ACTIVE` is a build-time constant: testing it
@@ -549,14 +606,22 @@ export async function showAuthModal(
             const name = (backdrop.querySelector("#auth-name") as HTMLInputElement).value.trim();
             const confirm = (backdrop.querySelector("#auth-confirm") as HTMLInputElement).value;
             if (password !== confirm) throw new Error("Passwords do not match");
+            let token: string | undefined;
+            if (siteKey) {
+              token = captcha ? captcha.api.getResponse(captcha.id) : undefined;
+              if (!token) throw new Error("Please complete the captcha");
+              tokenSent = true;
+            }
             user = mock
               ? await registerUser(email, password, name)
-              : await registerWithWorker(email, password, name);
+              : await registerWithWorker(email, password, name, token);
           }
           if (user) settle(user);
         } catch (err: any) {
           errorEl.textContent = err.message || "Authentication failed";
           errorEl.hidden = false;
+          // A Turnstile token is single-use: get a fresh one for the retry.
+          if (tokenSent && captcha) captcha.api.reset(captcha.id);
         }
       });
 
