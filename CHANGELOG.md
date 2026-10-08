@@ -18,6 +18,35 @@ version. (`zmbc-worker` — the retired Rust Cloudflare Worker — was removed
 
 ### Fixed
 
+- **Streaming decode in verify / pack / seek / player (OPUS D7, 2026-10-08).**
+  These decode frame by frame instead of holding a whole GOP: verify peak RSS
+  385 → 81 MB and pack (catalog-sync recompress) 5.44 → 2.47 GB on a 640×480
+  32bpp file, with byte-identical output; the player buffers 8 frames ahead
+  instead of two whole GOPs. Also: player Opus 30 s span ceiling, D6 residuals
+  (bad-ZIDX panic, per-GOP channel limits, overflow-safe sample math),
+  `metadata_to_json` emits valid JSON (D11), duplicate metadata keys resolve
+  last-wins per FORMAT.md (D16), unknown per-GOP pixel formats are rejected
+  everywhere (D15).
+- **Worker hardening.** The stored
+  operator report caps listed keys (S8) and the digest is mail-safe; "Run now"
+  no longer advances the digest watermark (S9); usernames may not mix
+  Latin/Cyrillic/Greek/Armenian/Cherokee look-alikes (S15); demoting the last
+  admin is atomic and unknown users get 404 (S17); the cron prunes old
+  rate-limit and grant rows, dead code removed (S20).
+  `worker-ts/scripts/cf-media-hardening.sh` adds `nosniff`, forced download
+  for non-media types and a 2-day expiry on staged uploads.
+- **Browse cards load a small poster, not the whole thumbgrid (,
+  2026-10-08).** New `<stem>.thumb.avif` card poster (320×240, 15–55 KB vs
+  0.28–0.76 MB sheets): rendered by the upload page (encoder wasm
+  `render_zmbc_poster`) and uploaded through the Worker presign flow
+  (`kind: "poster"`, 256 KiB cap, published with the media Cache-Control),
+  by `zmbc-inspect thumbgrid --poster/--poster-gop`, and backfilled by
+  catalog-sync. Cards fetch the sheet only on pointerenter/focus or as a
+  low-priority idle prefetch of visible cards (≤ 2 at a time, off on
+  Save-Data / slow links); the per-card HEAD probe is gone. A 96-card page
+  drops from ~35 MB down / ~410 MB decoded to ~2–3 MB / ~30 MB before
+  prefetch. The admin Stats tab shows the report's uncapped orphan/missing
+  totals.
 - **Lighter password hashing.** PBKDF2 drops from 600k
   to 100k iterations (~66 ms → ~12 ms locally; the Free plan allows 10 ms
   CPU). Existing hashes keep verifying at their own cost and are re-hashed at
