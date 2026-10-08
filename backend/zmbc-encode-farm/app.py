@@ -3,6 +3,7 @@ import base64
 import html
 import json as json_lib
 import logging
+import math
 import os
 import re
 import shlex
@@ -2010,8 +2011,10 @@ def _simplify_production(prod: dict) -> dict:
     raw_vote = prod.get("voteavg", 0)
     try:
         vote_avg = float(raw_vote)
+        if not math.isfinite(vote_avg):
+            vote_avg = 0.0
     except (ValueError, TypeError):
-        vote_avg = 0
+        vote_avg = 0.0
 
     # Competition placement lives in `placings[]` (one entry per party where
     # the production competed: party + compo_name + ranking). Top-level

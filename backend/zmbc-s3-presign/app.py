@@ -48,6 +48,7 @@ import asyncio
 import hashlib
 import hmac
 import json as json_lib
+import math
 import re
 import secrets
 import shutil
@@ -423,8 +424,10 @@ def _sidecar_const_fields(sidecar: dict) -> list[tuple[str, str]]:
         if value is None:
             return
         if isinstance(value, (str, int, float)) and not isinstance(value, bool):
+            if isinstance(value, float) and not math.isfinite(value):
+                return
             s = str(value).strip()
-            if s:
+            if s and s.lower() not in ("nan", "inf", "-inf"):
                 fields.append((key, s))
 
     def first_string(val: object) -> str | None:
@@ -785,7 +788,11 @@ def _sidecar_field_value(field: str, value):
             return int(value.strip())
         return None
     if field in _SIDECAR_FLOAT_FIELDS:
-        return float(value) if isinstance(value, (int, float)) and not isinstance(value, bool) else None
+        if isinstance(value, (int, float)) and not isinstance(value, bool):
+            val = float(value)
+            if math.isfinite(val):
+                return val
+        return None
     if field == "visibility":
         return value if value in _SIDECAR_VISIBILITY else None
     if isinstance(value, str):

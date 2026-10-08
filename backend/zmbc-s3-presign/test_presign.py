@@ -160,6 +160,25 @@ class TestObjectPolicy(unittest.TestCase):
         self.assertEqual(relay._sidecar_manifest_fields({"pouet_id": "42", "visibility": "unlisted"}),
                          {"pouet_id": 42, "visibility": "unlisted"})
 
+    def test_non_finite_floats_sanitized_in_sidecars(self):
+        got = relay._sidecar_manifest_fields({
+            "title": "Valid Title",
+            "popularity": float("nan"),
+        })
+        self.assertNotIn("popularity", got)
+
+        got_inf = relay._sidecar_manifest_fields({
+            "title": "Valid Title",
+            "popularity": float("inf"),
+        })
+        self.assertNotIn("popularity", got_inf)
+
+        const = relay._sidecar_const_fields({
+            "popularity": float("nan"),
+            "voteavg": "nan",
+        })
+        self.assertEqual(const, [])
+
     def test_sidecar_const_fields_handles_untrusted_types(self):
         # Must not raise KeyError or TypeError on malformed/nested types for groups, platforms, or title
         got = relay._sidecar_const_fields({
