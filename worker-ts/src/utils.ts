@@ -62,10 +62,6 @@ export function getClientIP(req: Request): string {
   return 'unknown';
 }
 
-export function getClientIPFromRequest(req: Request): string {
-  return getClientIP(req);
-}
-
 /**
  * Public catalog limiter (W15): moved OFF D1 onto the Workers Rate Limiting
  * binding — the D1 upsert was a WRITE on every public GET (Free plan:
@@ -251,17 +247,18 @@ export function stagingKey(finalKey: string, prefix: string): string {
 /** Thumbgrid AVIFs are a few hundred KB; this bounds the companion PUT. */
 export const MAX_THUMBGRID_BYTES = 16 * 1024 * 1024;
 
+/** Card posters (`<stem>.thumb.avif`, 320×240, ) measure 15–55 KB;
+ *  a poster near this cap is not a poster. */
+export const MAX_POSTER_BYTES = 256 * 1024;
+
+/** Bucket key of a video's browse-card poster. */
+export function posterKey(videoKey: string): string {
+  return `${videoKey.slice(0, -'.zmbc'.length)}.thumb.avif`;
+}
+
 export function sanitizeStem(name: string): string {
   const sanitized = sanitizeFilename(name);
   return sanitized.replace(/\.zmbc$/, '');
-}
-
-export function getStem(key: string): string {
-  const idx = key.lastIndexOf('/');
-  if (idx >= 0) {
-    return key.slice(0, idx + 1) + key.slice(idx + 1).replace(/\.zmbc$/, '');
-  }
-  return key.replace(/\.zmbc$/, '');
 }
 
 export function nowSecs(): number {
@@ -282,12 +279,3 @@ export const PRESIGN_TTL_SECS = 300;
  *  grant. The presigned URL only bounds the start (PRESIGN_TTL_SECS); a
  *  1 GiB PUT on a slow link runs far past it. */
 export const COMPLETE_WINDOW_SECS = 6 * 3600;
-
-export const ALLOWED_CONTENT_TYPES = [
-  'application/octet-stream', // .zmbc
-  'image/avif',               // -thumbgrid.avif
-];
-
-export const DEFAULT_COLS = 8;
-export const DEFAULT_CELL_W = 160;
-export const DEFAULT_CELL_H = 120;

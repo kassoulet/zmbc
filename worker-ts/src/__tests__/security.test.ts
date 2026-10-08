@@ -1,5 +1,5 @@
 // Regression tests for the 2026-10-06 review fixes (OPUS.md S1, S2, S4–S7,
-// S10, S11, S13–S15). One focused check per finding.
+// S10, S11, S13–S15, S17). One focused check per finding.
 
 import { describe, it, expect } from 'vitest';
 // Node builtins for the S11 real-SQLite test.
@@ -11,7 +11,7 @@ import { generateJWT, authenticate, getJWTSecret } from '../auth';
 import { register, login, logout } from '../login';
 import { uploadComplete } from '../upload_complete';
 import { getCatalog } from '../catalog';
-import { updateVideoVisibility, deleteVideo } from '../admin';
+import { updateVideoVisibility, deleteVideo, toggleAdmin } from '../admin';
 import { updateMetadata } from '../update_metadata';
 import { metadataError } from '../metadata';
 import { rateLimit } from '../ratelimit';
@@ -169,26 +169,30 @@ describe('S10 catalog listing', () => {
   });
 });
 
+const sql = (rel: string): string => readFileSync(new URL(rel, import.meta.url), 'utf8');
+
+/** The D1 surface the handlers use, over a real SQLite database. Every call
+ *  yields first, like a network round trip, so concurrent requests interleave. */
+function sqliteD1(db: any) {
+  const tick = () => new Promise((r) => setTimeout(r, 0));
+  const stmt = (q: string, params: unknown[] = []): any => ({
+    bind: (...p: unknown[]) => stmt(q, p),
+    first: async () => (await tick(), db.prepare(q).get(...params) ?? null),
+    all: async () => (await tick(), { results: db.prepare(q).all(...params) }),
+    run: async () => {
+      await tick();
+      if (/^\s*SELECT/i.test(q)) return { success: true, results: db.prepare(q).all(...params) };
+      return { success: true, results: [], meta: { changes: Number(db.prepare(q).run(...params).changes) } };
+    },
+  });
+  return { prepare: (q: string) => stmt(q), batch: async (ss: any[]) => Promise.all(ss.map((x) => x.run())) };
+}
+
 describe('S11 admin moderation sticks', () => {
   // Real SQLite running docs/schema.sql (alone, then with migration 0004 on
   // top): the catalog_public view is the enforcement point, so a SQL router
   // cannot test it.
-  const sql = (rel: string): string => readFileSync(new URL(rel, import.meta.url), 'utf8');
-
-  /** The D1 surface the handlers use, over a real SQLite database. */
-  function sqliteD1(db: any) {
-    const stmt = (q: string, params: unknown[] = []): any => ({
-      bind: (...p: unknown[]) => stmt(q, p),
-      first: async () => db.prepare(q).get(...params) ?? null,
-      all: async () => ({ results: db.prepare(q).all(...params) }),
-      run: async () => {
-        if (/^\s*SELECT/i.test(q)) return { success: true, results: db.prepare(q).all(...params) };
-        return { success: true, results: [], meta: { changes: Number(db.prepare(q).run(...params).changes) } };
-      },
-    });
-    return { prepare: (q: string) => stmt(q), batch: async (ss: any[]) => Promise.all(ss.map((x) => x.run())) };
-  }
-
+  
   const ADMIN = 'u-admin';
   const schema = '../../../docs/schema.sql';
   // [view source, migrations on top, admin-unlisted still served by exact key]
@@ -327,6 +331,7 @@ describe('S14 sessions', () => {
 });
 
 describe('S15 usernames', () => {
+  /** Register `name`; the users table holds 'Kassoulet' (NOCASE, ASCII). */
   const tryName = async (name: string) =>
     (
       await register(
@@ -334,7 +339,7 @@ describe('S15 usernames', () => {
         makeEnv({
           d1: new FakeD1({
             routes: [
-              { match: /FROM users WHERE name/, rows: [] },
+              { match: /FROM users WHERE name/, rows: (p) => (String(p[0]).toLowerCase() === 'kassoulet' ? [{ 1: 1 }] : []) },
               { match: /FROM users WHERE email/, rows: [] },
               { match: /^INSERT INTO users/, rows: [] },
             ],
@@ -348,11 +353,63 @@ describe('S15 usernames', () => {
     expect(await tryName('Kas‮soulet')).toBe(400);
     expect(await tryName('Kassoulеt')).toBe(400); // Cyrillic е
     expect(await tryName('Kas  soulet')).toBe(400);
+    expect(await tryName('Kas\u200Dsoulet')).toBe(400); // ZWJ
+    expect(await tryName('Kas\u2028soulet')).toBe(400); // line separator
+    expect(await tryName('Кассоулεт')).toBe(400); // Cyrillic + Greek ε
+    expect(await tryName('Kassoulոt')).toBe(400); // Armenian
+  });
+
+  it('compares the NFKC form: full-width and NBSP variants of a taken name collide', async () => {
+    expect(await tryName('Ｋａｓｓｏｕｌｅｔ')).toBe(409);
+    expect(await tryName(' KASSOULET ')).toBe(409);
+    expect(await tryName('Kas\u00A0soulet')).toBe(201); // NBSP → one plain space
   });
 
   it('accepts ordinary single-script handles in any script', async () => {
-    expect(await tryName('Kassoulet')).toBe(201);
+    expect(await tryName('Kassoulez')).toBe(201);
+    expect(await tryName('Кассоулет')).toBe(201);
+    expect(await tryName('DOSBoxファン')).toBe(201);
     expect(await tryName('$tyle Inc.')).toBe(201);
     expect(await tryName('ファミコン')).toBe(201);
+  });
+});
+
+describe('S17 admin toggles', () => {
+  async function world(admins: string[]) {
+    const db = new DatabaseSync(':memory:');
+    db.exec(sql('../../../docs/schema.sql'));
+    for (const id of [...admins, USER_A]) {
+      db.prepare("INSERT INTO users (user_id, email, name, password_hash, admin, created_at, updated_at) VALUES (?, ?, ?, 'x', ?, 0, 0)")
+        .run(id, `${id}@x.test`, id, admins.includes(id) ? 1 : 0);
+    }
+    const env = makeEnv({ d1: sqliteD1(db) as unknown as FakeD1 });
+    const set = async (by: string, target: string, body: unknown) =>
+      (await toggleAdmin(bearer(await generateJWT(env, by, `${by}@x.test`, by, true), { method: 'PATCH', body: JSON.stringify(body) }), env, { id: target })).status;
+    const adminCount = () => Number(db.prepare('SELECT COUNT(*) AS n FROM users WHERE admin = 1').get().n);
+    return { set, adminCount };
+  }
+
+  it('never lets concurrent demotions remove the last admin', async () => {
+    const w = await world(['u-a', 'u-b']);
+    const statuses = await Promise.all([w.set('u-a', 'u-b', { admin: false }), w.set('u-b', 'u-a', { admin: false })]);
+    expect(w.adminCount()).toBe(1);
+    expect(statuses).toContain(200);
+    expect(statuses.filter((s) => s === 200)).toHaveLength(1);
+  });
+
+  it('refuses to demote the last admin, even themselves', async () => {
+    const w = await world(['u-a']);
+    expect(await w.set('u-a', 'u-a', { admin: false })).toBe(409);
+    expect(w.adminCount()).toBe(1);
+    expect(await w.set('u-a', USER_A, { admin: false })).toBe(200); // already not an admin: a no-op
+  });
+
+  it('answers 404 for a missing user and 400 for a null body', async () => {
+    const w = await world(['u-a']);
+    expect(await w.set('u-a', 'u-nobody', { admin: true })).toBe(404);
+    expect(await w.set('u-a', 'u-nobody', { admin: false })).toBe(404);
+    expect(await w.set('u-a', USER_A, null)).toBe(400);
+    expect(await w.set('u-a', USER_A, { admin: true })).toBe(200);
+    expect(w.adminCount()).toBe(2);
   });
 });

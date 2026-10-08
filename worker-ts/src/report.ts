@@ -11,7 +11,9 @@
 // - Staging sweep (S1): `incoming/` objects older than any grant's
 //   completion window are deleted — a PUT whose upload-complete never came
 //   (or was refused before it could clean up) would otherwise stay forever.
-// - Digest: users, videos and removals since the previous run.
+// - Digest: users, videos and removals since the previous cron run (S9:
+//   an admin "Run now" never moves that watermark).
+// - D1 pruning (S20): rate-limit windows and long-dead upload grants.
 //
 // The latest report is stored in D1 (`operator_reports`, read by the admin
 // Stats tab via GET /api/admin/report). Mail goes out through the
@@ -32,14 +34,29 @@ export interface Report {
   run_at: number;
   since: number;
   scanned: number;
+  /** First REPORT_MAX_LISTED, keys clipped (S8); the totals are below. */
   orphans: BucketObject[];
   missing: string[];
+  orphan_count: number;
+  missing_count: number;
   new_users: string[];
   new_videos: { key: string; title: string | null; uploader: string | null }[];
   removed: string[];
 }
 
 const DAY = 86400;
+/** S8: the report is one D1 row (2 MB max) — planted orphans with long keys
+ *  used to overflow it, so the insert threw and the mail never went out. */
+export const REPORT_MAX_LISTED = 200;
+const KEY_MAX_CHARS = 200;
+/** RFC 5322: ≤ 998 octets per line. 240 code points × 4 bytes fits. */
+const LINE_MAX_CHARS = 240;
+
+/** Truncate to `max` code points (never splits a surrogate pair). */
+function clip(s: string, max: number): string {
+  const cps = Array.from(s);
+  return cps.length > max ? cps.slice(0, max - 1).join('') + '…' : s;
+}
 /** Per-video sidecar suffixes (also deleted with the video, admin.ts S2). */
 export const SIDECARS = ['-thumbgrid.avif', '.meta.json', '.thumb.avif'];
 
@@ -65,8 +82,15 @@ export function registeredKeys(
 /** The plain-text mail body; '' when there is nothing worth sending. */
 export function digestText(r: Report, weekly: boolean): string {
   const lines: string[] = [];
-  const section = (title: string, items: string[]) => {
-    if (items.length) lines.push(`${title} (${items.length})`, ...items.map((i) => `  - ${i}`), '');
+  // S8: titles/names/keys are user-chosen — controls (CR/LF included), bidi
+  // and line separators are stripped so every line is ours, one per item.
+  const line = (s: string) => clip(s.replace(/[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/gu, ''), LINE_MAX_CHARS);
+  const section = (title: string, items: string[], total = items.length) => {
+    if (!total) return;
+    const shown = items.slice(0, REPORT_MAX_LISTED);
+    lines.push(`${title} (${total})`, ...shown.map((i) => line(`  - ${i}`)));
+    if (total > shown.length) lines.push(`  … and ${total - shown.length} more`);
+    lines.push('');
   };
   section('New users', r.new_users);
   section(
@@ -75,10 +99,10 @@ export function digestText(r: Report, weekly: boolean): string {
   );
   section('Removed by moderation', r.removed);
   if (weekly) {
-    section('Unregistered bucket files', r.orphans.map((o) => `${o.key} (${o.size} B)`));
-    section('Catalogued but missing from the bucket', r.missing);
+    section('Unregistered bucket files', r.orphans.map((o) => `${o.key} (${o.size} B)`), r.orphan_count);
+    section('Catalogued but missing from the bucket', r.missing, r.missing_count);
   }
-  return lines.join('\n');
+  return lines.join('\r\n');
 }
 
 async function listBucket(env: Env, prefix?: string): Promise<R2Object[]> {
@@ -150,15 +174,19 @@ export async function buildReport(env: Env, nowSecs: number): Promise<Report> {
     prefix
   );
   const present = new Set(objects.map((o) => o.key));
+  const orphans = objects.filter((o) => !registered.has(o.key));
+  const missing = rows.filter((r) => r.status !== 'removed' && !present.has(r.object_key)).map((r) => r.object_key);
+  // Digest lists are bounded by the register/upload limits; the sweep lists
+  // are not (anyone can plant objects through a grant), so cap and clip them.
 
   return {
     run_at: nowSecs,
     since,
     scanned: objects.length,
-    orphans: objects.filter((o) => !registered.has(o.key)),
-    missing: rows
-      .filter((r) => r.status !== 'removed' && !present.has(r.object_key))
-      .map((r) => r.object_key),
+    orphans: orphans.slice(0, REPORT_MAX_LISTED).map((o) => ({ key: clip(o.key, KEY_MAX_CHARS), size: o.size })),
+    missing: missing.slice(0, REPORT_MAX_LISTED).map((k) => clip(k, KEY_MAX_CHARS)),
+    orphan_count: orphans.length,
+    missing_count: missing.length,
     new_users: (users.results ?? []).map((r) => r.name),
     new_videos: videos.results ?? [],
     removed: (removed.results ?? []).map((r) => r.object_key),
@@ -187,12 +215,14 @@ async function sendDigest(env: Env, r: Report, body: string): Promise<void> {
   await env.DIGEST_EMAIL!.send(new EmailMessage(from, to, raw));
 }
 
-/** Build, store and (when worth it) mail the report. */
+/** Build, store and (when worth it) mail the report. `mail` = the cron
+ *  run: only it advances the digest watermark (`run_at` column, S9) — an
+ *  admin "Run now" keeps it, so the next cron still mails what changed. */
 export async function runReport(env: Env, nowSecs: number, mail: boolean): Promise<Report> {
   const report = await buildReport(env, nowSecs);
   await env.ZMBC_D1
     .prepare('INSERT OR REPLACE INTO operator_reports (id, run_at, report) VALUES (1, ?1, ?2)')
-    .bind(nowSecs, JSON.stringify(report))
+    .bind(mail ? nowSecs : report.since, JSON.stringify(report))
     .run();
   const weekly = new Date(nowSecs * 1000).getUTCDay() === 1;
   const body = digestText(report, weekly);
@@ -200,6 +230,17 @@ export async function runReport(env: Env, nowSecs: number, mail: boolean): Promi
     await sendDigest(env, report, body);
   }
   return report;
+}
+
+/** S20: drop rate-limit windows past their end (the longest is a day) and
+ *  grants long past their window — by then their staging object is swept,
+ *  so presign's never-reuse-a-key check loses nothing. */
+export async function pruneD1(env: Env, nowSecs: number): Promise<void> {
+  const db = env.ZMBC_D1;
+  await db.batch([
+    db.prepare('DELETE FROM rate_limits WHERE window_start < ?1').bind(nowSecs - 2 * DAY),
+    db.prepare('DELETE FROM pending_uploads WHERE expires_at < ?1').bind(nowSecs - 7 * DAY),
+  ]);
 }
 
 /** GET: latest stored report. POST: run now (stored, never mailed). Admin only. */

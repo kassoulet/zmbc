@@ -71,11 +71,13 @@ export function generateUserId(): string {
  *  (idx_users_name, COLLATE NOCASE). */
 const USERNAME_RE = /^(?=.{2,32}$)[\p{L}\p{M}\p{N}\p{P}\p{S}]+(?: [\p{L}\p{M}\p{N}\p{P}\p{S}]+)*$/u;
 
-/** Latin mixed with Cyrillic or Greek is the classic look-alike of an
- *  existing name ("Kassoulеt" with a Cyrillic е); single-script names in
- *  any script stay allowed. */
+/** Alphabets whose letters pass for one another ("Kassoulеt" with a
+ *  Cyrillic е, "Кассоулет" with a Greek ο, Armenian օ, Cherokee Ꭺ). A name
+ *  may use at most one of them; other scripts (kana, Han, Hangul…) may still
+ *  sit beside it, and single-script names in any script stay allowed. */
+const LOOKALIKE_SCRIPTS = [/\p{Script=Latin}/u, /\p{Script=Cyrillic}/u, /\p{Script=Greek}/u, /\p{Script=Armenian}/u, /\p{Script=Cherokee}/u];
 function mixesConfusableScripts(name: string): boolean {
-  return /\p{Script=Latin}/u.test(name) && /[\p{Script=Cyrillic}\p{Script=Greek}]/u.test(name);
+  return LOOKALIKE_SCRIPTS.filter((re) => re.test(name)).length > 1;
 }
 
 export async function register(req: Request, env: Env): Promise<Response> {
@@ -109,7 +111,7 @@ export async function register(req: Request, env: Env): Promise<Response> {
     });
   }
   if (mixesConfusableScripts(name)) {
-    return jsonResponse(400, { error: 'username mixes Latin with Cyrillic or Greek letters' });
+    return jsonResponse(400, { error: 'username mixes look-alike alphabets (e.g. Latin and Cyrillic)' });
   }
 
   if (password.length < MIN_PASSWORD_LENGTH) {

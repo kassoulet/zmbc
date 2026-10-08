@@ -14,6 +14,7 @@ import { Env, jsonResponse } from './utils';
 import { verifyJWT, verifyCSRF } from './auth';
 import { requireAdmin } from './admin_auth';
 import { SIDECARS } from './report';
+import { readJsonObject } from './metadata';
 
 interface AdminPayload {
   sub: string;
@@ -78,36 +79,30 @@ export async function toggleAdmin(req: Request, env: Env, params: Record<string,
     return jsonResponse(400, { error: 'missing user id' });
   }
 
-  let body: { admin?: unknown };
-  try {
-    body = await req.json();
-  } catch {
-    return jsonResponse(400, { error: 'invalid request body' });
-  }
+  const body = await readJsonObject<{ admin?: unknown }>(req);
+  if (body instanceof Response) return body;
   if (typeof body.admin !== 'boolean') {
     return jsonResponse(400, { error: 'admin must be a boolean' });
   }
 
-  // Safety rail: an admin cannot demote themselves into a locked-out state
-  // unknowingly — allowed, but they must not be the last admin.
-  if (!body.admin) {
-    const admins = await env.ZMBC_D1
-      .prepare('SELECT COUNT(*) as count FROM users WHERE admin = 1')
-      .first<{ count: number }>();
-    if ((admins?.count ?? 0) <= 1) {
-      return jsonResponse(409, { error: 'cannot demote the last admin' });
-    }
-  }
-
-  const result = await env.ZMBC_D1
-    .prepare('UPDATE users SET admin = ?1, updated_at = ?2 WHERE user_id = ?3')
+  // Safety rail: an admin may demote anyone, themselves included, but never
+  // the last admin. S17: the guard is in the UPDATE itself — a separate
+  // count-then-update let two concurrent demotions both pass.
+  const db = env.ZMBC_D1;
+  const result = await db
+    .prepare(
+      `UPDATE users SET admin = ?1, updated_at = ?2
+        WHERE user_id = ?3 AND (?1 = 1 OR admin = 0 OR (SELECT COUNT(*) FROM users WHERE admin = 1) > 1)`
+    )
     .bind(body.admin ? 1 : 0, Math.floor(Date.now() / 1000), userId)
     .run();
+  if (result.meta?.changes) return jsonResponse(200, { ok: true });
 
-  if (result.success) {
-    return jsonResponse(200, { ok: true });
-  }
-  return jsonResponse(500, { error: 'failed to update user' });
+  // Nothing changed: no such user, or the last admin.
+  const exists = await db.prepare('SELECT 1 FROM users WHERE user_id = ?1').bind(userId).first();
+  return exists
+    ? jsonResponse(409, { error: 'cannot demote the last admin' })
+    : jsonResponse(404, { error: 'user not found' });
 }
 
 /// List all videos (admin only)
@@ -166,12 +161,8 @@ export async function updateVideoVisibility(req: Request, env: Env, params: Reco
     return jsonResponse(400, { error: 'missing video key' });
   }
 
-  let body: { visibility?: unknown };
-  try {
-    body = await req.json();
-  } catch {
-    return jsonResponse(400, { error: 'invalid request body' });
-  }
+  const body = await readJsonObject<{ visibility?: unknown }>(req);
+  if (body instanceof Response) return body;
   if (typeof body.visibility !== 'string' || !['public', 'unlisted', 'private'].includes(body.visibility)) {
     return jsonResponse(400, { error: 'invalid visibility' });
   }
