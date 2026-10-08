@@ -7,7 +7,7 @@
  * popularity `rank`).
  */
 import { describe, it, expect } from "vitest";
-import { simplifyProduction, nameSimilarity, levenshtein } from "./pouet";
+import { simplifyProduction, nameSimilarity, levenshtein, PouetSearch } from "./pouet";
 
 /** A production record shaped like the real Pouët API/dump response. */
 function makeProd(overrides: Record<string, unknown> = {}): Record<string, unknown> {
@@ -123,6 +123,39 @@ describe("simplifyProduction", () => {
     const meta = simplifyProduction(makeProd({ party_place: "97" }), 296);
     expect(meta.ranked).toBeNull();
     expect(meta.rank_status).toBe("disqualified");
+  });
+
+  it("coerces non-string API fields so rendering never throws (F-I)", () => {
+    const meta = simplifyProduction(
+      makeProd({
+        name: 1337,
+        type: { evil: true },
+        releaseDate: ["1997"],
+        voteavg: { x: 1 },
+        groups: [{ name: 42 }, { name: { nested: 1 } }, null, "Plain"],
+        platforms: "MS-Dos",
+        placings: [{ party: { name: 7 }, compo_name: ["pc demo"], ranking: "3" }],
+      }),
+      1,
+    );
+    expect(meta.title).toBe("1337");
+    expect(meta.type).toBe("");
+    expect(meta.release_date).toBe("");
+    expect(meta.vote_avg).toBe(0);
+    expect(meta.groups).toEqual(["42", "Plain"]);
+    expect(meta.author).toBe("42");
+    expect(meta.platforms).toEqual([]);
+    expect(meta.release_party).toBe("7");
+    expect(meta.compo).toBeNull();
+    expect(meta.ranked).toBe(3);
+    expect(simplifyProduction(null, 2).title).toBe("");
+
+    // The rendered candidate list must survive the coerced record.
+    document.body.innerHTML = '<div id="pouet-results"></div>';
+    const search = new PouetSearch();
+    search.candidates = [{ meta, score: 1 }];
+    expect(() => search.renderResults()).not.toThrow();
+    expect(document.getElementById("pouet-results")?.textContent).toContain("1337");
   });
 });
 

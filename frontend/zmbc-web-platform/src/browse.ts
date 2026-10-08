@@ -1572,7 +1572,9 @@ function formatMeta(entry: {
   if (entry.pixelFormat !== undefined && entry.pixelFormat !== 0) {
     parts.push(pixelFormatShortLabel(entry.pixelFormat));
   }
-  return parts.join(" · ");
+  // F-I: callers interpolate this into innerHTML, and the manifest fields
+  // are typed but not validated (a string width passes the truthy checks).
+  return escapeHtml(parts.join(" · "));
 }
 
 function formatDuration(seconds: number): string {

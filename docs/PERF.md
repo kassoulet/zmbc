@@ -244,6 +244,12 @@ const decoder = new Decoder();  // no worker → direct WASM
 > 915 711 → 811 957 B (gzip 356 354 → 349 405); encoder 3 300 469 →
 > 2 776 356 B (gzip 1 036 056 → 986 506). The history below is kept for
 > context; if the error reappears, restore `--no-opt` first.
+>
+> **2026-10-08 — encoder LTO.** The encoder sizes above did NOT
+> include LTO: `crates/zmbc-encoder-wasm` is excluded from the workspace, so it
+> is its own root and the root profile never reached it. Its `Cargo.toml` now
+> carries the same `[profile.release] lto = true, codegen-units = 1`: encoder
+> 2 780 888 → 2 768 086 B (gzip -9 987 871 → 959 963, −2.8%).
 
 ### The V8 funcref table bug
 

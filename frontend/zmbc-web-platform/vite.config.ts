@@ -224,11 +224,12 @@ function generateHeadersFile(): Plugin {
   # frontend/zmbc-web-platform/scripts/csp.mjs (build-time inline-script
   # hashing; ZMBC_CSP_EXTRA_SOURCES adds media/API origins). Deployments
   # serving from hosts that honour this file must keep this literal in sync
-  # with the meta tag the build injects and with the nginx add_header. When a
-  # real header AND the meta tag are both present the header wins; the meta
-  # is then inert. When the header is absent (this file honoured) the meta is
-  # also absent (meta is only injected into index.html at build; the header
-  # here covers it). One policy, two delivery mechanisms.
+  # with the meta tag the build injects and with the nginx add_header. The
+  # build injects the meta into index.html everywhere, so where this header is
+  # honoured BOTH policies are enforced (a resource must pass each) — they are
+  # the same string, so neither loosens or tightens the other. One policy,
+  # two delivery mechanisms. Cloudflare JS detections stay CSP-blocked by
+  # design (F-E) — see scripts/csp.mjs.
   Content-Security-Policy: ${policy}
 
 # Vite emits content-hashed filenames under /assets, so they can be cached

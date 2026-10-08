@@ -99,7 +99,7 @@ export class PouetSearch {
 
       const scored: { meta: any; score: number }[] = [];
       for (const [prodId, prod] of Object.entries(data.results) as [string, any][]) {
-        const prodName: string = prod.name || "";
+        const prodName = str(prod?.name);
         const score = nameSimilarity(query, prodName);
         if (score >= 0.3) {
           scored.push({
@@ -325,30 +325,22 @@ function typeClass(type: string): string {
  * with flat fields suitable for form population.
  */
 export function simplifyProduction(prod: any, id: number): PouetCandidateMeta {
-  const groups: string[] = [];
-  if (prod.groups) {
-    for (const g of prod.groups) {
-      if (typeof g === "string") groups.push(g);
-      else if (g?.name) groups.push(g.name);
-    }
-  }
+  // F-I: the API response is untrusted JSON. Every field is coerced to its
+  // declared type here so renderResults / escapeHtml and the studio/upload
+  // apply callbacks never see a number, object or array where a string is
+  // expected (escapeHtml(non-string) throws).
+  if (!prod || typeof prod !== "object") prod = {};
+  const name = (v: any): string => (typeof v === "string" ? v : str(v?.name));
+  const names = (list: unknown): string[] =>
+    (Array.isArray(list) ? list : list && typeof list === "object" ? Object.values(list) : [])
+      .map(name)
+      .filter(Boolean);
+  const groups = names(prod.groups);
+  const platforms = names(prod.platforms);
 
-  const platforms: string[] = [];
-  if (prod.platforms) {
-    if (Array.isArray(prod.platforms)) {
-      for (const p of prod.platforms) {
-        if (typeof p === "string") platforms.push(p);
-        else if (p?.name) platforms.push(p.name);
-      }
-    } else {
-      for (const p of Object.values(prod.platforms) as any[]) {
-        if (p?.name) platforms.push(p.name);
-      }
-    }
-  }
-
-  const rawVote = prod.voteavg ?? 0;
-  const voteAvg = typeof rawVote === "number" ? rawVote : parseFloat(rawVote) || 0;
+  const rawVote = prod.voteavg;
+  const vote = typeof rawVote === "number" ? rawVote : parseFloat(str(rawVote));
+  const voteAvg = Number.isFinite(vote) ? vote : 0;
 
   // Competition placement lives in `placings[]` (one entry per party where
   // the production competed: party + compo_name + ranking). Top-level `rank`
@@ -360,20 +352,25 @@ export function simplifyProduction(prod: any, id: number): PouetCandidateMeta {
   const { ranked, rankStatus } = parseRanking(placing?.ranking ?? prod?.party_place);
 
   return {
-    title: prod.name || "",
+    title: str(prod.name),
     pouet_id: id,
-    type: prod.type || "",
-    release_date: prod.releaseDate || "",
+    type: str(prod.type),
+    release_date: str(prod.releaseDate),
     groups,
     author: groups[0] || null,
     platforms,
-    release_party: placing?.party?.name ?? prod?.party?.name ?? null,
-    compo: placing?.compo_name ?? prod?.compo?.name ?? prod?.compo_name ?? null,
+    release_party: str(placing?.party?.name ?? prod.party?.name) || null,
+    compo: str(placing?.compo_name ?? prod.compo?.name ?? prod.compo_name) || null,
     ranked,
     rank_status: rankStatus,
     vote_avg: voteAvg,
     popularity: voteAvg,
   };
+}
+
+/** A string or number API field as a string; anything else is "". */
+function str(v: unknown): string {
+  return typeof v === "string" ? v : typeof v === "number" && Number.isFinite(v) ? String(v) : "";
 }
 
 /**

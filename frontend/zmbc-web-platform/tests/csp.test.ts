@@ -43,6 +43,22 @@ describe("CSP construction (F3)", () => {
     expect(policy).not.toMatch(/script-src[^;]*'unsafe-eval'/);
   });
 
+  it("never allows inline scripts by keyword or nonce (F-E)", () => {
+    // Cloudflare JS detections inject an unhashable inline loader; the
+    // decision is to leave it blocked rather than reopen script-src.
+    for (const policy of [buildCsp([]), cspFromEnv({ ZMBC_TURNSTILE_SITE_KEY: "0x4AAA" })]) {
+      const scriptSrc = policy.match(/script-src ([^;]*)/)?.[1] ?? "";
+      expect(scriptSrc).not.toContain("'unsafe-inline'");
+      expect(scriptSrc).not.toContain("'nonce-");
+      expect(scriptSrc).not.toContain("'strict-dynamic'");
+      // Cloudflare's same-origin endpoints (/cdn-cgi/challenge-platform/
+      // scripts, /cdn-cgi/rum beacon reports) are covered by 'self'.
+      expect(scriptSrc.split(" ")).toContain("'self'");
+      expect(policy).toMatch(/connect-src 'self'/);
+      expect(scriptSrc).toContain("https://static.cloudflareinsights.com");
+    }
+  });
+
   it("routes ZMBC_CSP_EXTRA_SOURCES into img/media/connect only", () => {
     const policy = cspFromEnv({
       ZMBC_CSP_EXTRA_SOURCES: "https://media.example.com  https://api.example.com",

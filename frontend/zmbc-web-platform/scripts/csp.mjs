@@ -27,6 +27,31 @@
  * Pouët production links are plain navigations to a new tab — CSP does not
  * restrict those. API searches hit `api.pouet.net`, which is allowed in
  * connect-src.
+ *
+ * Cloudflare-injected scripts (F-E, OPUS.md; checked live 2026-10-08):
+ *  - Web Analytics automatic injection is an EXTERNAL `<script src=
+ *    "https://static.cloudflareinsights.com/beacon.min.js">` reporting to
+ *    same-origin `/cdn-cgi/rum` — covered by the script-src origin and
+ *    connect-src 'self' (Cloudflare's documented CSP for auto-injection).
+ *  - JavaScript Detections (always on under Bot Fight Mode) injects an INLINE
+ *    loader carrying a per-request ray id, so no hash can pin it; it then
+ *    loads `/cdn-cgi/challenge-platform/scripts/jsd/main.js` ('self').
+ *    Cloudflare only supports a CSP *header* nonce (it parses the response
+ *    header and stamps the nonce on its snippet; meta-tag nonces are
+ *    unsupported). This static SPA has no per-response code to mint a nonce,
+ *    a fixed nonce is 'unsafe-inline' in disguise, and the build-injected
+ *    meta policy (also enforced) would still block the snippet. DECISION:
+ *    script-src stays free of 'unsafe-inline' and nonces; JS detections are
+ *    treated as OFF (the snippet is CSP-blocked, one console violation per
+ *    page load, no effect on the app). To silence it, turn off Bot Fight
+ *    Mode (dashboard: Security → Settings → Bot traffic → "Bot fight mode";
+ *    under Super Bot Fight Mode the separate "JS detections" toggle).
+ *    Enabling JS detections for real means serving index.html through a
+ *    Worker that mints a per-request nonce in the CSP header and drops the
+ *    meta policy.
+ *  - Challenge / interstitial pages are separate Cloudflare-served responses
+ *    with their own headers; this policy does not apply to them. Turnstile is
+ *    handled by the `turnstile` option below.
  */
 
 import { createHash } from "node:crypto";
@@ -93,10 +118,9 @@ export function buildCsp(extraSources = [], { turnstile = false } = {}) {
     "default-src 'self'",
     // `wasm-unsafe-eval` allows WebAssembly.instantiate from bytes only —
     // JS eval()/new Function() remain forbidden.
-    // Inline scripts are pinned by SHA-256 hashes (index.html theme script).
-    // Cloudflare Insights beacon (static.cloudflareinsights.com) is only
-    // injected when [observability] is enabled in Workers/Pages; if it is,
-    // add its script hash to ZMBC_CSP_EXTRA_SOURCES or accept the CSP block.
+    // Inline scripts are pinned by SHA-256 hashes (index.html theme script);
+    // never 'unsafe-inline' or a nonce (see the Cloudflare note above).
+    // static.cloudflareinsights.com: the Web Analytics beacon (external).
     `script-src 'self' 'wasm-unsafe-eval' https://static.cloudflareinsights.com ${inlineScriptHashes().join(" ")}${turnstile ? ` ${TURNSTILE}` : ""}`,
     // Vite's theme handling and the framework's own inline style attributes
     // need 'unsafe-inline'; remote stylesheets stay pinned to Google Fonts.

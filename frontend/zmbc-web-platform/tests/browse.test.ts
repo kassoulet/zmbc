@@ -973,6 +973,28 @@ describe("XSS safety", () => {
     const scriptOccurrences = html.match(/<script/g) ?? [];
     expect(scriptOccurrences.length).toBe(1);
   });
+
+  it("escapes non-numeric catalog values in the card + featured meta line (F-I)", async () => {
+    // Manifest fields are typed but never validated: a string width/height
+    // passes formatMeta's truthy checks and lands in innerHTML.
+    loadManifest.mockResolvedValue({
+      version: 1,
+      entries: [{
+        url: "x.zmbc",
+        title: "M",
+        featured: true,
+        width: "<img src=x onerror=alert(1)>",
+        height: 200,
+        pixelFormat: "<b>pf</b>",
+      }],
+    });
+    const c = makeContainer();
+    renderBrowse(c);
+    await flush();
+    expect(c.querySelector(".card-meta img, .card-meta b")).toBeNull();
+    expect(c.querySelector(".featured-meta-text img, .featured-meta-text b")).toBeNull();
+    expect(c.querySelector(".card-meta")?.textContent).toContain("<img src=x onerror=alert(1)>×200");
+  });
 });
 
 // ═══════════════════════════════════════════════════════════════════
