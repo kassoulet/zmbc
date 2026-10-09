@@ -1,5 +1,5 @@
 /**
- * F3 guard suite (OPUS.md 2026-09-28): the Content-Security-Policy built by
+ * CSP guard suite: the Content-Security-Policy built by
  * `scripts/csp.mjs` must stay consistent across its three delivery
  * mechanisms, and every inline `<script>` in index.html must be covered by a
  * hash pin — a build of the SPA fails otherwise (buildCsp recomputes the
@@ -15,7 +15,7 @@ import { buildCsp, cspFromEnv, inlineScriptHashes } from "../scripts/csp.mjs";
 
 const pkgRoot = join(dirname(fileURLToPath(import.meta.url)), "..");
 
-describe("CSP construction (F3)", () => {
+describe("CSP construction", () => {
   it("pins every inline script in index.html by SHA-256 hash", () => {
     const html = readFileSync(join(pkgRoot, "index.html"), "utf8");
     const inlineBodies = [...html.matchAll(/<script>([\s\S]*?)<\/script>/g)].map(
@@ -43,7 +43,7 @@ describe("CSP construction (F3)", () => {
     expect(policy).not.toMatch(/script-src[^;]*'unsafe-eval'/);
   });
 
-  it("never allows inline scripts by keyword or nonce (F-E)", () => {
+  it("never allows inline scripts by keyword or nonce", () => {
     // Cloudflare JS detections inject an unhashable inline loader; the
     // decision is to leave it blocked rather than reopen script-src.
     for (const policy of [buildCsp([]), cspFromEnv({ ZMBC_TURNSTILE_SITE_KEY: "0x4AAA" })]) {
@@ -83,7 +83,7 @@ describe("CSP construction (F3)", () => {
     );
   });
 
-  it("allows Turnstile's script and frame only when a site key is set (S4)", () => {
+  it("allows Turnstile's script and frame only when a site key is set", () => {
     const off = cspFromEnv({});
     expect(off).not.toContain("challenges.cloudflare.com");
     const on = cspFromEnv({ ZMBC_TURNSTILE_SITE_KEY: "0x4AAA" });

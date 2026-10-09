@@ -60,7 +60,7 @@ pub fn is_dos_resolution(width: u16, height: u16) -> bool {
 // it evenly (e.g. 640×400 matches 320×200 at 2×, but 640×400 is
 // itself a DOS resolution, so it stays native).
 //
-// §6.16 audit-spec exact-match-first ordering (locked by the
+// Exact-match-first ordering (locked by the
 // `detect_zoom_tests` module below — the cecea33 regression where
 // 640×400 was mis-detected as 320×200@2× is fenced by
 // `detect_zoom_640_400_is_native_not_2x_of_320_200`).
@@ -442,7 +442,7 @@ mod zoom_content_tests {
         assert_eq!(detect_zoom_content_from_rgba_frames(&frames, 8, 8), Some(2));
     }
 
-    /// tie-break regression-lock: equal 2× and 4× vote counts must
+    /// Tie-break regression-lock: equal 2× and 4× vote counts must
     /// resolve deterministically toward the SMALLER factor. The flat
     /// regions of a 2× capture also look uniform at 4× (xtal_004's panels
     /// vote 4× while the true zoom is 2×), so 2 is the truthful reading.
@@ -470,7 +470,7 @@ mod zoom_content_tests {
         );
     }
 
-    /// a majority of 4× votes still wins as 4× — the tie-break
+    /// A majority of 4× votes still wins as 4× — the tie-break
     /// only applies to equal counts, so genuinely-4×-scaled sources keep
     /// their true factor.
     #[test]
@@ -490,7 +490,7 @@ mod zoom_content_tests {
     }
 }
 
-// ── per-GOP integer-zoom unit tests ────────────────────────────────
+// ── Per-GOP integer-zoom unit tests ──────────────────────────────────────
 //
 // `gop_integer_zoom_factor` votes over ALL frames of a GOP (raw byte
 // layout, `bpp` bytes per pixel) instead of a probe-time sample. The
@@ -613,7 +613,7 @@ mod gop_zoom_tests {
     }
 }
 
-// ── §6.16 `detect_zoom` regression-lock module ──────────────────────────
+// ── `detect_zoom` regression-lock module ────────────────────────────────
 //
 // Pins the "exact-match-first" ordering that cecea33 introduced to
 // fix the regression where (640, 400) was detected as (320, 200) at
@@ -622,9 +622,8 @@ mod gop_zoom_tests {
 // would FAIL if the ordering were ever inverted back to
 // "integer-zoom scan first, exact-match fallback".
 //
-// The 7 explicit cases match the audit spec + the (320, 240) and
-// (360, 240) DOS_RES table-gap additions (REFACTOR.md Task #3
-// follow-up, 2026-07-20). Each DOS_RES entry that is itself native
+// The 7 explicit cases cover the original spec + the (320, 240) and
+// (360, 240) DOS_RES table-gap additions. Each DOS_RES entry that is itself native
 // (no zoom) returns None, plus one synthetic 2× multiplier that
 // exercises the post-fix integer-zoom branch on the positive path
 // (not just the exact-match negative path).
@@ -728,7 +727,7 @@ mod detect_zoom_tests {
         );
     }
 
-    /// non-DOS resolution with force_zoom should still
+    /// Non-DOS resolution with force_zoom should still
     /// behave the same as without force_zoom — the flag only
     /// affects the exact-match-first loop, not the integer-zoom
     /// scan itself.

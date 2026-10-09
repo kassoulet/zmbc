@@ -142,7 +142,7 @@ export function traceGop(entry: GopTraceEntry): void {
       return;
     case "sync-decode":
       _syncDecodes++;
-      // Since the sliding window every boundary opens its block this
+      // Since the sliding window, every boundary opens its block this
       // way, so this is not a miss — it is the cost of the open itself, which
       // includes decoding that GOP's audio when the prefetch did not land.
       // eslint-disable-next-line no-console

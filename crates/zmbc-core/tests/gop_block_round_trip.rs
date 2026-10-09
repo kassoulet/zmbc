@@ -1,5 +1,5 @@
 #![allow(clippy::doc_lazy_continuation)]
-//! End-to-end GopBlock round-trip test — O.9b MEDIUM #3 from.
+//! End-to-end GopBlock round-trip test.
 //!
 //! Exercises the full pipeline on synthetic data:
 //! 1. `ZmbzEncoder::encode_gop_atomic_video` — produce `GopVideoStream`
@@ -175,7 +175,7 @@ fn gop_block_audio_byte_exact_round_trip() {
     );
 }
 
-// ── Test: — no internal CRC; corruption is at chunk level ────────
+// ── Test: no internal CRC; corruption is caught at chunk level ─────────
 
 #[test]
 fn gop_block_no_internal_crc_corruption_not_detected_at_parse_level() {
@@ -193,7 +193,7 @@ fn gop_block_no_internal_crc_corruption_not_detected_at_parse_level() {
     block.write(&mut wire).expect("write");
 
     // Corrupt byte 7 of the on-disk gop_video_payload (after the
-    // 28-byte lead-in). without internal gop_crc32c, this
+    // 28-byte lead-in). Without an internal gop_crc32c, this
     // parses successfully; the chunk CRC wrapper catches it.
     wire[28 + 7] ^= 0xFF;
 

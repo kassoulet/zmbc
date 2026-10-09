@@ -26,7 +26,7 @@ concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
 
-# R6: no write access for code from PRs, npm or cargo.
+# No write access for code from PRs, npm or cargo.
 permissions:
   contents: read
 
@@ -168,15 +168,13 @@ jobs:
         # target compiles, and every test passes.
         run: cargo test --workspace
 
-      - name: Clippy the excluded wasm-only crate (M10)
+      - name: Clippy the excluded wasm-only crate
         # `zmbc-encoder-wasm` is deliberately NOT a workspace member
         # (wasm32-only, see the `exclude` list in the root Cargo.toml), so
         # `cargo clippy --workspace` never touches it. Build + lint it
         # against wasm32.
         #
-        # `crates/zmbc-worker` was DELETED on 2026-10-01 (retired, OPUS.md W18 —
-        # two Workers, one D1, different rules). The production API is the
-        # TypeScript worker in `worker-ts/`, linted and tested by the
+        # The production API is the TypeScript worker in `worker-ts/`, linted and tested by the
         # `worker-ts` CI job.
         #
         # The wasm32 target is NOT part of the toolchain install above,
@@ -196,7 +194,7 @@ jobs:
         # #[cfg(target_arch = "wasm32")], but these were never
         # exercised in CI — only the native tests (cargo test) ran.
         run: |
-          # Pinned release + checksum, not the mutable curl|sh installer (R6).
+          # Pinned release + checksum, not the mutable curl|sh installer.
           WP=wasm-pack-v0.13.1-x86_64-unknown-linux-musl
           curl -sSfL -o /tmp/wp.tgz https://github.com/rustwasm/wasm-pack/releases/download/v0.13.1/$WP.tar.gz
           echo "c539d91ccab2591a7e975bcf82c82e1911b03335c80aa83d67ad25ed2ad06539  /tmp/wp.tgz" | sha256sum -c -
@@ -281,7 +279,7 @@ jobs:
 
       - name: Install wasm-pack for WASM builds
         run: |
-          # Pinned release + checksum, not the mutable curl|sh installer (R6).
+          # Pinned release + checksum, not the mutable curl|sh installer.
           WP=wasm-pack-v0.13.1-x86_64-unknown-linux-musl
           curl -sSfL -o /tmp/wp.tgz https://github.com/rustwasm/wasm-pack/releases/download/v0.13.1/$WP.tar.gz
           echo "c539d91ccab2591a7e975bcf82c82e1911b03335c80aa83d67ad25ed2ad06539  /tmp/wp.tgz" | sha256sum -c -
@@ -313,12 +311,12 @@ jobs:
         run: node frontend/zmbc-web-platform/test-all-formats.mjs
 
       - name: Install Playwright browsers
-        # PRC-02-001: critical-journey browser tests must run in CI, not
+        # Critical-journey browser tests must run in CI, not
         # only locally. The 9 self-contained specs (route-intercepted
         # fixtures, no live backends) are what CI runs — the 3 measurement
         # specs are excluded via `testIgnore` in playwright.config.ts
-        # because they load captures from the gitignored lowres-platform
-        # media dir, which a public checkout does not have.
+        # because they load captures from a gitignored local media
+        # dir, which a public checkout does not have.
         #
         # firefox and webkit are installed too, but they run only
         # `browser-matrix.spec.ts` (see the `projects` block in
@@ -346,7 +344,7 @@ jobs:
         # .zmbc to test-results/opus-web.zmbc. Verify it with the native Rust
         # tooling so the two-phase web pipeline (WebCodecs AudioEncoder →
         # wasm muxer) is held to the same spec-conformance bar as the encode
-        # farm path: §6.35 packet tables, per-GOP CRC-32C, header fields.
+        # farm path: Opus packet tables, per-GOP CRC-32C, header fields.
         working-directory: .
         run: |
           cargo build --release -p zmbc-inspect
@@ -358,9 +356,8 @@ jobs:
     # The single production API (script `lowres-stream`). It is the
     # security-relevant server side — auth, presign, upload-complete, admin —
     # and until this job existed it had NO CI coverage at all, which is how
-    # the Rust/TS drift of OPUS.md W18 went unnoticed. Keep typecheck + tests
-    # here; deployment stays a manual `npm run deploy` (see the W18 note in
-    # the repo-root OPUS.md deploy checklist).
+    # a drift between two API implementations once went unnoticed. Keep
+    # typecheck + tests here; deployment is the deploy-worker workflow.
     runs-on: ubuntu-latest
     defaults:
       run:
@@ -392,15 +389,15 @@ jobs:
         # `wrangler deploy --dry-run` resolves wrangler.toml (bindings,
         # [[ratelimits]], compat date) without touching the account. The
         # ratelimits binding needs wrangler >= 4.36.0 and is silently DROPPED
-        # on older versions — which would take the W15 rate limiter offline
+        # on older versions — which would take the edge rate limiter offline
         # without any error. `--dry-run` fails loudly instead.
         run: npx wrangler deploy --dry-run --outdir dist
 
   fuzz:
     name: cargo-fuzz (60 s per target)
-    # OPUS.md §C: every target in crates/zmbc-core/fuzz runs from the committed
+    # Every target in crates/zmbc-core/fuzz runs from the committed
     # corpus plus seeds regenerated by examples/gen_seeds.rs, under a 2 GiB RSS
-    # cap so an attacker-sized allocation (the D3/D7/D8 class) fails the job,
+    # cap so an attacker-sized allocation (unbounded length fields) fails the job,
     # not just a panic. ~10 min, in parallel with the longer `test` job, so it
     # adds no wall time to a push/PR.
     #

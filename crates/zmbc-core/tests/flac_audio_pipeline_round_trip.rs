@@ -23,10 +23,10 @@
 //! container block, and for each GopBlock exercises the full
 //! pipeline:
 //!
-//! 1. Resolve `gop_audio_payload` via `decompress_audio` — §R.9
-//!    raw-audio files (FLAG_AUDIO_PAYLOAD_RAW) carry the FLAC stream
+//! 1. Resolve `gop_audio_payload` via `decompress_audio` — raw-audio
+//!    files (FLAG_AUDIO_PAYLOAD_RAW) carry the FLAC stream
 //!    verbatim; legacy files decompress with `gop_audio_uncompressed`
-//!    as the §3.2 bomb cap.
+//!    as the decompression-bomb cap.
 //! 2. Feed the FLAC bytes to `claxon::FlacReader::new`.
 //! 3. Iterate all samples and assert non-empty PCM.
 //! 4. Assert no error surfaces.
@@ -120,9 +120,9 @@ fn flac_audio_pipeline_round_trip_on_real_fixture() {
         gop_count += 1;
         let cap = g.audio.gop_audio_uncompressed as usize;
         // Step 1: resolve the FLAC stream with `decompress_audio`.
-        // §R.9 raw-audio files (FLAG_AUDIO_PAYLOAD_RAW) carry the FLAC
+        // Raw-audio files (FLAG_AUDIO_PAYLOAD_RAW) carry the FLAC
         // stream verbatim; legacy files decompress using the lead-in's
-        // declared `gop_audio_uncompressed` as the §3.2 bomb cap.
+        // declared `gop_audio_uncompressed` as the decompression-bomb cap.
         //
         // **Semantics note:** `gop_audio_uncompressed` is the
         // size of the *decoded PCM* (per the wire format),

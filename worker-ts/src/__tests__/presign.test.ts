@@ -1,4 +1,4 @@
-// POST /api/presign-upload — key policy (OPUS.md W5, W6, W3).
+// POST /api/presign-upload — key policy.
 //
 // The presign response is the only thing standing between a browser and a
 // signed PUT URL for an arbitrary R2 key. These tests pin the four
@@ -104,7 +104,7 @@ describe('presign auth', () => {
   it('rejects an expired token', async () => {
     const { env } = setup();
     // `generateJWT` issues a 30-day TTL, so mint one and then step the clock
-    // past its `exp` (W13).
+    // past its `exp`.
     const stale = await generateJWT(env, USER_A, 'a@b.test', 'a');
     vi.useFakeTimers();
     try {
@@ -120,7 +120,7 @@ describe('presign auth', () => {
     }
   });
 
-  it('rejects a request from a foreign origin (W14)', async () => {
+  it('rejects a request from a foreign origin', async () => {
     const { env } = setup();
     const res = await presignUpload(
       jsonRequest('/api/presign-upload', {
@@ -140,7 +140,7 @@ describe('presign auth', () => {
   });
 });
 
-// ── W5: the key is derived, never client-chosen ────────────────────────────
+// ── The key is derived, never client-chosen ────────────────────────────────
 
 describe('presign key policy', () => {
   it('namespaces the key under the caller identity', async () => {
@@ -233,12 +233,12 @@ describe('presign key policy', () => {
     const url = new URL(json.url as string);
 
     expect(json.method).toBe('PUT');
-    // S2: the URL writes staging; the handle (`key`) stays the final key.
+    // The URL writes staging; the handle (`key`) stays the final key.
     expect(url.pathname).toBe(`/zmbc-media/${stagingKey(json.key as string, 'lowres-stream/')}`);
     expect(json.key).toMatch(/^lowres-stream\/u\//);
     // SigV4 query auth only — a `policy` document would imply a prefix grant.
     expect(url.searchParams.get('X-Amz-Algorithm')).toBe('AWS4-HMAC-SHA256');
-    // S1: size and type are signed, so R2 refuses any other PUT.
+    // Size and type are signed, so R2 refuses any other PUT.
     expect(url.searchParams.get('X-Amz-SignedHeaders')).toBe('content-length;content-type;host');
     expect(url.searchParams.get('X-Amz-Signature')).toMatch(/^[0-9a-f]{64}$/);
     expect(url.searchParams.has('policy')).toBe(false);
@@ -261,7 +261,7 @@ describe('presign key policy', () => {
   });
 });
 
-// ── W6: wire contract ──────────────────────────────────────────────────────
+// ── Wire contract ──────────────────────────────────────────────────────────
 
 describe('presign request validation', () => {
   it('accepts camelCase fields as well as snake_case', async () => {
@@ -343,7 +343,7 @@ describe('presign request validation', () => {
     }
   });
 
-  it('fails closed when R2 credentials are absent (W6)', async () => {
+  it('fails closed when R2 credentials are absent', async () => {
     const { env } = setup({ credentials: null });
     await expect(
       presignUpload(
@@ -358,7 +358,7 @@ describe('presign request validation', () => {
   });
 });
 
-// ── W3: every grant is recorded ────────────────────────────────────────────
+// ── Every grant is recorded ────────────────────────────────────────────────
 
 describe('presign records the pending_uploads grant', () => {
   it('inserts a grant for the exact key it signed', async () => {
@@ -492,7 +492,7 @@ describe('test harness sanity', () => {
   });
 });
 
-describe('R8 filename length', () => {
+describe('filename length', () => {
   it('caps the stem at 200 characters, without a trailing dot', () => {
     expect(sanitizeStem('a'.repeat(5000) + '.zmbc')).toBe('a'.repeat(200));
     expect(sanitizeStem('a'.repeat(199) + '.b.zmbc')).toBe('a'.repeat(199));

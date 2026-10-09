@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# S18 one-time bootstrap: record in `d1_migrations` the migrations a database
+# One-time bootstrap: record in `d1_migrations` the migrations a database
 # already got by hand, so `wrangler d1 migrations apply` (CI) never re-runs
 # them. Run ONCE against prod before the first CI deploy that applies
 # migrations; afterwards it reports nothing to do.

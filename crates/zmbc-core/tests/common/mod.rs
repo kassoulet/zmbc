@@ -75,7 +75,7 @@ pub fn generate_gop_pcm(
 }
 
 /// Build a `GopAudioStream` for one GOP by encoding the PCM to FLAC and
-/// storing the FLAC stream **raw** (no zlib/zstd wrapper — §R.9, matching
+/// storing the FLAC stream **raw** (no zlib/zstd wrapper, matching
 /// the modern encoder; the caller sets `FLAG_AUDIO_PAYLOAD_RAW` in the
 /// synthetic file's header).
 pub fn build_gop_audio(
@@ -169,7 +169,7 @@ pub fn build_synthetic_zmbc(
         ));
     }
 
-    // Serialize §E.7 at-start layout: ZMBC header chunk | ZIDX chunk
+    // Serialize the at-start layout: ZMBC header chunk | ZIDX chunk
     // (u32 count + 5-byte entries, no sentinel) | GOP chunks.
     // GOP block sizes must be known before the ZIDX is written, so the
     // blocks are serialized once here.
@@ -194,7 +194,7 @@ pub fn build_synthetic_zmbc(
         audio_bits_per_sample: bits_per_sample,
         framerate,
         frame_count: total_frames as u32,
-        // §R.9: synthetic fixture mirrors the modern encoder — raw FLAC
+        // The synthetic fixture mirrors the modern encoder — raw FLAC
         // audio payloads (no zlib/zstd wrapper).
         flags: HeaderFlags::EMPTY.with_audio_payload_raw(true),
         display_aspect_ratio: zmbc_core::PAR_SQUARE,

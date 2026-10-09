@@ -20,9 +20,9 @@ const TIME_AUDIO_SIZE = 15;
 const FLAG_PER_GOP_PIXEL_FORMAT = 0x20; // bit 5
 const FLAG_PER_GOP_FRAMERATE = 0x08; // bit 3
 const FLAG_PER_GOP_AUDIO = 0x10; // bit 4
-/** §E.7 at-start entry: `u32 size | u8 frame_count` = 5 bytes. */
+/** At-start ZIDX entry: `u32 size | u8 frame_count` = 5 bytes. */
 const AT_START_ENTRY_SIZE = 5;
-/** §E.7 at-start count prefix size. */
+/** At-start ZIDX count prefix size. */
 const AT_START_COUNT_SIZE = 4;
 
 // ── Types ───────────────────────────────────────────────────────────────────
@@ -44,15 +44,15 @@ export interface GopStat {
   par: number;
   /** Per-GOP pixel format byte, or null if inherited from header. */
   pixelFormat: number | null;
-  /** §6.35 per-GOP framerate numerator, or null if inherited. */
+  /** Per-GOP framerate numerator, or null if inherited. */
   framerateNum: number | null;
-  /** §6.35 per-GOP framerate denominator, or null if inherited. */
+  /** Per-GOP framerate denominator, or null if inherited. */
   framerateDen: number | null;
-  /** §6.35 per-GOP audio codec byte, or null if inherited. */
+  /** Per-GOP audio codec byte, or null if inherited. */
   audioCodec: number | null;
-  /** §6.35 per-GOP audio channels, or null if inherited. */
+  /** Per-GOP audio channels, or null if inherited. */
   audioChannels: number | null;
-  /** §6.35 per-GOP audio sample rate, or null if inherited. */
+  /** Per-GOP audio sample rate, or null if inherited. */
   audioSampleRate: number | null;
 }
 
@@ -93,9 +93,9 @@ export function pixelFormatLabel(b: number): string {
 /**
  * Extract per-GOP statistics from a .zmbc byte buffer.
  *
- * Reads the §E.7 at-start ZIDX chunk for per-GOP compressed sizes and frame
- * counts, then walks each GOP chunk's 28-byte lead-in (plus optional 
- * pixel format byte and §6.35 time-audio block) for per-GOP configuration.
+ * Reads the at-start ZIDX chunk for per-GOP compressed sizes and frame
+ * counts, then walks each GOP chunk's 28-byte lead-in (plus the optional per-GOP
+ * pixel format byte and the per-GOP time/audio block) for per-GOP configuration.
  *
  * **`bytes` may be only the head of the file.** Everything authoritative —
  * the header and the complete ZIDX — lives at the front, so a few MB of prefix
@@ -116,12 +116,12 @@ export function parseGopStats(bytes: Uint8Array, fileSize?: number): GopStatsRes
   const hasPerGopTimeAudio = (header.flags & FLAG_PER_GOP_FRAMERATE) !== 0
                           || (header.flags & FLAG_PER_GOP_AUDIO) !== 0;
 
-  // 2. Find and parse the ZIDX chunk. §E.7: it sits right after the ZMBC
+  // 2. Find and parse the ZIDX chunk. It sits right after the ZMBC
   //    header, before any GOP — so it is present in a head slice.
   const zidx = findZidx(bytes);
   if (!zidx) return null;
 
-  // §E.7 at-start: `u32 entry_count` + 5-byte entries, no sentinel.
+  // At-start ZIDX: `u32 entry_count` + 5-byte entries, no sentinel.
   if (zidx.contentLen < AT_START_COUNT_SIZE) return null;
   const entryCount = (bytes[zidx.contentStart]
     | (bytes[zidx.contentStart + 1] << 8)
@@ -185,7 +185,7 @@ export function parseGopStats(bytes: Uint8Array, fileSize?: number): GopStatsRes
 
     // Parse 28-byte lead-in.
     // Offset 0x01: frame count is at bytes 13-14 (0x0D from lead-in start).
-    // §E.7 at-start entries also carry an authoritative u8 frame count;
+    // At-start ZIDX entries also carry an authoritative u8 frame count;
     // prefer it when non-zero (matches the encoder's per-GOP count).
     const leadinFrameCount = (bytes[contentStart + 13] | (bytes[contentStart + 14] << 8));
     const frameCount = gopFrameCounts[i] > 0 ? gopFrameCounts[i] : leadinFrameCount;
@@ -193,7 +193,7 @@ export function parseGopStats(bytes: Uint8Array, fileSize?: number): GopStatsRes
     const height = (bytes[contentStart + 25] | (bytes[contentStart + 26] << 8));
     const par = bytes[contentStart + 27];
 
-    // Optional pixel format byte at offset 28.
+    // Optional per-GOP pixel format byte at offset 28.
     let pixelFormat: number | null = null;
     let extraOffset = GOP_LEADIN_SIZE;
     if (hasPerGopPf && contentStart + extraOffset < bytes.length) {
@@ -201,7 +201,7 @@ export function parseGopStats(bytes: Uint8Array, fileSize?: number): GopStatsRes
       extraOffset += 1;
     }
 
-    // Optional §6.35 time-audio block (15 bytes).
+    // Optional per-GOP time/audio block (15 bytes).
     let framerateNum: number | null = null;
     let framerateDen: number | null = null;
     let audioCodec: number | null = null;
@@ -293,7 +293,7 @@ function parseHeaderFromBytes(bytes: Uint8Array): HeaderInfo | null {
     frame_count: dv.getUint32(23, true),
     flags: dv.getUint8(27),
     display_aspect_ratio: dv.getUint8(28),
-    // §E.7: u24 LE GOP count at content offset 29..31 (0 = unknown).
+    // u24 LE GOP count at content offset 29..31 (0 = unknown).
     gop_count: dv.getUint8(29) | (dv.getUint8(30) << 8) | (dv.getUint8(31) << 16),
   };
 }
@@ -304,7 +304,7 @@ interface ZidxInfo {
 }
 
 /** Find the first GOP chunk using the ZIDX chunk's length (not byte search).
- *  D12: byte-searching for "GOP\0" can match a ZIDX entry that happens to
+ *  Byte-searching for "GOP\0" can match a ZIDX entry that happens to
  *  contain those bytes, shifting every offset and skipping META stamping.
  *  The ZIDX chunk's declared length lets us jump directly to the first GOP.
  */
@@ -320,7 +320,7 @@ function findFirstGop(bytes: Uint8Array, zidx: ZidxInfo): number | null {
 }
 
 /**
- * Find the ZIDX chunk. §E.7: it always sits immediately after the ZMBC
+ * Find the ZIDX chunk. It always sits immediately after the ZMBC
  * header chunk (before the first GOP).
  */
 function findZidx(bytes: Uint8Array): ZidxInfo | null {

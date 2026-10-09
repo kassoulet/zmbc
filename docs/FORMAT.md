@@ -27,10 +27,10 @@ The web player compiles the entire decoder to WebAssembly and range-requests the
 file from S3-compatible object storage. Parsing EBML/Matroska or ISOBMFF/MP4 in Wasm requires
 shipping a non-trivial parser (extra KiB, extra attack surface). AVI's RIFF
 chunking is simpler but still requires walking LIST/movi trees with 8-byte
-alignment padding. `.zmbc` is a **flat binary**: header → index → frame blocks → optional metadata.
+alignment padding. `.zmbc` is a **flat binary**: header → index → GOP blocks → optional metadata.
 A reader that only wants frame 42 can read the 12-byte `"ZIDX"` chunk header
-right after the header chunk (§E.7 at-start layout), read the index in one
-range request, then fetch exactly the frame blocks it needs.
+right after the header chunk (at-start index), read the index in one
+range request, then fetch exactly the GOP block it needs.
 Parsing is a few `read_u32_le` calls — no tree walking, no padding, no chunk
 IDs.
 
@@ -39,15 +39,17 @@ IDs.
 Standard containers store audio and video in independent tracks with
 presentation timestamps. Drift creeps in when a player's clock interpolates
 between independent streams, or when the container's timebase doesn't divide the
-framerate evenly. `.zmbc` places audio **inline in every frame block**: each
-frame carries exactly its time-slice of FLAC audio. There is no separate audio
-track, no timestamp interpolation, and therefore no possible A/V sync drift.
+framerate evenly. `.zmbc` places audio **inline in every GOP block**: each
+GOP carries exactly its time-slice of FLAC or Opus audio, and per-frame
+boundaries follow from the header's exact rational framerate. There is no
+separate audio track, no timestamp interpolation, and therefore no possible
+A/V sync drift.
 
 ### 4. Per-chunk CRC-32C integrity is mandatory for archival
 
 A bit-flipped byte in a decade-old capture is data loss. `.zmbc` wraps
 every top-level block in a fourcc-chunked `[name / length / CRC-32C /
-content]` envelope (see [Fourcc-Chunked Container](#fourcc-chunked-container-a17)
+content]` envelope (see [Fourcc-Chunked Container](#fourcc-chunked-container)
 below). Each chunk carries its own CRC-32C over its content bytes,
 verified independently at parse time as a hard error — no global stream
 CRC to invalidate when metadata is updated independently of the
@@ -59,7 +61,7 @@ per-chunk verification is effectively free.
 
 A player that wants frame 500 in a 1000-frame file shouldn't download the whole
 thing. The `.zmbc` index is a single fourcc-wrapped `"ZIDX"` chunk placed
-**immediately after the `"ZMBC"` header chunk** (§E.7) — so a reader can
+**immediately after the `"ZMBC"` header chunk** — so a reader can
 download the header + index in one read and know every GOP's byte offset,
 size, and frame count before fetching a single frame block. When encoding,
 the encoder reserves the fixed-size ZIDX chunk right after the header and
@@ -81,7 +83,7 @@ unconditional — the `"ZIDX"` chunk always follows the `"ZMBC"` header chunk
 | Flat-binary, zero-dependency Wasm parse | No | Partial | No | ✓ |
 | Lockstep A/V (drift-proof) | No | No | No | ✓ |
 | Per-chunk CRC-32C integrity | No | No | No | ✓ |
-| Seek index, no full-file scan | Cues (EBML parse) | No | Moov (at start) | ✓ (§E.7 at start) |
+| Seek index, no full-file scan | Cues (EBML parse) | No | Moov (at start) | ✓ (at start) |
 | Web range-request friendly | Partial | No | Partial | ✓ |
 
 ---
@@ -116,7 +118,7 @@ This RIFF-inspired design serves three goals:
 chunk header itself. This means the CRC can be pre-computed from the
 content before the header is written.
 
-**Implementation:** `zmbc-core/src/chunk.rs` — `ChunkHeader` type,
+**Implementation:** `crates/zmbc-core/src/chunk.rs` — `ChunkHeader` type,
 `write_chunk` / `read_chunk` / `verify_chunk_crc` helpers.
 
 ### Chunk Types
@@ -124,9 +126,9 @@ content before the header is written.
 | Fourcc | Block | Content | CRC behaviour |
 |---|---|---|---|
 | `"ZMBC"` | Header | 32 bytes: `VERSION` through `reserved`. The 4-byte `"ZMBC"` fourcc itself serves as file magic. | One-time write |
-| `"GOP\0"` | GOP block | 28-byte lead-in (`GOP_LEADIN_SIZE` in `zmbc-core/src/gop_block.rs`) + optional 15-byte §6.35 `GopTimeAudio` + `gop_video_payload` + `gop_audio_payload` | CRC-32C over the entire content (lead-in + time-audio + video + audio). |
+| `"GOP\0"` | GOP block | 28-byte lead-in (`GOP_LEADIN_SIZE` in `zmbc-core/src/gop_block.rs`) + optional 1-byte per-GOP pixel format + optional 15-byte per-GOP time/audio block (`GopTimeAudio`) + optional Opus packet table + `gop_video_payload` + `gop_audio_payload` | CRC-32C over the entire content (lead-in + optional blocks + video + audio). |
 | `"META"` | Metadata | Null-separated `name=value` pairs (e.g. `title=My Capture\0author=Alice\0`). No internal magic — the fourcc suffices. | **Re-computed** whenever metadata is updated |
-| "ZIDX" | Index | §E.7: located **immediately after the `"ZMBC"` header chunk** (always — no header flag selects the placement); content is exactly `u32 LE entry_count` + per-GOP 5-byte entries (`u32 LE keyframe_block_size | u8 frame_count`) with **no sentinel** and **no zero padding** (the reservation is compacted at finalize). A CRC mismatch on this chunk means the index is bogus (readers fall back to sequential scanning). GOP count is capped at 255 frames/GOP (the `u8 frame_count`). | CRC-32C over the entire content |
+| `"ZIDX"` | Index | Located **immediately after the `"ZMBC"` header chunk** (always — no header flag selects the placement); content is exactly `u32 LE entry_count` + per-GOP 5-byte entries (`u32 LE keyframe_block_size | u8 frame_count`) with **no sentinel** and **no zero padding** (the reservation is compacted at finalize). A CRC mismatch on this chunk means the index is bogus (readers fall back to sequential scanning). GOP size is capped at 255 frames (the `u8 frame_count`). | CRC-32C over the entire content |
 
 ### Metadata Format — null-separated `name=value`
 
@@ -193,7 +195,7 @@ Negligible.
 ## Layout
 
 A `.zmbc` file is a sequence of fourcc-wrapped chunks (see [Fourcc-Chunked
-Container](#fourcc-chunked-container-a17) above):
+Container](#fourcc-chunked-container) above):
 **`["ZMBC" chunk] → ["ZIDX" chunk] → ["GOP\0" chunks …] → ["META" chunk?]`**.
 
 ### Header — wrapped in a `"ZMBC"` chunk
@@ -227,8 +229,7 @@ start of the enclosing chunk's content** — for the header, byte `0x00` is the
 magic. Rust source in `zmbc-core` sometimes quotes **magic-inclusive** offsets
 instead (content offset + 4, the layout `ZmbcHeader::read` sees because
 `read_auto` prepends `MAGIC` before parsing), so `header.rs` calls the flags
-byte `0x1F` where the table below calls it `0x1B`. Both describe the same byte.
-Earlier revisions of this document mixed the two conventions without saying so;
+byte `0x1F` where the table below calls it `0x1B`. Both describe the same byte;
 the content-relative numbers below are authoritative.
 
 **Field reference** (32 bytes — the 4-byte `"ZMBC"` magic is the chunk
@@ -244,11 +245,11 @@ fourcc, not part of the header content):
 | `0x08` | 1 | Audio Codec | `0x00` None · `0x01` FLAC (frame-locked slices) · `0x02` PCM · `0x03` Opus |
 | `0x09` | 1 | Audio Channels | `0` if no audio |
 | `0x0A` | 1 | Audio Bits/Sample | `0` if no audio |
-| `0x0B` | 4 | Audio Sample Rate | u32 LE, Hz; `0` if no audio, otherwise `1000..=384000` (readers reject anything else). The rate the **stored** stream decodes to — **always `48000` for Opus**, whatever the source capture's rate, because every Opus writer resamples (see the Opus section's writer contract). R.8 sample math reads this field, so a writer that stored the *source* rate here would describe a timeline its own payload does not fill |
+| `0x0B` | 4 | Audio Sample Rate | u32 LE, Hz; `0` if no audio, otherwise `1000..=384000` (readers reject anything else). The rate the **stored** stream decodes to — **always `48000` for Opus**, whatever the source capture's rate, because every Opus writer resamples (see the Opus section's writer contract). The rational-framerate audio sample math reads this field, so a writer that stored the *source* rate here would describe a timeline its own payload does not fill |
 | `0x0F` | 4 | Framerate Numerator | u32 LE (e.g. `30000`) |
 | `0x13` | 4 | Framerate Denominator | u32 LE (e.g. `1001`) — **exact rational, no drift** |
 | `0x17` | 4 | Frame Count | u32 LE; `0` = unknown / still streaming |
-| `0x1B` | 1 | Flags | bit6 (`FLAG_AUDIO_PAYLOAD_RAW`) = `gop_audio_payload` is stored **raw** (FLAC/Opus bytes with no zlib/zstd wrapper — set by all modern encoders). Other bits are reserved (see E6 below) |
+| `0x1B` | 1 | Flags | bit6 (`FLAG_AUDIO_PAYLOAD_RAW`) = `gop_audio_payload` is stored **raw** (FLAC/Opus bytes with no zlib/zstd wrapper — set by all current encoders). Bits 2–5 are the per-GOP feature bits; see [`HeaderFlags` bit assignments](#headerflags-bit-assignments) for the full table |
 | `0x1C` | 1 | **Display Aspect Ratio** | `0x00` `PAR_SQUARE` (1:1 pixels, default) · `0x01` `PAR_4_3` (non-square pixels — DOS 320×200 / 640×400; see [Display Aspect Ratio (PAR)](#display-aspect-ratio-par) below) |
 | `0x1D` | 3 | **GOP Count** | u24 LE (low 24 bits of the header's GOP count); `0` = unknown / not yet back-patched. Cross-checked against the `"ZIDX"` entry count — a mismatch marks the index stale |
 
@@ -279,21 +280,20 @@ PAR value applied is `5/6` (width:height = 5:6, i.e. the pixel is
 
 A writer sets `PAR_4_3` whenever the source has non-square pixels and the
 intended display is 4:3. The encoder auto-detects this for common DOS
-resolutions (320×200, 640×400 — see task T.7 in ``);
-all other resolutions default to `PAR_SQUARE`. The field exists so the
+resolutions (320×200, 640×400); all other resolutions default to `PAR_SQUARE`. The field exists so the
 **player doesn't have to guess** from `width/height` alone — a 320×240
 framebuffer is genuinely 4:3 (square pixels) and would be displayed
 incorrectly if the player assumed "320 → 4:3". A reader that ignores
 `display_aspect_ratio` reverts to the "320/640 → 4:3 else square"
 heuristic and may display the wrong aspect ratio for non-DOS captures.
 
-The 3 reserved bytes at `0x21..0x23` (within the header content) are reserved for future header
-extensions. See E6 below for the writer/reader contract on reserved bytes.
+The header has no reserved bytes: the last three content bytes (`0x1D`–`0x1F`)
+are the u24 `gop_count` — see [Header size and the `gop_count` field](#header-size-and-the-gop_count-field).
 
 ### GOP Block Layout — one `"GOP\0"` chunk per GOP
 
 Each GOP is wrapped in a `"GOP\0"` chunk whose CRC-32C covers the entire
-content (lead-in + optional §6.35 time-audio block + video payload + audio
+content (lead-in + optional per-GOP blocks + video payload + audio
 payload). Integrity is provided by the `"GOP\0"` chunk wrapper's CRC-32C.
 
 #### `"GOP\0"` chunk content
@@ -314,12 +314,12 @@ packet-beta
 
 | Size | Field | Notes |
 |------|--------------------------|-------|
-| 1 | `flags` | u8 bit 0 = keyframe (set on **every** GOPBlock — each GOP opens with a keyframe); bit 2 = GOPBlock layout marker (`FRAME_FLAG_GOP_BLOCK = 0x04` in `zmbc-core/src/gop_block.rs`, **must** be set on every GOPBlock); bits 1, 3–7 reserved (see E2) |
+| 1 | `flags` | u8 bit 0 = keyframe (set on **every** GOPBlock — each GOP opens with a keyframe); bit 2 = GOPBlock layout marker (`FRAME_FLAG_GOP_BLOCK = 0x04` in `zmbc-core/src/gop_block.rs`, **must** be set on every GOPBlock); bits 1, 3–7 reserved (see [Reserved flag bits](#reserved-flag-bits-are-not-forward-compatible)) |
 | 4 | `gop_video_compressed` | u32 LE — bytes of the zlib/zstd-compressed GOP video stream |
-| 4 | `gop_video_uncompressed` | u32 LE — pre-compression video size; required by Zstd, also caps the 8192 max pixel dimension; decompressed output for the §3.2 bomb check |
+| 4 | `gop_video_uncompressed` | u32 LE — pre-compression video size; required by Zstd; bounds the decompressed output for the decompression-bomb check (see [Parser Safety](#parser-safety)) |
 | 4 | `keyframe_decompressed` | u32 LE — within the decompressed `gop_video_uncompressed` bytes, the prefix consumed by the keyframe body. Tells the decoder where delta 1's opcode stream starts. |
-| 2 | `frame_count` | u16 LE — number of video frames in this GOP. Typically `K` (= `--keyframe-interval`), but the **last** GOP in the file may carry `frame_count <= K` for a non-multiple-of-`K` total frame count. u16 caps at 65,535 — far above the §E.7 GOP cap of 255 frames. |
-| 4 | `gop_audio_compressed` | u32 LE — bytes of the GOP audio payload. When `HeaderFlags::AUDIO_PAYLOAD_RAW` (bit6) is set this is the **raw** FLAC/Opus byte count; legacy files store a zlib/zstd-compressed stream here. **`0` if `AudioCodec = None`.** |
+| 2 | `frame_count` | u16 LE — number of video frames in this GOP. Typically `K` (= `--keyframe-interval`), but the **last** GOP in the file may carry `frame_count <= K` for a non-multiple-of-`K` total frame count. u16 caps at 65,535 — far above the at-start index's GOP cap of 255 frames. |
+| 4 | `gop_audio_compressed` | u32 LE — bytes of the GOP audio payload. When `HeaderFlags::AUDIO_PAYLOAD_RAW` (bit6) is set this is the **raw** FLAC/Opus byte count; when the bit is clear it is the size of a zlib/zstd-compressed stream. **`0` if `AudioCodec = None`.** |
 | 4 | `gop_audio_uncompressed` | u32 LE — PCM bytes of the decoded GOP audio stream. **`0` if `AudioCodec = None`.** Caps the post-decompression PCM size for the bomb check. |
 | 2 | `gop_width` | u16 LE — actual width of this GOP's frames. MUST be ≤ header `width`. |
 | 2 | `gop_height` | u16 LE — actual height of this GOP's frames. MUST be ≤ header `height`. |
@@ -335,7 +335,13 @@ matching CRC. Enforced in `zmbc-core/src/gop_block.rs::read_gop_block`
 (absolute `MAX_DIMENSION` bound) and, where the caller has the header, against
 the header's own dims via `GopBlock::validate_against_header`.
 
-#### extension — optional per-GOP pixel format (1 byte)
+The three per-GOP dimension fields (`gop_width` / `gop_height` / `gop_par`)
+are an **unconditional** part of the 28-byte lead-in: no header flag gates
+them. Header flag bit 2 (`FLAG_HAS_PER_GOP_VARIANTS`) only advertises that
+per-GOP values may differ from the header's (see
+[`HeaderFlags` bit assignments](#headerflags-bit-assignments)).
+
+#### Per-GOP pixel format (optional, 1 byte)
 
 When the header's `HeaderFlags` bit 5 (`FLAG_PER_GOP_PIXEL_FORMAT`, `0x20`) is
 set, a **1-byte `gop_pixel_format` field follows `gop_par`** at lead-in offset
@@ -355,16 +361,19 @@ Implementation: `zmbc-core/src/gop_block.rs` (write path `GopBlock::write`,
 read path `read_gop_block` step 2b), resolved for decode at
 `zmbc-core/src/seekable.rs`.
 
-After the lead-in (and the byte and §6.35 block when present), in
-declared order:
+After the lead-in (and the optional per-GOP pixel format byte, per-GOP
+time/audio block and Opus packet table when present — see
+[Reachable lead-in sizes](#reachable-lead-in-sizes)), in declared order:
 
 | Size | Field | Notes |
 |-------------------------------|----------------------|-------|
 | `gop_video_compressed` | `gop_video_payload` | One zlib or zstd stream spanning `keyframe ++ delta_1 ++... ++ delta_{frame_count - 1}` concatenated uncompressed-byte-for-byte. |
-| `gop_audio_compressed` | `gop_audio_payload` | When `HeaderFlags::AUDIO_PAYLOAD_RAW` (bit6) is set: the **raw payload** — one continuous FLAC stream spanning the GOP's audio (for `AudioCodec = Flac`) or one stream of raw §6.35 Opus packets (for `AudioCodec = Opus`, see the Opus section below). Legacy files (bit6 clear) wrap the same bytes in one zlib or zstd stream; readers sniff the magic (`28 B5 2F FD` zstd / `78 xx` zlib) and decompress only when needed. The total uncompressed PCM is exactly the sum of `floor((n+1) * R) - floor(n * R)` samples for `n in 0..frame_count - 1` (with `R = audio_sample_rate * denominator / numerator` from the header rational framerate — see R.8 / ). Per-frame audio boundaries are recovered at decode time from that math; **they are not stored on disk.** |**CRC domain — the `"GOP\0"` chunk's CRC-32C covers the entire chunk content:**
-lead-in + optional §6.35 `GopTimeAudio` block + `gop_video_payload` +
+| `gop_audio_compressed` | `gop_audio_payload` | When `HeaderFlags::AUDIO_PAYLOAD_RAW` (bit6) is set: the **raw payload** — one continuous FLAC stream spanning the GOP's audio (for `AudioCodec = Flac`) or one stream of raw Opus packets (for `AudioCodec = Opus`, see the Opus section below). When bit6 is clear the same bytes are wrapped in one zlib or zstd stream; readers sniff the magic (`28 B5 2F FD` zstd / `78 xx` zlib) and decompress only when needed. The total uncompressed PCM is exactly the sum of `floor((n+1) * R) - floor(n * R)` samples for `n in 0..frame_count - 1` (with `R = audio_sample_rate * denominator / numerator` from the header rational framerate). Per-frame audio boundaries are recovered at decode time from that math; **they are not stored on disk.** |
+
+**CRC domain — the `"GOP\0"` chunk's CRC-32C covers the entire chunk content:**
+lead-in + optional per-GOP blocks + `gop_video_payload` +
 `gop_audio_payload`. The chunk wrapper's CRC is verified at parse time as
-a hard error — see [`ChunkCrcMismatch`][./zmbc-core/src/error.rs].
+a hard error — see [`ChunkCrcMismatch`](../crates/zmbc-core/src/error.rs).
 
 **Inner decompressed video layout.** Decompressing `gop_video_payload`
 yields exactly `gop_video_uncompressed` bytes. The decoder splits them at
@@ -385,12 +394,11 @@ the `keyframe_decompressed` boundary:
 
 **GOP size decoder-side.** Each GOPBlock's `frame_count` is the
 authoritative count of frames in this GOP. The decoder reads it directly
-from the lead-in — there is no need to count DeltaFrameBlocks (they don't
-exist on disk). For varying-K files (rare — e.g. last-GOP padding for a
+from the lead-in — deltas have no per-frame wrapper on disk to count. For varying-K files (rare — e.g. last-GOP padding for a
 non-multiple-of-`K` total frame count), the reader honors each GOPBlock's
 own `frame_count`; the reader's `N / K`-based GOP lookup is replaced
-by an O(N/K) cumulative scan when `K` varies (matching the O.9a fallback
-path for seek-to-frame).
+by an O(N/K) cumulative scan when `K` varies (the same walk the
+seek-to-frame path uses).
 
 **Encoder buffering (writer-side).** The encoder buffers at least one
 full GOP's frames (keyframe + `frame_count - 1` deltas) plus the GOP's
@@ -398,55 +406,32 @@ full PCM audio block before writing the GOPBlock. Memory cost is bounded
 by GOP size times `(w * h * bppb)` for the keyframe, the per-delta motion
 / XOR bounds, the per-delta FLAC-decoded PCM (
 `frame_count * samples_per_frame * channels * bytes_per_sample`), and the
-GOP FLAC encoder's working set — same order of magnitude as the prior O.9
-in-RAM model but with the FLAC overhead now paid once per GOP instead of
-`frame_count` times.
+GOP FLAC encoder's working set — with the FLAC overhead paid once per GOP
+instead of `frame_count` times.
 
-Exposing `flags & 0x01 = 1` on every GOPBlock still lets the reader and
+Exposing `flags & 0x01 = 1` on every GOPBlock lets the reader and
 the at-start seek index classify a GOP's beginning **without
-decompressing its payload** — the basis for fast seeking — even though
-`DeltaFrameBlock`s are gone.
+decompressing its payload** — the basis for fast seeking.
 
-#### §6.34 per-GOP dimensions — historical note on flag-gating
+#### Per-GOP time/audio block (optional, 15 bytes)
 
-Per-GOP `gop_width` / `gop_height` / `gop_par` (documented in the main
-`GOPBlock` table above) shipped in commit `9a772b2` as an
-**unconditional** part of the 28-byte lead-in — every GOP carries these
-three fields regardless of any flag; there is no `HeaderFlags` bit for
-them. An earlier draft of this document proposed gating them behind a
-`HeaderFlags::PER_GOP_DIMENSIONS` bit, with a conditional 27-vs-32-byte
-lead-in — **that gating was never implemented**, and is not planned. No
-shipped reader has ever supported parsing a 27-byte GOP-atomic lead-in; do
-not reintroduce one.
-
-Bit 2 (`0x04`) was later allocated for a different purpose:
-`FLAG_HAS_PER_GOP_VARIANTS` is a **meta-bit**, not a layout gate. It
-says "the per-GOP values in this file may differ from the header's", so a
-decoder can decide in O(1) whether it needs to track them, and `verify` can
-tell an intentional multi-res file from a writer bug. The dimension fields
-are present either way.
-
-#### §6.35 extension — per-GOP framerate + audio parameters
-
-**Status:** Landed (milestone 1 — wire format + reader/writer/verify;
-the writer emits uniform per-GOP values, see below). Tracked in
-[`ROADMAP.md` §6.35](./ROADMAP.md#635-per-gop-framerate--audio-params-support-vfr--writer-side-uniformity-auditing).
-
-Two new `HeaderFlags` bits gate an **optional 15-byte block** appended
-immediately after the (always-present) 28-byte lead-in:
+Two `HeaderFlags` bits gate an **optional 15-byte block** carrying per-GOP
+framerate and audio parameters (`GopTimeAudio`), appended after the
+(always-present) 28-byte lead-in and the per-GOP pixel format byte when
+that is present:
 
 | Bit | Constant | Meaning |
 |---|---|---|
 | 3 (`0x08`) | `FLAG_PER_GOP_FRAMERATE` | Writer capability: per-GOP framerate values are meaningful / audited by `verify`. |
 | 4 (`0x10`) | `FLAG_PER_GOP_AUDIO` | Writer capability: per-GOP audio params are meaningful / audited by `verify`. |
 
-**Interpretation (A) — full block or nothing.** When **either** bit 3 or
+**Full block or nothing.** When **either** bit 3 or
 bit 4 is set, the **full** 15-byte block is emitted on every GOP — the
 two bits are advisory metadata about writer capability (audited by
 `verify`), not independent sub-block gates. When **neither** bit is
 set, the block is entirely absent and the lead-in stays 28 bytes.
 
-**Block layout (15 bytes, immediately after the 28-byte lead-in):**
+**Block layout (15 bytes):**
 
 ```mermaid
 packet-beta
@@ -468,46 +453,22 @@ packet-beta
 | `0x0E` | 1 | `gop_audio_bits_per_sample` | u8 — per-GOP bit depth (8/16/24/32). |
 
 **No sentinel values** — every field always carries a real value. This
-block does NOT reuse §6.34's `gop_par = 0xFF` "inherit from header"
+block does NOT reuse the lead-in's `gop_par = 0xFF` "inherit from header"
 convention.
 
-**Reachable lead-in sizes.** §6.34's dims are unconditional (see the
-historical note above), so the lead-in's length is decided by two independent
-header flags — bit 5 and the bit-3/bit-4
-disjunction (§6.35 `GopTimeAudio`) — giving four reachable sizes:
-
-| (bit 5) | §6.35 (bit 3 or 4) | Lead-in bytes |
-|---|---|---|
-| clear | clear | **28** |
-| **set** | clear | **29** (28 + 1) |
-| clear | **set** | **43-byte** (28 + 15) |
-| **set** | **set** | **44** (28 + 1 + 15) |
-
-The order on the wire is fixed: 28-byte lead-in, then the byte, then the
-§6.35 block. Neither a lead-in of 27 bytes nor one of 42 bytes is producible by
-any shipped writer or expected by any shipped reader — an earlier draft of this
-section described a 4-row size table (27/32/42/47) that assumed §6.34 was also
-flag-gated; it wasn't. An earlier revision of *this* paragraph then listed only
-28 and 43, omitting entirely. The table above is authoritative and
-matches `zmbc-core/src/gop_block.rs`.
-
-**Writer contract (milestone 1).** The encoder is CFR / single-audio-
-rate only today (no per-segment resampling exists). When
-`--per-gop-time-audio` is passed, every GOP's 15-byte block is a
+**Writer contract.** The encoder is CFR / single-audio-rate only (no
+per-segment resampling exists). When `--per-gop-time-audio` is passed (and
+always for Opus files, see below), every GOP's 15-byte block is a
 **verbatim copy** of the header's own `framerate` / `audio_*` fields.
-Producing genuinely varying per-GOP values (e.g. from a future
-per-segment VFR encode or a multi-input `--concat`) is not yet
-implemented for the §6.35 framerate/audio block — the format and the
+Producing genuinely varying per-GOP values (e.g. from a per-segment VFR
+encode or a multi-input `--concat`) is not implemented — the format and the
 `verify` audit are ready for it; the encoder is not yet a source of it.
 
-> **§6.32 `--multi-res` note:** Per-GOP **dimensions** (`gop_width` /
+> **`--multi-res` note:** Per-GOP **dimensions** (`gop_width` /
 > `gop_height` / `gop_par`) DO vary across GOPs when `--multi-res` is
 > passed — each input's native resolution is preserved in its own GOP(s),
-> and the header stores `max(widths)/max(heights)`. This is the §6.34
-> per-GOP-dimensions feature in its first production use. The §6.35
-> per-GOP **framerate/audio** block is orthogonal and still emits
-> uniform values; a future `--per-gop-time-audio` + multi-rate source
-> would be the first to vary it.
+> and the header stores `max(widths)/max(heights)`. The per-GOP
+> **framerate/audio** block is orthogonal and always carries uniform values.
 
 **`verify` audit invariant.** For every GOP whose block is present,
 `verify` compares its fields against the header's; a mismatch found
@@ -516,20 +477,32 @@ WARN (one batched summary line always; per-GOP detail under
 `--verbose`) and fails the exit code. This catches a writer bug that
 would otherwise let a non-conforming GOP slip through silently.
 
-**Backward compatibility.** A reader that doesn't know about this block
-and is handed a §6.35-active file would treat the block's 15 bytes as
-the start of `gop_video_payload`, shifting every subsequent read by 15
-bytes — the resulting CRC-32C mismatch (the domain no longer aligns
-with the actual payload bytes) surfaces as a hard `ChunkCrcMismatch`
-rather than silent corruption. This is the same unconditional-format-
-change precedent §6.34 already established (`Version` stays `1`; the
-format is unreleased WIP with no production data at risk).
+**Readers that ignore the flags.** A reader that doesn't know about this
+block and is handed a file that carries it would treat the block's 15 bytes
+as the start of `gop_video_payload`, shifting every subsequent read by 15
+bytes — this surfaces as a hard error (bogus payload sizes or a
+`ChunkCrcMismatch`) rather than silent corruption. Readers MUST be
+flag-aware.
 
-**Cross-references:** [`ROADMAP.md` §6.35](./ROADMAP.md#635-per-gop-framerate--audio-params-support-vfr--writer-side-uniformity-auditing)
-(full design discussion) · §6.32 (`--concat` — the audit invariant
-applies across stitched inputs) · §6.33 (streaming-memory audit) ·
-[`ARCHITECTURE.md` §B.1](./ARCHITECTURE.md#41-peak-decode-memory-formula)
-(peak memory formula, audio-ring term).
+#### Reachable lead-in sizes
+
+The lead-in's length is decided by two independent header flags — bit 5
+(per-GOP pixel format) and the bit-3/bit-4 disjunction (per-GOP time/audio
+block) — giving four reachable sizes:
+
+| Pixel format byte (bit 5) | Time/audio block (bit 3 or 4) | Lead-in bytes |
+|---|---|---|
+| clear | clear | **28** |
+| **set** | clear | **29** (28 + 1) |
+| clear | **set** | **43-byte** (28 + 15) |
+| **set** | **set** | **44** (28 + 1 + 15) |
+
+The order on the wire is fixed: 28-byte lead-in, then the pixel format byte,
+then the time/audio block, then (Opus only) the packet table. No other
+lead-in size is valid. The table matches `zmbc-core/src/gop_block.rs`.
+
+See also [ARCHITECTURE.md §4.1](./ARCHITECTURE.md#41-peak-decode-memory-formula)
+for the peak decode memory formula.
 
 ### Audio-Slice Semantics (FLAC — Per-GOP)
 
@@ -537,33 +510,31 @@ applies across stitched inputs) · §6.33 (streaming-memory audit) ·
 the GOP's full audio segment — `fLaC` magic bytes, STREAMINFO metadata
 block, and all compressed audio frames for the GOP's frames, decoded into
 one continuous PCM stream when the FLAC decoder finishes the GOP. There
-is exactly **one such stream per GOP** (current GOP-atomic) — no per-frame
+is exactly **one such stream per GOP** — no per-frame
 mini-FLAC streams, no per-frame STREAMINFO repeats.
 
 **Per-GOP overhead.** A standalone FLAC stream carries a ~42-byte fixed
 header (`fLaC` + STREAMINFO block). At the default GOP interval — `K =
-min(round(10 × fps), 255)`, i.e. ~10 seconds of video capped by the §E.7
-255-frame limit — that is ~42 bytes per GOP, a negligible overhead compared to
-the ~2.0–2.5 KiB/s the prior per-frame layout paid (`E3` below). The savings
-are exactly `42 × (K − 1)` bytes per GOP not spent on repeated `fLaC` magic +
-STREAMINFO headers.
+min(round(10 × fps), 255)`, i.e. ~10 seconds of video capped by the
+255-frame index limit — that is ~42 bytes per GOP, negligible (see
+[FLAC per-GOP framing overhead](#flac-per-gop-framing-overhead) below).
 
 **Per-frame PCM slicing (decoder-side).** A reader slices the decoded
 GOP PCM into per-frame audio chunks using the header's exact rational
 framerate `num/den` and the `audio_sample_rate` field, via the
 deterministic floor math `floor((n+1) * R) - floor(n * R)` where
 `R = audio_sample_rate * denominator / numerator` is the exact
-samples-per-frame ratio (locked at. The math gives:
+samples-per-frame ratio. The math gives:
 
 * **Per-frame PCM sample count** for the `n`-th GOP-relative frame —
  returned to the caller on `next_frame()`. With one minor exception:
  the **last frame in the file** may carry any residual samples (the
- R.8 surplus-tail attachment rule).
+ surplus-tail attachment rule).
 * **Boundary consistency** — the sum of decoded PCM samples for the GOP
  must match `gop_audio_uncompressed` exactly. If a reader computes
  `sum_{n=0..frame_count-1} floor((n+1)*R) - floor(n*R)
  < gop_audio_uncompressed / bytes_per_sample`,
- the residual is attached to the last GOP frame by the R.8
+ the residual is attached to the last GOP frame by the
  surplus-tail rule.
 
 **STREAMINFO vs header.** The GOP's FLAC stream's STREAMINFO block may
@@ -578,7 +549,7 @@ disagrees).
 **Seeking inside a GOP.** The GOP-atomic layout does not store per-frame
 audio boundaries on disk. A reader seeking to the `n`-th frame of a GOP
 must **decode the GOP audio from sample 0 up to frame `n`** (linear seek
-within the GOP). This matches the existing O.9 video seek behavior
+within the GOP). This matches the video seek behavior
 (decoding forward from the GOP's keyframe) — audio rides along. For
 seeks to a new GOP entirely, the new GOPBlock is fetched and decoded
 from its start.
@@ -592,24 +563,24 @@ audio_sample_rate / audio_bits_per_sample = 0 — readers treat empty
 audio fields uniformly via `InvalidAudioParams` rejection at open time
 (`zmbc-core/src/header.rs::ZmbcHeader::read`).
 
-### Audio-Slice Semantics (Opus — Fixed-Duration §6.35 Packets, Per-GOP)
+### Audio-Slice Semantics (Opus — Fixed-Duration Packets, Per-GOP)
 
 When the header's `AudioCodec = Opus` (`0x03`), `gop_audio_payload` is the
 GOP's raw Opus packets back-to-back — no Ogg container, no OpusHead /
 OpusTags pages, and (with `FLAG_AUDIO_PAYLOAD_RAW` set) no zlib/zstd
-wrapper. Legacy files with the flag clear wrap the packet stream in one
+wrapper. With the flag clear the packet stream is wrapped in one
 zlib/zstd stream; readers sniff the magic and decompress only when needed.
-A **packet table** (`GopOpusPackets` on the `GopBlock`, §6.35) carries the
+A **packet table** (`GopOpusPackets` on the `GopBlock`) carries the
 sync metadata. **Position on the wire:** the table sits immediately after the
-§6.35 `GopTimeAudio` block, and is present exactly when that block's
+per-GOP time/audio block (`GopTimeAudio`), and is present exactly when that block's
 `gop_audio_codec` field is `Opus` (`0x03`) — it is *not* gated by the header's
-`AudioCodec`, and it does not exist without the §6.35 block. This is why the
-encoder always emits the §6.35 block (and sets `FLAG_PER_GOP_AUDIO`) for Opus
+`AudioCodec`, and it does not exist without the time/audio block. This is why the
+encoder always emits the time/audio block (and sets `FLAG_PER_GOP_AUDIO`) for Opus
 files even though the values are uniform: without it a decoder has nowhere to
 find the table. Read path: `zmbc-core/src/gop_block.rs::read_gop_block` step
 2d; write path: `GopBlock::write`.
 
-So an Opus GOP chunk's content is, in order: 28-byte lead-in · optional 
+So an Opus GOP chunk's content is, in order: 28-byte lead-in · optional
 `gop_pixel_format` byte · 15-byte `GopTimeAudio` · this packet table
 (`8 + 2 × packet_count` bytes) · `gop_video_payload` · `gop_audio_payload`.
 
@@ -630,7 +601,7 @@ independent of `frame_count`.
 **Writer contract.** The encoder concatenates the GOP's PCM, resamples it to
 48 kHz seeded from the GOP's absolute position (so a GOP encoded on any
 worker matches a single file-spanning pass), pads or truncates it to the
-GOP's exact R.8 frame span, then encodes `ceil((span + pre_skip) / 960)`
+GOP's exact frame span (the rational-framerate audio sample math), then encodes `ceil((span + pre_skip) / 960)`
 packets with **one persistent `opus::Encoder` per GOP**. Padding to the frame
 span is mandatory: a source whose audio is shorter than its video (trailing
 video-only frames are common) must still fill its slot on the playback
@@ -645,10 +616,9 @@ alone leaves the final `pre_skip − (N × 960 − span)` samples inside the
 encoder when it is dropped — positive whenever the last packet has under
 `pre_skip` samples of room, which is roughly a third of all spans. Decoders
 then zero-pad the hole, putting up to 6.5 ms of silence at the GOP boundary:
-an audible click. Files written before this was corrected carry the legacy
-count and have that gap baked in; readers accept them (rejecting would make
-every existing file unplayable) but the samples are unrecoverable — only
-re-encoding restores them.
+an audible click. Files carrying the legacy span-only count have that gap
+baked in; readers accept them, but the missing samples are unrecoverable —
+only re-encoding restores them.
 
 **Decoder contract — sample-accurate A/V sync.** Opus is
 **stream-delayed**: the concatenated decoded output starts with the
@@ -659,7 +629,7 @@ Decoders MUST:
    single interleaved stream.
 2. Drop `pre_skip` samples **once** from the stream head — NOT per packet.
    Per-packet trimming misaligns everything after the first packet.
-3. Truncate (or zero-pad) to the GOP's **R.8 span** — the slot the playback
+3. Truncate (or zero-pad) to the GOP's **frame span** — the slot the playback
    timeline schedules for it — not to `gop_audio_samples`.
 
 `gop_audio_samples` stays authoritative for *splitting*: with `pre_skip` it
@@ -683,12 +653,12 @@ short of its own span, and the shortfall is padded — see the writer contract.)
 such a file plays correctly, it is merely stale.
 
 Per-frame audio boundaries are **not** recovered by the decoder. They are
-R.8 floor math (`floor((n+1)·R) − floor(n·R)` at the GOP's absolute start
+the rational-framerate floor math (`floor((n+1)·R) − floor(n·R)` at the GOP's absolute start
 frame, `R = audio_sample_rate × denominator / numerator`) applied to the
 GOP's continuous PCM — exactly the treatment FLAC gets. Packet framing
 carries no frame-boundary information.
 
-`R` uses the **header** framerate. A per-GOP §6.35 `gop_framerate_*` that
+`R` uses the **header** framerate. A per-GOP `gop_framerate_*` that
 disagrees is rejected: the playback timeline is header-defined, so sizing a
 GOP from a different rate would leave a hole or overlap at its boundary.
 Both encoder paths write `gop_framerate_* = header.framerate.*` verbatim, so
@@ -696,30 +666,25 @@ a disagreement cannot be produced by this encoder.
 
 This decode model is implemented in `zmbc-player` (`decode_raw_opus`, i16)
 and, on the web, by the browser's WebCodecs `AudioDecoder` fed from the
-wasm decoder's raw-packet passthrough (the pure-Rust wasm decode path
-`decode_opus_gop_pcm` was removed in ), with a deliberately
+wasm decoder's raw-packet passthrough, with a deliberately
 independent mirror in `zmbc-encoder`'s `e2e_opus_audio_pipeline.rs`.
 
-**Retired: one packet per video frame.** Earlier files padded *each video
-frame's* PCM up to a libopus-legal duration and emitted one packet per
-frame. Only exact divisors of 48000 escaped padding, so at real capture
-framerates 17–50 % of every packet was zeros (28.6 % at 70.086 fps, 49.8 %
-at 49.851 fps). That layout and the older per-GOP Ogg Opus layout
-are both **no longer readable** — `.zmbc` files carrying Opus from before
-this change must be re-encoded. The padding was measured as acoustically
-transparent, so this change is purely about bitrate (see the ROADMAP
-2026-08-05 sample-accurate-Opus entry).
+**Why fixed-duration packets.** Aligning one packet per video frame would
+force each frame's PCM up to a libopus-legal duration; only exact divisors of
+48000 escape padding, so at real capture framerates 17–50 % of every packet
+would be zeros (28.6 % at 70.086 fps, 49.8 % at 49.851 fps). Fixed 960-sample
+packets avoid that bitrate waste. Per-frame-packet and Ogg-wrapped Opus
+layouts are not valid `.zmbc`.
 
 **Decode dependency.** The wasm decoder does **not** decode Opus itself — it
-hands raw §6.35 packets to the browser's WebCodecs `AudioDecoder` (the only
-Opus path; a pure-Rust `opus-decoder` fallback was vendored here once, and
-removed in after measuring 0.76× real-time). The desktop player
-decodes with `opus` 0.3 (libopus).
+hands the raw packets to the browser's WebCodecs `AudioDecoder` (the only
+Opus path on the web; a pure-Rust decoder measured 0.76× real-time). The
+desktop player decodes with `opus` 0.3 (libopus).
 
-### Seek index — `"ZIDX"` chunk (§E.7, at start)
+### Seek index — `"ZIDX"` chunk (at start)
 
 The index is written once every GOP's size is known. Every encoder places
-it **immediately after the `"ZMBC"` header chunk** (§E.7) — the placement
+it **immediately after the `"ZMBC"` header chunk** — the placement
 is unconditional and selected by no header flag.
 
 #### Layout
@@ -769,57 +734,59 @@ should equal `M` — readers reject a mismatch as a stale index.
 
 ## Parser Safety
 
-`.zmbc` files may arrive from untrusted sources (R2 range requests, user
-uploads), so readers **must not trust size fields blindly**:
+`.zmbc` files may arrive from untrusted sources (range requests against
+object storage, user uploads), so readers **must not trust size fields blindly**:
 
-* Reject any Video/Audio Block Size that exceeds the remaining file bytes, and
- cap the video size to a sane multiple of `width × height × bytes_per_pixel`.
+* Reject any video/audio block size that exceeds the remaining file bytes, and
+  cap the video size to a sane multiple of `width × height × bytes_per_pixel`.
 * Reject a GOP lead-in whose `gop_width` / `gop_height` is `0`, exceeds
- `MAX_DIMENSION`, or exceeds the header's own dimensions — these size every
- framebuffer allocation on the decode path.
-
-**Not a parser rule:** this repository also refuses to *commit* a fixture
-larger than **50 MiB** (`scripts/large-fixture-guard.sh`, run at pre-push).
-That is a repo-hygiene limit on test data, not a bound on what a reader must
-accept — earlier revisions listed it among the parser-safety rules, where it
-did not belong.
-* Cap 8192 max pixel dimension; decompressed output (per-GOP, current GOP-atomic): a single GOP's decompressed
- video stream is bounded by `gop_video_uncompressed` (declared by the
- GOPBlock lead-in and verified against the byte count Zlib/Zstd actually
- inflated to); a single keyframe's body is bounded by
- `keyframe_decompressed ≤ framebuffer_size` (the keyframe body + optional
- 768-byte pal8 palette + 1-byte flags prefix); the GOP's full set of delta
- opcode streams combined is bounded by
- `gop_video_uncompressed − keyframe_decompressed ≤ (frame_count − 1) × framebuffer_size × 4`
- — the worst-case delta at 8 bpp using 0x02 (per-pixel XOR) records costs
- `2 + bppb` bytes per changed pixel, which at `bppb = 1` with every pixel
- changed reaches `framebuffer_size × (1 + 2) = framebuffer_size × 3`. The
- ×4 multiplier adds headroom for the flags byte, palette, motion vectors,
- and raw-block fallbacks. **Audio cap (current GOP-atomic):** the GOP's decoded
- PCM stream is bounded by `gop_audio_uncompressed` (declared by the
- GOPBlock lead-in and verified against the byte count the FLAC decoder
- actually produces). The decoded PCM size is bounded above by
- `gop_audio_compressed × 64` (a generous but finite headroom for
- compressed-vs-uncompressed ratios) and below by the lockstep math
- `Σ floor((n+1)·R) − floor(n·R)` cumulative-minimum the header's rational
- framerate derives (the sum MUST equal `gop_audio_uncompressed / bytes_per_sample`
- for a non-codec-None file — the R.8 surplus-tail rule applies to the
- last frame of the file if a single-sample residual remains). **Frame-count
- sanity:** the GOPBlock's `frame_count` MUST be > 0 (an empty GOP is
- malformed) and is bounded above by the encoder's reported `--keyframe-interval`
- (or, for the trailing GOP, by the remainder when the total frame count
- isn't a multiple of `K`). **Audio codec = None:** when `AudioCodec` is
- `0x00` in the header, `gop_audio_compressed` and `gop_audio_uncompressed`
- MUST both be `0` in every GOPBlock, and `gop_audio_payload` is absent.
- Never `read_to_end` into an unbounded buffer (guards against decompression
- bombs).* Validate seek-index (ZIDX) offsets are in-bounds and monotonically increasing before
-trusting them.* A per-chunk CRC-32C mismatch is a hard read error (corruption / bitrot
+  `MAX_DIMENSION` (8192), or exceeds the header's own dimensions — these size
+  every framebuffer allocation on the decode path.
+* **Decompressed video cap (per GOP):** a single GOP's decompressed video
+  stream is bounded by `gop_video_uncompressed` (declared by the GOPBlock
+  lead-in and verified against the byte count Zlib/Zstd actually inflated
+  to); a single keyframe's body is bounded by
+  `keyframe_decompressed ≤ framebuffer_size` (the keyframe body + optional
+  768-byte pal8 palette + 1-byte flags prefix); the GOP's full set of delta
+  opcode streams combined is bounded by
+  `gop_video_uncompressed − keyframe_decompressed ≤ (frame_count − 1) × framebuffer_size × 4`
+  — the worst-case delta at 8 bpp using 0x02 (per-pixel XOR) records costs
+  `2 + bppb` bytes per changed pixel, which at `bppb = 1` with every pixel
+  changed reaches `framebuffer_size × (1 + 2) = framebuffer_size × 3`. The
+  ×4 multiplier adds headroom for the flags byte, palette, motion vectors,
+  and raw-block fallbacks.
+* **Audio cap (per GOP):** the GOP's decoded PCM stream is bounded by
+  `gop_audio_uncompressed` (declared by the GOPBlock lead-in and verified
+  against the byte count the FLAC decoder actually produces). The decoded
+  PCM size is bounded above by `gop_audio_compressed × 64` (a generous but
+  finite headroom for compressed-vs-uncompressed ratios) and below by the
+  lockstep math `Σ floor((n+1)·R) − floor(n·R)` the header's rational
+  framerate derives (the sum MUST equal `gop_audio_uncompressed / bytes_per_sample`
+  for a non-codec-None file — the surplus-tail rule applies to the last
+  frame of the file if a single-sample residual remains).
+* **Frame-count sanity:** the GOPBlock's `frame_count` MUST be > 0 (an empty
+  GOP is malformed) and is bounded above by the encoder's reported
+  `--keyframe-interval` (or, for the trailing GOP, by the remainder when the
+  total frame count isn't a multiple of `K`).
+* **Audio codec = None:** when `AudioCodec` is `0x00` in the header,
+  `gop_audio_compressed` and `gop_audio_uncompressed` MUST both be `0` in
+  every GOPBlock, and `gop_audio_payload` is absent.
+* Never `read_to_end` into an unbounded buffer (guards against decompression
+  bombs).
+* Validate seek-index (ZIDX) offsets are in-bounds and monotonically
+  increasing before trusting them.
+* A per-chunk CRC-32C mismatch is a hard read error (corruption / bitrot
   detected), not a warning. Each chunk wrapper carries its own CRC-32C
-  over its content bytes — see [`ChunkCrcMismatch`][./zmbc-core/src/error.rs].
+  over its content bytes — see [`ChunkCrcMismatch`](../crates/zmbc-core/src/error.rs).
   The polynomial is **CRC-32C (Castagnoli)** — same 4-byte footprint as
   IEEE CRC-32 but with stronger error detection and a single-instruction
   hardware path on x86-64 (SSE4.2) and ARMv8, so verifying every chunk is
   effectively free in the native decode loop.
+
+**Not a parser rule:** this repository also refuses to *commit* a fixture
+larger than **50 MiB** (`scripts/large-fixture-guard.sh`, run at pre-push).
+That is a repo-hygiene limit on test data, not a bound on what a reader must
+accept.
 
 ---
 
@@ -1087,9 +1054,7 @@ planes, not four. The X byte is dropped on encode
 (`zmbc-core/src/encode.rs::planarize_pixels` allocates `n * 3` for every
 `bppb`) and written back as `0` on decode
 (`zmbc-core/src/decode.rs::deplanarize_pixels_into`, `bppb == 4` arm), so it
-never reaches the wire and carries no information. An earlier revision of the
-diagram above showed a fourth `X plane`, contradicting the normative
-per-format table; there is no X plane.
+never reaches the wire and carries no information; there is no X plane.
 
 Planar is mandatory and fixed for these formats, so it carries **no flag** —
 the decoder infers it from the header Pixel Format and always de-planarizes
@@ -1128,14 +1093,14 @@ hard-edged art least, which is exactly what the keep-smaller trial guards
 against.
 
 **Keyframe flags byte** — the first byte of the *inner* video payload (before
-compression), distinct from the container Frame Block's Frame Flags:
+compression), distinct from the `"GOP\0"` lead-in's `flags` byte:
 
 | Bit | Meaning |
 |-----|---------|
 | 0 | Keyframe (`1`) vs delta (`0`) |
 | 1 | Palette present (pal8 keyframes only) |
 | 2 | Sub filter applied to the pixel body (pre-filtered keyframes — RGB888 / XRGB8888 / pal8; `0` otherwise) |
-| 3 | **SKIP_FRAME** — deltas only. `1` ⇒ the chunk's opcode stream after this flags byte is empty and the decoder keeps the prior `prev_frame` unchanged (pixel-exact carry-through). Mutually exclusive with bit 0 KEYFRAME: a "skip keyframe" is malformed and the encoder MUST NOT emit `0x01 | 0x08`. Forward-readable: an old decoder that does not know bit 3 silently treats a skip-delta chunk as an empty delta (`flags = 0x08`, no opcodes) and produces a byte-identical carry-through result. See [§6.15](./ROADMAP.md#615-inner-zmbv-chunk-header-skip-bit-on-redundant-deltas) (ROADMAP) for the format-policy rationale and §E8 below for the forward-readability contract. |
+| 3 | **SKIP_FRAME** — deltas only. `1` ⇒ the chunk's opcode stream after this flags byte is empty and the decoder keeps the prior `prev_frame` unchanged (pixel-exact carry-through). Mutually exclusive with bit 0 KEYFRAME: a "skip keyframe" is malformed and the encoder MUST NOT emit `0x01 | 0x08`. Forward-readable: an old decoder that does not know bit 3 silently treats a skip-delta chunk as an empty delta (`flags = 0x08`, no opcodes) and produces a byte-identical carry-through result. See [SKIP_FRAME is forward-readable](#inner-frame-flags-bit-3-skip_frame-is-forward-readable) below. |
 | 4–7 | Reserved (`0`); future feature flags go here. |
 
 ---
@@ -1143,128 +1108,122 @@ compression), distinct from the container Frame Block's Frame Flags:
 ## Spec Notes (contract-level)
 
 A small set of contract-level notes that complement the byte-layout and
-wire-format sections above. Each note is anchored against the actual code;
-each is small enough to re-read on first encounter then look up again later.
+wire-format sections above. Each note is anchored against the actual code.
 
-**E2 — Reserved flag bits are not forward-compatible.** Reserved bits in any
-flag byte (`Header.Flags` at content offset `0x1B`; Inner Frame Flags at
-offset 0 of every decompressed video payload, bits 4–7) carry no semantic
-meaning under Format Version 1 (`zmbc-core/src/header.rs::VERSION = 1`).
-Adding a meaning to one in a future format is a breaking change, because
-readers strictly require `Header.Version == 1` and do not validate reserved
-bits to `0` — existing readers would silently misinterpret the new feature.
+### Reserved flag bits are not forward-compatible
+
+Reserved bits in any flag byte (`Header.Flags` at content offset `0x1B`;
+Inner Frame Flags at offset 0 of every decompressed video payload, bits 4–7)
+carry no semantic meaning under Format Version 1
+(`zmbc-core/src/header.rs::VERSION = 1`). Adding a meaning to one in a future
+format is a breaking change, because readers strictly require
+`Header.Version == 1` and do not validate reserved bits to `0` — existing
+readers would silently misinterpret the new feature.
 **Decoders:** treat any nonzero reserved bit as "unknown extension under a
 later format version"; do not assume bit positions are forward-compatible.
 **Writers:** MUST emit `0` for the bits the table below marks reserved — and
 MUST NOT zero the bits it marks taken, which are load-bearing (see bit 2).
 
-**Current implementation status.** The `PixelFormat` (content offset `0x06`),
+**Validation status.** The `PixelFormat` (content offset `0x06`),
 `CompressionType` (`0x07`), and `AudioCodec` (`0x08`) enum bytes are
 hard-rejected via `UnknownPixelFormat` / `UnknownCompressionType` /
 `UnknownAudioCodec` in `zmbc-core/src/header.rs::ZmbcHeader::read`, and
-`display_aspect_ratio` (`0x1C`) via `UnknownDisplayAspectRatio` (see E6).
-Reserved bits in `HeaderFlags` are still silently allowed; tightening that is
-a follow-up hardening task. Inner Frame Flags bit 3 is **not** reserved — it
-is `SKIP_FRAME` (see E8), and the decoder rejects the two illegal
-combinations `KEYFRAME|SKIP` and `HAS_PALETTE|SKIP` as malformed
-(`zmbc-core/src/decode.rs`); bits 4–7 are reserved and unvalidated.
+`display_aspect_ratio` (`0x1C`) via `UnknownDisplayAspectRatio` (see
+[Header size and the `gop_count` field](#header-size-and-the-gop_count-field)).
+Reserved bits in `HeaderFlags` are still silently allowed. Inner Frame Flags
+bit 3 is **not** reserved — it is `SKIP_FRAME` (see below), and the decoder
+rejects the two illegal combinations `KEYFRAME|SKIP` and `HAS_PALETTE|SKIP` as
+malformed (`zmbc-core/src/decode.rs`); bits 4–7 are reserved and unvalidated.
 
-**Current `HeaderFlags` bit assignments (content offset `0x1B`):**
+### `HeaderFlags` bit assignments
+
+Content offset `0x1B`:
 
 | Bit | Constant | Status |
 |---|---|---|
-| 0 (`0x01`) | — | reserved / unallocated (previously `FLAG_FOOTER_INDEX_PRESENT`; the index is always at-start §E.7, so no presence flag exists) |
-| 1 (`0x02`) | — | reserved / unallocated (previously `FLAG_INDEX_FRAME_COUNTS`; the at-start 5-byte entries always carry the per-GOP count) |
-| 2 (`0x04`) | `FLAG_HAS_PER_GOP_VARIANTS` | taken — meta-bit: this file carries per-GOP variant data (multi-resolution via `--multi-res`, per-GOP framerate/audio via §6.35). Lets a decoder learn in O(1) at header-read time that per-GOP values may differ from the header's, without walking every GOP. **Not** the per-GOP-dimensions *gate* an earlier draft proposed — the dims themselves are unconditional (see the §6.34 historical note above); this bit only advertises that they vary. `verify` branches on it (`zmbc-encoder/src/verify.rs`), so a writer that leaves it clear on a multi-res file is reported as non-conforming |
-| 3 (`0x08`) | `FLAG_PER_GOP_FRAMERATE` | §6.35 |
-| 4 (`0x10`) | `FLAG_PER_GOP_AUDIO` | §6.35 |
-| 5 (`0x20`) | `FLAG_PER_GOP_PIXEL_FORMAT` | taken |
-| 6 (`0x40`) | `FLAG_AUDIO_PAYLOAD_RAW` | taken — `gop_audio_payload` is stored **raw** (no zlib/zstd wrapper); legacy files clear it |
-| 7 (`0x80`) | — | reserved / unallocated (previously `FLAG_ZIDX_AT_START`; the `"ZIDX"` index chunk **always** sits right after the `"ZMBC"` header chunk — §E.7, no flag selects it) |
+| 0 (`0x01`) | — | reserved / unallocated (the index is always at the start, so no presence flag exists) |
+| 1 (`0x02`) | — | reserved / unallocated (the 5-byte index entries always carry the per-GOP frame count) |
+| 2 (`0x04`) | `FLAG_HAS_PER_GOP_VARIANTS` | taken — meta-bit: this file carries per-GOP variant data (multi-resolution via `--multi-res`, per-GOP framerate/audio via the time/audio block). Lets a decoder learn in O(1) at header-read time that per-GOP values may differ from the header's, without walking every GOP. **Not** a layout gate — the per-GOP dimension fields are always present; this bit only advertises that they vary. `verify` branches on it (`zmbc-encoder/src/verify.rs`), so a writer that leaves it clear on a multi-res file is reported as non-conforming |
+| 3 (`0x08`) | `FLAG_PER_GOP_FRAMERATE` | taken — per-GOP time/audio block present |
+| 4 (`0x10`) | `FLAG_PER_GOP_AUDIO` | taken — per-GOP time/audio block present (always set for Opus) |
+| 5 (`0x20`) | `FLAG_PER_GOP_PIXEL_FORMAT` | taken — per-GOP pixel format byte present |
+| 6 (`0x40`) | `FLAG_AUDIO_PAYLOAD_RAW` | taken — `gop_audio_payload` is stored **raw** (no zlib/zstd wrapper) |
+| 7 (`0x80`) | — | reserved / unallocated (the `"ZIDX"` index chunk **always** sits right after the `"ZMBC"` header chunk; no flag selects it) |
 
-**E3 — FLAC per-GOP framing overhead (current GOP-atomic).** Each GOPBlock's
-`gop_audio_payload` carries exactly one FLAC stream (see the Audio-Slice
-Semantics section above) with a single `fLaC` magic (4 bytes) + mandatory
-STREAMINFO metadata block (~38 bytes payload) + its own per-stream frame
-headers. The fixed per-GOP cost is **~42 bytes** — down from
-~`42 × frame_count` bytes under the per-frame layout. At the default GOP
-interval (`K = min(round(10 × fps), 255)` — see the §E.7 frame-count cap),
-that is ~42 bytes per GOP rather than the **~2.0–2.5 KiB/s** the per-frame
-layout paid at the same GOP size. This per-GOP
-overhead is accepted by design because (a) the FLAC stream is
-self-contained per GOP, so a reader can decode any GOP's audio in
-isolation after loading that GOP, and (b) per-frame PCM boundaries are
-mathematically derivable from the header's rational framerate (task R.8
-/ `floor((n+1)*R) - floor(n*R)`), so no audio-offset table needs to be
-stored on disk. **Trade-off kept by design:** the savings compound
-directly with `K` — a 10-second GOP amortises the FLAC header across up to
-255 frames, while a 1-second GOP amortises across ~50–60 frames.
-Per-GOP STREAMINFO blocks encode total_samples / total_frames which
-are not used by the on-disk lockstep; the rational framerate math
-remains the single source of truth.
-**E8 — Inner Frame Flags bit 3 (`INNER_FLAG_SKIP_FRAME`) is forward-readable.**
-Adding a new feature bit at bit 3 of the inner chunk header byte
-changes the wire in a way that an old decoder silences to a
-byte-identical degeneracy: a `0x08`-flagged delta without a following
-opcode stream produces an empty delta, which the old `apply_delta` walker
-attempts to read as opcodes and consumes only the 1-byte flags byte
-before encountering the trailing-byte count check. After landing
-§6.15, the new walker checks bit 3 first and short-circuits exactly
-this carry-through path, eliminating the walker's residual opcodes.
-The old `inner-chunk flags byte & 0x01` (KEYFRAME) classification used
-by `FrameType::peek_frame_type` and the GopBlock-keyframe-bit threader
-in the seekable reader is unaffected by bit 3 — `peek_frame_type` reads
-only bit 0, so a SKIP-frame delta (`flags = 0x08`) is still classified
-as `Delta`, not as a keyframe. The encoder opts into the bit by
-byte-comparing the post-encode RGBA against `prev_frame` before each
-delta dispatch inside `encode_gop_atomic()`; the chapter in
-§6.15's Wire Format Table enumerates the exact 1-byte chunk shape.
-**Backward compat:** Adding more bits after bit 3 in a future format
-would re-enter the strict reserved-bit semantics (treat-noisy-bits-as-error)
-because by then the old-on-new-bit path would be unobservable. Bit 3
-is the last forward-compat-friendly slot available.
+### FLAC per-GOP framing overhead
 
-**E4 — Audio-only / per-stream-disable is a non-goal.** The format
-always couples audio and video at the GOPBlock level (see the
-[GOP Block Layout](#gop-block-layout--exactly-one-gopblock-per-gop)
-section above). There is no per-stream-disable flag, no audio-less GOP
-block, no separate `audio_track = none` header field beyond
-`AudioCodec = None` (header content byte `0x08`). When `AudioCodec = None`, the
-GOPBlock's audio fields are zeroed uniformly and `gop_audio_payload` is
-absent; `frame_count` still describes the GOP's video frames.
-Per `zmbc-core/src/header.rs::ZmbcHeader::read`, `audio_channels` /
-`audio_sample_rate` / `audio_bits_per_sample` MUST be `0` when
-`AudioCodec` is `None`, or the header is rejected via
-`InvalidAudioParams`. The lockstep invariant is preserved intra-GOP:
-per-frame PCM boundaries are the deterministic
-`floor((n+1)*R) - floor(n*R)` math from the header's rational framerate
-(current GOP-atomic; per-frame audio slices are no longer on disk, so no need for
-per-frame A/V coupling). The exact rational framerate carried at
-`Header.Framerate.num/den` (content offsets `0x0F`–`0x16`, u32 + u32 LE) is what
-makes the lockstep model viable: with the header math, A/V sync is
-drift-proof by construction (see § 1.1 in
-the format specification).
-**E5 — `frame_count` u32 overflow + `0` streaming sentinel.** The
-`Header.FrameCount` field (content offsets `0x17`–`0x1A`, u32 LE) maxes out at
-4,294,967,295 frames (~4.29G). At 50 fps that is ~85M seconds (~2.4 years) of
-continuous capture — far beyond any practical archive, but the u32 boundary is
-real: a writer bug that exceeds it produces undefined-looking parsing
-downstream. Two interpretations of the field:
+Each GOPBlock's `gop_audio_payload` carries exactly one FLAC stream (see the
+Audio-Slice Semantics section above) with a single `fLaC` magic (4 bytes) +
+mandatory STREAMINFO metadata block (~38 bytes payload) + its own per-stream
+frame headers. The fixed per-GOP cost is **~42 bytes**, versus
+~`42 × frame_count` bytes for a per-frame layout. At the default GOP interval
+(`K = min(round(10 × fps), 255)` — see the index frame-count cap), that is
+~42 bytes per GOP rather than **~2.0–2.5 KiB/s**. This per-GOP overhead is
+accepted by design because (a) the FLAC stream is self-contained per GOP, so
+a reader can decode any GOP's audio in isolation after loading that GOP, and
+(b) per-frame PCM boundaries are mathematically derivable from the header's
+rational framerate (`floor((n+1)*R) - floor(n*R)`), so no audio-offset table
+needs to be stored on disk. The savings compound directly with `K` — a
+10-second GOP amortises the FLAC header across up to 255 frames, while a
+1-second GOP amortises across ~50–60 frames. Per-GOP STREAMINFO blocks encode
+total_samples / total_frames which are not used by the on-disk lockstep; the
+rational framerate math remains the single source of truth.
+
+### Inner frame flags bit 3 (`SKIP_FRAME`) is forward-readable
+
+A delta whose pixel buffer is byte-identical to the previous frame is encoded
+as the single flags byte `0x08` with no opcode stream. A decoder that does not
+know bit 3 reads it as an empty delta — it consumes the flags byte, finds no
+opcodes, and leaves `prev_frame` unchanged — which is exactly the
+carry-through result. A decoder that knows bit 3 checks it first and
+short-circuits the same path. The keyframe classification
+(`FrameType::peek_frame_type`, and the GOP keyframe bit threaded through the
+seekable reader) reads only bit 0, so a SKIP-frame delta is still classified
+as `Delta`. The encoder sets the bit by byte-comparing the post-encode frame
+against `prev_frame` before each delta dispatch inside `encode_gop_atomic()`.
+Any further bit (4–7) would fall under the strict reserved-bit semantics
+above: bit 3 is the last forward-compat-friendly slot.
+
+### Audio-only / per-stream-disable is a non-goal
+
+The format always couples audio and video at the GOPBlock level (see
+[GOP Block Layout](#gop-block-layout--one-gop0-chunk-per-gop)). There is no
+per-stream-disable flag, no audio-less GOP block, no separate
+`audio_track = none` header field beyond `AudioCodec = None` (header content
+byte `0x08`). When `AudioCodec = None`, the GOPBlock's audio fields are zeroed
+uniformly and `gop_audio_payload` is absent; `frame_count` still describes
+the GOP's video frames. Per `zmbc-core/src/header.rs::ZmbcHeader::read`,
+`audio_channels` / `audio_sample_rate` / `audio_bits_per_sample` MUST be `0`
+when `AudioCodec` is `None`, or the header is rejected via
+`InvalidAudioParams`. The lockstep invariant is preserved intra-GOP: per-frame
+PCM boundaries are the deterministic `floor((n+1)*R) - floor(n*R)` math from
+the header's rational framerate, so per-frame audio slices are not stored on
+disk. The exact rational framerate carried at `Header.Framerate.num/den`
+(content offsets `0x0F`–`0x16`, u32 + u32 LE) is what makes the lockstep model
+viable: A/V sync is drift-proof by construction (see
+[Lockstep A/V](#3-lockstep-av-eliminates-sync-drift-by-construction)).
+
+### `frame_count` u32 overflow and the `0` streaming sentinel
+
+The `Header.FrameCount` field (content offsets `0x17`–`0x1A`, u32 LE) maxes
+out at 4,294,967,295 frames (~4.29G). At 50 fps that is ~85M seconds (~2.4
+years) of continuous capture — far beyond any practical archive, but the u32
+boundary is real: a writer bug that exceeds it produces undefined-looking
+parsing downstream. Two interpretations of the field:
 
 * **`0`** — still-streaming. The writer does not yet know the final count.
- Readers prefer the index-derived count over the header field when they
- disagree.
+  Readers prefer the index-derived count over the header field when they
+  disagree.
 * **`> 0`** — an explicit finite frame count, informational only.
 
 **What actually cross-checks the index** is the header's u24 `gop_count`
 (content offsets `0x1D`–`0x1F`) against the `"ZIDX"` entry count, in
 `zmbc-core/src/footer.rs::parse_from_start` — a mismatch is
 `FooterIndexWrongCount` and marks the index stale. `frame_count` is **not**
-comparable to the entry count: the §E.7 index holds one entry per **GOP**, not
+comparable to the entry count: the index holds one entry per **GOP**, not
 per frame. `parse_from_start` still carries a `declared_count` parameter that
-would compare the two, a leftover from the retired per-frame index; every
-production caller passes `0` to disable it. Do not pass a real frame count
-there — it would reject every multi-frame file.
+would compare the two; every production caller passes `0` to disable it. Do
+not pass a real frame count there — it would reject every multi-frame file.
 
 **Authority rule:** the seek-index (ZIDX) count is authoritative; the header
 field is informational (covers the case where the writer back-patched
@@ -1274,9 +1233,10 @@ instead of overflowing — the parser's non-zero branch makes no attempt
 to recover from a near-max declared count, while the `0` branch
 degrades gracefully regardless of file size.
 
-**E6 — HEADER_SIZE is the 36-byte parse unit, and the header has no
-reserved bytes.** The fourcc-chunked container (see
-[Fourcc-Chunked Container](#fourcc-chunked-container-a17)) moves the 4-byte
+### Header size and the `gop_count` field
+
+`HEADER_SIZE` is the 36-byte parse unit. The fourcc-chunked container (see
+[Fourcc-Chunked Container](#fourcc-chunked-container)) moves the 4-byte
 `"ZMBC"` magic from the header content into the chunk wrapper name.
 `zmbc-core/src/header.rs::ZmbcHeader::read` always expects
 `HEADER_SIZE = 36` bytes (4-byte MAGIC prepended internally by `read_auto` +
@@ -1285,10 +1245,8 @@ wrapper + 32-byte field content).
 
 **All 32 content bytes are allocated.** The field content is VERSION through
 `display_aspect_ratio` (29 bytes) followed by the 3-byte u24 LE `gop_count` at
-content offsets `0x1D`–`0x1F`. Earlier revisions of this note — and the header
-diagram above it — described those 3 bytes as reserved padding that writers
-MUST zero and readers MUST ignore. **That is wrong and was never what the code
-did.** `gop_count` is read at `header.rs::ZmbcHeader::read` and cross-checked
+content offsets `0x1D`–`0x1F`. These bytes are **not** reserved padding:
+`gop_count` is read at `header.rs::ZmbcHeader::read` and cross-checked
 against the `"ZIDX"` entry count in `footer.rs::parse_from_start`, which is how
 a stale index is detected. A writer that zeroes those bytes emits the
 `0 = unknown` sentinel and loses that check; a reader that ignores them loses
@@ -1298,8 +1256,5 @@ change.
 
 **`display_aspect_ratio` is a closed enum.** It is validated on read:
 `header.rs::ZmbcHeader::read` rejects anything but `PAR_SQUARE` (`0x00`) or
-`PAR_4_3` (`0x01`) with `UnknownDisplayAspectRatio`. An earlier revision of
-this note described the range check as an unimplemented follow-up and told
-implementers that out-of-range values "will be persisted" and fall back to
-`PAR_SQUARE`; that has not been true since the check landed, and a writer that
-emits e.g. `0xFF` now produces a file every current reader rejects outright.
+`PAR_4_3` (`0x01`) with `UnknownDisplayAspectRatio`. A writer that emits any
+other value (e.g. `0xFF`) produces a file every reader rejects outright.

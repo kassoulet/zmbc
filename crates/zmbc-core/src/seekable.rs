@@ -41,7 +41,7 @@ pub struct SeekableZmbcReader<R: Read + Seek> {
 }
 
 impl<R: Read + Seek> SeekableZmbcReader<R> {
-    /// Read the header and the §E.7 at-start ZIDX seek index.
+    /// Read the header and the at-start ZIDX seek index.
     pub fn new(mut source: R) -> Result<Self, ZmbzError> {
         let file_size = source.seek(std::io::SeekFrom::End(0))?;
         source.seek(std::io::SeekFrom::Start(0))?;
@@ -72,7 +72,7 @@ impl<R: Read + Seek> SeekableZmbcReader<R> {
             ZmbcHeader::read(&mut buf)?
         };
 
-        // §E.7: the ZIDX index chunk always sits right after the ZMBC
+        // The ZIDX index chunk always sits right after the ZMBC
         // header (the only layout). Detection is a fourcc peek at
         // FIRST_GOP_OFFSET: "ZIDX" → parse the index; any other fourcc → no
         // index (e.g. `--no-footer-index`) and seeks degrade to a linear
@@ -154,7 +154,7 @@ impl<R: Read + Seek> SeekableZmbcReader<R> {
         self.file_size
     }
 
-    /// Global stream CRC was removed in . Returns None.
+    /// Global stream CRC was removed (CRCs are per-GOP). Returns None.
     pub fn computed_stream_crc(&self) -> Option<u32> {
         None
     }
@@ -191,7 +191,7 @@ impl<R: Read + Seek> SeekableZmbcReader<R> {
                     self.header.flags.has_per_gop_time_audio_block(),
                 )?
                 .ok_or(ZmbzError::EmptyFrame)?;
-                // §3.2: the GOP's own dims must not exceed the header's —
+                // Parser safety: the GOP's own dims must not exceed the header's —
                 // callers size their decoder from them.
                 gop.validate_against_header(&self.header)?;
                 self.next_block_index += 1;
@@ -274,7 +274,7 @@ impl<R: Read + Seek> SeekableZmbcReader<R> {
             (gop, gop_start)
         };
 
-        // §3.2: reject a GOP claiming dimensions larger than the header
+        // Parser safety: reject a GOP claiming dimensions larger than the header
         // before `ZmbzDecoder::new_with_pixel_format` below sizes
         // `prev_frame` + `rgba_scratch` from them.
         gop.validate_against_header(&self.header)?;
@@ -284,7 +284,7 @@ impl<R: Read + Seek> SeekableZmbcReader<R> {
             .saturating_sub(gop_start_frame)
             .min(k.saturating_sub(1));
 
-        // the encoder's per-GOP PAL8 auto-detection writes GOPs in a
+        // The encoder's per-GOP PAL8 auto-detection writes GOPs in a
         // different pixel format than the header (e.g. an RGB565 header with
         // pal8 GOPs for low-colour captures). Decode with the GOP's own
         // pixel format, falling back to the header — same rule `verify`
@@ -297,7 +297,7 @@ impl<R: Read + Seek> SeekableZmbcReader<R> {
         };
         let mut decoder = ZmbzDecoder::new_with_pixel_format(gop.gop_width, gop.gop_height, gop_pf);
 
-        // D7: walk the GOP one frame at a time and stop at the target, so
+        // Walk the GOP one frame at a time and stop at the target, so
         // peak memory is one RGBA frame rather than the whole GOP.
         let n_minus_one = k.saturating_sub(1) as u32;
         let body = decoder.decompress_gop(
@@ -344,12 +344,12 @@ impl<R: Read + Seek> SeekableZmbcReader<R> {
             let audio_compressed =
                 u32::from_le_bytes([lead_in[0x0F], lead_in[0x10], lead_in[0x11], lead_in[0x12]]);
             let frame_count = u16::from_le_bytes([lead_in[0x0D], lead_in[0x0E]]);
-            // the GOP's own dims sit at lead-in offsets 0x17/0x19
+            // The GOP's own dims sit at lead-in offsets 0x17/0x19
             // (per-GOP variants: each input keeps its native resolution).
             let gop_width = u16::from_le_bytes([lead_in[0x17], lead_in[0x18]]);
             let gop_height = u16::from_le_bytes([lead_in[0x19], lead_in[0x1A]]);
 
-            // /capture the per-GOP pixel-format byte (1 byte
+            // Capture the per-GOP pixel-format byte (1 byte
             // right after the 28-byte lead-in) when the flag is set, instead
             // of just skipping it, so the resolved effective format can be
             // reported. Falls back to the header's global format otherwise.
@@ -417,7 +417,7 @@ mod tests {
     }
 
     /// Write a .zmbc file with GOP blocks + optional at-start ZIDX index.
-    /// The chunked §E.7 layout (ZMBC header chunk | ZIDX | GOP chunks) is
+    /// The chunked at-start-index layout (ZMBC header chunk | ZIDX | GOP chunks) is
     /// always used — the ZIDX entries carry the per-GOP frame counts.
     fn write_zmbc_gop(gops: &[u16], with_footer: bool) -> Vec<u8> {
         use crate::chunk::write_chunk;
@@ -471,7 +471,7 @@ mod tests {
         write_chunk(&mut buf, b"ZMBC", &header_content).unwrap();
 
         if with_footer {
-            // §E.7 at-start ZIDX: u32 count + 5-byte entries (u32 size | u8
+            // At-start ZIDX: u32 count + 5-byte entries (u32 size | u8
             // frame_count), no sentinel.
             let mut zidx_content = Vec::new();
             zidx_content.extend_from_slice(&(gops.len() as u32).to_le_bytes());
@@ -524,7 +524,7 @@ mod tests {
         let mut buf = Vec::new();
         write_chunk(&mut buf, b"ZMBC", &header_content).unwrap();
 
-        // §E.7 at-start ZIDX: u32 count + 5-byte entries.
+        // At-start ZIDX: u32 count + 5-byte entries.
         let mut zidx_content = Vec::new();
         zidx_content.extend_from_slice(&(gops.len() as u32).to_le_bytes());
         for (i, &size) in gop_sizes.iter().enumerate() {
@@ -539,7 +539,7 @@ mod tests {
         buf
     }
 
-    /// Chunked file with real encoded frames and §E.7 at-start ZIDX
+    /// Chunked file with real encoded frames and at-start ZIDX
     /// entries (`u32 size | u8 frame_count`). Each frame is encoded with a
     /// distinct RGB565 red value (`fi + 1`, fi = global frame index) so a
     /// decoded frame's red channel uniquely identifies which frame was
@@ -547,7 +547,7 @@ mod tests {
     /// even with varying GOP sizes (short trailing GOPs).
     ///
     /// `insert_meta` writes a leading `META` chunk right after the header
-    /// (the codebase's convention) so tests can exercise the
+    /// (the codebase's META convention) so tests can exercise the
     /// META-before-GOPs layout the `thumbnail_frame` stamp produces.
     fn write_zmbc_gop_chunked_frame_counts(gops: &[u16], insert_meta: bool) -> Vec<u8> {
         use crate::chunk::write_chunk;
@@ -601,7 +601,7 @@ mod tests {
         let mut buf = Vec::new();
         write_chunk(&mut buf, b"ZMBC", &header_content).unwrap();
 
-        // §E.7 at-start ZIDX: u32 count + 5-byte entries.
+        // At-start ZIDX: u32 count + 5-byte entries.
         let mut zidx_content = Vec::new();
         zidx_content.extend_from_slice(&(gops.len() as u32).to_le_bytes());
         for (size, frame_count, _) in &gop_entries {
@@ -670,7 +670,7 @@ mod tests {
         let mut buf = Vec::new();
         write_chunk(&mut buf, b"ZMBC", &header_content).unwrap();
 
-        // §E.7 at-start ZIDX: u32 count + one 5-byte entry.
+        // At-start ZIDX: u32 count + one 5-byte entry.
         let mut zidx_content = Vec::new();
         zidx_content.extend_from_slice(&1u32.to_le_bytes());
         zidx_content.extend_from_slice(&chunk_size.to_le_bytes());
@@ -786,7 +786,7 @@ mod tests {
         assert_eq!(stats[1].frame_count, 5);
     }
 
-    /// /`gop_stats` surfaces each GOP's own resolution + pixel
+    /// `gop_stats` surfaces each GOP's own resolution + pixel
     /// format from the lead-in — the per-GOP variants / per-GOP PAL8 case
     /// the encode report's Per-GOP detail table renders.
     #[test]
@@ -887,7 +887,7 @@ mod tests {
         assert!(matches!(err, ZmbzError::FrameOutOfRange { target: 99, .. }));
     }
 
-    /// §E.7 regression: with the at-start ZIDX, appended chunks (META
+    /// Regression: with the at-start ZIDX, appended chunks (META
     /// written after the GOP stream) must never be walked as frames — the
     /// reader derives the GOP stream end from Σ ZIDX entry sizes, so
     /// `next_frame()` stops at the last GOP and `seek_to_frame` stays exact.

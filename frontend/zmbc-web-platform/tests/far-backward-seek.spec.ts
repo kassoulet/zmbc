@@ -1,7 +1,7 @@
 /**
  * Deferred backward-seek optimization — browser e2e regression test.
  *
- * With per-GOP frame counts in the index (current §E.7 at-start 5-byte
+ * With per-GOP frame counts in the index (current at-start ZIDX 5-byte
  * "ZIDX" entries), a far backward seek maps the target
  * frame to its containing GOP and jumps straight there, decoding only that
  * one block (+ one background prefetch) instead of linearly re-decoding
@@ -14,7 +14,7 @@
  *
  * The fixture (`far_seek_8gops.zmbc`) is a 16×16 RGB565, 32-frame,
  * `--keyframe-interval 4` encode: 8 GOPs of 4 frames each, index built
- * with the §E.7 at-start 5-byte entries. The count delta is the observable the
+ * with the at-start ZIDX 5-byte entries. The count delta is the observable the
  * optimization changes — the bytes are tiny (single batch-fetch caches
  * everything), so HTTP request counting would not discriminate.
  *

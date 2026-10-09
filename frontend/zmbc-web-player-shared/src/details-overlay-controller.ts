@@ -5,8 +5,8 @@
  * kept their own identical wiring around it: a visibility flag, a toggle, and a
  * ~45-line object literal reading the same three dozen decoder/audio getters.
  * `updateDetailsOverlay` was byte-identical between the views and the literal
- * was 92 % identical, so this is the presentation half of `OPUS-REVIEW.md` R1 —
- * split out separately from the audio layer, as that finding suggested.
+ * was 92 % identical, so this is the presentation half of that de-duplication
+ * — split out separately from the audio layer (`AudioTimeline`).
  *
  * The four things that genuinely differed are the constructor's job now
  * ([`DetailsOverlaySource`]): the platform chips, the decoder label, and an

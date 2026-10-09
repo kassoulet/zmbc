@@ -7,8 +7,8 @@
  *   - `probe_avi_details()` — full metadata extraction
  *   - `encode_avi()`         — full AVI → .zmbc conversion
  *   - `encode_avi_with_progress()`  — same, with a per-GOP progress
- *     callback (monotonic → 1.0; no probe phase — per-GOP zoom
- *     decides during the encode pass itself)
+ *     callback (monotonic → 1.0; no probe phase — per-GOP integer-zoom
+ *     detection decides during the encode pass itself)
  *   - DOSBox zero-length `00dc` chunk regression (empty "screen unchanged"
  *     markers are skipped, matching ffmpeg's demuxer)
  *
@@ -49,7 +49,7 @@ function assertValidZmbcHeader(zmbc: Uint8Array, opts: {
   fpsDen?: number;
   pixelFormat?: number; // 0x08=Pal8, 0x10=Rgb565, 0x20=Xrgb8888 (default 0x08)
 }): void {
-  // auto-detect chunked vs flat format, extract 36-byte flat header.
+  // Auto-detect chunked vs flat format, extract 36-byte flat header.
   const HEADER_SIZE = 36;
   function getFlatHeader(buf: Uint8Array): DataView {
     const isChunked = buf.length >= 44
@@ -85,10 +85,10 @@ function assertValidZmbcHeader(zmbc: Uint8Array, opts: {
   expect(dv.getUint32(19, true)).toBe(opts.fpsNum ?? 60);  // framerate_num
   expect(dv.getUint32(23, true)).toBe(opts.fpsDen ?? 1);   // framerate_den
   expect(dv.getUint32(27, true)).toBe(opts.frameCount);    // frame_count
-  // Flags byte (offset 31): the at-start ZIDX (§E.7) needs no index-layout
+  // Flags byte (offset 31): the at-start ZIDX index needs no index-layout
   // flag, so a no-audio encode sets nothing.
   expect(dv.getUint8(31)).toBe(0);                         // flags
-  // §E.7: u24 LE GOP count at offset 33..35 — back-patched by the encoder.
+  // u24 LE GOP count at offset 33..35 — back-patched by the encoder.
   const gopCount = dv.getUint8(33) | (dv.getUint8(34) << 8) | (dv.getUint8(35) << 16);
   expect(gopCount).toBeGreaterThan(0);                     // gop_count
 }
@@ -259,7 +259,7 @@ describe("zmbc-encoder-wasm wasm API", () => {
     const progressFn = vi.fn();
     const zmbc = encode_avi_with_progress(aviBytes, 0, 6, 1, progressFn);
 
-    // no probe phase — the zoom decision is made per-GOP during the
+    // No probe phase — the zoom decision is made per-GOP during the
     // encode pass, so progress fires on an initial tick (~0.01) and on each
     // completed GOP, ending at exactly 1.0. Must be monotonic non-decreasing.
     const values = progressFn.mock.calls.map((c) => c[0] as number);
@@ -287,7 +287,7 @@ describe("zmbc-encoder-wasm wasm API", () => {
     const progressFn = vi.fn();
     const zmbc = encode_avi_with_progress(multiAvi, 0, 6, 1, progressFn);
 
-    // no probe phase — per-GOP progress spans the whole bar. The
+    // No probe phase — per-GOP progress spans the whole bar. The
     // final three ticks must be the direct per-GOP fractions 1/3, 2/3, 1.0,
     // in order and monotonic.
     const values = progressFn.mock.calls.map((c) => c[0] as number);
@@ -311,8 +311,8 @@ describe("zmbc-encoder-wasm wasm API", () => {
     const { default: init, encode_avi_with_progress } = await import("zmbc-encoder-wasm");
     await init(wasmModule);
 
-    // 320 frames, GOP size 64 → 5 GOPs. removed the content-zoom
-    // probe pass entirely: the zoom decision is made per-GOP during the
+    // 320 frames, GOP size 64 → 5 GOPs. Per-GOP integer-zoom detection
+    // removed the content-zoom probe pass entirely: the zoom decision is made per-GOP during the
     // encode pass, so the progress bar moves immediately and per-GOP — the
     // old ~5/6-stream probe (a frozen bar for minutes on large files) is
     // gone. Exactly one tick per GOP, plus the initial ~1% tick.

@@ -1,7 +1,6 @@
 //! `info` subcommand — header + seek-index inspection.
 //!
-//! Extracted from `main.rs` as part of REFACTOR.md task #4 (continue
-//! the `main.rs` split). This module owns:
+//! This module owns:
 //!
 //! - `run_info` / `run_info_with_writer` — the CLI entry points that
 //!   dispatch to either the basic legend (`run_info_basic`) or the
@@ -211,7 +210,7 @@ pub(crate) fn run_info_basic<W: Write>(path: &str, w: &mut W) -> Result<(), Stri
     Ok(())
 }
 
-/// Print the parsed §E.7 at-start ZIDX seek index. The `--footer-details`
+/// Print the parsed at-start ZIDX seek index. The `--footer-details`
 /// path of the `info` subcommand surfaces every reader-reachable artifact
 /// (index chunk offset, entry count, keyframe indices, per-GOP offsets)
 /// for inspector-side validation.
@@ -240,20 +239,20 @@ fn run_info_footer_details<W: Write>(
     let index = seekable.index().expect("index present per check above");
     let file_size = seekable.file_size();
 
-    // the ZIDX chunk replaces the old flat trailer.
+    // The ZIDX chunk replaces the old flat trailer.
     emit!(w, "ZIDX chunk offset:   {}", index.index_start());
     emit!(w, "Total Indexed:       {} entries", index.len());
     emit!(w, "File Size:           {} bytes", file_size);
     emit!(
         w,
-        "Stream CRC-32C:      0x{:08X} ",
+        "Stream CRC-32C:      0x{:08X}  (removed, always 0)",
         index.stream_crc32c()
     );
 
-    // global stream CRC has been removed. Per-chunk CRCs provide
+    // The global stream CRC has been removed. Per-chunk CRCs provide
     // integrity; the trailer's stream_crc32c field is zero.
 
-    // In the post-O.9 per-GOP index every entry corresponds to a keyframe
+    // In the per-GOP index every entry corresponds to a keyframe
     // (the first frame of each GOP), so all entries are keyframes.
     let keyframe_indices: Vec<usize> = (0..index.entries.len()).collect();
     emit!(

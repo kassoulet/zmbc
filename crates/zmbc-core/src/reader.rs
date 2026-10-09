@@ -13,7 +13,7 @@ use crate::header::{ZmbcHeader, FIRST_GOP_OFFSET, HEADER_SIZE, MAGIC};
 /// Wraps a buffered byte source, parses the header on construction, and
 /// provides an iterator-like interface for reading successive [`ContainerBlock`]s.
 ///
-/// **Index-aware:** the §E.7 at-start ZIDX chunk (detected by the `ZIDX`
+/// **Index-aware:** the at-start ZIDX chunk (detected by the `ZIDX`
 /// fourcc at [`FIRST_GOP_OFFSET`]) marks where the GOP stream ends; the
 /// reader stops there and never reads appended chunks (e.g. `META`) as
 /// frame blocks.
@@ -64,7 +64,7 @@ impl<R: Read + Seek> ZmbcReader<R> {
             HEADER_SIZE as u64
         };
 
-        // §E.7: the ZIDX index chunk always sits right after the ZMBC
+        // The ZIDX index chunk always sits right after the ZMBC
         // header (the only layout). Detection is a fourcc peek at
         // FIRST_GOP_OFFSET: "ZIDX" → parse the index (the sequential walk
         // starts at gop_base and ends at gop_base + Σ entry sizes, so
@@ -156,7 +156,7 @@ impl<R: Read + Seek> ZmbcReader<R> {
         Ok(block)
     }
 
-    /// chunked path for `next_frame`.
+    /// Chunked path for `next_frame`.
     fn next_chunked_frame(&mut self, idx: u64) -> Result<Option<ContainerBlock>, ZmbzError> {
         loop {
             if let Some(stream_end) = self.stream_end {
@@ -345,7 +345,7 @@ mod tests {
         assert!(reader.next_frame().unwrap().is_none());
     }
 
-    /// §E.7 at-start helper: wrap GOP blocks as chunks and prepend a ZIDX
+    /// At-start helper: wrap GOP blocks as chunks and prepend a ZIDX
     /// chunk (u32 count + 5-byte entries) right after the ZMBC header chunk.
     fn build_at_start_zmbc(header: &ZmbcHeader, gop_blocks: &[(u16, Vec<u8>)]) -> Vec<u8> {
         let mut buf = Vec::new();

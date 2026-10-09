@@ -5,10 +5,10 @@
 //!
 //! 1. **Container header** ([`header`]) — 36-byte self-describing header.
 //! 2. **GOP block** ([`gop_block`]) — 28-byte lead-in (+ an optional
-//! 15-byte §6.35 per-GOP framerate/audio block) + payloads
+//! 15-byte per-GOP framerate/audio block) + payloads
 //! (one continuous zlib/zstd video stream per GOP + one continuous FLAC
 //! audio stream per GOP) with per-block CRC-32C integrity.
-//! 3. **Seek index** ([`footer`]) — §E.7 at-start `"ZIDX"` index (reserved
+//! 3. **Seek index** ([`footer`]) — at-start `"ZIDX"` index (reserved
 //! right after the header, rewritten in place) for `seek_to_frame`
 //! random-access.
 //! 4. **Inner ZMBZ codec** ([`decode`] / [`encode`]) — keyframe +
@@ -83,17 +83,17 @@ pub use header::ZmbcHeader as ZmbzHeader;
 /// in the current format; reserved for future format evolution).
 pub const FOOTER_MAGIC_ZSTD: [u8; 4] = FOOTER_MAGIC;
 
-// ── R.8 Lockstep audio math ─────────────────────────────────────────────
+// ── Lockstep audio math (rational framerate) ─────────────────────────────────────────────
 
 /// Cumulative PCM sample count after `frame_n` video frames, using exact
-/// integer arithmetic to avoid rounding drift (R.8 floor math).
+/// integer arithmetic to avoid rounding drift (floor math).
 ///
 /// For the per-frame slice, callers use
 /// `cumulative_samples(n+1, fr, sample_rate) - cumulative_samples(n, fr, sample_rate)`.
 ///
 /// Returns 0 for invalid framerates (num == 0 or den == 0), and saturates at
-/// `usize::MAX` rather than truncating (D6: on wasm32 the `as usize` cast
-/// wrapped a large count to a small one).
+/// `usize::MAX` rather than truncating (on wasm32 the `as usize` cast
+/// would wrap a large count to a small one).
 pub fn cumulative_samples(frame_n: usize, fr: Framerate, sample_rate: u32) -> usize {
     if fr.num == 0 || fr.den == 0 {
         return 0;
@@ -131,7 +131,7 @@ pub fn compute_pcm_frame_offsets(
         out.push((start, end));
         n += 1;
     }
-    // Attach surplus tail to the last frame (R.8).
+    // Attach surplus tail to the last frame.
     if let Some(last) = out.last_mut() {
         last.1 = total_samples;
     }

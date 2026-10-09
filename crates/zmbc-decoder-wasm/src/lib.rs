@@ -151,7 +151,7 @@ mod tests {
         header.write(&mut header_bytes).unwrap();
         write_chunk(&mut buf, b"ZMBC", &header_bytes[4..]).unwrap();
 
-        // §E.7 at-start ZIDX: u32 count + 5-byte entry (size | frame_count).
+        // At-start ZIDX: u32 count + 5-byte entry (size | frame_count).
         let mut gop_bytes = Vec::new();
         gop.write(&mut gop_bytes).unwrap();
         let gop_chunk_size = (zmbc_core::chunk::CHUNK_HEADER_SIZE + gop_bytes.len()) as u32;
@@ -221,7 +221,7 @@ mod tests {
         header.write(&mut header_bytes).unwrap();
         write_chunk(&mut buf, b"ZMBC", &header_bytes[4..]).unwrap();
 
-        // §E.7 at-start ZIDX: u32 count + 5-byte entry (size | frame_count).
+        // At-start ZIDX: u32 count + 5-byte entry (size | frame_count).
         let mut gop_bytes = Vec::new();
         gop.write(&mut gop_bytes).unwrap();
         let gop_chunk_size = (zmbc_core::chunk::CHUNK_HEADER_SIZE + gop_bytes.len()) as u32;
@@ -360,7 +360,7 @@ mod tests {
         header.write(&mut header_bytes).unwrap();
         write_chunk(&mut buf, b"ZMBC", &header_bytes[4..]).unwrap();
 
-        // §E.7 at-start ZIDX: u32 count + 5-byte entries (size | frame_count).
+        // At-start ZIDX: u32 count + 5-byte entries (size | frame_count).
         let mut index_content = Vec::new();
         index_content.extend_from_slice(&2u32.to_le_bytes());
         index_content.extend_from_slice(&gop_32_chunk_size.to_le_bytes());
@@ -456,7 +456,7 @@ mod tests {
         header.write(&mut header_bytes).unwrap();
         write_chunk(&mut buf, b"ZMBC", &header_bytes[4..]).unwrap();
 
-        // §E.7 at-start ZIDX: u32 count + 5-byte entries (size | frame_count).
+        // At-start ZIDX: u32 count + 5-byte entries (size | frame_count).
         let mut index_content = Vec::new();
         index_content.extend_from_slice(&2u32.to_le_bytes());
         index_content.extend_from_slice(&gop_a_chunk_size.to_le_bytes());
@@ -502,7 +502,7 @@ mod tests {
         assert_eq!(u8::from(header.pixel_format), 0x10);
         assert_eq!(header.framerate.num, 6000);
         assert_eq!(header.framerate.den, 100);
-        // Verify footer index entries (one per GOP) — §E.7 5-byte at-start
+        // Verify footer index entries (one per GOP) — 5-byte at-start
         // entries always carry the per-GOP frame count.
         let (entries, _gop_base) = crate::decoder::parse_index_entries(&data);
         assert_eq!(entries.len(), 1, "one per-GOP index entry");
@@ -523,7 +523,7 @@ mod tests {
         );
         let header = zmbc_core::ZmbcHeader::read_auto(&data).unwrap();
         assert_eq!(header.frame_count, 6);
-        // §E.7 5-byte at-start entries (fixture carries per-GOP counts).
+        // 5-byte at-start entries (fixture carries per-GOP counts).
         let (entries, _gop_base) = crate::decoder::parse_index_entries(&data);
         assert_eq!(entries.len(), 2, "two per-GOP footer index entries");
         assert!(
@@ -584,7 +584,7 @@ mod wasm_tests {
         assert_eq!(info.framerate_den, 100);
         assert_eq!(info.compression, 0x00);
         assert_eq!(info.audio_codec, 0x00);
-        // §E.7: the fixture carries an at-start ZIDX but `build_header` no
+        // The fixture carries an at-start ZIDX but `build_header` no
         // longer sets FOOTER_PRESENT — ZIDX presence is not a header flag.
         assert_eq!(info.flags, 0);
         assert_eq!(info.frame_count, 3);
@@ -869,7 +869,7 @@ mod wasm_tests {
         Uint8Array::new(&dec.decode_frame(frame).unwrap())
     }
 
-    /// D6: a bad-CRC ZIDX whose chunk length runs past the buffer used to
+    /// A bad-CRC ZIDX whose chunk length runs past the buffer used to
     /// panic the full-buffer seek (`buffer[gop_base..]`); it must error.
     #[wasm_bindgen_test]
     fn full_buffer_seek_with_an_oversized_bogus_zidx_errors_not_panics() {

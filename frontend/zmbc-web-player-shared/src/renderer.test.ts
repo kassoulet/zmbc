@@ -445,7 +445,7 @@ describe("Renderer", () => {
     expect(mockGL.uniform2f).toHaveBeenCalledWith(expect.anything(), canvas.width, canvas.height);
   });
 
-  // ── RPI.md §3.4 — cached canvas fit ────────────────────────────────
+  // ── Pi 4 render path 3.4 (docs/PERF.md) — cached canvas fit ────────
 
   it("re-measures every draw when the platform has no ResizeObserver", () => {
     // The cache is only safe while something watches the parent. Without a
@@ -473,7 +473,7 @@ describe("Renderer", () => {
     expect(canvas.width).toBe(before);
   });
 
-  // ── RPI.md §3.2 — context attributes ───────────────────────────────
+  // ── Pi 4 render path 3.2 (docs/PERF.md) — context attributes ───────
 
   it("asks for an opaque drawing buffer with no depth or stencil", () => {
     // These are bandwidth, not cosmetics: an alpha channel makes the
@@ -501,7 +501,7 @@ describe("Renderer", () => {
     });
   });
 
-  // ── RPI.md §3.1 — integer-scale fast path ──────────────────────────
+  // ── Pi 4 render path 3.1 (docs/PERF.md) — integer-scale fast path ──
   //
   // Sharp-bilinear does four texture taps to produce what one tap would
   // whenever the canvas is an exact integer multiple of the texture. The
@@ -722,7 +722,7 @@ describe("Renderer", () => {
     expect(canvas.width).toBe(w);
   });
 
-  // ── RPI.md §3.3 — texture respecify vs overwrite ───────────────────
+  // ── Pi 4 render path 3.3 (docs/PERF.md) — texture respecify vs overwrite
 
   it("a repeat upload at the same size overwrites the texture instead of reallocating", () => {
     const renderer = new Renderer(canvas);

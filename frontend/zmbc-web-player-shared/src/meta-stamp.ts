@@ -1,5 +1,5 @@
 /**
- * meta-stamping for the upload portal: write the `"META"` chunk into an
+ * Meta-stamping for the upload portal: write the `"META"` chunk into an
  * existing `.zmbc` Blob without materialising the file in JS memory.
  *
  * ## Wire layout (FORMAT.md / zmbc-core `chunk.rs`, `metadata.rs`)
@@ -9,7 +9,7 @@
  * chunk content is a flat UTF-8 string of null-separated `name=value` pairs
  * with **no trailing null** and **no padding**.
  *
- * Since §E.7 moved the ZIDX index to the START of the file, readers derive
+ * Since the ZIDX index sits at the START of the file, readers derive
  * the GOP stream end as `ZIDX end + Σ entry sizes`; the canonical encoder
  * layout therefore **appends the META chunk after the last GOP**. Writing
  * it there never shifts a GOP, and the wasm decoder finds it by walking the
@@ -38,7 +38,7 @@ import { parseGopStats } from "./gop-stats";
 /** A `name=value` metadata pair (order is preserved, as in the encoder). */
 export type MetaPair = [key: string, value: string];
 
-/** Head bytes read to locate the GOP stream end: header + complete §E.7
+/** Head bytes read to locate the GOP stream end: header + complete
  *  at-start ZIDX (5 bytes per entry; 8 MiB covers > 1.6 M GOPs). */
 const HEAD_BYTES = 8 * 1024 * 1024;
 /** Cap on the trailing byte span scanned for an existing META chunk. */

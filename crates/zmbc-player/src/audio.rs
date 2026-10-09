@@ -32,11 +32,11 @@ pub(crate) struct AudioBufferSnapshot {
 /// the fractional carry at the GOP's absolute position matters — so this is
 /// deliberately not "simplified" to a GOP-relative form.
 ///
-/// This previously preferred the per-GOP §6.35 `gop_framerate_*` when
+/// This previously preferred the per-GOP `gop_framerate_*` when
 /// present, slicing each GOP on its own rate from `base = 0`. That
 /// disagreed with the browser player, which always uses the header rate
 /// (`audioTimelineSeconds`), so the same file could be sliced two different
-/// ways — see `OPUS.md` F5 and `OPUS-REVIEW.md` R3. Both encoder paths write
+/// ways. Both encoder paths write
 /// `gop_framerate_* = header.framerate.*` verbatim, so the per-GOP value can
 /// never legitimately differ.
 ///
@@ -79,7 +79,7 @@ fn gop_frame_sample_bounds(
 /// ffmpeg's libopus auto-resamples source audio to the nearest
 /// supported rate, so the decoder must always use 48000 Hz. The
 /// header's `audio_sample_rate` carries the *source* rate and is
-/// only used for R.8 per-frame floor math — not for Opus decode.
+/// only used for the per-frame rational-framerate floor math — not for Opus decode.
 const OPUS_DECODE_RATE: u32 = 48000;
 
 /// Manages FLAC/PCM → PCM decoding and cpal audio output via a ring buffer.
@@ -139,7 +139,7 @@ impl AudioEngine {
     /// PCM payload: per-frame s16le bytes. Each Frame unit contributes 1
     /// frame audio. Each GOP unit contributes `frame_count` audio slices,
     /// evenly split from the per-GOP continuous PCM (last slice gets
-    /// the residual samples per R.8 floor math).
+    /// the residual samples per rational-framerate floor math).
     fn new_pcm(
         frames: &[zmbc_core::ContainerBlock],
         framerate: zmbc_core::Framerate,
@@ -164,7 +164,7 @@ impl AudioEngine {
                 continue;
             }
             let k = block.frame_count() as usize;
-            // Use R.8 floor math for per-frame sample boundaries,
+            // Use rational-framerate floor math for per-frame sample boundaries,
             // matching the FLAC decoder path.
             if payload.len() % 2 != 0 {
                 eprintln!(
@@ -234,7 +234,7 @@ impl AudioEngine {
     /// page format is simple enough to parse inline), decode each
     /// packet via the `opus` crate at the canonical [`OPUS_DECODE_RATE`]
     /// (48000 Hz), and split into K per-frame audio slices for GOPs
-    /// using R.8 floor math.
+    /// using rational-framerate floor math.
     fn new_opus(
         frames: &[zmbc_core::ContainerBlock],
         header: &zmbc_core::ZmbcHeader,
@@ -243,7 +243,7 @@ impl AudioEngine {
         let (framerate, compression) = (header.framerate, header.compression);
         let (audio_sample_rate, audio_channels) =
             (header.audio_sample_rate, u16::from(header.audio_channels));
-        // §R.9: raw-audio files carry FLAC/Opus payloads verbatim.
+        // Raw-audio files (header flag bit 6) carry FLAC/Opus payloads verbatim.
         let raw_audio = header.flags.has_audio_payload_raw();
         let ch_cfg = match audio_channels {
             1 => OpusChannels::Mono,
@@ -272,18 +272,18 @@ impl AudioEngine {
                 continue;
             }
             let zmbc_core::ContainerBlock::Gop(opus_gop) = block;
-            // §6.35: one continuous Opus stream per GOP in fixed 20 ms
+            // One continuous Opus stream per GOP in fixed 20 ms
             // packets. Decode it whole, then split into the player's
-            // per-frame slices with the same R.8 floor math the browser
+            // per-frame slices with the same rational-framerate floor math the browser
             // player applies — packet framing carries no frame boundaries.
             let decode_result: Result<(Vec<Vec<i16>>, u32, u16), String> = {
-                // D2: physical cap; the declared u32 is untrusted.
+                // Physical cap; the declared u32 is untrusted.
                 let cap = header.gop_audio_cap(
                     u32::try_from(cur_frame).unwrap_or(u32::MAX),
                     opus_gop.frame_count,
                     opus_gop.audio.gop_audio_uncompressed,
                 );
-                // §R.9: raw-audio files carry the raw packets verbatim;
+                // Raw-audio files carry the raw packets verbatim;
                 // legacy files are zlib/zstd-wrapped.
                 match zmbc_core::decompress_audio(payload, compression, raw_audio, cap) {
                     Ok(d) => match &opus_gop.opus_packets {
@@ -294,7 +294,7 @@ impl AudioEngine {
                             // from it keeps this player's sequential
                             // concatenation drift-free.
                             // `frame_count()` widens the block's u16 field, so
-                            // narrowing back is lossless (§E.7 caps a GOP at
+                            // narrowing back is lossless (the ZIDX index caps a GOP at
                             // 255 frames regardless).
                             let span = zmbc_core::gop_sample_span(
                                 cur_frame,
@@ -331,7 +331,7 @@ impl AudioEngine {
                             })
                         }
                         None => Err(
-                            "Opus GOP is missing its §6.35 packet table (pre-fixed-packet \
+                            "Opus GOP is missing its Opus packet table (pre-fixed-packet \
                              file; re-encode required)"
                                 .to_string(),
                         ),
@@ -376,7 +376,7 @@ impl AudioEngine {
     /// stream independently and split into K per-frame audio slices.
     ///
     /// The GOP audio payload (`gop_audio_payload`) is the continuous
-    /// FLAC stream. Since §R.9 the encoder stores it **raw** (no
+    /// FLAC stream. The encoder stores it **raw** (no
     /// zlib/zstd wrapper — the header's `FLAG_AUDIO_PAYLOAD_RAW` bit is
     /// set), so it is handed straight to `claxon::FlacReader`.
     /// Legacy files (flag clear) still carry the zlib/zstd-wrapped
@@ -405,7 +405,7 @@ impl AudioEngine {
                 cur_frame += k as u64;
                 continue;
             }
-            // D2: the §3.2 bomb cap is the GOP's physical timeline
+            // The decompression-bomb cap is the GOP's physical timeline
             // bound — the lead-in's declared u32 (up to 4 GiB) only ever
             // tightens it. The same cap bounds the FLAC sample count
             // (every sample is ≥ 1 PCM byte), so a tiny stream declaring
@@ -417,7 +417,7 @@ impl AudioEngine {
                     g.frame_count,
                     g.audio.gop_audio_uncompressed,
                 );
-                // §R.9: raw-audio files carry the FLAC stream verbatim;
+                // Raw-audio files carry the FLAC stream verbatim;
                 // legacy files are zlib/zstd-wrapped.
                 match zmbc_core::decompress_audio(payload, compression, raw_audio, cap) {
                     Ok(d) => decode_flac_slice(&d, cap),
@@ -435,7 +435,7 @@ impl AudioEngine {
                     if k == 1 {
                         frame_audio.push(samples);
                     } else {
-                        // GOP: use R.8 floor math to derive per-frame
+                        // GOP: use rational-framerate floor math to derive per-frame
                         // sample boundaries from the header's exact rational
                         // framerate instead of a naive even-split.
                         //
@@ -805,13 +805,13 @@ fn decode_flac_slice(
 /// Decode one GOP's raw Opus packets to a single continuous interleaved i16
 /// buffer.
 ///
-/// §6.35: `payload` is `table.packet_lens.len()` raw Opus packets back to
+/// `payload` is `table.packet_lens.len()` raw Opus packets back to
 /// back, each a fixed 20 ms except the last, which may be zero-padded. Opus is
 /// stream-delayed, so the contract is decode-all → drop `pre_skip` **once**
 /// from the stream head → fit to `expected_span`. Per-packet trimming
 /// misaligns everything after the first packet.
 ///
-/// `expected_span` (per channel) is the GOP's R.8 span at its **absolute**
+/// `expected_span` (per channel) is the GOP's timeline span at its **absolute**
 /// start frame, and it — not `table.gop_audio_samples` — sizes the output.
 /// This matters more here than in the browser: the browser re-anchors every
 /// GOP at an absolute timeline position, but this player concatenates GOPs
@@ -821,7 +821,7 @@ fn decode_flac_slice(
 /// *splitting*, since the packet count derives from it.
 ///
 /// Per-frame slicing is the caller's job, via `gop_frame_sample_bounds` — the
-/// same R.8 floor math the browser player uses. Packet framing carries no
+/// same rational-framerate floor math the browser player uses. Packet framing carries no
 /// frame-boundary information.
 fn decode_raw_opus(
     payload: &[u8],
@@ -838,7 +838,7 @@ fn decode_raw_opus(
     // decoder (`zmbc_core::opus`); only the codec call below differs, because
     // that build cannot link libopus.
     let packets = zmbc_core::split_opus_packets(payload, table)?;
-    // D9: the span sizes this GOP's PCM; hold it to the same 30 s ceiling as
+    // The span sizes this GOP's PCM; hold it to the same 30 s ceiling as
     // the wasm decoder (`fit_opus_gop`) — a 255-frame GOP at 1 fps would
     // otherwise claim 255 s.
     let max_span = zmbc_core::MAX_GOP_AUDIO_SECONDS as usize * OPUS_DECODE_RATE as usize;
@@ -850,7 +850,7 @@ fn decode_raw_opus(
     let fit = zmbc_core::GopSpanFit::from_span(table, expected_span);
     if !fit.is_fittable() {
         return Err(format!(
-            "GOP audio sample count {} disagrees with the R.8 expectation {} by {:+} \
+            "GOP audio sample count {} disagrees with the expected timeline span {} by {:+} \
              samples — more than one packet, so the table does not describe this GOP",
             fit.declared, fit.expected, fit.delta
         ));
@@ -884,7 +884,7 @@ fn decode_raw_opus(
                 String::new()
             } else {
                 format!(
-                    " (table declared {}, {:+} vs the R.8 span; fitted)",
+                    " (table declared {}, {:+} vs the timeline span; fitted)",
                     fit.declared, fit.delta
                 )
             }
@@ -1023,10 +1023,10 @@ mod tests {
 
     #[test]
     fn gop_frame_sample_bounds_always_uses_the_header_rate() {
-        // This used to prefer the per-GOP §6.35 rate and slice each GOP from
+        // This used to prefer the per-GOP rate and slice each GOP from
         // base 0. The browser player never did that — it places every GOP with
         // audioTimelineSeconds(header) — so the same file could be sliced two
-        // different ways (OPUS.md F5, OPUS-REVIEW.md R3). Both encoder paths
+        // different ways. Both encoder paths
         // write gop_framerate_* = header.framerate.*, so the header rate is
         // the only correct source and per-GOP divergence is now rejected
         // upstream in the decoders.
@@ -1055,7 +1055,7 @@ mod tests {
     }
 
     /// Encode `total_samples` (per channel) as fixed 20 ms Opus packets,
-    /// mirroring `encode_gop_opus_raw`. Returns the payload + §6.35 table.
+    /// mirroring `encode_gop_opus_raw`. Returns the payload + packet table.
     fn encode_sine_fixed_packets(total_samples: usize) -> (Vec<u8>, zmbc_core::GopOpusPackets) {
         use opus::{Application, Channels, Encoder};
         const RATE: u32 = 48_000;
@@ -1156,11 +1156,11 @@ mod tests {
         assert_eq!(
             decoded.len(),
             total * 2,
-            "output is sized by the R.8 span, not the declared count"
+            "output is sized by the timeline span, not the declared count"
         );
     }
 
-    /// D9: a table consistent with a 31 s span is still refused — the
+    /// A table consistent with a 31 s span is still refused — the
     /// ceiling, not the fit, bounds what one GOP may allocate.
     #[test]
     fn decode_raw_opus_rejects_a_span_above_the_ceiling() {
@@ -1183,12 +1183,12 @@ mod tests {
         // More than one 20 ms packet away from the declared count.
         let err = decode_raw_opus(&payload, &table, OpusChannels::Stereo, false, total + 961)
             .expect_err("a gross span mismatch must be rejected");
-        assert!(err.contains("R.8 expectation"), "got: {err}");
+        assert!(err.contains("expected timeline span"), "got: {err}");
     }
 
     /// This player concatenates GOPs into ONE sequential buffer, so unlike the
     /// browser (which re-anchors each GOP at an absolute timeline position) a
-    /// per-GOP length error here **accumulates**. Sizing every GOP from its R.8
+    /// per-GOP length error here **accumulates**. Sizing every GOP from its timeline
     /// span makes the total exact by construction.
     #[test]
     fn sequential_gop_concatenation_does_not_accumulate_span_error() {

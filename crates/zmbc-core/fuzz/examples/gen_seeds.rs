@@ -69,7 +69,7 @@ fn main() {
     out("fuzz_zmbv", "pal8_zmbv_native_fixture", &zmbv);
 }
 
-/// Two 3-frame GOPs at 13×11, §E.7 layout (ZMBC | ZIDX | GOP… | META).
+/// Two 3-frame GOPs at 13×11, at-start index layout (ZMBC | ZIDX | GOP… | META).
 fn build(codec: AudioCodec, comp: CompressionType, per_gop_pf: bool) -> Vec<u8> {
     let (channels, rate, bits) = match codec {
         AudioCodec::None => (0, 0, 0),

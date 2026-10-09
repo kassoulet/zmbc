@@ -87,7 +87,7 @@ pub const DELTA_MARKER: u8 = 0x00;
 /// (per-row `diff = byte − left`). The decoder reverses this before de-planarizing.
 pub const SUB_FILTER_FLAG: u8 = 0x04;
 
-/// zstd level of the keyframe PNG-Sub trial (P11). It only picks the
+/// zstd level of the keyframe PNG-Sub trial. It only picks the
 /// smaller of the plain and sub-filtered bodies; the winner is compressed
 /// once, with its GOP, at the encoder's target level.
 const SUB_TRIAL_ZSTD_LEVEL: i32 = 3;
@@ -239,17 +239,17 @@ pub struct ZmbzEncoder {
     /// inside `compress()`. Only used when `compression` is
     /// `CompressionType::Zlib`.
     zlib_level: i32,
-    /// P1 (OPUS.md 2026-09-28): held-open zstd context. `zstd::encode_all`
+    /// Held-open zstd context. `zstd::encode_all`
     /// is an unknown-size stream — every call set up a fresh level-19
     /// context (~72 ms per call at 2 KB input, vs ~4 µs with a reused
     /// `bulk::Compressor`), which dominated encode time (~50× slowdown
     /// across the browser encoder and the farm). `None` for zlib encoders
     /// or until first use.
     zstd_ctx: Option<zstd::bulk::Compressor<'static>>,
-    /// P11: held-open [`SUB_TRIAL_ZSTD_LEVEL`] context for the keyframe
+    /// Held-open [`SUB_TRIAL_ZSTD_LEVEL`] context for the keyframe
     /// PNG-Sub decision.
     trial_ctx: Option<zstd::bulk::Compressor<'static>>,
-    /// Bytes handed to the target-level compressor (P11 regression test).
+    /// Bytes handed to the target-level compressor (regression test).
     #[cfg(test)]
     compressed_input_bytes: usize,
 }
@@ -338,7 +338,7 @@ impl ZmbzEncoder {
     /// the encoder's [`CompressionType`] so the entire GOP shares one
     /// zlib/zstd dictionary — typically 12–25% tighter than per-frame
     /// compression on screencast content (see [`docs/FORMAT.md`](../docs/FORMAT.md)
-    /// GOP Block Layout per O.9b).
+    /// "GOP Block Layout").
     ///
     /// `frames[0]` is encoded as a keyframe (passing `palette` for the
     /// 8 bpp case) and `frames[1..K]` as deltas against the keyframe
@@ -348,7 +348,7 @@ impl ZmbzEncoder {
     /// The returned [`GopVideoStream`] exposes the on-disk payload
     /// (`gop_video_payload`), the keyboard-boundary split
     /// (`keyframe_decompressed` = bytes within `gop_video_uncompressed`
-    /// consumed by the keyframe body), and the §3.2 bomb caps
+    /// consumed by the keyframe body), and the bomb caps
     /// (`gop_video_compressed` and `gop_video_uncompressed`). The
     /// caller combines this video side with the audio side
     /// ([`crate::gop_block::GopAudioStream`]) to build a
@@ -360,7 +360,7 @@ impl ZmbzEncoder {
     /// `K − 1`'s delta applied — i.e. ready to start the next GOP
     /// `encode_keyframe` call without re-decoding from frame `0`.
     ///
-    /// §3.2 parser-safety: the produced `gop_video_uncompressed`
+    /// Parser safety: the produced `gop_video_uncompressed`
     /// equals `Σ raw_per_frame_chunk.len()`; the encoder does NOT
     /// cap the GOP's video size, that's the caller's job (it must
     /// cover the worst-case `keyframe_decompressed + (K − 1) × framebuffer × 4`).
@@ -387,12 +387,12 @@ impl ZmbzEncoder {
     /// Append one frame's inner-ZMBV body to `raw_gop`, the uncompressed
     /// GOP stream [`Self::compress_gop`] compresses — the frame-at-a-time
     /// half of [`Self::encode_gop_atomic_video`], for callers that cannot
-    /// hold a whole GOP of raw frames (D7: `encode --from-zmbc`).
+    /// hold a whole GOP of raw frames (`encode --from-zmbc`).
     ///
     /// An empty `raw_gop` starts the GOP: the frame is a keyframe
     /// (`palette` required for pal8) and its body length is the GOP's
     /// `keyframe_decompressed`. Later frames are deltas against the
-    /// running state, or a §6.15 SKIP frame when byte-identical to it.
+    /// running state, or a SKIP frame when byte-identical to it.
     pub fn push_gop_frame(
         &mut self,
         raw_gop: &mut Vec<u8>,
@@ -402,7 +402,7 @@ impl ZmbzEncoder {
         let body = if raw_gop.is_empty() {
             self.keyframe_body(frame, palette)?
         } else if frame == self.prev_frame.as_slice() {
-            // §6.15 SKIP-frame: this frame's pixel buffer is
+            // SKIP-frame: this frame's pixel buffer is
             // byte-identical to the prior decoded buffer. Emit a
             // 1-byte inner body (`[INNER_FLAG_SKIP_FRAME]`). The
             // decoder early-returns on this byte pattern without
@@ -417,7 +417,7 @@ impl ZmbzEncoder {
         } else {
             self.delta_body(frame)?
         };
-        // P11: the body goes into the GOP stream uncompressed — the whole
+        // The body goes into the GOP stream uncompressed — the whole
         // GOP is compressed once by `compress_gop`, so a per-frame
         // compress → decompress round trip would only burn time.
         raw_gop.extend_from_slice(&body);
@@ -451,8 +451,7 @@ impl ZmbzEncoder {
     /// than `CompressionType::Zlib`, instead of silently falling back
     /// to libzstd's default of level 3. The previous version hardcoded
     /// `0` (= level 3) at both call sites, which made zstd files
-    /// 12–25% larger than zlib on real captures (see ZSTD.md,
-    /// since replaced by the OPUS.md-removal follow-ups in ).
+    /// 12–25% larger than zlib on real captures.
     fn compress(&mut self, raw: &[u8]) -> Result<Vec<u8>, ZmbzError> {
         #[cfg(test)]
         {
@@ -475,7 +474,7 @@ impl ZmbzEncoder {
                 } else {
                     self.zstd_level
                 };
-                // P1: reuse the held context (same level every call on this
+                // Reuse the held context (same level every call on this
                 // encoder, so the context is exactly reusable).
                 if self.zstd_ctx.is_none() {
                     self.zstd_ctx = Some(
@@ -575,7 +574,7 @@ impl ZmbzEncoder {
     }
 
     /// The PNG-Sub decision: whichever of `plain` / `sub` compresses
-    /// smaller at [`SUB_TRIAL_ZSTD_LEVEL`] (ties keep `plain`). P11: the
+    /// smaller at [`SUB_TRIAL_ZSTD_LEVEL`] (ties keep `plain`). The
     /// trial only decides — the winner is compressed once, at the target
     /// level, as part of its GOP.
     fn smaller_after_trial(&mut self, plain: Vec<u8>, sub: Vec<u8>) -> Result<Vec<u8>, ZmbzError> {
@@ -672,7 +671,7 @@ impl ZmbzEncoder {
                     // (e.g. 8×1 with 16bpp 4×4 blocks) don't panic.
                     inner.push(OP_RAW);
                     blk.fill(0);
-                    // §3.2 / R.6: clip right edge for non-block-aligned widths.
+                    // Parser safety: clip right edge for non-block-aligned widths.
                     let row_bytes =
                         (self.bw as usize).min(self.width as usize - bx as usize) * self.bppb;
                     let full_row = (self.bw as usize) * self.bppb;
@@ -701,7 +700,7 @@ impl ZmbzEncoder {
             // match the new state — so subsequent deltas walk against
             // a correct reference.
             blk.fill(0);
-            // §3.2 / R.6: clip right edge for non-block-aligned widths.
+            // Parser safety: clip right edge for non-block-aligned widths.
             let row_bytes = (self.bw as usize).min(self.width as usize - bx as usize) * self.bppb;
             let full_row = (self.bw as usize) * self.bppb;
             for row in 0..self.bh as usize {
@@ -1061,7 +1060,7 @@ mod tests {
         ));
     }
 
-    /// P11: a GOP goes through the target-level compressor exactly once —
+    /// A GOP goes through the target-level compressor exactly once —
     /// no per-frame compress (→ decompress → recompress), and the keyframe's
     /// PNG-Sub trial runs at the fast trial level, not the target level.
     #[test]
@@ -1088,7 +1087,7 @@ mod tests {
         }
     }
 
-    // ── T.5b: empty raw_frames edge case ───────────────────────────────
+    // ── Empty raw_frames edge case ───────────────────────────────
     //
     // An empty frames slice passed to encode_gop_atomic_video must return
     // a clean ZmbzError::EmptyFrame — NOT panic on `raw_frames[0]` or any
@@ -1231,7 +1230,7 @@ mod tests {
     #[test]
     fn non_block_aligned_width_round_trips_without_panic() {
         // 10-wide × 4-tall frame, 8bpp (bw=8). The right-edge block clips
-        // to 2 columns. This panicked before R.6.
+        // to 2 columns. This used to panic before right-edge clipping.
         let w: u16 = 10;
         let h: u16 = 4;
         let mut palette = [0u8; 768];
@@ -1522,7 +1521,7 @@ mod tests {
         round_trip_resolution(384, 272, "384×272");
     }
 
-    // ── §6.15 SKIP-frame tests ────────────────────────────────────────
+    // ── SKIP-frame tests ────────────────────────────────────────
 
     #[test]
     fn encode_skip_frame_gop_atomic_round_trips_byte_identical() {
@@ -1613,7 +1612,7 @@ mod tests {
         // (NOT a skip-frame).
         f1[0..2].copy_from_slice(&0x07E0u16.to_le_bytes());
         f1[2..4].copy_from_slice(&0x07E0u16.to_le_bytes());
-        let f2 = f1.clone(); // identical to f1 → triggers §6.15 SKIP-frame.
+        let f2 = f1.clone(); // identical to f1 → triggers SKIP-frame.
 
         let mut enc = ZmbzEncoder::new(w, h, PixelFormat::Rgb565, CompressionType::Zlib);
         let stream = enc

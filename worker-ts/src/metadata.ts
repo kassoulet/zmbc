@@ -1,5 +1,5 @@
 // Descriptive-metadata validation shared by upload-complete and PATCH
-// /api/catalog/:key (S7). Without caps, a handful of videos with
+// /api/catalog/:key. Without caps, a handful of videos with
 // multi-megabyte descriptions made one public catalog page exceed the
 // isolate's memory, and PATCH bypassed even the title cap.
 

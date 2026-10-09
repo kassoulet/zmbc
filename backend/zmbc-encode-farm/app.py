@@ -33,7 +33,7 @@ from fastapi.staticfiles import StaticFiles
 # so a shared log pipeline (journald/vector/loki) can ingest every backend
 # component with one parser. All farm messages go through `log` — the
 # historical bare `print()` calls were converted to keep timestamps and
-# levels attached (PRC-02-010: farm health must be observable).
+# levels attached (farm health must be observable).
 logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(message)s")
 log = logging.getLogger("zmbc-encode-farm")
 
@@ -45,7 +45,7 @@ _last_config_warning: Optional[str] = None
 # Every catalog entry gets a stable `id` — `"<title-slug>-<4-hex>"` — used
 # as the web player's `#/watch?id=...` route key so links survive file
 # renames. The algorithm is shared with the web player (`entryId()` in
-# manifest.ts), zmbc-s3-presign, and catalog-sync: FNV-1a 32-bit over the
+# manifest.ts), zmbc-s3-presign, and the operator catalog tooling: FNV-1a 32-bit over the
 # url (low 16 bits) for uniqueness, plus a slug of the title for
 # readability. Deterministic per (title, url), so the stateless
 # /manifest.json rebuild keeps ids stable across regenerations.
@@ -1250,13 +1250,13 @@ def _collect_gop_report_data(zmbc_path: str) -> dict:
         inspect_bin = _resolve_inspect_binary()
         grid_avif = out.with_name(f"{out.stem}-thumbgrid.avif")
 
-        # ── b: render the thumbgrid AVIF (fixed 8-col geometry) ──
+        # ── Render the thumbgrid AVIF (fixed 8-col geometry) ──
         proc = subprocess.run(
             [inspect_bin, "thumbgrid", zmbc_path, "--output", str(grid_avif)],
             capture_output=True, text=True, timeout=120,
         )
         if proc.returncode == 0 and grid_avif.is_file():
-            # b: embed the grid as base64 so the report page is
+            # Embed the grid as base64 so the report page is
             # self-contained (no /lowres-stream/ fetch needed for hovers).
             # Sniff the magic bytes so the data-URL MIME stays correct even
             # if the generator ever falls back to PNG output.
@@ -1663,7 +1663,7 @@ async def worker_loop(state: AppState, config: dict, worker_id: str, task_type: 
         input_path = str(input_dir / filename)
         # The command templates are shell scripts (`avi-to-mkv.sh {input}`),
         # so the filename lands inside a shell string — quote it or a file
-        # named `x; rm -rf ~ .avi` would execute (see OPUS review H2).
+        # named `x; rm -rf ~ .avi` would execute.
         cmd = cmd_tpl.replace("{input}", shlex.quote(input_path))
         # AV1 also needs an output path
         if task_type == "av1":
@@ -1774,10 +1774,10 @@ async def worker_loop(state: AppState, config: dict, worker_id: str, task_type: 
                         try:
                             if out_path.is_file():
                                 state._write_video_metadata(str(out_path), prod_name, folder_name=out_path.parent.name)
-                                # stamp Pouët const fields into the .zmbc META chunk.
+                                # Stamp Pouët const fields into the .zmbc META chunk.
                                 if job.meta_confirmed:
                                     await _stamp_zmbc_meta_chunk(str(out_path), job.meta_confirmed)
-                                # b: per-GOP sizes + thumbgrid AVIF for the report plot.
+                                # Per-GOP sizes + thumbgrid AVIF for the report plot.
                                 # Guard with the shared in-flight set so the background
                                 # backfill loop doesn't duplicate this work.
                                 state.gop_backfill_inflight.add(str(out_path))
@@ -2324,7 +2324,7 @@ async def concat_worker_loop(
                 if concat_meta.get("output_size") and total_input:
                     concat_meta["compression_ratio"] = round(concat_meta["output_size"] / total_input, 4)
 
-                # b: per-GOP sizes + thumbgrid AVIF for the report plot.
+                # Per-GOP sizes + thumbgrid AVIF for the report plot.
                 # Guard with the shared in-flight set so the background
                 # backfill loop doesn't duplicate this work.
                 state.gop_backfill_inflight.add(str(output_path))
@@ -2394,7 +2394,7 @@ async def concat_worker_loop(
         # (catalog is updated inside write_report_json)
         if group.zmbc_state == "completed":
             state._write_video_metadata(str(output_path), prod_name, folder_name=prod_name)
-            # stamp Pouët const fields into the concat .zmbc META chunk.
+            # Stamp Pouët const fields into the concat .zmbc META chunk.
             pouet_meta = state._lookup_pouet_meta(prod_name)
             if pouet_meta:
                 await _stamp_zmbc_meta_chunk(str(output_path), pouet_meta)
@@ -2960,7 +2960,7 @@ def create_app(state: AppState, config: dict) -> FastAPI:
     )
 
     # ── Health / liveness ─────────────────────────────────────────────
-    # PRC-02-010: the farm must be observable like the presign relay
+    # The farm must be observable like the presign relay
     # (GET /health). Liveness is `status: ok`; the payload also carries
     # a cheap job/worker summary so a monitor can distinguish "up but
     # idle" from "stalled" (queued jobs with no active workers).

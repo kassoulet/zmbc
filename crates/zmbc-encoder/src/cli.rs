@@ -209,7 +209,7 @@ pub(crate) enum Commands {
         /// frame a keyframe. For the `--input` path this overrides the
         /// container keyframe flag with the same GOP pattern.
         ///
-        /// §E.7: the at-start index entry stores the per-GOP frame count as
+        /// The at-start index entry stores the per-GOP frame count as
         /// one byte, so GOPs are capped at 255 frames. Values above 255 are
         /// clamped (with a warning) rather than rejected.
         #[arg(long, value_name = "N", default_value = "0")]
@@ -276,7 +276,7 @@ pub(crate) enum Commands {
         #[arg(long, value_name = "PATH", num_args = 0..=1, default_missing_value = "")]
         thumbgrid: Option<String>,
 
-        /// Emit the §6.35 per-GOP framerate/audio metadata block on every GOP.
+        /// Emit the per-GOP framerate/audio metadata block on every GOP.
         #[arg(long)]
         per_gop_time_audio: bool,
 
@@ -300,7 +300,7 @@ pub(crate) enum Commands {
         #[arg(long)]
         no_per_gop_pal8_detect: bool,
 
-        /// disable per-GOP integer-zoom detection. Ambiguous DOS
+        /// Disable per-GOP integer-zoom detection. Ambiguous DOS
         /// resolutions (e.g. 640×400 = 2×320×200) are normally examined
         /// frame-by-frame per GOP and downscaled when a GOP's frames
         /// confirm an integer zoom. Pass this flag to keep every GOP at
@@ -349,7 +349,7 @@ pub(crate) enum Commands {
         #[arg(short, long)]
         input: String,
 
-        /// Print full per-GOP §6.35 time/audio mismatch details.
+        /// Print full per-GOP time/audio mismatch details.
         #[arg(long)]
         verbose: bool,
     },

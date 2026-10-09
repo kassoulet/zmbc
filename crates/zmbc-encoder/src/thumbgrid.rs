@@ -4,7 +4,7 @@
 //! `.zmbc` so the encode step alone produces all mandatory data:
 //!
 //! 1. **Per-GOP AVIF contact sheet** (`<stem>-thumbgrid.avif`) — one cell
-//!    per sampled GOP keyframe (the /format, matching
+//!    per sampled GOP keyframe (the same format as
 //!    `zmbc-inspect thumbgrid`): only the keyframe is decoded per GOP via
 //!    the keyframe early-stop (`decompress_prefix` of
 //!    `[0..keyframe_decompressed]` — no delta decoding), stretched to the
@@ -18,7 +18,7 @@
 //!    cell count from the manifest `gopCount` with the same stride
 //!    formula.
 //! 2. **Card thumbnail** (`<stem>.thumb.avif`) — the first keyframe
-//!    stretched to the fixed 4:3 poster (320×240, ), for browse-card
+//!    stretched to the fixed 4:3 poster (320×240), for browse-card
 //!    display (the farm's `{stem}.thumb.avif` convention).
 //!
 //! The encoder already depends on `ravif`/`rgb` and re-reads the output
@@ -47,7 +47,7 @@ const CELL_H: u32 = 120;
 /// (see [`grid_stride`]) so the sheet never exceeds 64 cells.
 const MAX_CELLS: u32 = 64;
 /// Card poster size — fixed 4:3 (320×240), matching the browse-card box
-///. The poster is the first keyframe stretched to fill it.
+/// The poster is the first keyframe stretched to fill it.
 pub(crate) const CARD_POSTER_W: u32 = 320;
 pub(crate) const CARD_POSTER_H: u32 = 240;
 
@@ -119,7 +119,7 @@ pub(crate) fn run_thumbgrid(input: &str, output: &str) -> Result<(), String> {
         let ContainerBlock::Gop(g) = block;
         let df = decode_keyframe(&header, &g, gop_index)?;
 
-        // stretch every keyframe to the fixed cell (160×120 = 4:3)
+        // Stretch every keyframe to the fixed cell (160×120 = 4:3)
         // so cells always fill the browse-card box — non-4:3 content is
         // slightly stretched (matching the 4:3 display convention), never
         // letterboxed. Mirrors `zmbc-inspect`'s `stretch_to_cell`.
@@ -256,7 +256,7 @@ fn decode_keyframe(
     g: &zmbc_core::GopBlock,
     gop_index: usize,
 ) -> Result<DecodedFrame, String> {
-    // keyframe early-stop: decompress only [0..keyframe_decompressed].
+    // Keyframe early-stop: decompress only [0..keyframe_decompressed].
     let prefix = decompress_prefix(
         &g.video.gop_video_payload,
         header.compression,
@@ -273,7 +273,7 @@ fn decode_keyframe(
     }
 
     // Decode exactly the keyframe (n_minus_one = 0 → one frame).
-    // /honor the GOP's own pixel format when the file
+    // Honor the GOP's own pixel format when the file
     // carries per-GOP formats (the header holds the greedy max).
     let gop_pf = g
         .gop_pixel_format
@@ -289,12 +289,12 @@ fn decode_keyframe(
 
 /// Stretch a GOP keyframe into a grid cell.
 ///
-/// (4:3 card matching): every cell is the keyframe stretched to the
+/// 4:3 card matching: every cell is the keyframe stretched to the
 /// fixed cell size (160×120 = 4:3), so cells always fill the browse-card
 /// box regardless of the source's aspect ratio. Non-4:3 content appears
 /// slightly stretched (the 4:3 display convention) and is never
 /// letterboxed. Mirrors `zmbc-inspect`'s `stretch_to_cell`. The shared
-/// bilinear resampler replaces the old
+/// bilinear resampler (`zmbc-core`) replaces the old
 /// nearest-neighbour downscale: it blends instead of dropping source
 /// rows, so fine detail no longer aliases.
 fn stretch_to_cell(rgba: &[u8], width: u32, height: u32, cell_w: u32, cell_h: u32) -> Vec<u8> {
@@ -303,7 +303,7 @@ fn stretch_to_cell(rgba: &[u8], width: u32, height: u32, cell_w: u32, cell_h: u3
 
 /// Stretch a decoded frame into the fixed 4:3 card poster (320×240).
 ///
-/// (4:3 card matching): the poster is the first keyframe stretched
+/// 4:3 card matching: the poster is the first keyframe stretched
 /// to the fixed 4:3 size so it fills the browse-card box like a grid cell,
 /// regardless of the source's aspect ratio. Non-4:3 content appears
 /// slightly stretched (the 4:3 display convention), never letterboxed.
@@ -329,7 +329,7 @@ mod tests {
     /// Build an N-GOP chunked fixture where each GOP's frames have a
     /// deterministic vertical colour gradient (so keyframe pixels are
     /// meaningful and downscale is exercised). `with_footer` writes the
-    /// §E.7 at-start ZIDX chunk; `false` produces an index-less file
+    /// at-start ZIDX chunk; `false` produces an index-less file
     /// (the `--no-footer-index` layout) for the card fallback test.
     fn build_gop_fixture(gop_count: u8, with_footer: bool) -> Vec<u8> {
         let width: u16 = 16;
@@ -397,7 +397,7 @@ mod tests {
         write_chunk(&mut buf, b"ZMBC", &header_content).unwrap();
 
         if with_footer {
-            // §E.7 at-start ZIDX: u32 count + 5-byte entries.
+            // At-start ZIDX: u32 count + 5-byte entries.
             let mut zidx_content = Vec::with_capacity(
                 ZIDX_AT_START_COUNT_SIZE + gop_count as usize * INDEX_ENTRY_SIZE_AT_START,
             );
@@ -680,7 +680,7 @@ mod tests {
             px(80, 80)
         );
         // Bilinear keeps the step edge at the same row NN put it (geometry
-        // preservation, ) — the anti-aliasing win shows on periodic
+        // preservation) — the anti-aliasing win shows on periodic
         // content instead (covered in `zmbc-core` resample tests).
         let first_blue = (0..120)
             .find(|&y| blue(&px(80, y)))
@@ -740,7 +740,7 @@ mod tests {
             px(120, 60)
         );
         // Bilinear keeps the step edge at the same column NN put it
-        // (geometry preservation, ).
+        // (geometry preservation).
         let first_blue = (0..160)
             .find(|&x| blue(&px(x, 60)))
             .expect("right half must be blue");

@@ -44,7 +44,7 @@
  *     all 128 frames of GOP 2).
  *   - hybrid (`astral_blur_004_hybrid.zmbc`, 255-frame interval with
  *     `--force-keyframe 715 1430 2145` re-aligning the keyframes to the
- *     4×-loop boundaries; §E.7 interval restart means the SAME 12
+ *     4×-loop boundaries; the keyframe-interval restart means the SAME 12
  *     keyframes, ~free): within 590 → 520 (GOP 510..714, 10 frames);
  *     full 990 → 969 (GOP 715..969, all 255 frames — worst case
  *     unchanged); boundary 740 → 720 (GOP 715..969, re-decodes
@@ -211,7 +211,7 @@ async function measureBackwardScrub(
 }
 
 for (const fx of FIXTURES) {
-  test.describe(`backward-scrub-within-a-GOP latency`, () => {
+  test.describe(`backward-scrub-within-a-GOP latency (sliding-window trade-off, ${fx.label})`, () => {
     test("reopens + re-decodes the containing GOP with bounded latency", async ({
       page,
     }) => {

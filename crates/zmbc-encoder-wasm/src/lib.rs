@@ -22,7 +22,7 @@ impl AudioCodecType {
     pub fn flac() -> u8 {
         0
     }
-    /// Opus — raw §6.35 packets pre-encoded by the browser's AudioEncoder.
+    /// Opus — raw packets pre-encoded by the browser's AudioEncoder.
     pub fn opus() -> u8 {
         1
     }
@@ -131,9 +131,9 @@ fn audio_codec_from_mode(mode: u8) -> Result<CoreAudioCodec, JsValue> {
 ///   (base64) and per-packet byte lengths. Required (non-null) when
 ///   `audio_codec` is 1; ignored otherwise.
 ///
-/// The per-GOP sample spans must exactly tile the R.8 audio timeline and
+/// The per-GOP sample spans must exactly tile the audio timeline and
 /// the packet tables must be sized with
-/// `ceil((samples + preSkip) / 960)` (see `OPUS.md`); violations reject the
+/// `ceil((samples + preSkip) / 960)` (see `docs/FORMAT.md`); violations reject the
 /// encode with a descriptive error rather than writing a broken file.
 #[allow(clippy::too_many_arguments)]
 #[wasm_bindgen]
@@ -483,13 +483,13 @@ fn encode_avi_impl(
         }
     };
 
-    // parse metadata JSON into key-value pairs.
+    // Parse metadata JSON into key-value pairs.
     let metadata = match metadata_json {
         Some(ref json) if !json.is_empty() => parse_metadata_from_json(json)?,
         _ => Vec::new(),
     };
 
-    // D4 (OPUS.md 2026-09-28): the §E.7 index stores frame_count as u8 —
+    // The ZIDX index stores frame_count as u8 —
     // a GOP size above 255 silently saturated the index, corrupting seek
     // targets and audio placement. Clamp to the representable range.
     let gop_size = if gop_size == 0 {
@@ -901,7 +901,7 @@ mod tests {
         // Verify it's a valid .zmbc: starts with ZMBC magic
         assert_eq!(&zmbc[0..4], b"ZMBC");
 
-        // Verify header fields
+        // Verify header fields (use read_auto for chunked format)
         let header = zmbc_core::ZmbcHeader::read_auto(&zmbc).unwrap();
         assert_eq!(header.width, 4);
         assert_eq!(header.height, 1);
@@ -1089,7 +1089,7 @@ mod tests {
                 .unwrap_or_else(|e| panic!("[{fmt_name}] encode failed: {e}"));
             assert!(!zmbc.is_empty(), "[{fmt_name}] output should not be empty");
 
-            // Verify output pixel format comes from STREAM, not header
+            // Verify output pixel format comes from STREAM, not header (read_auto for chunked)
             let header = zmbc_core::ZmbcHeader::read_auto(&zmbc).unwrap();
             assert_eq!(
                 header.pixel_format,
@@ -1103,7 +1103,7 @@ mod tests {
         }
     }
 
-    // ── chunked-format fixture tests ──────────────────────────────
+    // ── Chunked-format fixture tests ────────────────────────────────────
 
     /// Verify the ZMBC chunk wrapper has correct fourcc, content length,
     /// and the MAGIC bytes at the start of the content.
@@ -1119,7 +1119,7 @@ mod tests {
         };
         let zmbc = crate::encoder::encode_avi(&avi, &opts, None).unwrap();
 
-        // first 44 bytes are the ZMBC chunk wrapper
+        // First 44 bytes are the ZMBC chunk wrapper
         let chunk_header_size = zmbc_core::chunk::CHUNK_HEADER_SIZE; // 12
         assert!(zmbc.len() >= chunk_header_size + 32);
 
@@ -1145,8 +1145,8 @@ mod tests {
         assert_eq!(header.height, 1);
     }
 
-    /// Verify each GOP block is wrapped in a "GOP\0" fourcc chunk (§E.7:
-    /// the ZIDX chunk sits right after the header, GOPs follow it).
+    /// Verify each GOP block is wrapped in a "GOP\0" fourcc chunk (the
+    /// ZIDX chunk sits right after the header, GOPs follow it).
     #[test]
     fn test_encode_avi_gop_chunk_fourcc() {
         use crate::encoder::EncodeOptions;
@@ -1212,7 +1212,7 @@ mod tests {
         };
         let zmbc = crate::encoder::encode_avi(&avi, &opts, None).unwrap();
 
-        // §E.7: the ZIDX chunk always sits right after the ZMBC header chunk.
+        // The ZIDX chunk always sits right after the ZMBC header chunk.
         let zidx_pos = zmbc_core::FIRST_GOP_OFFSET as usize;
         assert_eq!(
             &zmbc[zidx_pos..zidx_pos + 4],
@@ -1247,7 +1247,7 @@ mod tests {
             zmbc[content_start + 3],
         ]);
         assert!(entry_count >= 1, "at least one GOP entry");
-        // §E.7: the reservation is EXACT (the encoder counts total_frames in
+        // The reservation is EXACT (the encoder counts total_frames in
         // pass 1, GOPs seal only when full / on the last frame), so the chunk
         // length must be exactly the count prefix + 5 bytes × entry_count —
         // no zero padding, no per-frame worst-case slack.
@@ -1368,7 +1368,7 @@ mod tests {
         assert_eq!(header.pixel_format, zmbc_core::PixelFormat::Pal8);
     }
 
-    // ── per-GOP integer-zoom (WASM parity) ──────────────────────
+    // ── Per-GOP integer-zoom (WASM parity) ────────────────────────────
     // The web encoder must decide an ambiguous DOS resolution (640×400 —
     // native, or a 2× capture of 320×200?) PER GOP from ALL of that GOP's
     // frames at encode time — NOT from a probe-time sample of ~5/6 of the

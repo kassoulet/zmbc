@@ -15,7 +15,7 @@ import { fileURLToPath } from "node:url";
 const FIXTURE_BYTES = readFileSync(
   fileURLToPath(new URL("./fixtures/tiny_opus_8gops.zmbc", import.meta.url)),
 );
-// The mocked hosts are outside the app's CSP connect-src (F3).
+// The mocked hosts are outside the app's CSP connect-src.
 test.use({ bypassCSP: true });
 
 const KEY = "lowres-stream/u/user_x/abc-tiny_opus_8gops.zmbc";

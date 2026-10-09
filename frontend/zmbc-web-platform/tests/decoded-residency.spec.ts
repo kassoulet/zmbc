@@ -5,7 +5,7 @@
  *
  * The sliding-window decoder holds at most `WINDOW_FRAMES` (16)
  * decoded frames at once, so decoded RGBA residency is structurally
- * independent of GOP length. The pre-path accumulated a whole GOP per
+ * independent of GOP length. The earlier whole-GOP path accumulated a whole GOP per
  * queue: at 800×600, 255 frames/GOP ≈ **466.9 MiB** measured. This spec
  * plays a genuine 800×600 capture and asserts the F1 overlay's
  * "Decoded buf." row — `Decoder.decodedQueueBytes` — stays at the window
@@ -21,11 +21,11 @@
  *          -map 0 -c copy videos/astral_blur_004_x4.mkv
  *   cargo run -p zmbc-encoder --release -- encode --from-video \
  *          videos/astral_blur_004_x4.mkv -o \
- *          ../lowres-platform/catalog-sync/data/media/astral_blur_004.zmbc
+ *          <catalog media dir>/astral_blur_004.zmbc
  *
  * Surface note: `decodedQueueBytes` sums only the main-thread window
  * (`_window`), whose structural maximum is `WINDOW_FRAMES × frame size`
- * = 16 × 1.83 MiB ≈ **29 MiB** at 800×600. The §7 structural estimate
+ * = 16 × 1.83 MiB ≈ **29 MiB** at 800×600. The PERF.md §7 structural estimate
  * (~75 MiB) additionally counts transients no single getter surfaces (the
  * worker response in flight, the wasm `stream_next_batch` scratch buffer,
  * the evicted-buffer hand-back queue). The overlay row is exactly the
@@ -59,7 +59,7 @@ const SAMPLE_INTERVAL_MS = 2_000;
 /** Residency assertion ceiling (MiB). See the surface note above. */
 const RESIDENCY_MAX_MB = 60;
 
-test.describe("decoded residency", () => {
+test.describe("decoded residency (window bound)", () => {
   test("stays at the window size, not the whole-GOP 467 MB figure", async ({
     page,
   }) => {

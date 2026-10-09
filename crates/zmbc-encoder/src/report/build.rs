@@ -155,14 +155,14 @@ pub fn build_context(
         stream_crc32c,
         stream_crc_verified,
         mean_gop_size_bytes,
-        // KF/DF split is not on disk in the post-O.9b per-GOP-atomic
+        // KF/DF split is not on disk in the per-GOP-atomic
         // format (the GOPBlock concatenates K frames and re-compresses
         // with one shared zlib/zstd dictionary). Honest report: N/A.
         mean_kf_size_bytes: None,
         mean_df_size_bytes: None,
         per_gop_stats,
         // Display aspect ratio: always populated from the parsed
-        // header (T.8 closed enum, validated at header read time).
+        // header (closed enum, validated at header read time).
         display_aspect_ratio: header.display_aspect_ratio,
         memory_estimate,
         // Metadata size: not yet exposed through SeekableZmbcReader; 0 is
@@ -214,12 +214,12 @@ pub fn build_context(
         conversion,
         snapshots,
         thumbgrid,
-        // encode-time zoom decisions are injected by the encode
+        // Encode-time zoom decisions are injected by the encode
         // paths that ran the per-GOP vote (streaming.rs); a report built
         // purely from the file cannot reconstruct them, so the Per-GOP
         // Zoom column shows an em-dash for every row here.
         per_gop_zoom: Vec::new(),
-        // §E.7: encode-time ZIDX compaction is injected by the encode path
+        // Encode-time ZIDX compaction is injected by the encode path
         // that ran the reservation (streaming.rs); a report built purely
         // from the file cannot know it, so no note is rendered.
         zidx_compaction_bytes: None,
@@ -256,7 +256,7 @@ pub fn build_thumbgrid(zmbc_path: &Path) -> Result<Option<ReportThumbGrid>, Stri
     {
         let ContainerBlock::Gop(g) = block;
 
-        // keyframe early-stop: decompress only [0..keyframe_decompressed].
+        // Keyframe early-stop: decompress only [0..keyframe_decompressed].
         let prefix = decompress_prefix(
             &g.video.gop_video_payload,
             header.compression,

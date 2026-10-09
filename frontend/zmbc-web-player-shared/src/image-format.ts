@@ -5,8 +5,6 @@
  * (solid colours, sharp edges, limited palette). We detect browser
  * support at module load time and fall back to PNG when AVIF is not
  * available (e.g. Safari, older browsers).
- *
- * §C.3 in ROADMAP.md tracks the broader AVIF migration.
  */
 
 /** Whether the runtime supports `canvas.toDataURL("image/avif")`. */
@@ -14,7 +12,7 @@ let _avifSupported: boolean | null = null;
 
 /** Quality setting for lossy AVIF (0–1). 0.95 keeps thumbnails
  *  artefact-free at 2× DPI while staying a fraction of the PNG size
- *  (matches the server-side AVIF bump to 95, render). */
+ *  (matches the server-side AVIF quality of 95). */
 const AVIF_QUALITY = 0.95;
 
 /**

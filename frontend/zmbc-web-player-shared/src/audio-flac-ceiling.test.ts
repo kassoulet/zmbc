@@ -1,5 +1,5 @@
 /**
- * D9: `flacExceedsGopCeiling` — a raw FLAC GOP's STREAMINFO total-samples
+ * `flacExceedsGopCeiling` — a raw FLAC GOP's STREAMINFO total-samples
  * field is checked before `decodeAudioData` is asked to allocate it.
  */
 import { describe, it, expect } from "vitest";

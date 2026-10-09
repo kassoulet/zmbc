@@ -1,4 +1,4 @@
-//! End-to-end regression test for ROADMAP — the Opus `verify` bug.
+//! End-to-end regression test for the Opus `verify` bug.
 //!
 //! Prior to the fix, `zmbc-encoder verify -i` was rejecting every GOP of
 //! any Opus-encoded `.zmbc` with "audio decode (FLAC magic / size)
@@ -225,7 +225,7 @@ fn e2e_verify_opus_codec_passes() {
     // Hedge against a fixture-audio regression: if the source has no
     // audio, the encoder would silently emit a video-only `.zmbc`
     // (audio_codec=None) and the verify walk would pass trivially —
-    // the test would green-light a re-introduction of the pre-
+    // the test would green-light a re-introduction of the old
     // bug. Mirror `e2e_opus_audio_pipeline.rs::probe_audio_params` so
     // we skip cleanly when audio is absent rather than passing for
     // the wrong reason.
@@ -294,7 +294,7 @@ fn e2e_verify_opus_codec_passes() {
     assert!(
         ok,
         "zmbc-encoder verify exited non-zero on an Opus-encoded .zmbc; \
-         the pre-bug would fail this assertion. See stdout/stderr \
+         the old codec-unaware verify bug would fail this assertion. See stdout/stderr \
          above for the per-block walk."
     );
 
@@ -305,7 +305,7 @@ fn e2e_verify_opus_codec_passes() {
         assert!(
             !line.contains("[FAIL]"),
             "verify reported a [FAIL] block on an Opus-encoded .zmbc: \
-             {line}\nThis is the pre-regression — fix has been lost \
+             {line}\nThis is the old codec-unaware verify regression — fix has been lost \
              or audio_codec branch regressed."
         );
     }
@@ -326,7 +326,7 @@ fn e2e_verify_opus_codec_passes() {
     assert!(
         !stdout.contains("FLAC magic") && !stderr.contains("FLAC magic"),
         "stale 'FLAC magic' text appears in verify output even though \
-         header.audio_codec=Opus; the fix has regressed. \
+         header.audio_codec=Opus; the codec-aware verify fix has regressed. \
          stdout:\n{stdout}\nstderr:\n{stderr}"
     );
 

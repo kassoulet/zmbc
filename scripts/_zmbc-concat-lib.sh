@@ -1,9 +1,7 @@
 #!/usr/bin/env bash
-# scripts/_zmbc-concat-lib.sh — pure-bash library sourced from both
-# `scripts/zmbc-concat.sh` (the orchestrator) and
-# `tests/zmbc-concat_grouping.bats` (the regression suite).
-# Keeping the three pure functions here lets the bats tests pin the
-# orchestrator's actual behavior (no copy-paste drift in setup()).
+# scripts/_zmbc-concat-lib.sh — pure-bash library sourced by
+# `scripts/zmbc-concat.sh` (the orchestrator). Keeping the three pure
+# functions here lets them be sourced and tested in isolation.
 #
 # Public API:
 #   spec_key      <pix_fmt> <w×h> <fr> <has_audio> <ac> <sr> <ch>

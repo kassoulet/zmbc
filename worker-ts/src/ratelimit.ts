@@ -1,4 +1,4 @@
-// Edge rate limiting (W15, OPUS.md 2026-09-28).
+// Edge rate limiting.
 //
 // The D1-backed limiter (`rate_limits` table) was the wrong tool for hot
 // paths: every public catalog GET paid a D1 WRITE (Free plan: 100k rows
@@ -20,7 +20,7 @@
 
 import { Env } from './utils';
 
-/** wrangler.toml [[ratelimits]] bindings, one per policy (S6). */
+/** wrangler.toml [[ratelimits]] bindings, one per policy. */
 export type Limiter = 'RATE_LIMITER' | 'LOGIN_LIMITER' | 'UPLOAD_LIMITER' | 'REGISTER_LIMITER';
 
 interface LimitResult {
@@ -35,8 +35,8 @@ interface LimitResult {
  * @param limit max calls allowed within `periodSecs`
  * @param periodSecs 10 or 60 for the binding; any value for the dev fallback
  * @param bindingName which edge binding enforces it. A binding's limit and
- *   period are fixed in wrangler.toml and `limit()` ignores per-call values
- *   (S6), so each policy needs its own binding — `limit`/`periodSecs` here
+ *   period are fixed in wrangler.toml and `limit()` ignores per-call values,
+ *   so each policy needs its own binding — `limit`/`periodSecs` here
  *   must match that binding's config (they drive only the dev fallback).
  */
 export async function rateLimit(
@@ -54,7 +54,7 @@ export async function rateLimit(
       const res = await binding.limit({ key });
       return res.success !== false;
     } catch {
-      // W15 lesson learned in reverse: an edge-limiter error must not take
+      // The D1 limiter's lesson in reverse: an edge-limiter error must not take
       // the route down. Auth still gates everything mutating; a transient
       // binding failure fails OPEN here (the D1 limiter below was the
       // fail-closed-for-everyone one).

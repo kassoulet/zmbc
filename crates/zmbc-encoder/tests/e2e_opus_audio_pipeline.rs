@@ -2,9 +2,9 @@
 //!
 //! Encodes a fixture with `--audio-codec opus`, then opens the `.zmbc` via
 //! `SeekableZmbcReader`, walks every GopBlock, and decodes the Opus audio
-//! through the same raw-packet (§6.35) decode path the player and wasm
+//! through the same raw-packet decode path the player and wasm
 //! decoder use — `pre_skip` discarded once from the accumulated decoded
-//! stream, then per-frame R.8 sample counts carved out (Opus is
+//! stream, then per-frame sample counts carved out (Opus is
 //! stream-delayed, so frames bleed across packet boundaries).
 //! Decoded PCM is compared against an ffmpeg source-PCM reference at the
 //! canonical Opus decode rate (48000 Hz): sample counts are verified and
@@ -19,7 +19,7 @@
 //! stream, never the source rate (`effective_audio_sample_rate`); the
 //! source rate is a separate quantity that only the encode path sees.
 //! Both the test and the player's `new_opus` decode at that canonical rate.
-//! Conflating the two is — see `e2e_from_zmbc_recompress.rs`.
+//! Conflating the two was a real bug — see `e2e_from_zmbc_recompress.rs`.
 //!
 //! The test skips cleanly when ffmpeg/ffprobe/cargo/libopus are missing or
 //! the fixture is absent — no CI dependency on external tools beyond what
@@ -221,7 +221,7 @@ const OPUS_DECODE_RATE: u32 = 48000;
 // ── Encode the fixture ──────────────────────────────────────────────────
 
 /// `keyframe_interval` forces several GOPs out of a short clip. That matters:
-/// with one GOP every `gop_start_frame` is 0, so the R.8 math is only ever
+/// with one GOP every `gop_start_frame` is 0, so the sample math is only ever
 /// evaluated at the origin and a decoder using GOP-*relative* frame indices
 /// instead of absolute ones would pass. Multiple GOPs put real offsets in play.
 fn run_encoder_pack_opus(
@@ -306,7 +306,7 @@ fn decode_all_opus_audio(path: &Path, channels: u8, ch_cfg: OpusChannels) -> Vec
         let op = g
             .opus_packets
             .as_ref()
-            .expect("Opus GOP must carry its §6.35 table");
+            .expect("Opus GOP must carry its packet table");
         out.extend(
             decode_raw_opus(&d, op, OPUS_DECODE_RATE, ch_cfg, channels)
                 .unwrap_or_else(|e| panic!("oracle decode: {e}")),
@@ -320,7 +320,7 @@ fn decode_all_opus_audio(path: &Path, channels: u8, ch_cfg: OpusChannels) -> Vec
 /// Reference Opus GOP decode, written independently of the shipping decoders
 /// on purpose: an oracle that shares their code cannot disagree with them.
 ///
-/// §6.35 fixed-packet layout: concatenate every packet's output with one
+/// Fixed-packet layout: concatenate every packet's output with one
 /// decoder, drop `pre_skip` **once** from the stream head (Opus is
 /// stream-delayed), then truncate to the table's `gop_audio_samples`.
 fn decode_raw_opus(
@@ -521,7 +521,7 @@ fn round_trip_at(force_framerate: Option<&str>) {
     // XRGB8888 end to end.
     clip.args(["-vf", "scale=640:480"]);
     // Re-time the clip when asked: `-r` on the output changes the container
-    // framerate, so the R.8 samples-per-frame stops being a whole packet.
+    // framerate, so the samples-per-frame stops being a whole packet.
     if let Some(rate) = force_framerate {
         clip.args(["-r", rate]);
     }
@@ -587,7 +587,7 @@ fn round_trip_at(force_framerate: Option<&str>) {
         audio_block_count += 1;
 
         let cap = g.audio.gop_audio_uncompressed as usize;
-        // §R.9: encoder output stores the raw packets verbatim
+        // Encoder output stores the raw packets verbatim
         // (FLAG_AUDIO_PAYLOAD_RAW set) — `decompress_audio` passes them
         // through; legacy files decompress.
         let decompressed = zmbc_core::decompress_audio(
@@ -600,11 +600,11 @@ fn round_trip_at(force_framerate: Option<&str>) {
             panic!("GOP {gop_count}: decompress failed ({compression:?}, cap={cap}): {e}")
         });
 
-        // §6.35: every Opus GOP must carry the packet table.
+        // Every Opus GOP must carry the packet table.
         let op = g
             .opus_packets
             .as_ref()
-            .unwrap_or_else(|| panic!("GOP {gop_count}: Opus audio without §6.35 packet table"));
+            .unwrap_or_else(|| panic!("GOP {gop_count}: Opus audio without a packet table"));
         // Packets are a fixed 20 ms, so the count follows from the sample count
         // and the pre_skip the decoder drops — deliberately unrelated to
         // frame_count. Stated as arithmetic, not as a call to the helper the
@@ -615,7 +615,7 @@ fn round_trip_at(force_framerate: Option<&str>) {
             (op.gop_audio_samples as usize + op.pre_skip as usize).div_ceil(960),
             "GOP {gop_count}: packet count must cover the declared span plus pre_skip"
         );
-        // The declared span must be the R.8 window for this GOP's frames at the
+        // The declared span must be the timeline window for this GOP's frames at the
         // header framerate — that is the slot the player schedules for it, so a
         // mismatch is a gap or overlap at this boundary.
         let expected_span = zmbc_core::cumulative_samples(
@@ -654,7 +654,7 @@ fn round_trip_at(force_framerate: Option<&str>) {
     assert!(
         gop_count > 1,
         "the clip must split into several GOPs ({gop_count} found) — with one GOP \
-         every gop_start_frame is 0 and the absolute-frame R.8 math is untested"
+         every gop_start_frame is 0 and the absolute-frame sample math is untested"
     );
     assert!(audio_block_count > 0, "at least one GOP must carry audio");
     let total_decoded_samples = all_decoded.len();
@@ -668,7 +668,7 @@ fn round_trip_at(force_framerate: Option<&str>) {
         extract_source_pcm(&clipped_path, OPUS_DECODE_RATE).expect("extract source PCM");
     let src_len = source_pcm.len();
 
-    // Sample counts: the decoded GOP PCM must fill the EXACT R.8 video
+    // Sample counts: the decoded GOP PCM must fill the EXACT video
     // window — `ENCODE_WINDOW_FRAMES` frames at the header framerate,
     // `floor((n+1)·R) − floor(n·R)` per frame at the canonical 48 kHz
     // Opus rate. Every frame gets its precise audio slot (pre_skip
@@ -681,7 +681,7 @@ fn round_trip_at(force_framerate: Option<&str>) {
     ) * channels as usize;
     assert_eq!(
         total_decoded_samples, expected_samples,
-        "decoded PCM must fill the exact R.8 window: {total_decoded_samples} vs \
+        "decoded PCM must fill the exact timeline window: {total_decoded_samples} vs \
          expected {expected_samples} ({} frames @ {}) ",
         ENCODE_WINDOW_FRAMES, header.framerate
     );

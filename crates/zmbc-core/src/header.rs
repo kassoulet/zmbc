@@ -16,11 +16,11 @@ pub const MAGIC: [u8; 4] = *b"ZMBC";
 /// Current file-format version encoded as a little-endian u16.
 ///
 /// Byte layout is `[0x01, 0x00]` → u16 LE value `1` = version 1.
-/// SPEC §3.1 mandates `Version` stays at 1 — there are no
+/// The format spec mandates `Version` stays at 1 — there are no
 /// back-compatibility shims for older `.zmbc` files.
 pub const VERSION: u16 = 1;
 
-/// Size of the fixed ZMBC header in bytes (SPEC §3.1).
+/// Size of the fixed ZMBC header in bytes.
 ///
 /// Layout, 36-byte total:
 ///
@@ -52,34 +52,34 @@ pub const HEADER_SIZE: usize = 36;
 pub const FIRST_GOP_OFFSET: u64 =
     (crate::chunk::CHUNK_HEADER_SIZE as u64) + (HEADER_SIZE as u64 - MAGIC.len() as u64);
 
-/// Header flag bit 2 — per-GOP variant data is present in this file
+/// Header flag bit 2: per-GOP variant data is present in this file
 /// (e.g. multi-resolution via `--multi-res`, per-GOP framerate/audio via
-/// §6.35). Decoders can check this bit in O(1) at header read time to
+/// the per-GOP time/audio block). Decoders can check this bit in O(1) at header read time to
 /// determine whether per-GOP dimensions/framerates/audio params may vary
 /// across GOPs, without walking every GOP block. See
 /// [`HeaderFlags::has_per_gop_variants`] for the OR-disjunction that also
-/// catches §6.35 bits 3/4.
+/// catches bits 3/4.
 pub const FLAG_HAS_PER_GOP_VARIANTS: u8 = 0x04;
 
-/// Header flag bit 3 — §6.35: this GOP's `GopTimeAudio` block carries
+/// Header flag bit 3: this GOP's `GopTimeAudio` block carries
 /// meaningful per-GOP framerate values, audited by `verify`. See
 /// [`HeaderFlags::has_per_gop_time_audio_block`] for the disjunction
 /// with [`FLAG_PER_GOP_AUDIO`] that governs whether the 15-byte block
 /// is present on disk at all.
 pub const FLAG_PER_GOP_FRAMERATE: u8 = 0x08;
 
-/// Header flag bit 4 — §6.35: this GOP's `GopTimeAudio` block carries
+/// Header flag bit 4: this GOP's `GopTimeAudio` block carries
 /// meaningful per-GOP audio parameters, audited by `verify`. See
 /// [`HeaderFlags::has_per_gop_time_audio_block`].
 pub const FLAG_PER_GOP_AUDIO: u8 = 0x10;
 
-/// Header flag bit 5 — per-GOP pixel format. When set, each GOP
+/// Header flag bit 5: per-GOP pixel format. When set, each GOP
 /// lead-in carries a 1-byte `gop_pixel_format` after `gop_par`, holding
 /// the `PixelFormat` byte for that GOP's video payload. When clear, all
 /// GOPs use the header's global `pixel_format`.
 pub const FLAG_PER_GOP_PIXEL_FORMAT: u8 = 0x20;
 
-/// §E.7 canonical layout: the ZIDX index chunk sits **immediately after the
+/// Canonical layout: the ZIDX index chunk sits **immediately after the
 /// ZMBC header chunk** (at file offset [`FIRST_GOP_OFFSET`]). This is the
 /// only layout — there is no at-EOF legacy and no flag selects it.
 ///
@@ -100,19 +100,19 @@ pub const FLAG_PER_GOP_PIXEL_FORMAT: u8 = 0x20;
 /// Readers detect the layout by peeking the chunk fourcc at
 /// [`FIRST_GOP_OFFSET`]: `"ZIDX"` → index present; `"GOP\0"` (or any other
 /// fourcc) → no index (e.g. files encoded with `--no-footer-index`).
-/// Header flag bit 6 — §R.9: GOP audio payloads are stored **raw**.
+/// Header flag bit 6: GOP audio payloads are stored **raw**.
 ///
 /// When set, every GOP's `gop_audio_payload` is the codec's native
 /// stream verbatim: one continuous FLAC stream for `AudioCodec::Flac`
-/// or the concatenated raw §6.35 Opus packets for `AudioCodec::Opus`
+/// or the concatenated raw Opus packets for `AudioCodec::Opus`
 /// (and raw s16le PCM for `AudioCodec::Pcm`). No zlib/zstd wrapper is
 /// applied — FLAC/Opus are already entropy-coded, so the container
 /// compression buys ~1% or less on them while costing a decode pass.
 ///
-/// When clear (legacy files, and all files written before §R.9), the
+/// When clear (legacy files), the
 /// payload is wrapped in the container's zlib/zstd [`CompressionType`]
 /// exactly like the GOP video stream — decoders must decompress first.
-/// Decoders that predate §R.9 cannot read raw-audio files, so the flag
+/// Decoders that predate raw audio storage cannot read raw-audio files, so the flag
 /// is the format's backward-compat gate: writers set it, readers branch
 /// on it, and old files keep working unchanged.
 pub const FLAG_AUDIO_PAYLOAD_RAW: u8 = 0x40;
@@ -133,12 +133,12 @@ pub const PAR_4_3: u8 = 0x01;
 /// safe on all targets.
 pub const MAX_DIMENSION: u16 = 8192;
 
-/// D9: absolute per-GOP audio span ceiling, in seconds.
+/// Absolute per-GOP audio span ceiling, in seconds.
 pub const MAX_GOP_AUDIO_SECONDS: u64 = 30;
 
 // ── PixelFormat ───────────────────────────────────────────────────────────
 
-/// Self-describing pixel format codes (SPEC §3.1 `0x0A`).
+/// Self-describing pixel format codes (header byte `0x0A`).
 ///
 /// The format byte is the source of truth for every consumer — no
 /// decoder reads `bpp` from a CLI flag or a filename heuristic.
@@ -292,7 +292,7 @@ impl Framerate {
     }
 
     /// Returns Err if `num == 0 || den == 0` (illegal framerate) or if the
-    /// framerate is outside the normative range 1 ≤ num/den ≤ 1000 (D2/D9).
+    /// framerate is outside the normative range 1 ≤ num/den ≤ 1000.
     pub fn validate(self) -> Result<(), ZmbzError> {
         if self.num == 0 || self.den == 0 {
             return Err(ZmbzError::InvalidFramerate {
@@ -300,7 +300,7 @@ impl Framerate {
                 den: self.den,
             });
         }
-        // D2/D9: normative framerate range 1 ≤ num/den ≤ 1000
+        // Normative framerate range 1 ≤ num/den ≤ 1000
         let hz = self.hz();
         if !(1.0..=1000.0).contains(&hz) {
             return Err(ZmbzError::InvalidFramerate {
@@ -336,7 +336,7 @@ impl HeaderFlags {
         self.0
     }
     /// The ZIDX index chunk is detected by peeking the chunk fourcc at
-    /// [`FIRST_GOP_OFFSET`] — the index is always at-start (§E.7), so there
+    /// [`FIRST_GOP_OFFSET`] — the index is always at-start, so there
     /// is no footer-presence flag.
     pub fn has_per_gop_framerate(self) -> bool {
         (self.0 & FLAG_PER_GOP_FRAMERATE) != 0
@@ -364,9 +364,9 @@ impl HeaderFlags {
     ///   by the encoder when `--multi-res` produces per-GOP dims differing
     ///   from the header.
     /// - Bits 3/4 (`FLAG_PER_GOP_FRAMERATE` / `FLAG_PER_GOP_AUDIO`) also
-    ///   imply per-GOP variant data is present (§6.35).
+    ///   imply per-GOP variant data is present (per-GOP time/audio block).
     /// - Bit 5 (`FLAG_PER_GOP_PIXEL_FORMAT`) also implies per-GOP variant
-    ///   data is present.
+    ///   data is present (per-GOP pixel format).
     pub fn has_per_gop_variants(self) -> bool {
         (self.0 & FLAG_HAS_PER_GOP_VARIANTS) != 0
             || self.has_per_gop_framerate()
@@ -380,7 +380,7 @@ impl HeaderFlags {
             Self(self.0 & !FLAG_HAS_PER_GOP_VARIANTS)
         }
     }
-    /// §6.35 interpretation (A): the 15-byte [`crate::gop_block::GopTimeAudio`]
+    /// The 15-byte [`crate::gop_block::GopTimeAudio`]
     /// block is present on every GOP iff **either** bit is set — the two
     /// bits are advisory writer-capability metadata, not independent
     /// sub-block gates. Every read/write call site that needs to know
@@ -390,7 +390,7 @@ impl HeaderFlags {
         self.has_per_gop_framerate() || self.has_per_gop_audio()
     }
 
-    /// per-GOP pixel format. When set, the header's global
+    /// Per-GOP pixel format. When set, the header's global
     /// `pixel_format` is a sentinel (the greedy maximum across all GOPs)
     /// and each GOP lead-in carries its own `gop_pixel_format` byte.
     pub fn has_per_gop_pixel_format(self) -> bool {
@@ -406,17 +406,17 @@ impl HeaderFlags {
         }
     }
 
-    /// §R.9: GOP audio payloads are stored raw (native FLAC/Opus/PCM
+    /// GOP audio payloads are stored raw (native FLAC/Opus/PCM
     /// stream, no zlib/zstd wrapper). See [`FLAG_AUDIO_PAYLOAD_RAW`].
     pub fn has_audio_payload_raw(self) -> bool {
         (self.0 & FLAG_AUDIO_PAYLOAD_RAW) != 0
     }
 
-    // §E.7 at-start ZIDX is the only layout — there is no index-location
+    // The at-start ZIDX is the only layout — there is no index-location
     // flag. Readers peek the chunk fourcc at [`FIRST_GOP_OFFSET`] to
     // detect index presence.
 
-    /// Set or clear the §R.9 raw-audio-payload flag.
+    /// Set or clear the raw-audio-payload flag.
     pub fn with_audio_payload_raw(self, on: bool) -> Self {
         if on {
             Self(self.0 | FLAG_AUDIO_PAYLOAD_RAW)
@@ -447,7 +447,7 @@ pub struct ZmbcHeader {
     /// Metadata is self-describing via the `"META"` fourcc chunk wrapper
     /// (no `metadata_size` or `FLAG_METADATA_PRESENT` in the header).
     pub display_aspect_ratio: u8,
-    /// §E.7: total number of GOPs in the file, as a u24 LE at content
+    /// Total number of GOPs in the file, as a u24 LE at content
     /// offset 0x1D (file offset 0x29). `0` = unknown / not yet
     /// back-patched (streaming encodes, files without an index, or files
     /// written before the field existed). Encoders back-patch this along
@@ -504,7 +504,7 @@ impl ZmbcHeader {
 
         let display_aspect_ratio = reader.read_u8()?;
 
-        // §E.7: 3-byte GOP count (u24 LE) at content offset 0x1D.
+        // 3-byte GOP count (u24 LE) at content offset 0x1D.
         // 0 = unknown (not yet back-patched).
         let gop_b0 = reader.read_u8()?;
         let gop_b1 = reader.read_u8()?;
@@ -514,12 +514,12 @@ impl ZmbcHeader {
         let _ = gop_b1;
         let _ = gop_b2;
 
-        // ── §3.2 validation: reject zero dimensions, bad framerate, and
+        // ── Parser-safety validation: reject zero dimensions, bad framerate, and
         //    mismatched audio params before returning the header.
         if width == 0 || height == 0 {
             return Err(ZmbzError::InvalidDimensions { width, height });
         }
-        // Issue #3 / ROADMAP O.3: enforce a normative max-dimension
+        // Enforce a normative max-dimension
         // bound so `width × height × bpp` cap arithmetic cannot
         // overflow `usize` on 32-bit targets (wasm32). Without this,
         // a crafted 65535×65535 header would wrap the decompression
@@ -545,7 +545,7 @@ impl ZmbcHeader {
                     bits: audio_bits_per_sample,
                 });
             }
-            // D2/D9: Opus channels ≤ 2
+            // Opus channels ≤ 2
             if audio_codec == AudioCodec::Opus && audio_channels > 2 {
                 return Err(ZmbzError::InvalidAudioParams {
                     channels: audio_channels,
@@ -553,8 +553,8 @@ impl ZmbcHeader {
                     bits: audio_bits_per_sample,
                 });
             }
-            // D10: 1000..=384000 Hz. A rate below the 1000 fps framerate
-            // ceiling makes R.8 per-frame offsets outnumber samples
+            // 1000..=384000 Hz. A rate below the 1000 fps framerate
+            // ceiling makes per-frame audio offsets outnumber samples
             // (`compute_pcm_frame_offsets` amplification); 384 kHz is the
             // top of real hardware. Captures sit at 8000–96000 Hz.
             if !(1_000..=384_000).contains(&audio_sample_rate) {
@@ -694,8 +694,8 @@ impl ZmbcHeader {
     }
 
     /// Physical upper bound for ONE GOP's uncompressed audio payload: the
-    /// GOP's §R.8 sample span × channels × bytes/sample, plus a FLAC
-    /// framing allowance. D2 (OPUS.md 2026-09-28): the lead-in's declared
+    /// GOP's rational-framerate sample span × channels × bytes/sample, plus a FLAC
+    /// framing allowance. The lead-in's declared
     /// `gop_audio_uncompressed` is untrusted u32 — up to 4 GiB — so the cap
     /// for a GOP must come from the timeline math, not the file.
     ///
@@ -708,7 +708,7 @@ impl ZmbcHeader {
         }
         let bytes_per_sample = (self.audio_bits_per_sample as usize).div_ceil(8);
         let channels = self.audio_channels.max(1) as usize;
-        // D2/D9: the GOP's own timeline span, hard-capped at 30 s of audio.
+        // The GOP's own timeline span, hard-capped at 30 s of audio.
         // Real captures (50–70 fps) sit far below it; a 255-frame GOP only
         // reaches 30 s under ~8.5 fps.
         let rate = self.audio_sample_rate.max(1);
@@ -729,10 +729,10 @@ impl ZmbcHeader {
         pcm.saturating_mul(2).saturating_add(64 * 1024)
     }
 
-    /// D2: decompression cap for one GOP's audio payload. The lead-in's
+    /// Decompression cap for one GOP's audio payload. The lead-in's
     /// `declared` `gop_audio_uncompressed` is untrusted, so it only ever
     /// tightens [`Self::max_gop_audio_payload_bytes`]. Raw payloads
-    /// (§R.9) ignore it: nothing inflates, and the encoder declares PCM
+    /// (header flag bit 6) ignore it: nothing inflates, and the encoder declares PCM
     /// bytes there, which an incompressible FLAC stream can exceed.
     pub fn gop_audio_cap(&self, gop_start_frame: u32, frame_count: u16, declared: u32) -> usize {
         let physical = self.max_gop_audio_payload_bytes(gop_start_frame, frame_count);
@@ -759,7 +759,7 @@ impl ZmbcHeader {
         writer.write_u32::<LittleEndian>(self.frame_count)?;
         writer.write_u8(self.flags.as_byte())?;
         writer.write_u8(self.display_aspect_ratio)?;
-        // §E.7: u24 LE GOP count (low 24 bits; 0 = unknown).
+        // u24 LE GOP count (low 24 bits; 0 = unknown).
         writer.write_all(&[
             (self.gop_count & 0xFF) as u8,
             ((self.gop_count >> 8) & 0xFF) as u8,
@@ -1160,7 +1160,7 @@ mod tests {
 
     #[test]
     fn header_gop_count_bytes_round_trip() {
-        // §E.7: the 3 reserved bytes now carry the u24 GOP count.
+        // The 3 reserved bytes now carry the u24 GOP count.
         let buf = make_header_buf(320, 200, PAR_SQUARE, [0x34, 0x12, 0x00]);
         let parsed = ZmbcHeader::read(Cursor::new(&buf)).unwrap();
         assert_eq!(parsed.gop_count, 0x1234);
@@ -1232,7 +1232,7 @@ mod tests {
             Err(ZmbzError::InvalidAudioParams { .. })
         ));
 
-        // D10: a sub-1 kHz rate is rejected; the real-capture range reads.
+        // A sub-1 kHz rate is rejected; the real-capture range reads.
         for (rate, ok) in [
             (999, false),
             (1_000, true),
@@ -1266,7 +1266,7 @@ mod tests {
     fn gop_audio_cap_never_trusts_the_declared_size() {
         let h = sample();
         let physical = h.max_gop_audio_payload_bytes(0, 10);
-        // A 4 GiB declaration is clamped to the timeline bound (D2)...
+        // A 4 GiB declaration is clamped to the timeline bound...
         assert_eq!(h.gop_audio_cap(0, 10, u32::MAX), physical);
         // ...a smaller one tightens it, and 0 falls back to it.
         assert_eq!(h.gop_audio_cap(0, 10, 100), 100);
@@ -1343,7 +1343,7 @@ mod tests {
         assert!(!f.has_audio_payload_raw());
     }
 
-    // ── per-GOP variants flag ────────────────────────────────────
+    // ── Per-GOP variants flag ──────────────────────────────────────────
 
     #[test]
     fn flag_has_per_gop_variants_default_false() {
@@ -1389,7 +1389,7 @@ mod tests {
         // "META" chunk.
     }
 
-    // ── per-GOP pixel format flag ───────────────────────────────
+    // ── Per-GOP pixel format flag ─────────────────────────────────────
 
     #[test]
     fn flag_per_gop_pixel_format_round_trips() {

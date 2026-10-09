@@ -788,7 +788,7 @@ describe("AudioContext suspended", () => {
 });
 
 // ═══════════════════════════════════════════════════════════════════════
-// pause / resume (OPUS-REVIEW finding 3 — pausing the video must stop audio)
+// pause / resume (pausing the video must stop audio)
 // ═══════════════════════════════════════════════════════════════════════
 
 describe("pause / resume", () => {

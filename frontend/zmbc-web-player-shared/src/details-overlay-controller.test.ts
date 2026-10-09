@@ -2,8 +2,7 @@
  * @vitest-environment jsdom
  *
  * Unit tests for `DetailsOverlayController` — the F1 overlay's visibility and
- * data plumbing, extracted from both player views (`OPUS-REVIEW.md` R1,
- * presentation half).
+ * data plumbing, extracted from both player views.
  *
  * The renderer itself is covered by `details-overlay.test.ts`; these cover the
  * wiring that used to be duplicated: toggle behaviour, the render guard, and

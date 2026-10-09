@@ -25,14 +25,14 @@
 //! via `zmbc_core::header_factory::build_header`. Previously it lived
 //! in `zmbc-encoder`, which pulled native libopus (`audiopus_sys`) into
 //! the wasm32 test build of `zmbc-decoder-wasm` and broke
-//! `wasm-pack test --node`. (REFACTOR.md Task #3 closeout, 2026-07-20.)
+//! `wasm-pack test --node`.
 
 use crate::{
     AudioCodec, CompressionType, Framerate, HeaderFlags, PixelFormat, ZmbcHeader, PAR_4_3,
     PAR_SQUARE,
 };
 
-/// Fixed audio bits per sample. The O.9b format spec lives in
+/// Fixed audio bits per sample. The format spec lives in
 /// `docs/FORMAT.md` and hardcodes 16-bit s16le for round-trip
 /// simplicity. Future 24-bit / 32-bit support will widen this
 /// constant and add a `?bits_per_sample` writer validation step on
@@ -50,7 +50,7 @@ pub const AUDIO_BITS_PER_SAMPLE: u8 = 16;
 /// `EMPTY` from `emit_footer`, plus independent per-GOP framerate /
 /// audio set per `per_gop_framerate` / `per_gop_audio`, plus the
 /// per-GOP-variants meta-bit when `has_per_gop_variants` is true,
-/// plus the §R.9 raw-audio bit whenever the file carries audio (this
+/// plus the raw-audio bit (header flag bit 6) whenever the file carries audio (this
 /// encoder writes FLAC/Opus payloads raw, without a zlib/zstd wrapper).
 /// `display_aspect_ratio` is automatically detected from `(width, height)`
 /// via [`auto_detect_par`].
@@ -62,13 +62,13 @@ pub const AUDIO_BITS_PER_SAMPLE: u8 = 16;
 ///   the `per_gop_time_audio` CLI flag uniformly to both `per_gop_*`
 ///   booleans since these flags travel together at the spec level.
 /// - WASM bound tests (cross-crate from `zmbc-decoder-wasm`) set `false`/
-///   for both since the wire-format fixtures don't exercise §6.35.
+///   for both since the wire-format fixtures don't exercise the per-GOP time/audio block.
 /// - The wire-conformance test in `main.rs:5527` exercises the
 ///   `with_per_gop_audio(true)` only path with `with_per_gop_framerate(false)` —
 ///   the factory's flag-set is independent so the test routes
 ///   through this single entry point without a second code path.
 /// - `has_per_gop_variants` is set by the encoder when `--multi-res`
-///   (§6.32) or any future variant-encoding flow is active, signalling
+///   or any future variant-encoding flow is active, signalling
 ///   O(1) to decoders that per-GOP dims/framerates/audio may vary.
 #[allow(clippy::too_many_arguments)]
 pub fn build_header(
@@ -88,7 +88,7 @@ pub fn build_header(
     has_per_gop_pixel_format: bool,
 ) -> ZmbcHeader {
     let has_audio = audio_codec_has_audio(audio_codec);
-    // §E.7: at-start ZIDX is the only index layout; there is no header
+    // The at-start ZIDX is the only index layout; there is no header
     // flag for it. `_emit_footer` only controls whether the ZIDX chunk is
     // written at all (--no-footer-index); the header itself is unchanged.
     let mut flags = HeaderFlags::EMPTY;
@@ -104,7 +104,7 @@ pub fn build_header(
     if has_per_gop_pixel_format {
         flags = flags.with_per_gop_pixel_format(true);
     }
-    // §R.9: this encoder always stores audio payloads raw (FLAC/Opus
+    // This encoder always stores audio payloads raw (FLAC/Opus
     // streams verbatim, no zlib/zstd wrapper) — flag it so decoders
     // skip decompression.
     if has_audio {

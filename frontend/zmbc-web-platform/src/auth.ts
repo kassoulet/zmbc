@@ -1,7 +1,7 @@
 /**
  * Authentication module — local email/password auth for lowres.stream.
  *
- * F3/F-D: the session is an HttpOnly cookie the Worker sets on
+ * The session is an HttpOnly cookie the Worker sets on
  * login/register; page JS never holds the JWT. Identity comes from
  * `GET /api/auth/me` and is cached in memory only (a reload asks again).
  * No external OAuth dependencies.
@@ -13,7 +13,7 @@ import { apiBase, turnstileSiteKey } from "./media-base";
 // ── Constants ──────────────────────────────────────────────────────────
 
 /**
- * F2 (OPUS.md 2026-09-28): the mock-auth machinery (localStorage user DB,
+ * The mock-auth machinery (localStorage user DB,
  * mock login button, mock identity in sessionStorage) is compiled in ONLY
  * for `vite dev` (`import.meta.env.DEV`), and `isMockAuthEnabled`
  * additionally requires an explicit `VITE_MOCK_AUTH=true` opt-in. Mock mode
@@ -32,7 +32,7 @@ function useWorkerAuth(): boolean {
 const MOCK_MACHINERY_ACTIVE: boolean =
   import.meta.env.DEV === true && import.meta.env.VITE_MOCK_AUTH === "true";
 
-/** Pre-F3 builds kept the JWT in localStorage; drop it so no token lingers
+/** Older builds kept the JWT in localStorage; drop it so no token lingers
  *  (the user signs in once more). */
 try { localStorage.removeItem("zmbc-auth-token"); } catch {}
 
@@ -210,7 +210,7 @@ async function verifyPassword(password: string, combinedHash: string): Promise<b
   return base64urlEncode(new Uint8Array(hashBits)) === hash;
 }
 
-// ── Session (F3/F-D) ──────────────────────────────────────────────────
+// ── Session ───────────────────────────────────────────────────────────
 
 /** The signed-in user from `/api/auth/me` — non-secret display data, in
  *  memory only. undefined = not asked yet, null = signed out. */
@@ -312,7 +312,7 @@ export async function loginUser(email: string, password: string): Promise<ZmbcUs
 }
 
 /** Login via Worker API — used in production. The Worker answers with the
- *  user and sets the HttpOnly session cookie (F3); no token reaches JS. */
+ *  user and sets the HttpOnly session cookie; no token reaches JS. */
 export async function loginWithWorker(email: string, password: string): Promise<ZmbcUser | null> {
   const base = apiBase();
   if (!base) throw new Error("API base not configured");
@@ -334,7 +334,7 @@ export async function loginWithWorker(email: string, password: string): Promise<
 
 /** Register via Worker API — used in production. The Worker enforces the
  *  unique (case-insensitive) username and answers one generic 409 for a
- *  taken username or email (S4), and 403 without a valid Turnstile token
+ *  taken username or email, and 403 without a valid Turnstile token
  *  when it has a TURNSTILE_SECRET. */
 export async function registerWithWorker(email: string, password: string, name: string, turnstileToken?: string): Promise<ZmbcUser | null> {
   const base = apiBase();
@@ -356,8 +356,8 @@ export async function registerWithWorker(email: string, password: string, name: 
 }
 
 export async function logoutUser(): Promise<void> {
-  // Revoke server-side first (S14: bumps token_version, killing every
-  // session of this user; F3: clears the HttpOnly cookie, which only the
+  // Revoke server-side first (bumps token_version, killing every
+  // session of this user, and clears the HttpOnly cookie, which only the
   // server can do). Then drop local state, whatever the server said.
   const base = apiBase();
   if (base && useWorkerAuth()) {
@@ -367,7 +367,7 @@ export async function logoutUser(): Promise<void> {
   window.dispatchEvent(new CustomEvent("zmbc-auth-changed", { detail: { action: "logout" } }));
 }
 
-// ── Turnstile (S4 register captcha) ───────────────────────────────────
+// ── Turnstile (register captcha) ──────────────────────────────────────
 
 interface TurnstileApi {
   render(el: HTMLElement, opts: { sitekey: string }): string | undefined;
@@ -411,7 +411,7 @@ export async function showAuthModal(
     let mode: AuthMode = initialMode;
     let keydownHandler: ((e: KeyboardEvent) => void) | null = null;
     let teardownObserver: MutationObserver | null = null;
-    // Register-form captcha widget (S4); only when a site key is configured.
+    // Register-form captcha widget; only when a site key is configured.
     let captcha: { api: TurnstileApi; id: string } | null = null;
     const dropCaptcha = () => {
       if (captcha) captcha.api.remove(captcha.id);
@@ -515,7 +515,7 @@ export async function showAuthModal(
           let user: ZmbcUser | null = null;
           // `MOCK_MACHINERY_ACTIVE` is a build-time constant: testing it
           // first lets the bundler drop the mock user DB / signing secret
-          // from production (F2) — a runtime check alone keeps them alive.
+          // from production — a runtime check alone keeps them alive.
           const mock = MOCK_MACHINERY_ACTIVE && !useWorkerAuth();
           if (mode === "login") {
             user = mock

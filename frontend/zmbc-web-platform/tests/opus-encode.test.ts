@@ -1,6 +1,6 @@
 /**
  * Unit tests for `src/opus-encode.ts` — the pure-math parts only (no
- * WebCodecs): the R.8 cumulative sample math and the phase-correct
+ * WebCodecs): the rational-framerate cumulative sample math and the phase-correct
  * resampler, both of which must match the native encoder exactly or the
  * wasm muxer's `OpusGopsInput::validate` rejects the whole encode.
  *
@@ -43,7 +43,7 @@ describe("cumulativeSamples", () => {
 });
 
 describe("computePcmFrameOffsets", () => {
-  it("tiles every sample exactly once (R.8)", () => {
+  it("tiles every sample exactly once", () => {
     const [fpsNum, fpsDen, rate] = [60, 1, 48000];
     const total = 48000; // 1 s
     const offsets = computePcmFrameOffsets(total, fpsNum, fpsDen, rate);
@@ -60,7 +60,7 @@ describe("computePcmFrameOffsets", () => {
   });
 
   it("attaches the surplus tail to the last frame", () => {
-    // 48001 samples at 60 fps/48kHz: the R.8 offsets tile to 48000 and the
+    // 48001 samples at 60 fps/48kHz: the offsets tile to 48000 and the
     // single surplus sample extends the final frame's span.
     const offsets = computePcmFrameOffsets(48001, 60, 1, 48000);
     const last = offsets[offsets.length - 1];

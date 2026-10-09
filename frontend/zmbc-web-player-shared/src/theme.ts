@@ -2,7 +2,7 @@
  * Theme management for the ZMBC web players.
  *
  * Single source of truth for the active light/dark mode. Both web
- * packages import from here (§6.11 dedup pattern — no per-package
+ * packages import from here (no per-package
  * copies of this logic).
  *
  * Resolution priority on first load:

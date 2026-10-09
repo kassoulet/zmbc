@@ -4,7 +4,7 @@
 // pre-programmed rows (every statement the handler issues must be routed —
 // an unmatched query THROWS, because a silent `null` would make an assertion
 // like "this returns 403" pass for the wrong reason), and R2 is a Map of
-// byte arrays. The `.zmbc` builder emits a real container so the W4 parser
+// byte arrays. The `.zmbc` builder emits a real container so the container parser
 // under test is genuinely exercised rather than stubbed.
 
 import type { Env } from '../utils';
@@ -49,7 +49,7 @@ export interface ZmbcSpec {
   gopCount?: number;
   /** Frames per ZIDX entry (u8) — only used for realism. */
   framesPerGop?: number;
-  /** Flip the header chunk's CRC so the W4 integrity check must reject it. */
+  /** Flip the header chunk's CRC so the container integrity check must reject it. */
   corruptHeaderCrc?: boolean;
   /** Flip the ZIDX chunk's CRC. */
   corruptZidxCrc?: boolean;
@@ -84,15 +84,15 @@ function concat(parts: Uint8Array[]): Uint8Array {
   return out;
 }
 
-/** `[name(4)][length u32 LE][crc32c u32 LE][content]` (FORMAT.md ). */
+/** `[name(4)][length u32 LE][crc32c u32 LE][content]` (docs/FORMAT.md). */
 function chunk(name: string, content: Uint8Array, corruptCrc = false): Uint8Array {
   const crc = corruptCrc ? (crc32c(content) ^ 0xffffffff) >>> 0 : crc32c(content);
   return concat([te.encode(name), u32(content.length), u32(crc), content]);
 }
 
 /**
- * Build a container the W4 parser accepts: a 32-byte "ZMBC" header chunk
- * followed by an at-start "ZIDX" chunk (§E.7 — u32 count + 5-byte entries,
+ * Build a container the container parser accepts: a 32-byte "ZMBC" header chunk
+ * followed by an at-start "ZIDX" index chunk (u32 count + 5-byte entries,
  * no sentinel), then GOP payload.
  */
 export function buildZmbc(spec: ZmbcSpec = {}): Uint8Array {
@@ -323,7 +323,7 @@ export class FakeR2 {
 
 // ── Env ────────────────────────────────────────────────────────────────────
 
-/** Must be ≥ 32 chars — `getJWTSecret` fails closed below that (W13). */
+/** Must be ≥ 32 chars — `getJWTSecret` fails closed below that. */
 export const TEST_JWT_SECRET = 'test-secret-must-be-at-least-32-characters-long';
 
 export const TEST_ORIGIN = 'https://lowres.stream';

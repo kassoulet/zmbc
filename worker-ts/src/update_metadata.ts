@@ -2,12 +2,12 @@
 //
 // Used by the studio page for metadata editing.
 //
-// Fixes the 2026-09-28 review findings:
-// - W10 (correctness): `stmt.bind(...)` returns a NEW statement on the D1
+// Notes:
+// - Correctness: `stmt.bind(...)` returns a NEW statement on the D1
 //   HTTP client — the old code discarded it and ran unbound SQL (always 500).
 //   Bind values are now pushed in the same loop as their SET fragments and
 //   chained through `.bind(...).run()`.
-// - W9 (mass assignment): owners may set only descriptive fields; `featured`
+// - Mass assignment: owners may set only descriptive fields; `featured`
 //   / `popularity` / `ranked` / `rank_status` / `thumbnail` are admin-only or
 //   server-derived; `visibility` is an enum.
 // - Ownership is checked against `catalog` (404 when the video does not
@@ -36,13 +36,13 @@ interface UpdateMetadataRequest {
 const VISIBILITIES = new Set(['public', 'unlisted', 'private']);
 
 export async function updateMetadata(req: Request, env: Env, params: Record<string, string>): Promise<Response> {
-  // Already decoded by Hono; decoding again mangled `%` keys (S13).
+  // Already decoded by Hono; decoding again mangled `%` keys.
   const key = params.key || '';
   if (!key) {
     return jsonResponse(400, { error: 'missing key parameter' });
   }
 
-  // Verify the session (cookie or Bearer, F3)
+  // Verify the session (cookie or Bearer)
   const payload = await authenticate(env, req);
   if (!payload) {
     return jsonResponse(401, { error: 'invalid or expired token' });
@@ -50,7 +50,7 @@ export async function updateMetadata(req: Request, env: Env, params: Record<stri
 
   const userId = payload.sub;
 
-  // Origin check (W14).
+  // Origin check.
   try {
     verifyCSRF(env, req);
   } catch {
@@ -61,7 +61,7 @@ export async function updateMetadata(req: Request, env: Env, params: Record<stri
   if (parsedBody instanceof Response) return parsedBody;
   const body = parsedBody;
 
-  // Type- and length-check every field before touching the DB (S7: PATCH
+  // Type- and length-check every field before touching the DB (PATCH
   // used to accept any length, title included).
   const metaProblem = metadataError(body as unknown as Record<string, unknown>);
   if (metaProblem) {
@@ -83,7 +83,7 @@ export async function updateMetadata(req: Request, env: Env, params: Record<stri
     return jsonResponse(403, { error: 'not authorized to modify this video' });
   }
 
-  // W9: owner-editable field allowlist. Everything else (featured,
+  // Owner-editable field allowlist. Everything else (featured,
   // popularity, ranked, rank_status, uploader, thumbnail) is admin-only or
   // server-derived and silently ignored here.
   const updates: string[] = [];
@@ -131,7 +131,7 @@ export async function updateMetadata(req: Request, env: Env, params: Record<stri
   bindValues.push(key);
 
   try {
-    // W10: `.bind()` returns a new statement — chain it.
+    // `.bind()` returns a new statement — chain it.
     await db.prepare(sql).bind(...bindValues).run();
     return jsonResponse(200, { ok: true });
   } catch {

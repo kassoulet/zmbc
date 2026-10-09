@@ -46,7 +46,7 @@ export interface TranscodeSettings {
   gopSize: number;   // 0 = auto
   /** Audio codec for the .zmbc: `flac` (lossless, wasm-encoded, default)
    *  or `opus` (smaller; pre-encoded by the browser's AudioEncoder and
-   *  muxed as raw §6.35 packets). */
+   *  muxed as raw per-GOP Opus packets). */
   audioCodec: "flac" | "opus";
   /** FLAC compression effort. FLAC remains lossless at every level. */
   flacLevel: number; // 0–8

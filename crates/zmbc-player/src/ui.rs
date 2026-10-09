@@ -970,7 +970,7 @@ impl PlayerApp {
 
 /// Draw a small sparkline (`spark_w × spark_h` px) with a label and current
 /// value. `values` is the time-series data (most recent last); `max_v` / `min_v`
-/// define the vertical axis; `label` is displayed to the left. .
+/// define the vertical axis; `label` is displayed to the left.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn draw_sparkline(
     ui: &mut egui::Ui,

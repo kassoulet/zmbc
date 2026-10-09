@@ -27,7 +27,7 @@ import {
 
 const CHUNK_HEADER_SIZE = 12;
 
-/** Build a minimal §E.7 chunked-format .zmbc: header chunk (12+32, version 1),
+/** Build a minimal chunked-format .zmbc: header chunk (12+32, version 1),
  *  at-start ZIDX chunk (12 + 4 + 5·N), then N real GOP\0 chunks whose ZIDX
  *  entry sizes are the full on-disk chunk size (12-byte envelope + content).
  *  Each GOP content's first byte is stamped with its index so slices can be
@@ -50,7 +50,7 @@ function buildZmbc(gopCount: number, gopSize: number): Uint8Array {
   h.setUint16(2, 64, true); // width
   h.setUint16(4, 48, true); // height
 
-  // §E.7 at-start ZIDX chunk.
+  // At-start ZIDX chunk.
   const zidxStart = 44;
   const contentStart = zidxStart + 12;
   buf.set([0x5a, 0x49, 0x44, 0x58], zidxStart); // "ZIDX"

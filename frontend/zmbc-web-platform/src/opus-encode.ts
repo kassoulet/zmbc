@@ -4,15 +4,15 @@
  * libopus cannot compile to wasm32, so when the upload page's audio-codec
  * switch selects Opus the packetisation happens HERE (WebCodecs
  * `AudioEncoder`, i.e. the browser's own libopus) and the wasm encoder only
- * muxes the finished raw packets into the §6.35 per-GOP tables via
+ * muxes the finished raw packets into the per-GOP Opus packet tables via
  * `encode_avi_with_audio_codec`.
  *
  * The pipeline mirrors the native encoder's `encode_gop_opus_raw` byte for
- * byte (see `zmbc-encoder/src/audio.rs` / `OPUS.md`):
+ * byte (see `zmbc-encoder/src/audio.rs`):
  *
  *  1. Demux the AVI's `..wb`/`..bd` audio chunks into one 16-bit PCM
- *     buffer, partitioned per video frame with the same R.8 cumulative
- *     floor math as `zmbc-core::compute_pcm_frame_offsets` (mirrored in
+ *     buffer, partitioned per video frame with the same rational-framerate
+ *     cumulative floor math as `zmbc-core::compute_pcm_frame_offsets` (mirrored in
  *     `computePcmFrameOffsets` below).
  *  2. Per GOP: concatenate the GOP's PCM, resample to the canonical
  *     48 kHz when the source rate differs — seeding the phase from the
@@ -33,7 +33,7 @@
  * Rust math can never produce a silently broken file.
  */
 
-/** Samples per channel in every Opus packet: 20 ms at 48 kHz (§6.35). */
+/** Samples per channel in every Opus packet: 20 ms at 48 kHz. */
 const OPUS_PACKET_SAMPLES_48K = 960;
 
 /** Canonical Opus sample rate. */
@@ -60,8 +60,8 @@ export function cumulativeSamples(frame: number, num: number, den: number, rate:
 
 /** Partition `totalSamples` interleaved PCM samples into per-video-frame
  *  `(start, end)` offsets — mirror of
- *  `zmbc-core::compute_pcm_frame_offsets` (R.8, surplus tail attached to
- *  the last frame). */
+ *  `zmbc-core::compute_pcm_frame_offsets` (rational-framerate audio
+ *  sample math, surplus tail attached to the last frame). */
 export function computePcmFrameOffsets(
   totalSamples: number,
   fpsNum: number,
@@ -342,7 +342,7 @@ async function encodeGopOpus(
   // Chrome emits one packet per 960-sample chunk, then flush() emits a final
   // delay-tail packet — pure redundancy: the first K packets decode to
   // K×960 − preSkip ≥ samples, covering the whole GOP. Drop it so the table
-  // matches §6.35's packets_for_span.
+  // matches the Opus packet table's packets_for_span.
   if (packets.length === packetCount + 1) packets.pop();
   if (packets.length === 0) return null;
   if (packets.length !== packetCount) {
@@ -510,7 +510,7 @@ async function probePreSkip(channels: number, opusBitrateKbps = OPUS_BITRATE_KBP
   enc.close();
   if (!desc) {
     throw new Error(
-      "AudioEncoder emitted no OpusHead description — cannot determine pre-skip for §6.35 tables",
+      "AudioEncoder emitted no OpusHead description — cannot determine pre-skip for the Opus packet tables",
     );
   }
   return opusPreSkipFromDescription(desc);

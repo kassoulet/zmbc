@@ -34,7 +34,7 @@
 //! ffmpeg's stdout write blocks, then ffmpeg stalls. The system
 //! self-throttles to whatever rate the main thread can keep up with.
 //!
-//! **§native:** ZMBV+PCM AVI inputs skip ffmpeg entirely. `probe_native`
+//! **Native path:** ZMBV+PCM AVI inputs skip ffmpeg entirely. `probe_native`
 //! (first-keyframe decode via `zmbv-decoder`) replaces `ffprobe_video`,
 //! a native reader thread (same `sync_channel(1)` contract) replaces the
 //! pipe + `stream_read_frames`, the AVI's own `01wb` PCM chunks feed the
@@ -131,7 +131,7 @@ use crate::validation::{
 ///
 /// See [module-level docs](self) for the design.
 #[allow(clippy::too_many_arguments)]
-/// §E.7: number of ZIDX entries to reserve for a streaming encode of the
+/// Number of ZIDX entries to reserve for a streaming encode of the
 /// given probes — the GOP layout is knowable in advance, so the
 /// reservation is EXACT rather than the old one-entry-per-frame worst
 /// case (which left a multi-KB gap and forced the finalize-time tail
@@ -202,7 +202,7 @@ pub(crate) fn run_encode_from_video(
     batch: Option<&BatchProgress>,
 ) -> Result<(), String> {
     let encode_start = Instant::now();
-    // §FORCE_RGB888: --force-rgb888 forces the whole file to 24-bit RGB.
+    // --force-rgb888 forces the whole file to 24-bit RGB.
     // Disable the per-GOP PAL8 auto-detection so no low-colour GOP
     // is re-palettised behind the flag's back — the user asked for RGB888
     // end to end, and the compressed-size comparison is the point.
@@ -210,7 +210,7 @@ pub(crate) fn run_encode_from_video(
 
     // ── 1. Probe all inputs upfront ─────────────────────────────────
     let mut probes: Vec<crate::ffmpeg::VideoProbe> = Vec::with_capacity(video_paths.len());
-    // §native: ZMBV+PCM AVI inputs are probed (and later decoded) entirely
+    // Native path: ZMBV+PCM AVI inputs are probed (and later decoded) entirely
     // in-process via zmbc-avi + zmbv-decoder — no ffmpeg — while every other
     // input keeps the ffprobe path. `native_inputs[vi]` is `Some` only when
     // input vi is a native ZMBV AVI (see `crate::native_avi::probe_native`).
@@ -305,7 +305,7 @@ pub(crate) fn run_encode_from_video(
     let force_zoom = force_integer_zoom;
 
     // ── 2. Resolve target pixel format + per-input dimensions ─────────
-    // ── per-GOP variants pixel-format resolution ──────────────────
+    // ── Per-GOP variants pixel-format resolution ──────────────────────
     // In variants mode every input keeps its NATIVE pixel format and each
     // GOP carries its own `gop_pixel_format` byte (FLAG_PER_GOP_PIXEL_FORMAT),
     // so the header's global pixel_format becomes the greedy maximum
@@ -371,7 +371,7 @@ pub(crate) fn run_encode_from_video(
             target_pf
         );
     }
-    // /wire contract: when FLAG_PER_GOP_PIXEL_FORMAT is set,
+    // Wire contract: when FLAG_PER_GOP_PIXEL_FORMAT is set,
     // readers unconditionally expect the 1-byte `gop_pixel_format` field in
     // EVERY GOP lead-in. The flag must therefore be decided UPFRONT and
     // every GOP force-stamped — a file half-stamped (only the differing
@@ -390,7 +390,7 @@ pub(crate) fn run_encode_from_video(
     // dims are per-input: in variants mode each input's block grid
     // follows its own pixel format's bpp (8×8 for pal8, 4×4 otherwise).
     //
-    // per-GOP integer-zoom candidates are resolved BEFORE this
+    // Per-GOP integer-zoom candidates are resolved BEFORE this
     // loop: an ambiguous DOS resolution (e.g. 640×400 — native, or a 2×
     // capture of 320×200?) cannot be decided at probe time from a sample
     // — the capture may open with a solid intro and only later reveal
@@ -521,7 +521,7 @@ pub(crate) fn run_encode_from_video(
 
     // (1-frame probe is now done per-video in the loop below)
 
-    // §native: per-input frame-source decision. A native ZMBV input's frames
+    // Native path: per-input frame-source decision. A native ZMBV input's frames
     // can only be produced in-process when they need NO conversion: the
     // stream's own pixel format equals the negotiated one (no force-pal8, no
     // variants coercion), and when the file is pal8 the palette is shared
@@ -533,7 +533,7 @@ pub(crate) fn run_encode_from_video(
         .iter()
         .enumerate()
         .map(|(vi, p)| {
-            // §FORCE_RGB888: the in-process ZMBV reader can only emit the
+            // --force-rgb888: the in-process ZMBV reader can only emit the
             // stream's OWN pixel format — it cannot convert. When the target
             // is forced away from the source's native format, fall back to
             // the ffmpeg pipe (which converts to bgr24); the native audio
@@ -553,7 +553,7 @@ pub(crate) fn run_encode_from_video(
     // `for frame in raw_frames.iter_mut() { remap_pal8_indices_in_place(...); }`
     // loop.
     //
-    // §native: an all-native pal8 batch skips ffmpeg entirely — the palette
+    // Native path: an all-native pal8 batch skips ffmpeg entirely — the palette
     // comes straight from the ZMBV stream's first keyframe and the frames'
     // 8-bit indices already reference it (no palettegen, no luma-sort remap;
     // the colors are the DOSBox video-mode palette, exactly as captured).
@@ -619,7 +619,7 @@ pub(crate) fn run_encode_from_video(
         eprintln!("[zmbc-encoder] extracting per-frame audio ({intermediate} intermediate)");
         let mut all_slices = Vec::new();
         for (vi, video_path) in video_paths.iter().enumerate() {
-            // §native: ZMBV+PCM AVIs slice their own audio chunks in-process
+            // Native path: ZMBV+PCM AVIs slice their own audio chunks in-process
             // (per-input params; ffmpeg inputs keep the first probe's params,
             // unchanged from the prior behaviour).
             let slices = if let Some(native) = &native_inputs[vi] {
@@ -679,7 +679,7 @@ pub(crate) fn run_encode_from_video(
         File::create(output_path).map_err(|e| format!("cannot create '{output_path}': {e}"))?;
     let mut writer = BufWriter::new(out_file);
 
-    // §6.35 Opus: raw per-frame packets live in the per-GOP time-audio
+    // Opus: raw per-frame packets live in the per-GOP time-audio
     // block, so Opus files ALWAYS carry the block (and the header flags
     // that gate it) regardless of the `--per-gop-time-audio` CLI flag.
     let time_audio_forced = audio_codec == AudioCodec::Opus;
@@ -701,15 +701,15 @@ pub(crate) fn run_encode_from_video(
         emit_time_audio,
         emit_time_audio,
         multi_res || per_gop_zoom_active, // per-GOP dims may vary
-        force_stamp_per_gop_pf, // /every GOP carries a pf byte when this is set
+        force_stamp_per_gop_pf,           // every GOP carries a pf byte when this is set
     );
-    // ZIDX index entries carry per-GOP frame counts. §E.7: the ZIDX chunk
+    // ZIDX index entries carry per-GOP frame counts. The ZIDX chunk
     // is reserved right after the header and rewritten in place once all
     // GOPs are written; readers find the GOP stream end from the Σ of entry
     // sizes, so the META chunk is appended after the GOPs. The header
     // `gop_count` u24 is back-patched at finalize.
 
-    // §6.35 milestone-1 writer contract: every GOP's block is a
+    // Writer contract: every GOP's block is a
     // verbatim copy of the header's own framerate/audio params — the
     // encoder is CFR / single-rate only today, so there is nothing
     // else to copy from. `None` when the flag is off (no block).
@@ -723,7 +723,7 @@ pub(crate) fn run_encode_from_video(
             gop_audio_sample_rate: header.audio_sample_rate,
             gop_audio_bits_per_sample: header.audio_bits_per_sample,
         });
-    // wrap header content (36 bytes = 40-byte header minus 4-byte MAGIC)
+    // Wrap header content (36 bytes = 40-byte header minus 4-byte MAGIC)
     // in a ZMBC chunk. The MAGIC is now the chunk fourcc at byte 0.
     let mut header_bytes = Vec::new();
     header
@@ -733,7 +733,7 @@ pub(crate) fn run_encode_from_video(
     write_chunk(&mut writer, b"ZMBC", header_content)
         .map_err(|e| format!("write header chunk: {e}"))?;
 
-    // ── §E.7: reserve the ZIDX chunk right after the header ───────────
+    // ── Reserve the ZIDX chunk right after the header ─────────────────
     // The chunk is fixed-size and rewritten in place at finalize. The
     // reservation is sized EXACTLY from the GOP layout, which is knowable
     // in advance — the per-input frame counts drive `ceil(frames/interval)`
@@ -761,8 +761,8 @@ pub(crate) fn run_encode_from_video(
             .map_err(|e| format!("reserve index: {e}"))?;
     }
 
-    // ── metadata is written AFTER the GOPs (appended) ──────────
-    // §E.7 readers compute the GOP stream end from the ZIDX entry sums, so
+    // ── Metadata is written AFTER the GOPs (appended) ─────────────────
+    // Readers compute the GOP stream end from the ZIDX entry sums, so
     // the META chunk lands just past the last GOP. When thumbnails are
     // requested, stamp `thumbnail_frame=0` — the card thumbnail is the
     // first keyframe — unless the user already supplied the key via
@@ -777,7 +777,7 @@ pub(crate) fn run_encode_from_video(
     }
     let meta_content: Option<Vec<u8>> = if !effective_meta.is_empty() {
         let meta = zmbc_core::Metadata::from_pairs(&effective_meta);
-        // a delimiter-violating tag is a hard error rather than a
+        // A delimiter-violating tag is a hard error rather than a
         // silently corrupt META chunk (see `write_metadata`).
         let content = zmbc_core::write_metadata(&meta).map_err(|e| format!("write META: {e}"))?;
         if content.is_empty() {
@@ -841,7 +841,7 @@ pub(crate) fn run_encode_from_video(
     let w_force_stamp = force_stamp_per_gop_pf;
     let w_zstd = zstd_level;
     let w_zlib = zlib_level;
-    // the main thread's per-GOP zoom vote needs the palette (pal8
+    // The main thread's per-GOP zoom vote needs the palette (pal8
     // frames vote through their palette→RGBA expansion) — copy it out
     // before `palette_for_encoder` is moved into the worker closures.
     // ([u8; 768] is Copy; the worker gets its own owned copy.)
@@ -861,7 +861,7 @@ pub(crate) fn run_encode_from_video(
     let phase_rate = probe.audio_sample_rate;
     let phase_framerate = header.framerate;
     // Timeline placement for a GOP of `k` frames starting at `gop_start`:
-    // the resampler-phase seed plus the R.8 sample span the encoded audio must
+    // the resampler-phase seed plus the exact sample span the encoded audio must
     // fill. Computed here because the workers carry neither `abs_frame` nor the
     // framerate. See `audio::OpusGopTiming`.
     let opus_timing_for = move |gop_start: usize, k: usize| -> OpusGopTiming {
@@ -938,13 +938,13 @@ pub(crate) fn run_encode_from_video(
     let mut abs_frame: usize = 0;
     let mut total_frames: usize = 0;
     let mut gop_count: usize = 0;
-    // /track whether any GOP stamped a per-GOP pixel format
+    // Track whether any GOP stamped a per-GOP pixel format
     // (PAL8 auto-detect or native-format variants). If true, the header's
     // FLAG_PER_GOP_PIXEL_FORMAT is back-patched after encoding.
     let mut has_any_per_gop_pf = false;
 
     let mut next_seq_to_encode: usize = 0;
-    // per-GOP integer-zoom decisions in seal order (== file order):
+    // Per-GOP integer-zoom decisions in seal order (== file order):
     // `Some((src_w, src_h, base_w, base_h))` when the GOP was downscaled to
     // the DOS base, `None` when it kept its source resolution. Surfaced in
     // the `--report` HTML Per-GOP table's Zoom column — the on-disk stats
@@ -963,7 +963,7 @@ pub(crate) fn run_encode_from_video(
                 video_paths.len()
             );
 
-            // flush any accumulated `gop_frames` as a sealed
+            // Flush any accumulated `gop_frames` as a sealed
             // trailing GOP at every input boundary, regardless of
             // whether `--multi-res` was set. Removing the prior
             // `multi_res &&` gate guarantees that each input's frames
@@ -988,7 +988,7 @@ pub(crate) fn run_encode_from_video(
                 let (prev_w, prev_h) = per_input_dims[vi - 1];
                 let k = frames.len();
                 let gop_start = abs_frame.saturating_sub(k);
-                // per-GOP integer-zoom on the previous input's
+                // Per-GOP integer-zoom on the previous input's
                 // frames (its own source dims / pixel layout / base)
                 // before sealing the boundary GOP.
                 let (gop_w, gop_h, scaled_frames) = seal_gop_zoom(
@@ -1002,7 +1002,7 @@ pub(crate) fn run_encode_from_video(
                     prev_w,
                     prev_h,
                 );
-                // record the zoom decision for the report.
+                // Record the zoom decision for the report.
                 gop_zoom_notes.push(if gop_w != prev_w || gop_h != prev_h {
                     Some((probes[vi - 1].width, probes[vi - 1].height, gop_w, gop_h))
                 } else {
@@ -1039,7 +1039,7 @@ pub(crate) fn run_encode_from_video(
         // Output dimensions for this input: the scale target, or the
         // source dimensions if no rescale is needed.
         let (clip_w, clip_h) = scale_target.unwrap_or((p_in.width, p_in.height));
-        // per-GOP zoom inputs are NOT pre-scaled (the pipe / native
+        // Per-GOP zoom inputs are NOT pre-scaled (the pipe / native
         // reader emits source resolution); these carry the source dims,
         // the pixel layout for the per-GOP vote, and the candidate base.
         let src_w = p_in.width;
@@ -1061,7 +1061,7 @@ pub(crate) fn run_encode_from_video(
         let native_src = native_source_ok[vi];
         let reader_pixel_bytes = clip_w as usize * clip_h as usize * input_pf.bpp_bytes();
         let reader_frame_size = if native_src {
-            // §native: ZMBV frames are exactly pixel_bytes — no ffmpeg suffix.
+            // Native path: ZMBV frames are exactly pixel_bytes — no ffmpeg suffix.
             reader_pixel_bytes
         } else {
             detect_raw_frame_layout(
@@ -1075,10 +1075,10 @@ pub(crate) fn run_encode_from_video(
         };
         let reader_pal8_remap = pal8_remap;
 
-        // Spawn the frame source + reader thread for this input. §native:
+        // Spawn the frame source + reader thread for this input. Native path:
         // ZMBV+PCM AVIs are decoded fully in-process (zmbc-avi +
         // zmbv-decoder); everything else keeps the ffmpeg rawvideo pipe.
-        // the pipe converts each input to its OWN native pixel format
+        // The pipe converts each input to its OWN native pixel format
         // (variants mode), so per-GOP raw layouts differ across inputs.
         let (frame_tx, frame_rx) = mpsc::sync_channel::<Result<Vec<u8>, String>>(1);
         let mut ffmpeg_child: Option<Child> = None;
@@ -1132,7 +1132,7 @@ pub(crate) fn run_encode_from_video(
 
                         let k = frames.len();
                         let gop_start = abs_frame.saturating_sub(k);
-                        // per-GOP integer-zoom on THIS input's
+                        // Per-GOP integer-zoom on THIS input's
                         // frames (all of them — no sampling) before sealing.
                         let (gop_w, gop_h, gop_frames) = seal_gop_zoom(
                             frames,
@@ -1145,7 +1145,7 @@ pub(crate) fn run_encode_from_video(
                             clip_w,
                             clip_h,
                         );
-                        // record the zoom decision for the report.
+                        // Record the zoom decision for the report.
                         gop_zoom_notes.push(if gop_w != clip_w || gop_h != clip_h {
                             Some((src_w, src_h, gop_w, gop_h))
                         } else {
@@ -1173,12 +1173,12 @@ pub(crate) fn run_encode_from_video(
                         while let Some((res, f_count)) = pending_results.remove(&next_seq_to_write)
                         {
                             let block = res?;
-                            // /track per-GOP pixel format for header back-patch.
+                            // Track per-GOP pixel format for header back-patch.
                             has_any_per_gop_pf |= block.gop_pixel_format.is_some();
                             footer
                                 .record_gop_block(&block)
                                 .map_err(|e| format!("footer record: {e}"))?;
-                            // wrap GOP in a GOP\0 chunk.
+                            // Wrap GOP in a GOP\0 chunk.
                             let mut gop_bytes = Vec::new();
                             block
                                 .write(&mut gop_bytes)
@@ -1247,7 +1247,7 @@ pub(crate) fn run_encode_from_video(
             per_input_scale[last_idx].unwrap_or((probes[last_idx].width, probes[last_idx].height));
         let k = gop_frames.len();
         let gop_start = abs_frame.saturating_sub(k);
-        // per-GOP integer-zoom on the final input's trailing GOP.
+        // Per-GOP integer-zoom on the final input's trailing GOP.
         let (gop_w, gop_h, gop_frames) = seal_gop_zoom(
             gop_frames,
             probes[last_idx].width,
@@ -1259,7 +1259,7 @@ pub(crate) fn run_encode_from_video(
             last_w,
             last_h,
         );
-        // record the zoom decision for the report.
+        // Record the zoom decision for the report.
         gop_zoom_notes.push(if gop_w != last_w || gop_h != last_h {
             Some((
                 probes[last_idx].width,
@@ -1298,12 +1298,12 @@ pub(crate) fn run_encode_from_video(
 
         while let Some((res, f_count)) = pending_results.remove(&next_seq_to_write) {
             let block = res?;
-            // track per-GOP pixel format for header back-patch.
+            // Track per-GOP pixel format for header back-patch.
             has_any_per_gop_pf |= block.gop_pixel_format.is_some();
             footer
                 .record_gop_block(&block)
                 .map_err(|e| format!("footer record: {e}"))?;
-            // wrap GOP in a GOP\0 chunk.
+            // Wrap GOP in a GOP\0 chunk.
             let mut gop_bytes = Vec::new();
             block
                 .write(&mut gop_bytes)
@@ -1382,11 +1382,11 @@ pub(crate) fn run_encode_from_video(
         &mut writer,
         &mut footer,
         0,
-        has_any_per_gop_pf, // /back-patch per-GOP pixel format flag when any GOP stamped
+        has_any_per_gop_pf, // back-patch per-GOP pixel format flag when any GOP stamped
     )?;
     debug_assert_eq!(actual_count as usize, total_frames);
 
-    // ── 15. Finalize the reserved §E.7 ZIDX chunk (rewritten in place) ──
+    // ── 15. Finalize the reserved ZIDX chunk (rewritten in place) ──
     // Returns the number of padding bytes the reservation had to be
     // compacted by (0 = exact reservation). Surfaced in the --report HTML:
     // a nonzero value means the input's frame count was estimated (no
@@ -1395,7 +1395,7 @@ pub(crate) fn run_encode_from_video(
         .finalize(&mut writer)
         .map_err(|e| format!("footer finalize: {e}"))?;
 
-    // ── 15b. Append META after the GOP stream (§E.7) ─────────────────
+    // ── 15b. Append META after the GOP stream ─────────────────────────
     // Readers compute the GOP stream end from the ZIDX entry sums, so the
     // META chunk lands just past the last GOP and is discoverable without
     // walking the GOPs. (Legacy files kept META right after the header; the
@@ -1458,11 +1458,11 @@ pub(crate) fn run_encode_from_video(
             encode_start.elapsed(),
             report_frames,
         )?;
-        // stamp the encode-time zoom decisions onto the report (the
+        // Stamp the encode-time zoom decisions onto the report (the
         // on-disk per-GOP stats can't tell a zoomed GOP from a natively
         // smaller-res GOP).
         ctx.per_gop_zoom = gop_zoom_notes;
-        // §E.7: surface whether the ZIDX reservation had to be compacted
+        // Surface whether the ZIDX reservation had to be compacted
         // (estimate-only inputs — no exact nb_frames). 0 renders no note.
         ctx.zidx_compaction_bytes = Some(zidx_compaction_bytes);
         let html = crate::report::render_report_html(&ctx);
@@ -1473,7 +1473,7 @@ pub(crate) fn run_encode_from_video(
             ctx.snapshots.len(),
             bytes as f64 / 1024.0
         );
-        // mirror the report's HTML Per-GOP table in the terminal —
+        // Mirror the report's HTML Per-GOP table in the terminal —
         // each GOP's resolution + pixel format (from its own lead-in),
         // useful for heterogeneous variants concat without opening the
         // HTML. Empty when the file has no per-GOP stats.
@@ -1487,7 +1487,7 @@ pub(crate) fn run_encode_from_video(
     }
 
     // ── 17. Thumbnails (optional, all --from-video modes) ────────────
-    // per-GOP AVIF grid + layout.json + card thumbnail, generated
+    // Per-GOP AVIF grid + layout.json + card thumbnail, generated
     // from the just-written `.zmbc` so the encode step produces all
     // mandatory data. `thumbgrid_path` is already resolved to a concrete
     // path by the dispatch (bare form derives
@@ -1516,7 +1516,7 @@ fn spawn_ffmpeg_video_pipe(
     pixel_format: PixelFormat,
     scale_target: Option<(u16, u16)>,
     palette_png_path: Option<&Path>,
-    // currently unused per the corollary rationale in the
+    // Currently unused per the corollary rationale in the
     // function body — ffmpeg's `-vsync passthrough` is incompatible
     // with the previous `-r num/den` framerate coercion (ffmpeg 5+
     // rejects the combination; see corollary below). The `_` prefix
@@ -1551,7 +1551,7 @@ fn spawn_ffmpeg_video_pipe(
         .stderr(Stdio::inherit())
         .stdin(Stdio::null());
 
-    // corollary: the previous per-input framerate coercion
+    // Corollary: the previous per-input framerate coercion
     // (`-r num/den` AFTER `-i`) is now incompatible with the
     // passthrough sync mode enabled above — ffmpeg 5+ rejects the
     // combination with "One of -r/-fpsmax was specified together a
@@ -1560,7 +1560,7 @@ fn spawn_ffmpeg_video_pipe(
     // test `e2e_concat_non_integer_fps_avoids_frame_drift`). Each
     // input now flows through at its native PTS rate; the output
     // `.zmbc` keeps the first input's `framerate` as the header's
-    // stated rate (preserving the pre-contract for single-rate
+    // stated rate (preserving the earlier contract for single-rate
     // callers) while GOP blocks carry their own per-input PTS
     // cadence.
     //
@@ -1572,7 +1572,7 @@ fn spawn_ffmpeg_video_pipe(
     // up front and the strict-mode validation re-pads the output
     // header from the first probe. For the relaxed-mode case the
     // operator accepts variable-rate concatenation in exchange for
-    // the frame-count exactness the fix provides — which is
+    // the frame-count exactness the passthrough fix provides — which is
     // strictly better than the prior +2 drift on opus-concat
     // artifacts. The `target_framerate` parameter is preserved (and
     // always `Some(_)` per the call sites) for documentation and so
@@ -1700,7 +1700,7 @@ fn stream_read_frames(
     }
 }
 
-/// per-GOP integer-zoom decision at GOP seal time.
+/// Per-GOP integer-zoom decision at GOP seal time.
 ///
 /// When `zoom_base` is `Some` (this input is an ambiguous DOS
 /// resolution — e.g. 640×400 — that is also an integer multiple of a

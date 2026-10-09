@@ -11,7 +11,7 @@
 //!   into one shared-dictionary compressed GOP body.
 //! - `ZmbzDecoder::decode_gop_atomic` — K frames back from one
 //!   compressed GOP body.
-//! - `cumulative_samples` + `compute_pcm_frame_offsets` — R.8 lockstep
+//! - `cumulative_samples` + `compute_pcm_frame_offsets` — rational-framerate lockstep
 //!   audio math invoked once per frame by reader + decoder + splice.
 //!
 //! Uses real pixel data extracted from avi-repack/ videos (8 frames
@@ -317,7 +317,7 @@ fn bench_decode_gop_streaming(c: &mut Criterion) {
     group.finish();
 }
 
-// ── Benchmark: R.8 audio PCM math (cumulative_samples + pcm_offsets) ────
+// ── Benchmark: audio PCM sample math (cumulative_samples + pcm_offsets) ─
 //
 // The audio-PCM-math hot path is invoked once per frame by both the
 // reader (`ZmbcReader::next_frame`) and the decoder to derive the

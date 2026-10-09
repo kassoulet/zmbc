@@ -307,7 +307,7 @@ fn gop_cache_restarts_a_gop_without_a_prefetched_stream() {
     assert_eq!(app.gop_cache.misses, 3);
 }
 
-/// D7: a stream queues at most `STREAM_AHEAD_FRAMES` decoded frames (plus
+/// A stream queues at most `STREAM_AHEAD_FRAMES` decoded frames (plus
 /// the one its worker holds) — the cache used to hold two whole GOPs.
 #[test]
 fn gop_stream_buffers_a_bounded_number_of_frames() {
@@ -937,7 +937,7 @@ fn zmbz_decoder_prev_frame_capacity_matches_w_h_bppb() {
     assert_eq!(dec.prev_frame_capacity(), 1024);
 }
 
-/// in a file with per-GOP pixel formats every GOP decodes with its
+/// In a file with per-GOP pixel formats every GOP decodes with its
 /// own format. A PAL8 GOP inside an XRGB8888 file decoded at 32 bpp reads
 /// 4 bytes per 1-byte index and fails (or shows garbage).
 #[test]

@@ -57,7 +57,7 @@ pub fn render_report_html(ctx: &ReportContext) -> String {
 
     out.push_str(&render_input_section(&ctx.input));
     out.push_str(&render_output_section(&ctx.output));
-    // §E.7: encode-time ZIDX reservation note — only when the reservation
+    // Encode-time ZIDX reservation note — only when the reservation
     // had to be compacted (estimate-only input frame count, so the index
     // was reserved as an upper bound and the tail was moved). Exact
     // reservations render nothing.
@@ -344,7 +344,7 @@ fn render_space_breakdown(
         .map(|g| g.video_compressed_bytes as u64)
         .sum();
 
-    // Container structure (§E.7): header chunk + at-start ZIDX chunk
+    // Container structure: header chunk + at-start ZIDX chunk
     // (u32 count prefix + 5-byte entries) + per-GOP chunks + metadata.
     let lead_in_total = gops * GOP_LEAD_IN;
     let index_total = ZIDX_AT_START_COUNT_SIZE as u64 + gops * INDEX_ENTRY_SIZE_AT_START as u64;
@@ -524,7 +524,7 @@ fn render_per_gop_section(
     // count so a 720-GOP video still reads cleanly. Chart renders ALL
     // GOPs — there is no companion cap matching the dropped table cap.
     out.push_str("<h3>Per-GOP video size</h3>\n");
-    // /§6.34: when the file mixes per-GOP pixel formats and/or
+    // When the file mixes per-GOP pixel formats and/or
     // resolutions, the chart colors each video bar by its GOP's variant —
     // say so in the legend.
     let video_legend = match chart_coloring(per_gop_stats) {
@@ -533,7 +533,7 @@ fn render_per_gop_section(
         ChartColoring::Variant => "▊ video (bar color = GOP variant — pixel format × resolution)",
         ChartColoring::Uniform => "▊ video",
     };
-    // b: hover-thumbnail note — the embedded thumbgrid shows the
+    // Hover-thumbnail note — the embedded thumbgrid shows the
     // GOP's keyframe over its bar when present.
     let hover_note = if let Some(tg) = thumbgrid {
         let capped = if tg.cells.len() < tg.total_gops {
@@ -566,7 +566,7 @@ fn render_per_gop_section(
     out.push_str("<thead><tr><th>GOP #</th><th>Frames</th><th>Resolution</th><th>Zoom</th><th>Aspect</th><th>Pix fmt</th><th>Video bytes</th><th>Audio bytes</th><th>Avg frame size</th></tr></thead>\n");
     out.push_str("<tbody>\n");
     for (idx, g) in per_gop_stats.iter().enumerate() {
-        // resolution + pixel format come from each GOP's own lead-in
+        // Resolution + pixel format come from each GOP's own lead-in
         // (per-GOP variants concat: heterogeneous inputs can vary per GOP).
         // Em-dash when the stat was never populated (synthetic/legacy).
         let resolution = if g.gop_width == 0 && g.gop_height == 0 {
@@ -612,7 +612,7 @@ fn render_per_gop_section(
 /// Render an inline SVG stacked-bar chart of GOP video + audio bytes
 /// across all GOPs. Video is the bottom segment (blue, or colored by
 /// the GOP's variant when the file is heterogeneous: pixel format only
-///, resolution only (§6.34 multi-res concat), or
+/// (per-GOP variants), resolution only (multi-res concat), or
 /// both combined — see [`ChartColoring`]), audio is the top segment
 /// (green/teal), stacked so the bar height shows their sum.
 ///
@@ -648,7 +648,7 @@ pub(crate) fn render_per_gop_chart_svg(
         return String::new();
     }
 
-    // /§6.34 coloring: a heterogeneous concat may vary per-GOP
+    // Coloring: a heterogeneous concat may vary per-GOP
     // pixel formats and/or per-GOP resolutions (each input keeps its own
     // dimensions in multi-res variants). Detect which dimension(s) vary:
     //   PixelFormat — only formats vary → per-format colors
@@ -690,7 +690,7 @@ pub(crate) fn render_per_gop_chart_svg(
     let inner_offset = (bar_w - inner_w) / 2.0;
 
     let mut out = String::new();
-    // b: wrap the chart so the JS hover-tooltip (keyframe thumbnail
+    // Wrap the chart so the JS hover-tooltip (keyframe thumbnail
     // from the embedded thumbgrid) can position itself relative to it.
     out.push_str("<div class=\"gop-chart-wrap\">\n");
     out.push_str(&format!(
@@ -805,7 +805,7 @@ pub(crate) fn render_per_gop_chart_svg(
 
     out.push_str("</svg>\n");
 
-    // b: embed the thumbgrid layout (incl. base64 AVIF data URL) as
+    // Embed the thumbgrid layout (incl. base64 AVIF data URL) as
     // JSON for the hover JS, plus the tooltip DOM it drives. Base64 and
     // JSON never contain `</script`, so the script block is safe.
     if let Some(tg) = thumbgrid {
@@ -839,7 +839,7 @@ pub(crate) fn render_per_gop_chart_svg(
     }
     out.push_str("</div>\n");
 
-    // /§6.34: variant legend — only emitted when the file actually
+    // Variant legend — only emitted when the file actually
     // mixes formats and/or resolutions (uniform/unknown files keep the
     // single-color chart). The label explains what the bar color means.
     match coloring {
@@ -887,7 +887,7 @@ pub(crate) fn render_per_gop_chart_svg(
     out
 }
 
-/// Render the estimated peak decode memory table (§6.31). Follows the
+/// Render the estimated peak decode memory table. Follows the
 /// same `<h3>…</h3><table class="summary">` pattern as
 /// [`render_space_breakdown`].
 fn render_memory_estimate(est: &MemoryReport) -> String {
@@ -905,7 +905,7 @@ fn render_memory_estimate(est: &MemoryReport) -> String {
     }
     out.push_str("</table>\n");
     if est.per_gop_piecewise {
-        out.push_str("<p class=\"legend\">Worst-GOP estimate (piecewise-max over GOPs: §6.34/§6.35 per-GOP flags are set).</p>\n");
+        out.push_str("<p class=\"legend\">Worst-GOP estimate (piecewise-max over GOPs: per-GOP dimension or time/audio flags are set).</p>\n");
     }
     out
 }
@@ -1049,7 +1049,7 @@ fn distinct_gop_pixel_formats(per_gop_stats: &[zmbc_core::GopStat]) -> Vec<u8> {
 }
 
 /// How the per-GOP chart colors its video bars when the file is
-/// heterogeneous.
+/// heterogeneous (per-GOP variants / multi-res concat).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ChartColoring {
     /// Single pixel format + single resolution (or never populated) —
@@ -1067,7 +1067,7 @@ enum ChartColoring {
 /// Classify how the per-GOP chart should color its video bars. Resolution
 /// is considered only when the per-GOP dims were populated (`gop_width` /
 /// `gop_height` non-zero); a multi-res file whose stats never populated
-/// the dims behaves like a uniform-res file (wins — the older,
+/// the dims behaves like a uniform-res file (pixel-format coloring wins — the older,
 /// more widely exercised feature).
 fn chart_coloring(per_gop_stats: &[zmbc_core::GopStat]) -> ChartColoring {
     let multi_pf = distinct_gop_pixel_formats(per_gop_stats).len() > 1;
@@ -1294,7 +1294,7 @@ pub(crate) fn display_dimensions(width: u16, height: u16, par: u8) -> (u32, u32,
 
 // ── CSS (inline so the report is fully self-contained) ─────────────────────
 
-/// b: inline JS wiring the per-GOP chart hovers to the embedded
+/// Inline JS wiring the per-GOP chart hovers to the embedded
 /// thumbgrid (self-contained — no external scripts). Each `.gop-chart-wrap`
 /// carries a `<script type="application/json" class="gop-thumbgrid-json">`
 /// with the grid layout + base64 AVIF data URL; hovering a video bar shows
@@ -1402,7 +1402,7 @@ code { background: #8882; padding: 0.05rem 0.25rem; border-radius: 2px; font-fam
 .chart-bar-pf-rgb888:hover { fill: #6ae8e8; }
 .chart-bar-pf-xrgb8888 { fill: #9a6ae8; }
 .chart-bar-pf-xrgb8888:hover { fill: #ba8af8; }
-/* §6.34 per-GOP resolutions: bars colored by first-seen resolution.
+/* Per-GOP resolutions: bars colored by first-seen resolution.
    Palette entries must match variant_color() in Rust. */
 .chart-bar-res-0 { fill: #d85a4a; }
 .chart-bar-res-0:hover { fill: #f87a6a; }
@@ -1420,7 +1420,7 @@ code { background: #8882; padding: 0.05rem 0.25rem; border-radius: 2px; font-fam
 .chart-bar-res-6:hover { fill: #8ae87a; }
 .chart-bar-res-7 { fill: #c85ac8; }
 .chart-bar-res-7:hover { fill: #e87ae8; }
-/* + §6.34 combined: bars colored by first-seen (format × res) variant. */
+/* Pixel format + resolution combined: bars colored by first-seen (format × res) variant. */
 .chart-bar-var-0 { fill: #d85a4a; }
 .chart-bar-var-0:hover { fill: #f87a6a; }
 .chart-bar-var-1 { fill: #c8a04a; }
@@ -1440,7 +1440,7 @@ code { background: #8882; padding: 0.05rem 0.25rem; border-radius: 2px; font-fam
 .chart-mean { stroke: #d44; }
 .chart-mean-label { font-family: ui-monospace, "JetBrains Mono", Consolas, monospace;
                     font-size: 10px; fill: #d44; }
-/* b: hover-thumbnail tooltip over the per-GOP chart. */
+/* Hover-thumbnail tooltip over the per-GOP chart. */
 .gop-chart-wrap { position: relative; }
 .gop-thumb-tooltip {
   display: none; position: absolute; z-index: 50;

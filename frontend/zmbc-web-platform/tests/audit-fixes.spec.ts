@@ -1,19 +1,19 @@
 /**
- * Playwright E2E regression coverage for behaviors fixed by the
- * OPUS-REVIEW web player audit (commit `870ed9a`).
+ * Playwright E2E regression coverage for behaviors fixed by a web player
+ * audit (commit `870ed9a`).
  *
  * Covered regressions:
- *   1. **Pause stops audio (finding 3)** — the watch player's primary pause
+ *   1. **Pause stops audio** — the watch player's primary pause
  *      path (Play/Pause button) must suspend the AudioContext, so a paused
  *      video doesn't keep playing out up to a full GOP of audio. Resuming
  *      must return the context to "running".
- *   2. **Filter-chip removal with HTML-special characters (finding 6)** —
+ *   2. **Filter-chip removal with HTML-special characters** —
  *      removing a browse filter chip whose value contains `&` / `'` must
  *      uncheck the corresponding dropdown checkbox. Previously the removal
  *      selector HTML-escaped the value, so it never matched the (raw) DOM
  *      attribute and the checkbox stayed checked — the dropdown and chip
  *      row silently desynced.
- *   3. **WebGL context disposal across watch visits (finding 2)** — without
+ *   3. **WebGL context disposal across watch visits** — without
  *      `Renderer.dispose()`, every watch visit leaked a live WebGL context
  *      until the browser force-lost the oldest (Chrome caps ~16). Navigating
  *      between watch URLs must release the previous context via
@@ -137,10 +137,10 @@ async function waitForWatchLoaded(
 }
 
 // ══════════════════════════════════════════════════════════════════════
-//  1 — Pause stops audio (OPUS-REVIEW finding 3)
+//  1 — Pause stops audio
 // ══════════════════════════════════════════════════════════════════════
 
-test.describe("watch page — audio pause/resume (OPUS-REVIEW finding 3)", () => {
+test.describe("watch page — audio pause/resume", () => {
   test("pausing suspends the AudioContext; resuming restores it", async ({
     page,
   }) => {
@@ -191,16 +191,16 @@ test.describe("watch page — audio pause/resume (OPUS-REVIEW finding 3)", () =>
 });
 
 // ══════════════════════════════════════════════════════════════════════
-//  2 — Filter-chip removal with HTML-special characters (finding 6)
+//  2 — Filter-chip removal with HTML-special characters
 // ══════════════════════════════════════════════════════════════════════
 
-test.describe("browse page — filter chip removal (OPUS-REVIEW finding 6)", () => {
+test.describe("browse page — filter chip removal", () => {
   test("removing a chip whose value contains & or ' unchecks its checkbox", async ({
     page,
   }) => {
     test.setTimeout(60_000);
 
-    // Values containing HTML-special characters (the finding 6 trigger).
+    // Values containing HTML-special characters (the regression trigger).
     // `thumbnail` is set so no WASM decoder is spun up for card previews.
     await page.route("**/manifest.json", async (route) => {
       await route.fulfill({
@@ -274,10 +274,10 @@ test.describe("browse page — filter chip removal (OPUS-REVIEW finding 6)", () 
 });
 
 // ══════════════════════════════════════════════════════════════════════
-//  3 — WebGL context disposal across watch visits (finding 2)
+//  3 — WebGL context disposal across watch visits
 // ══════════════════════════════════════════════════════════════════════
 
-test.describe("watch page — WebGL context disposal (OPUS-REVIEW finding 2)", () => {
+test.describe("watch page — WebGL context disposal", () => {
   test("navigating between videos releases the previous WebGL context", async ({
     page,
   }) => {

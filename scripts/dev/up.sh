@@ -499,12 +499,12 @@ start_presign() {
     # PRESIGN_API_TOKEN. The web dev server must send the same value as
     # ZMBC_S3_UPLOAD_TOKEN (set in start_web).
     export PRESIGN_API_TOKEN="${PRESIGN_API_TOKEN:-dev-presign-token}"
-    # server-side thumbgrid generated alongside each validated
+    # Server-side thumbgrid generated alongside each validated
     # .zmbc — always 8 columns × N rows of 160×120 cells, every GOP
     # rendered (fixed geometry, no cap, no layout.json sidecar).
     export GENERATE_THUMBGRID="${GENERATE_THUMBGRID:-1}"
     export THUMBGRID_TIMEOUT_S="${THUMBGRID_TIMEOUT_S:-120}"
-    # server-side .zmbc validation before put_object — point the
+    # Server-side .zmbc validation before put_object — point the
     # relay at the release zmbc-inspect binary. Respect a user-supplied
     # override; otherwise build it (the cargo target dir may be
     # redirected via ~/.cargo/config.toml, so resolve it via cargo
@@ -528,7 +528,7 @@ start_presign() {
         export ZMBC_INSPECT_BIN="${target_dir}/release/zmbc-inspect"
     fi
 
-    # metadata stamping into .zmbc META chunks needs the release
+    # Metadata stamping into .zmbc META chunks needs the release
     # zmbc-encoder binary (`tags set`). Same resolution logic as the
     # zmbc-inspect block above; a stale binary without `tags set` would
     # silently skip every stamp, so probe for the subcommand.

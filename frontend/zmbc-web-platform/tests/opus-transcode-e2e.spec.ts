@@ -4,7 +4,7 @@
  *   phase 1  `preencodeAviOpus` — WebCodecs AudioEncoder (browser libopus)
  *            packetises the fixture AVI's PCM into per-GOP raw tables;
  *   phase 2  `encode_avi_with_audio_codec` — the wasm muxer stamps them
- *            into §6.35 GOP blocks.
+ *            into per-GOP Opus packet tables.
  *
  * The produced .zmbc is saved to test-results/opus-web.zmbc so the native
  * `zmbc-encoder verify` (run in CI as a separate step) can prove the
@@ -23,7 +23,7 @@ import { demuxAviStreams, computePcmFrameOffsets, cumulativeSamples } from "../s
 import fs from "node:fs";
 import path from "node:path";
 
-test("opus transcode: two-phase pipeline produces a §6.35 file", async ({ page }, testInfo) => {
+test("opus transcode: two-phase pipeline produces an Opus .zmbc file", async ({ page }, testInfo) => {
   test.setTimeout(120_000);
 
   // AudioEncoder requires a secure context, and `about:blank` is NOT one —
@@ -261,7 +261,7 @@ test("opus transcode: two-phase pipeline produces a §6.35 file", async ({ page 
       // Chrome emits one packet per 960-sample chunk, then flush() emits a
       // final delay-tail packet — pure redundancy: the first K packets decode
       // to K×960 − preSkip ≥ samples, covering the whole GOP. Drop it so the
-      // table matches §6.35's packets_for_span.
+      // table matches the Opus packet table's packets_for_span.
       if (packets.length === packetCount + 1) packets.pop();
       if (packets.length !== packetCount) {
         throw new Error(
@@ -319,7 +319,7 @@ test("opus transcode: two-phase pipeline produces a §6.35 file", async ({ page 
   fs.writeFileSync(outPath, new Uint8Array(result.zmbc));
 
   // Header audio_codec byte. The 36-byte header is wrapped in a ZMBC chunk
-  //, so content starts at flat byte
+  // (the chunk fourcc IS the magic), so content starts at flat byte
   // 12 → audio_codec is content byte 8 (magic 0-3 | version 4-5 | width 6-7
   // | height 8-9 | pixel 10 | compression 11 | audio_codec 12), i.e. flat
   // offset 20. Opus = 0x03.

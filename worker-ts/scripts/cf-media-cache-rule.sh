@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# P5: make Cloudflare's edge cache the public media (.zmbc + -thumbgrid.avif)
+# Make Cloudflare's edge cache the public media (.zmbc + -thumbgrid.avif)
 # on the media host, so a replay or a seek is an edge hit instead of an R2
 # Class B read. `.zmbc` is not a default cacheable extension, hence the rule.
 #
@@ -14,7 +14,7 @@
 # edge and the browser TTL: upload-complete stamps `public, max-age=86400`
 # (worker-ts/src/upload_complete.ts MEDIA_CACHE_CONTROL); objects without one
 # get Cloudflare's default TTL (2 h for a 200). Not immutable on purpose —
-# catalog-sync's recompress rewrites keys in place and purges the edge.
+# the operator tooling's recompress rewrites keys in place and purges the edge.
 #
 # Free plan: objects over 512 MB are never cached (the upload cap is 1 GiB),
 # so those keep costing one R2 read per Range request.

@@ -19,7 +19,7 @@ import { escapeHtml } from "./dom";
  *
  * Only rendered when there is something to say — a healthy timeline adds no
  * rows, so the overlay stays as short as it is today during normal playback.
- * Each row maps to one cause in OPUS.md:
+ * Each row maps to one known cause of audio gaps:
  *  - **A/V rate** — buffers are being resampled (context rate ≠ PCM rate).
  *  - **Late** / **Epoch drift** — GOPs arriving after their slot; the audio
  *    clock has been slid forward and the video must follow it.
@@ -57,7 +57,7 @@ export function audioTimelineRows(
     rows.push(row("Residual", warn(`${(d.worstBoundaryResidual * 1000).toFixed(1)} ms`)));
   }
   if (audioOnly !== undefined && audioOnly > 0) {
-    // Not a warning: this is the F6 fix doing its job above the pixel ceiling.
+    // Not a warning: this is the audio-only prefetch doing its job above the pixel ceiling.
     rows.push(row("Audio prefetch", `${audioOnly} solo`));
   }
   const drops = d.duplicateDrops + d.pastDrops + d.anchorPastEndDrops;
@@ -125,7 +125,7 @@ export interface DetailsOverlayData {
   audioSourceActive: boolean;
   /** Timeline health from `AudioPlayer.timelineDiagnostics`. Omitted by
    *  callers that have no AudioPlayer (thumbnail/browse views). Used to
-   *  attribute audio gaps — see OPUS.md for the decision tree. */
+   *  attribute audio gaps. */
   audioTimeline?: AudioTimelineDiagnostics;
   /** Number of GOP blocks cached in raw-byte buffer. Updated every frame. */
   gopCacheSize: number;
@@ -143,7 +143,7 @@ export interface DetailsOverlayData {
    *  decode-ahead's launched/skipped counts. */
   batchesPulled: number;
   /** Audio-only pre-decodes that landed because the pixel ceiling had disabled
-   *  the full pre-decode (OPUS.md F6). Optional so non-player callers can omit it. */
+   *  the full pre-decode. Optional so non-player callers can omit it. */
   audioOnlyPreDecodes?: number;
   /** Total GOP blocks decoded (sync + background) since load. Updated every frame. */
   totalDecodedBlocks: number;
@@ -172,7 +172,7 @@ export interface DetailsOverlayData {
   /** WASM linear memory info, when available. */
   wasmMemoryPages?: number;
   wasmMemoryMaxPages?: number;
-  /** GOP video uncompressed bytes (for D8 bound reference). */
+  /** GOP video uncompressed bytes (for the decompressed-size bound reference). */
   gopVideoUncompressed?: number;
 }
 

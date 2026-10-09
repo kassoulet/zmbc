@@ -14,7 +14,7 @@ use zmbc_core::{
 };
 use zmbv_decoder::Decoder;
 
-/// Canonical Opus sample rate (§6.35). Sources at any other rate are
+/// Canonical Opus sample rate. Sources at any other rate are
 /// resampled to this before packetisation, matching the native encoder.
 pub(crate) const OPUS_SAMPLE_RATE: u32 = 48000;
 
@@ -25,12 +25,12 @@ pub struct EncodeOptions {
     pub zlib_level: i32,
     pub gop_size: u32,
     /// Audio codec for the output file: `Flac` (default, encoded in wasm by
-    /// `flacenc`) or `Opus` (raw §6.35 packets pre-encoded by the browser's
+    /// `flacenc`) or `Opus` (raw packets pre-encoded by the browser's
     /// `AudioEncoder` and supplied via [`OpusGopsInput`]).
     pub audio_codec: AudioCodec,
     /// FLAC compression effort (0–8). FLAC remains lossless at every level.
     pub flac_level: u8,
-    /// metadata entries to write into the META chunk.
+    /// Metadata entries to write into the META chunk.
     /// Each entry is a `(key, value)` pair stored as `key=value\0` in the chunk.
     pub metadata: Vec<(String, String)>,
 }
@@ -55,13 +55,13 @@ impl Default for EncodeOptions {
 /// boundary).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct OpusGop {
-    /// Samples per channel this GOP's audio covers **at 48 kHz** — the R.8
+    /// Samples per channel this GOP's audio covers **at 48 kHz** — the
     /// timeline span of its video frames. Must equal the packet table's
     /// `gop_audio_samples`.
     pub samples: u32,
     /// Concatenated raw Opus packets (no Ogg container, no OpusHead).
     pub packets: Vec<u8>,
-    /// Per-packet byte lengths — the §6.35 `GopOpusPackets::packet_lens`.
+    /// Per-packet byte lengths — the `GopOpusPackets::packet_lens`.
     pub packet_lens: Vec<u16>,
 }
 
@@ -97,7 +97,7 @@ impl OpusGopsInput {
     /// Checks what can be known before any video frame is decoded: the
     /// channel count, the source rate, per-GOP packet-table well-formedness
     /// (count vs `samples + pre_skip`, non-zero packets) and that the per-GOP
-    /// sample spans exactly tile the file's R.8 timeline. Video-frame-count
+    /// sample spans exactly tile the file's audio timeline. Video-frame-count
     /// agreement (`gops.len()` vs `ceil(total_frames / gop_size)`) is checked
     /// at encode time against the pass-1 count, since zero-length frame
     /// chunks change it.
@@ -185,7 +185,7 @@ impl OpusGopsInput {
     }
 
     /// The [`GopAudioStream`] + [`GopOpusPackets`] table for GOP `idx`.
-    /// §R.9: the concatenated packets are stored raw — no zlib/zstd wrapper.
+    /// The concatenated packets are stored raw — no zlib/zstd wrapper.
     pub fn gop_audio_stream(&self, idx: usize) -> Option<(GopAudioStream, GopOpusPackets)> {
         let gop = self.gops.get(idx)?;
         if gop.samples == 0 || gop.packets.is_empty() {
@@ -206,7 +206,7 @@ impl OpusGopsInput {
     }
 }
 
-/// §E.7 defensive invariant: the number of GOPs actually sealed and
+/// Defensive invariant: the number of GOPs actually sealed and
 /// written must equal the reserved ZIDX entry count
 /// (`ceil(total_frames / gop_size)`). Every one of the `total_frames`
 /// frames belongs to exactly one GOP (greedy full flushes + the trailing
@@ -345,7 +345,7 @@ pub fn encode_avi_with_opus(
             .ok_or_else(|| format!("unsupported ZMBV pixel format from stream: {actual_fmt}"))?;
     }
 
-    // ── 4. Per-GOP integer-zoom candidate ───────────────────────
+    // ── 4. Per-GOP integer-zoom candidate ────────────────────────────────
     // The AVI header dimensions may be a pre-scaled capture (e.g. 640×400
     // that is actually a 2× scaled 320×200 source). The zoom decision is
     // NOT made from a probe-time sample — the old approach decoded ~5/6 of
@@ -372,7 +372,7 @@ pub fn encode_avi_with_opus(
     //
     // The requested output codec comes from `options.audio_codec`: `Flac`
     // (default) is encoded in wasm by `flacenc`; `Opus` consumes the
-    // browser-pre-encoded §6.35 packets from `opus_input`. When the AVI has
+    // browser-pre-encoded Opus packets from `opus_input`. When the AVI has
     // no audio stream at all, any requested codec is moot — the file encodes
     // with `AudioCodec::None`.
     let (has_audio, opus_input) = match (&audio_info, audio_chunks.is_empty()) {
@@ -457,7 +457,7 @@ pub fn encode_avi_with_opus(
     let total_gops = (total_frames as usize).div_ceil(gop_size_usize) as u32;
 
     // Build header now that we know pixel_format and total_frames.
-    // §6.35: for Opus the header advertises the canonical 48 kHz timeline
+    // For Opus the header advertises the canonical 48 kHz timeline
     // rate (what every GOP's packets decode to), never the source rate.
     let (audio_channels, audio_sample_rate, audio_bps) = if !has_audio {
         (0, 0, 0)
@@ -475,14 +475,14 @@ pub fn encode_avi_with_opus(
         )
     };
 
-    // ZIDX index entries carry per-GOP frame counts. §E.7: the ZIDX
+    // ZIDX index entries carry per-GOP frame counts. The ZIDX
     // chunk is reserved right after the header and rewritten in place once
     // all GOPs are written (readers find the GOP stream end from the Σ of
     // entry sizes; META is appended after the GOPs). The header `gop_count`
     // u24 is back-patched after the ZIDX rewrite.
-    // §R.9: FLAC/Opus audio payloads are stored raw (no zlib/zstd wrapper),
+    // FLAC/Opus audio payloads are stored raw (no zlib/zstd wrapper),
     // so set FLAG_AUDIO_PAYLOAD_RAW whenever the file carries audio.
-    // §6.35: an Opus file ALWAYS carries the per-GOP time-audio block (the
+    // An Opus file ALWAYS carries the per-GOP time-audio block (the
     // raw packet table lives there), so FLAG_PER_GOP_AUDIO is forced —
     // same contract as the native encoder (`time_audio_forced`).
     let mut header_flags = HeaderFlags::EMPTY;
@@ -492,7 +492,7 @@ pub fn encode_avi_with_opus(
     if audio_codec == AudioCodec::Opus {
         header_flags = header_flags.with_per_gop_audio(true);
     }
-    // §6.35: the per-GOP time-audio block value, carried verbatim on every
+    // The per-GOP time-audio block value, carried verbatim on every
     // GOP when the flag is emitted (Opus forces it). Mirrors the native
     // encoder — the wire contract is that the block restates the header's
     // own params (CFR / single-rate only today).
@@ -518,14 +518,14 @@ pub fn encode_avi_with_opus(
         total_frames,
         true, // emit_footer: the at-start ZIDX below is always written
         audio_codec == AudioCodec::Opus, // per_gop_framerate (travels with the block)
-        audio_codec == AudioCodec::Opus, // per_gop_audio — forces the §6.35 block
+        audio_codec == AudioCodec::Opus, // per_gop_audio — forces the time-audio block
         false, // has_per_gop_variants (back-patched below on downscale)
         false, // has_per_gop_pixel_format (not exercised by this pipeline)
     );
     debug_assert_eq!(header.flags, header_flags);
     debug_assert_eq!(header.audio_bits_per_sample, audio_bps);
 
-    // wrap header content (32 bytes = 36-byte header minus 4-byte MAGIC)
+    // Wrap header content (32 bytes = 36-byte header minus 4-byte MAGIC)
     // in a ZMBC chunk. The MAGIC is now the chunk fourcc at byte 0.
     let mut out = Vec::new();
     let mut header_bytes = Vec::new();
@@ -536,7 +536,7 @@ pub fn encode_avi_with_opus(
     write_chunk(&mut out, b"ZMBC", header_content)
         .map_err(|e| format!("write header chunk: {e}"))?;
 
-    // §E.7: reserve the ZIDX chunk right after the header (fixed size,
+    // Reserve the ZIDX chunk right after the header (fixed size,
     // rewritten in place at the end). The size is EXACT and known in
     // advance: total_frames is counted in the first pass, GOPs seal only
     // when full or on the last frame, so the entry count is exactly
@@ -557,7 +557,7 @@ pub fn encode_avi_with_opus(
         out.resize(out.len() + zidx_content_len, 0);
     }
 
-    // metadata is written AFTER the GOPs (appended), so §E.7
+    // Metadata is written AFTER the GOPs (appended), so
     // readers can find it past the GOP stream end computed from the index.
     let meta_content: Option<Vec<u8>> = if !options.metadata.is_empty() {
         let meta = zmbc_core::Metadata::from_pairs(&options.metadata);
@@ -577,10 +577,10 @@ pub fn encode_avi_with_opus(
 
     // Re-open reader for the streaming decode+encode pass.
     let (mut reader, _, _) = AviReader::open(Cursor::new(avi_bytes))?;
-    // set true when any GOP is downscaled → FLAG_HAS_PER_GOP_VARIANTS.
+    // Set true when any GOP is downscaled → FLAG_HAS_PER_GOP_VARIANTS.
     let mut any_downscaled = false;
     let mut zmbv_decoder = Decoder::new(w, h);
-    // §6.35 Opus: one packet table per sealed GOP, consumed in order. The
+    // Opus: one packet table per sealed GOP, consumed in order. The
     // table count was validated against the pass-1 GOP count up front, so
     // the iterator cannot run dry — a miss is an encode bug and fails loudly.
     let mut opus_tables: std::vec::IntoIter<(GopAudioStream, GopOpusPackets)> = opus_input
@@ -640,7 +640,7 @@ pub fn encode_avi_with_opus(
             };
             let palette_owned: Option<[u8; 768]> = palette_ref.copied();
 
-            // per-GOP integer-zoom decision — vote over ALL frames
+            // Per-GOP integer-zoom decision — vote over ALL frames
             // of this GOP (raw layout, `bpp` bytes per pixel) and downscale
             // nearest-neighbour when the content confirms the DOS base.
             let (gop_w, gop_h, sealed_frames) = seal_gop_zoom(
@@ -677,7 +677,7 @@ pub fn encode_avi_with_opus(
 
             // Encode audio for this GOP's frame range.
             //
-            // Opus path: the browser pre-encoded this GOP's §6.35 packets;
+            // Opus path: the browser pre-encoded this GOP's packets;
             // take the next table in order. The caller's table count was
             // validated against the pass-1 GOP count up front, so the
             // iterator cannot run dry here — a miss is an encode bug.
@@ -714,7 +714,7 @@ pub fn encode_avi_with_opus(
             };
 
             // Write GOP block to output and track its offset.
-            // §6.35: Opus GOPs carry the time-audio block + packet table;
+            // Opus GOPs carry the time-audio block + packet table;
             // FLAC GOPs carry neither (unchanged from the legacy layout).
             let gop = GopBlock::with_audio(
                 gop_frame_count,
@@ -730,7 +730,7 @@ pub fn encode_avi_with_opus(
                 None
             })
             .with_opus_packets(gop_opus_packets);
-            // wrap GOP in a GOP\0 chunk.
+            // Wrap GOP in a GOP\0 chunk.
             let mut gop_bytes = Vec::new();
             gop.write(&mut gop_bytes)
                 .map_err(|e| format!("GOP serialize at {frame_start}: {e}"))?;
@@ -765,7 +765,7 @@ pub fn encode_avi_with_opus(
         };
         let palette_owned: Option<[u8; 768]> = palette_ref.copied();
 
-        // per-GOP integer-zoom decision (same as the main loop).
+        // Per-GOP integer-zoom decision (same as the main loop).
         let (gop_w, gop_h, sealed_frames) = seal_gop_zoom(
             std::mem::take(&mut gop_frames),
             src_w,
@@ -840,7 +840,7 @@ pub fn encode_avi_with_opus(
             None
         })
         .with_opus_packets(gop_opus_packets);
-        // wrap GOP in a GOP\0 chunk.
+        // Wrap GOP in a GOP\0 chunk.
         let mut gop_bytes = Vec::new();
         gop.write(&mut gop_bytes)
             .map_err(|e| format!("trailing GOP serialize: {e}"))?;
@@ -850,7 +850,7 @@ pub fn encode_avi_with_opus(
             .map_err(|e| format!("write trailing GOP chunk: {e}"))?;
     }
 
-    // §E.7 defensive invariant: the reservation above is exactly
+    // Defensive invariant: the reservation above is exactly
     // ceil(total_frames / gop_size) entries and every one of the
     // total_frames frames belongs to exactly one GOP, so the sealed count
     // MUST equal the reserved one. The expected count is derived from the
@@ -867,7 +867,7 @@ pub fn encode_avi_with_opus(
         options.gop_size,
     )?;
 
-    // ── 6. Rewrite the reserved §E.7 ZIDX chunk in place ───────────────
+    // ── 6. Rewrite the reserved ZIDX chunk in place ────────────────────
     // Content: `u32 entry_count` + count × 5-byte entries (`u32 size | u8
     // frame_count`). No ZMBC sentinel. The reservation above is exactly
     // ceil(total_frames / gop_size) and GOPs are flushed only when full or
@@ -905,7 +905,7 @@ pub fn encode_avi_with_opus(
     // the ZMBC chunk CRC (bytes 8..12) from the patched header content.
     let gop_count = gop_offsets.len() as u32;
     let mut hc = header_content.to_vec();
-    // back-patch the header flags byte (content offset 0x1B = flat
+    // Back-patch the header flags byte (content offset 0x1B = flat
     // offset 31) with FLAG_HAS_PER_GOP_VARIANTS when any GOP was
     // downscaled — the header chunk is written before the GOPs, so this is
     // patched here alongside the gop_count u24.
@@ -921,7 +921,7 @@ pub fn encode_avi_with_opus(
     out[0x27] = hc[27]; // flags byte
     out[8..12].copy_from_slice(&header_crc.to_le_bytes());
 
-    // ── 7. Append META after the GOP stream (§E.7) ─────────────────────
+    // ── 7. Append META after the GOP stream ────────────────────────────
     if let Some(mc) = meta_content {
         if !mc.is_empty() {
             write_chunk(&mut out, b"META", &mc).map_err(|e| format!("write META chunk: {e}"))?;
@@ -977,7 +977,7 @@ fn nearest_neighbor_downscale_raw(
     dst
 }
 
-/// per-GOP integer-zoom decision, shared by both GOP-seal sites.
+/// Per-GOP integer-zoom decision, shared by both GOP-seal sites.
 ///
 /// Votes over ALL raw frames of the GOP (solid frames abstain) via the
 /// shared detector in `zmbc-avi`; when a strict majority confirms the DOS
@@ -1156,7 +1156,7 @@ fn encode_gop_audio(
 
     let flac_bytes = sink.into_inner();
 
-    // §R.9: store the FLAC stream raw — no zlib/zstd wrapper. FLAC is
+    // Store the FLAC stream raw — no zlib/zstd wrapper. FLAC is
     // already entropy-coded, so the container compression bought ~1% or
     // less while costing a decode pass; the header's
     // FLAG_AUDIO_PAYLOAD_RAW flag tells decoders to skip decompression.

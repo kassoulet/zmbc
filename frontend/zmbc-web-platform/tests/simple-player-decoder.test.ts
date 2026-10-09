@@ -88,9 +88,9 @@ describe("Decoder GOP decoding", () => {
   });
 });
 
-// ── §6.15 SKIP-frame TS-side wire-format distribution ───────────────────
+// ── SKIP-frame TS-side wire-format distribution ─────────────────────────
 //
-// The Rust/wasm layer transparently handles §6.15 SKIP-frame chunks
+// The Rust/wasm layer transparently handles SKIP-frame chunks
 // inside `decode_gop_atomic` (the GOP walker calls `apply_delta` which
 // early-returns `Ok(1)` on bit-3-set deltas). The TS-side mirroring
 // here is a pure-function helper that classifies the inner-ZMBV
@@ -103,9 +103,9 @@ describe("Decoder GOP decoding", () => {
 // `INNER_CHUNK_FLAGS.SKIP_FRAME` is the constant the Rust side uses
 // for `INNER_FLAG_SKIP_FRAME`; they MUST stay equal across both
 // languages so a future cross-language test fixture can be valid.
-// See ROADMAP §6.15 + FORMAT.md §Keyframe flags byte.
+// See FORMAT.md §Keyframe flags byte.
 
-describe("Inner-ZMBV chunk flag classification (§6.15 SKIP-frame wire-format)", () => {
+describe("Inner-ZMBV chunk flag classification (SKIP-frame wire-format)", () => {
   it("constant values mirror zmbc-core/src/decode.rs::INNER_FLAG_*", () => {
     // This is the cross-language constant pin — drift between Rust
     // and TS values would silently corrupt all SKIP-frame chunks.
@@ -166,7 +166,7 @@ describe("Inner-ZMBV chunk flag classification (§6.15 SKIP-frame wire-format)",
       isSkipFrame: false,
     });
 
-    // 0x08 = §6.15 SKIP-frame delta (the new bit).
+    // 0x08 = SKIP-frame delta (the newest bit).
     expect(classifyInnerChunkFlag(INNER_CHUNK_FLAGS.SKIP_FRAME)).toEqual({
       isKeyframe: false,
       hasPalette: false,
@@ -188,19 +188,19 @@ describe("Inner-ZMBV chunk flag classification (§6.15 SKIP-frame wire-format)",
   it("walks a synthetic 4-frame GOP body with a 3-frame static mid-section", () => {
     // Build a synthetic chunk-flag sequence representing a 4-frame
     // GOP body where frames 1..=3 are byte-identical to frame 0
-    // (the §6.15 SKIP-frame firing condition). This is exactly the
+    // (the SKIP-frame firing condition). This is exactly the
     // shape that `encode_gop_atomic_video` emits on a static video
     // interval: 1 keyframe + 3 single-byte SKIP-frame deltas.
     //
     // Synthesised chunk flag sequence:
     //   frame 0: keyframe          (0x01) — opens the GOP
-    //   frame 1: §6.15 skip-frame  (0x08)
-    //   frame 2: §6.15 skip-frame  (0x08)   ─ static mid-section →
-    //   frame 3: §6.15 skip-frame  (0x08)   ─ 3 consecutive static frames
+    //   frame 1: skip-frame        (0x08)
+    //   frame 2: skip-frame        (0x08)   ─ static mid-section →
+    //   frame 3: skip-frame        (0x08)   ─ 3 consecutive static frames
     //
     // Total inner chunks: 4 (1 keyframe + 3 SKIP-frame deltas);
     // uncompressed wire bytes for the static mid-section: 1 each
-    // (vs. K×OP_SKIP-per-block δ for a pre-§6.15 encode).
+    // (vs. K×OP_SKIP-per-block δ for an encode without SKIP frames).
     const syntheticChunkFlags: number[] = [
       INNER_CHUNK_FLAGS.KEYFRAME,
       INNER_CHUNK_FLAGS.SKIP_FRAME,
@@ -224,7 +224,7 @@ describe("Inner-ZMBV chunk flag classification (§6.15 SKIP-frame wire-format)",
     expect(skipCount).toBe(3);
     expect(keyframeCount).toBe(1);
 
-    // Forward-compat assertion: a hypothetical pre-§6.15 decoder
+    // Forward-compat assertion: a hypothetical decoder predating SKIP frames
     // would see only the keyframe bit (the only bit it understands)
     // and would interpret the three 0x08 chunks as plain deltas
     // (isKeyframe=false). This is the "byte-identical empty-delta
@@ -320,7 +320,7 @@ describe("ZmbcRemoteFile.parseHeader security validation", () => {
   });
 
   it("rejects truncated/short buffers", () => {
-    const buf = new Uint8Array(35); // HEADER_SIZE is 36 per 
+    const buf = new Uint8Array(35); // HEADER_SIZE is 36
     expect(() => parseHeader(buf)).toThrow(/Invalid ZMBC header size/);
   });
 
@@ -432,8 +432,8 @@ describe("ZmbcRemoteFile.parseHeader security validation", () => {
     expect(() => parseHeader(buf)).toThrow(/invalid framerate/);
   });
 
-  it("accepts metadata flag with zero metadata size", () => {
-    // removed metadata_size from the header; metadata is now discovered
+  it("accepts metadata flag with zero metadata size (metadata_size removed)", () => {
+    // metadata_size was removed from the header; metadata is now discovered
     // via fourcc chunk walk. FLAG_METADATA_PRESENT set on a header that has no
     // metadata chunk is harmless — the walker will find nothing.
     const buf = makeValidHeaderBuf();
@@ -450,12 +450,12 @@ describe("ZmbcRemoteFile.parseHeader security validation", () => {
   });
 });
 
-// ── multi-resolution .zmbc playback regression test ─────────────
+// ── Multi-resolution .zmbc playback regression test ────────────────────
 //
 // zmbc-web-platform silently mis-renders variable-resolution
 // .zmbc files because the player + decoder + renderer all hard-code
 // `header.width × header.height`. Per-GOP dimensions are present in
-// the wire format (ROADMAP §6.34: gop_width / gop_height in the
+// the wire format (per-GOP dimensions: gop_width / gop_height in the
 // 32-byte GOP lead-in) but never propagate from the WASM layer up to
 // `Decoder.decodeFrame`'s return type. This fence pins the broken
 // behaviour today: a frame from the second GOP returns a buffer
@@ -470,13 +470,13 @@ describe("ZmbcRemoteFile.parseHeader security validation", () => {
 // decodeFrame(0) reads GOP 1's keyframe (32×32) → 32×32×4 = 4096 bytes.
 // decodeFrame(1) reads GOP 2's keyframe (16×16):
 //    today: returns 32×32×4 = 4096 bytes (header.max — bug fingerprint)
-//    returns 16×16×4 = 1024 bytes (per-GOP dim plumbed end-to-end)
+//    fixed: returns 16×16×4 = 1024 bytes (per-GOP dim plumbed end-to-end)
 //
-// See ROADMAP for the full fix scope (decoder returns
+// The full fix has the decoder return
 // { pixels, width, height } so the player can size the WebGL texture
 // per frame). The .not.toBe(primary) assertion is the canonical
 // finger-print today; the .toBe(secondary) is the post-fix pin.
-describe("Decoder multi-resolution playback", () => {
+describe("Decoder multi-resolution playback (regression)", () => {
   it("decodeFrame on a frame from the 2nd GOP yields correct per-GOP buffer size, not header.max", async () => {
     const wasmPath = fileURLToPath(
       new URL("../pkg-dev/zmbc_decoder_wasm_bg.wasm", import.meta.url),
@@ -519,7 +519,7 @@ describe("Decoder multi-resolution playback", () => {
 
     // Regression target: GOP 2 (16×16). The buffer length today
     // matches header.max (4096), not the actual per-GOP dim (1024).
-    // will plumb per-GOP dims end-to-end so this assertion
+    // The fix plumbs per-GOP dims end-to-end so this assertion
     // holds. `not.toBe` here is the *current* finger-print of the
     // bug; `toBe` on the next line is the post-fix pin.
     const frameGop2 = await decoder.decodeFrame(1);
@@ -529,18 +529,18 @@ describe("Decoder multi-resolution playback", () => {
     // pixel count. If a future implementation returns a wrong
     // (smaller or larger) buffer size for some other reason, this
     // surfaces the regression directly. The 1024-byte matching is what
-    // the post-player needs to size the WebGL texture correctly.
+    // the multi-res player needs to size the WebGL texture correctly.
     expect(frameGop2.length).toBe(16 * 16 * bpp);
   });
 });
 
-// ── typed-shape contract test ───────────────────────────────────
+// ── Typed-shape contract test ───────────────────────────────────────────
 //
 // Locks the per-GOP dim propagation through the bundled-shape API:
 // `Decoder.decodeFrameAt(index)` returns `{ pixels, width, height,
 // audio, audioStartFrame }` so the simple-player can size the WebGL
-// texture + canvas per frame for multi-res files. ROADMAP / §6.34.
-describe("Decoder.decodeFrameAt", () => {
+// texture + canvas per frame for multi-res files (per-GOP dimensions).
+describe("Decoder.decodeFrameAt (multi-res regression)", () => {
   it("returns per-GOP width/height for each frame in a 2-GOP multi-res fixture", async () => {
     const wasmPath = fileURLToPath(
       new URL("../pkg-dev/zmbc_decoder_wasm_bg.wasm", import.meta.url),
@@ -599,7 +599,7 @@ describe("Decoder.decodeFrameAt", () => {
     );
 
     // Before any decode: the accessors fall back to header dims
-    // (single-res contract). ROADMAP getter hover state.
+    // (single-res contract).
     expect(decoder.lastGopWidth).toBe(32);
     expect(decoder.lastGopHeight).toBe(32);
 

@@ -264,7 +264,7 @@ fn render_size_chart(records: &[FrameRecord]) -> String {
     };
     let y_of = |size: u32| pad_t + (1.0 - size as f64 / max_size) * plot_h;
 
-    // when a heterogeneous concat mixes per-GOP pixel formats
+    // When a heterogeneous concat mixes per-GOP pixel formats
     // (≥2 distinct non-zero `gop_pixel_format` bytes), split the frame
     // line into per-format segments so the format each frame belongs to
     // is visible at a glance. Uniform/unknown files keep the single line.
@@ -343,7 +343,7 @@ fn render_size_chart(records: &[FrameRecord]) -> String {
     let y_axis_end = pad_t + plot_h;
     let x_axis_end = pad_l + plot_w;
 
-    // format legend — only when the file mixes formats.
+    // Format legend — only when the file mixes formats.
     let pf_legend = if multi_pf {
         let mut l =
             String::from("<p class=\"legend\">Frame size line colored by GOP pixel format:");
@@ -500,7 +500,7 @@ table.summary td{font-variant-numeric:tabular-nums;}
 .axis{stroke:#444;stroke-width:1;}
 .axis-label{fill:#888;font-size:11px;}
 .size-line{fill:none;stroke:#5af;stroke-width:1;opacity:0.6;}
-/* per-GOP pixel-format line segments — colors must match
+/* Per-GOP pixel-format line segments — colors must match
    size_line_pf_color() in Rust. */
 .size-line-pf-pal8{fill:none;stroke:#6ab0f8;stroke-width:1;opacity:0.8;}
 .size-line-pf-rgb555{fill:none;stroke:#d878e8;stroke-width:1;opacity:0.8;}
@@ -535,7 +535,7 @@ mod tests {
         }
     }
 
-    /// when a heterogeneous concat mixes per-GOP pixel formats, the
+    /// When a heterogeneous concat mixes per-GOP pixel formats, the
     /// frame-size line splits into per-format segments (`size-line-pf-*`)
     /// and a format legend is emitted below the chart.
     #[test]
@@ -607,7 +607,7 @@ mod tests {
         );
     }
 
-    /// in a mixed-format file, a run whose pixel format is unknown
+    /// In a mixed-format file, a run whose pixel format is unknown
     /// (0, synthetic/legacy records) must NOT produce a duplicate
     /// `size-line size-line` class — it falls back to the plain class.
     #[test]

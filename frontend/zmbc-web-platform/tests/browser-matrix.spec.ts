@@ -3,9 +3,9 @@
  *
  * Two things are checked here that nothing else in the suite covers:
  *
- * 1. **Opus decodes in every browser.** Raw §6.35 Opus packets go to the
+ * 1. **Opus decodes in every browser.** Raw per-GOP Opus packets go to the
  *    browser's WebCodecs `AudioDecoder`; there is no wasm fallback (the
- *    pure-Rust one was retired 2026-08-15, DEPS.md ), and a browser
+ *    pure-Rust one was retired, see docs/DEPS.md), and a browser
  *    without `AudioDecoder` degrades each GOP to *silence* rather than
  *    failing — `decode-worker.ts` `readAudio`. That degrade path is silent by
  *    design, so a browser losing Opus audio would not fail any existing test.

@@ -3,7 +3,7 @@
 //! Handles the full audio pipeline: PCM extraction (via ffmpeg for
 //! arbitrary containers, or natively from ZMBV+PCM AVI chunks), per-frame
 //! slicing, continuous GOP-wide re-encode, and raw codec-stream storage
-//! (§R.9 — the FLAC/Opus payload is written verbatim, no zlib/zstd
+//! (the FLAC/Opus payload is written verbatim, no zlib/zstd
 //! wrapper).
 //!
 //! **Per-frame intermediate format by target codec.** The extraction
@@ -64,7 +64,7 @@ pub(crate) struct OpusGopTiming {
     /// resampler's phase so a GOP encoded in isolation matches a single
     /// file-spanning pass — see [`Resampler`].
     pub source_frames_before: u64,
-    /// Samples per channel this GOP **must** carry at 48 kHz: the R.8 span of
+    /// Samples per channel this GOP **must** carry at 48 kHz: the exact span of
     /// its frames. The encoded audio is padded with silence (or truncated) to
     /// exactly this.
     ///
@@ -72,8 +72,7 @@ pub(crate) struct OpusGopTiming {
     /// happened to be available. A source whose audio is shorter than its video
     /// (trailing video-only frames are common) would otherwise produce a GOP
     /// that does not fill its slot on the player's timeline, which is a silent
-    /// hole at the *next* GOP boundary — the defect class `OPUS.md`
-    /// investigated. The timeline is authoritative; the audio is padded to it.
+    /// hole at the *next* GOP boundary. The timeline is authoritative; the audio is padded to it.
     pub target_samples: usize,
 }
 
@@ -265,7 +264,7 @@ pub(crate) fn flac_slices_from_pcm(
 /// FLAC encode+decode round trip that the FLAC-target path pays.
 ///
 /// Byte-perfect counterpart of [`flac_slices_from_pcm`]'s slicing (same
-/// R.8 floor-math offsets), so a FLAC-target encode and an Opus-target
+/// floor-math offsets), so a FLAC-target encode and an Opus-target
 /// encode see identical per-frame sample spans.
 pub(crate) fn pcm_slices_from_pcm(
     pcm_bytes: &[u8],
@@ -338,22 +337,23 @@ pub(crate) fn decode_flac_to_pcm(
 /// 1. Decode each per-frame FLAC slice to PCM (via claxon).
 /// 2. Concatenate the PCM buffers (per-frame boundaries are NOT preserved
 ///    on disk for FLAC — the decoder re-derives them from the header's
-///    rational framerate + `audio_sample_rate` via R.8's floor math).
+///    rational framerate + `audio_sample_rate` via the rational-framerate
+///    floor math).
 /// 3. Re-encode as ONE continuous FLAC stream (via flacenc).
 ///
 /// Algorithm (Opus target): the per-frame slices are ALREADY raw PCM —
 /// concatenate them and encode one raw Opus packet per 20 ms via the
 /// in-process `opus` crate (no ffmpeg, no Ogg container). The returned
 /// [`GopOpusPackets`] carries the packet lengths + pre-skip so decoders
-/// can slice raw packets and trim to exact R.8 counts.
+/// can slice raw packets and trim to exact per-frame counts.
 ///
 /// In both cases the codec stream is stored **raw** — no zlib/zstd
-/// wrapper (§R.9). FLAC and Opus are already entropy-coded, so the
+/// wrapper. FLAC and Opus are already entropy-coded, so the
 /// container compression bought ~1% or less while costing a decode pass;
 /// the encoder sets `FLAG_AUDIO_PAYLOAD_RAW` in the header so decoders
 /// skip decompression.
 ///
-/// Returns the raw [`GopAudioStream`] plus, for Opus, the §6.35
+/// Returns the raw [`GopAudioStream`] plus, for Opus, the Opus
 /// packet table to stamp on the [`GopBlock`]. Empty input → empty
 /// `GopAudioStream` + `None` (caller-side `AudioCodec = None` flow
 /// bypasses audio entirely).
@@ -370,7 +370,7 @@ pub(crate) fn splice_gop_atomic_audio(
     opus_bitrate: u32,
     opus_timing: OpusGopTiming,
 ) -> Result<(GopAudioStream, Option<GopOpusPackets>), String> {
-    // O.9b hardcodes 16-bit s16le audio (the WASM-friendly smallest
+    // The encoder hardcodes 16-bit s16le audio (the WASM-friendly smallest
     // PCM width that is still lossless for the projects float-derived
     // decoding) and rejects other widths with a clear error rather
     // than silently truncating. Once the header widens, lift this
@@ -379,7 +379,7 @@ pub(crate) fn splice_gop_atomic_audio(
     if bits_per_sample != 16 {
         return Err(format!(
             "audio_bits_per_sample = {bits_per_sample} not yet supported; \
-                 O.9b hardcodes 16-bit s16le audio re-encode (silent \
+                 the encoder hardcodes 16-bit s16le audio re-encode (silent \
                  truncation is worse than a clear reject)"
         ));
     }
@@ -407,7 +407,7 @@ pub(crate) fn splice_gop_atomic_audio(
                 .flat_map(|s| (*s as i16).to_le_bytes())
                 .collect();
             let flac = encode_pcm_to_flac(&pcm_le, sample_rate, channels)?;
-            // §R.9: store the FLAC stream raw — no zlib/zstd wrapper.
+            // Store the FLAC stream raw — no zlib/zstd wrapper.
             Ok((
                 GopAudioStream {
                     gop_audio_compressed: flac.len() as u32,
@@ -433,14 +433,14 @@ pub(crate) fn splice_gop_atomic_audio(
 
 /// Encode one GOP's audio as raw Opus — fixed 20 ms packets over the
 /// GOP's continuous PCM, no Ogg container (no OpusHead / OpusTags).
-/// Returns the `GopAudioStream` plus the §6.35 [`GopOpusPackets`] table
+/// Returns the `GopAudioStream` plus the [`GopOpusPackets`] table
 /// for the caller to stamp on the [`GopBlock`].
 ///
 /// Pipeline per GOP:
 /// 1. **Concatenate the per-frame slices** — for an Opus target these are
 ///    raw interleaved s16le PCM (the extraction stage skips the FLAC
 ///    intermediate), so no decode is needed. Per-frame boundaries are not
-///    preserved on disk — decoders recover them from the R.8 floor math
+///    preserved on disk — decoders recover them from the floor math
 ///    over the continuous stream, exactly as they already do for FLAC.
 /// 2. Resample to the canonical 48000 Hz when the source rate differs,
 ///    seeding the resampler from this GOP's absolute position
@@ -449,7 +449,7 @@ pub(crate) fn splice_gop_atomic_audio(
 /// 3. Encode `packets_for_span(samples, pre_skip)` packets with one
 ///    `opus::Encoder` kept alive across the GOP (libopus prediction state
 ///    spans packets). Only the trailing packets are zero-padded.
-/// 4. Store the concatenated raw packets **raw** (§R.9) — no zlib/zstd
+/// 4. Store the concatenated raw packets **raw** — no zlib/zstd
 ///    wrapper; the encoder sets `FLAG_AUDIO_PAYLOAD_RAW`.
 ///
 /// Encoder pre-skip (lookahead) is captured via `get_lookahead()` and
@@ -574,7 +574,7 @@ fn encode_gop_opus_raw(
         raw_packets.extend_from_slice(&out[..n]);
     }
 
-    // §R.9: store the concatenated raw packets — no zlib/zstd wrapper.
+    // Store the concatenated raw packets — no zlib/zstd wrapper.
     Ok((
         GopAudioStream {
             gop_audio_compressed: raw_packets.len() as u32,
@@ -897,7 +897,7 @@ mod resampler_tests {
             .collect()
     }
 
-    /// F8: resampling a GOP in isolation must land on the same phase a single
+    /// Resampling a GOP in isolation must land on the same phase a single
     /// file-spanning pass would have reached.
     ///
     /// This is what makes per-GOP resampling correct despite the encoder's
@@ -978,7 +978,7 @@ mod resampler_tests {
 mod tests {
     use super::*;
 
-    /// D10: the FLAC decode is bounded by the caller's physical cap — a
+    /// The FLAC decode is bounded by the caller's physical cap — a
     /// stream declaring more samples than the GOP span is refused.
     #[test]
     fn decode_flac_to_pcm_refuses_output_past_the_cap() {

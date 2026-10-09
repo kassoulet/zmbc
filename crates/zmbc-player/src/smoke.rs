@@ -167,7 +167,7 @@ mod tests {
             gop_bytes.push(gb);
         }
 
-        // §E.7 at-start ZIDX: u32 count + 5-byte entries, no sentinel.
+        // At-start ZIDX: u32 count + 5-byte entries, no sentinel.
         let mut index_content = Vec::new();
         index_content.extend_from_slice(&(gops.len() as u32).to_le_bytes());
         for (gb, g) in gop_bytes.iter().zip(gops.iter()) {

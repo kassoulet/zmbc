@@ -172,7 +172,7 @@ const _thumbgridCache = new Map<string, Promise<ThumbnailGrid | null>>();
 /**
  * Size the thumbgrid for a thumbnail URL (memoized per URL). No network:
  * the geometry derives from the manifest `gopCount` (probe: false — the
- * sheet itself loads on demand via {@link loadSheet}, ). Returns
+ * sheet itself loads on demand via {@link loadSheet}). Returns
  * null when the entry carries no `gopCount`.
  */
 async function loadThumbgrid(
@@ -191,7 +191,7 @@ async function loadThumbgrid(
   return cached;
 }
 
-// ── Sheet loading ────────────────────────────────────────────
+// ── Sheet loading ──────────────────────────────────────────────────────
 //
 // A card shows its small `<stem>.thumb.avif` poster; the whole sheet
 // (~56× the pixels) loads only when the card is about to be scrubbed —
@@ -323,7 +323,7 @@ function showPlaceholder(thumbEl: HTMLElement): void {
  * the sheet loads on pointerenter/focus (or idle prefetch) and, once
  * decoded, hover scrubs its cells (YouTube-style, like the watch
  * scrubber). Fallback chain: poster → sheet (legacy, no poster yet) →
- * placeholder. The sheet URL goes through `style.setProperty` (F-F).
+ * placeholder. The sheet URL goes through `style.setProperty`.
  */
 async function setupThumbgridCard(
   card: HTMLElement,
@@ -469,7 +469,7 @@ export interface BrowseUrlFilters {
 // ── Paging state ────────────────────────────────────────────────────────
 //
 // The browse grid renders only a window of cards at a time — the catalog
-// scale stress test (docs/MEMORY.md) showed that materialising every card
+// scale stress test (docs/PERF.md, Memory baselines) showed that materialising every card
 // grows DOM nodes (~16/card) and decoded-thumbgrid memory linearly with the
 // catalog, reaching ~16k nodes / ~1.1 GB renderer RSS at 1,000 entries.
 // Filters apply across the WHOLE catalog; only the current page of matching
@@ -735,7 +735,7 @@ function renderFeaturedSection(
   container.style.display = "block";
 
   // Build track HTML: each featured entry is a slide.
-  // F1 (OPUS.md 2026-09-28): the thumbnail value used to be interpolated into
+  // The thumbnail value used to be interpolated into
   // a style="${thumbStyle}" attribute — a `"` in the value closed the
   // attribute and any following text became attributes (onmouseover=…).
   // The stylesheet now consumes a CSS custom property set from JS, and the
@@ -793,12 +793,12 @@ function renderFeaturedSection(
     </div>
   `;
 
-  // Declared before the background loop below uses it (F-A: it used to be
+  // Declared before the background loop below uses it (it used to be
   // declared after, a TDZ ReferenceError that blanked browse whenever a
   // featured entry had a thumbnail).
   const track = container.querySelector(".featured-track") as HTMLElement;
 
-  // F1: assign each slide's background via the CSSOM — a style attribute
+  // Assign each slide's background via the CSSOM — a style attribute
   // can be broken out of; setProperty cannot inject selectors or markup.
   entries.forEach((entry, idx) => {
     if (!entry.thumbnail) return;
@@ -962,7 +962,7 @@ function populateMenu(menuId: string, items: string[], stateKey: keyof FilterSta
       // Chips must re-render on every selection change — previously the
       // chip row only updated on some filter interactions, so chips never
       // appeared for checkbox selections (the chip row silently desynced
-      // from the filter state). Surfaced by the OPUS-REVIEW finding-6 e2e
+      // from the filter state). Surfaced by the filter-chip e2e
       // regression test.
       _chipDirty = true;
       applyFilters(document.getElementById("grid")!);
@@ -1337,8 +1337,7 @@ function renderChips(): void {
         // `value="${escapeHtml(item)}"`, so the live DOM attribute holds
         // the RAW value (the browser decodes entities on parse). Matching
         // it therefore needs CSS.escape — HTML-escaping here would look for
-        // the encoded form and silently miss any value containing & < > " '
-        // (see OPUS-REVIEW finding 6).
+        // the encoded form and silently miss any value containing & < > " '.
         const cb = menu.querySelector(`input[value="${CSS.escape(value)}"]`) as HTMLInputElement;
         if (cb) cb.checked = false;
         // If no filters left, check the "All" radio.
@@ -1393,9 +1392,9 @@ function makeManifestCard(entry: ManifestEntry): HTMLElement {
   const seen = hasWatched(entry.url);
   if (seen) card.classList.add("seen");
 
-  // Manifest `thumbnail` is a thumbgrid AVIF contact sheet. the
+  // Manifest `thumbnail` is a thumbgrid AVIF contact sheet. The
   // card shows the small `<stem>.thumb.avif` poster `<img>` (src set as an
-  // attribute in setupThumbgridCard — never interpolated, F-F; width/height
+  // attribute in setupThumbgridCard — never interpolated; width/height
   // reserve the 4:3 box) and loads the sheet only to scrub on hover.
   const thumbHtml = entry.thumbnail
     ? `<div class="card-thumb thumbgrid" role="img" aria-label="${escapeHtml(entry.title)}"><img class="card-poster" alt="" width="320" height="240" loading="lazy" decoding="async"></div>`
@@ -1410,8 +1409,7 @@ function makeManifestCard(entry: ManifestEntry): HTMLElement {
     editBtn.title = "Edit metadata";
     // setAttribute takes a raw string — HTML-escaping here would double-encode
     // (a title with & would be announced as "amp semicolon" by screen
-    // readers). No escaping needed for attribute assignment (see OPUS-REVIEW
-    // finding 9).
+    // readers). No escaping needed for attribute assignment.
     editBtn.setAttribute("aria-label", `Edit metadata for ${entry.title}`);
     editBtn.textContent = "✏️";
     editBtn.addEventListener("click", (e) => {
@@ -1572,7 +1570,7 @@ function formatMeta(entry: {
   if (entry.pixelFormat !== undefined && entry.pixelFormat !== 0) {
     parts.push(pixelFormatShortLabel(entry.pixelFormat));
   }
-  // F-I: callers interpolate this into innerHTML, and the manifest fields
+  // Callers interpolate this into innerHTML, and the manifest fields
   // are typed but not validated (a string width passes the truthy checks).
   return escapeHtml(parts.join(" · "));
 }

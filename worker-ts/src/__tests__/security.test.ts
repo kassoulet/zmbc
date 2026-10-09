@@ -1,8 +1,7 @@
-// Regression tests for the 2026-10-06 review fixes (OPUS.md S1, S2, S4–S7,
-// S10, S11, S13–S15, S17). One focused check per finding.
+// Regression tests for security review fixes. One focused check per finding.
 
 import { describe, it, expect } from 'vitest';
-// Node builtins for the S11 real-SQLite test.
+// Node builtins for the admin-moderation real-SQLite test.
 import { readFileSync } from 'node:fs';
 import { createRequire } from 'node:module';
 // via require: vite 5 does not know `node:sqlite` and strips the prefix.
@@ -55,7 +54,7 @@ async function completeWith(bucket: FakeR2, d1 = new FakeD1({ routes: completeRo
   return { res, json: (await res.json()) as Record<string, unknown>, d1 };
 }
 
-describe('S1/S2 upload staging', () => {
+describe('upload staging', () => {
   it('publishes the validated staging object to the final key, then clears staging', async () => {
     const bucket = new FakeR2();
     // gopCount=2, framesPerGop=100 (default) → frameCount=200 to match index sum
@@ -98,7 +97,7 @@ describe('S1/S2 upload staging', () => {
   });
 });
 
-describe('S4 register throttle', () => {
+describe('register throttle', () => {
   it('answers 429 once a network exceeds its hourly registrations', async () => {
     const d1 = new FakeD1({ routes: [{ match: /'register'/, rows: [{ count: 6 }] }] });
     const res = await register(
@@ -109,7 +108,7 @@ describe('S4 register throttle', () => {
   });
 });
 
-describe('S5 login lockout', () => {
+describe('login lockout', () => {
   it('keys the failure lock on (network, email) and counts unknown emails too', async () => {
     const d1 = new FakeD1({ routes: [{ match: /FROM users WHERE email/, rows: [] }] });
     const req = new Request('https://api.lowres.stream/api/auth/login', {
@@ -123,7 +122,7 @@ describe('S5 login lockout', () => {
   });
 });
 
-describe('S6 per-policy limiters', () => {
+describe('per-policy limiters', () => {
   it('enforces through the named binding, not the shared catalog one', async () => {
     const used: string[] = [];
     const env = {
@@ -140,7 +139,7 @@ describe('S6 per-policy limiters', () => {
   });
 });
 
-describe('S7 metadata caps', () => {
+describe('metadata caps', () => {
   it('caps every field, not just the title', () => {
     expect(metadataError({ title: 'x'.repeat(201) })).toBe('invalid title');
     expect(metadataError({ description: 'x'.repeat(5001) })).toBe('invalid description');
@@ -151,7 +150,7 @@ describe('S7 metadata caps', () => {
   });
 });
 
-describe('S10 catalog listing', () => {
+describe('catalog listing', () => {
   async function catalogSql(query: string): Promise<string> {
     const seen: string[] = [];
     const d1 = new FakeD1({ routes: [{ match: /./, rows: (p) => (seen.push(String(p)), []) }] });
@@ -189,7 +188,7 @@ function sqliteD1(db: any) {
   return { prepare: (q: string) => stmt(q), batch: async (ss: any[]) => Promise.all(ss.map((x) => x.run())) };
 }
 
-describe('S11 admin moderation sticks', () => {
+describe('admin moderation sticks', () => {
   // Real SQLite running docs/schema.sql (alone, then with migration 0004 on
   // top): the catalog_public view is the enforcement point, so a SQL router
   // cannot test it.
@@ -254,7 +253,7 @@ describe('S11 admin moderation sticks', () => {
   });
 });
 
-describe('S2 moderation delete', () => {
+describe('moderation delete', () => {
   it('removes the video and every sidecar, nothing else', async () => {
     const stem = KEY.slice(0, -'.zmbc'.length);
     const bucket = new FakeR2();
@@ -274,7 +273,7 @@ describe('S2 moderation delete', () => {
   });
 });
 
-describe('F2 JWT secret', () => {
+describe('JWT secret', () => {
   it('refuses the placeholder secret published in the frontend source', () => {
     const env = { JWT_SECRET: 'zmbc-auth-secret-change-in-production' } as Parameters<typeof getJWTSecret>[0];
     expect(() => getJWTSecret(env)).toThrow(/placeholder/);
@@ -282,7 +281,7 @@ describe('F2 JWT secret', () => {
   });
 });
 
-describe('S13 route params decoded once', () => {
+describe('route params decoded once', () => {
   it('acts on the key exactly as Hono decoded it', async () => {
     const touched: unknown[] = [];
     const d1 = new FakeD1({ routes: [{ match: /SELECT admin, token_version/, rows: [{ admin: 1, token_version: 0 }] }] });
@@ -298,7 +297,7 @@ describe('S13 route params decoded once', () => {
   });
 });
 
-describe('S14 sessions', () => {
+describe('sessions', () => {
   it('rejects a token whose version was bumped (logout everywhere)', async () => {
     const d1 = new FakeD1({ routes: [{ match: /SELECT admin, token_version/, rows: [{ admin: 0, token_version: 1 }] }] });
     const env = makeEnv({ d1 });
@@ -331,7 +330,7 @@ describe('S14 sessions', () => {
   });
 });
 
-describe('S15 usernames', () => {
+describe('usernames', () => {
   /** Register `name`; the users table holds 'Kassoulet' (NOCASE, ASCII). */
   const tryName = async (name: string) =>
     (
@@ -375,7 +374,7 @@ describe('S15 usernames', () => {
   });
 });
 
-describe('S17 admin toggles', () => {
+describe('admin toggles', () => {
   async function world(admins: string[]) {
     const db = new DatabaseSync(':memory:');
     db.exec(sql('../../../docs/schema.sql'));

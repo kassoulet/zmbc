@@ -1,5 +1,5 @@
 #![allow(clippy::doc_lazy_continuation)]
-//! End-to-end pal8 round-trip regression guard for OPUS.md Action #2.
+//! End-to-end pal8 round-trip regression guard.
 //!
 //! **What it locks down.** Re-encoding the first 30 frames of
 //! `1337_long_fixture.mkv` (a 60-second, 384×272 pal8 clip at 50 fps
@@ -30,13 +30,9 @@
 //! these tools still pass, and the CI failure mode "deps missing"
 //! surfaces as a warning rather than a hard red build.
 //!
-//! **Action #2 status.** Re-encode staleness in `avi-zmbc/` is a
-//! separate concern (see OPUS.md Reproduction notes — full file
-//! OOMs). This test catches future regressions of the encoder's
-//! pal8 layout logic on a 30-frame clip; it does NOT guarantee
-//! the on-disk `avi-zmbc/*.zmbc` artifacts are byte-exact fresh.
-//! The latter still requires the encoder RAM-explosion fix per
-//! CRITICAL #1.
+//! **Scope.** This test catches future regressions of the encoder's
+//! pal8 layout logic on a 30-frame clip; it does NOT guarantee that
+//! previously encoded `.zmbc` artifacts are byte-exact fresh.
 //!
 //! Run:
 //! ```text
@@ -518,6 +514,6 @@ fn pal8_1337_long_fixture_round_trip_byte_matches_golden_in_both_modes() {
     eprintln!(
         "[pal8_roundtrip] OK: both zlib (--mode zlib) and zstd (default) produced RGBA \
          byte-equivalent to the ffmpeg-derived golden at frame 0 \
-         ({expected_frames}-frame source). Action #2 regression guard green."
+         ({expected_frames}-frame source)."
     );
 }

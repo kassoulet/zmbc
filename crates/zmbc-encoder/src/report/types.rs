@@ -112,14 +112,14 @@ pub struct OutputStats {
     /// the file was written without a seek index.
     pub per_gop_stats: Vec<zmbc_core::GopStat>,
     /// Display aspect ratio (PAR) stamped into the.zmbc header at
-    /// write time (T.8 — closed enum: 0x00 = square 1:1, 0x01 = 4:3
+    /// write time (closed enum: 0x00 = square 1:1, 0x01 = 4:3
     /// stretched for DOS captures). Always populated from the parsed
     /// header; the header reader rejects unknown PAR values so this
     /// is a well-defined u8.
     pub display_aspect_ratio: u8,
     /// Size of the metadata block in bytes (0 = no metadata). Used to
     /// compute the container-overhead portion of the space breakdown.
-    /// Estimated peak decode memory (§6.31). `None` when per-GOP stats or
+    /// Estimated peak decode memory. `None` when per-GOP stats or
     /// gop_count are unavailable (e.g. no seek index was written).
     pub memory_estimate: Option<MemoryReport>,
 }
@@ -191,7 +191,7 @@ pub struct ReportContext {
     /// Per-GOP thumbnail sheet for chart hovers. `None` when the grid
     /// couldn't be produced (report still renders, hover shows sizes only).
     pub thumbgrid: Option<ReportThumbGrid>,
-    /// per-GOP integer-zoom decisions captured at ENCODE time — one
+    /// Per-GOP integer-zoom decisions captured at ENCODE time — one
     /// entry per GOP in file order: `Some((src_w, src_h, base_w, base_h))`
     /// when that GOP was downscaled nearest-neighbour to the DOS candidate
     /// base, `None` when it kept its source resolution. Empty when the
@@ -199,7 +199,7 @@ pub struct ReportContext {
     /// ran the zoom vote): the Per-GOP table then shows an em-dash in the
     /// Zoom column for every row.
     pub per_gop_zoom: Vec<Option<(u16, u16, u16, u16)>>,
-    /// §E.7: number of padding bytes the encode-time ZIDX reservation had
+    /// Number of padding bytes the encode-time ZIDX reservation had
     /// to be compacted by at finalize (`0` = exact reservation — the
     /// common case since `reserved_zidx_entries` sizes the index from the
     /// known GOP layout). `None` when the report was built without

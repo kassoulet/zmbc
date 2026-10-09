@@ -2,7 +2,7 @@
  * @vitest-environment jsdom
  *
  * Unit tests for `AudioTimeline` — the audio-playback layer extracted from the
- * two player views (`OPUS-REVIEW.md` R1).
+ * two player views.
  *
  * The point of the extraction is that this logic now has ONE implementation, so
  * these tests are the first coverage it has ever had: previously each behaviour

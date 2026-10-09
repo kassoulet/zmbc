@@ -1,4 +1,4 @@
-// F3 / F-D / P10: the session lives in an HttpOnly cookie, a cookie only
+// The session lives in an HttpOnly cookie, a cookie only
 // authenticates a mutation from an allowlisted Origin, the SPA reads its
 // identity from /api/auth/me, and the Worker's small per-request costs.
 
@@ -37,7 +37,7 @@ async function loginDb(admin = 0) {
   });
 }
 
-describe('F3 session cookie', () => {
+describe('session cookie', () => {
   it('login sets a host-only HttpOnly Strict cookie and keeps the token out of the body', async () => {
     const env = makeEnv({ d1: await loginDb() });
     const resp = await login(jsonRequest('/api/auth/login', { token: null, origin: TEST_ORIGIN, body: { email: 'a@x.test', password: PASSWORD } }), env);
@@ -109,7 +109,7 @@ describe('F3 session cookie', () => {
   });
 });
 
-describe('F-D /api/auth/me', () => {
+describe('/api/auth/me', () => {
   it('returns the identity with the admin flag from D1, not the JWT claim', async () => {
     const d1 = new FakeD1({ routes: [{ match: /SELECT admin, token_version/, rows: [{ admin: 1, token_version: 0 }] }] });
     const env = makeEnv({ d1 });
@@ -119,7 +119,7 @@ describe('F-D /api/auth/me', () => {
     expect(await resp.json()).toEqual({ id: USER_A, name: 'Alice', email: 'a@x.test', admin: true });
   });
 
-  it('answers 401 for a revoked session without clearing the cookie (R5: cross-site logout)', async () => {
+  it('answers 401 for a revoked session without clearing the cookie (cross-site logout)', async () => {
     const d1 = new FakeD1({ routes: [{ match: /SELECT admin, token_version/, rows: [{ admin: 0, token_version: 3 }] }] });
     const env = makeEnv({ d1 });
     const resp = await me(cookieReq(await generateJWT(env, USER_A, 'a', 'b'), { method: 'GET' }), env);
@@ -128,7 +128,7 @@ describe('F-D /api/auth/me', () => {
   });
 });
 
-describe('F3 CORS', () => {
+describe('CORS', () => {
   const env = makeEnv({ d1: new FakeD1({ routes: [] }) });
   const preflight = (origin: string) =>
     worker.fetch(new Request('https://api.lowres.stream/api/auth/me', { method: 'OPTIONS', headers: { Origin: origin } }), env);
@@ -153,7 +153,7 @@ describe('F3 CORS', () => {
   });
 });
 
-describe('P10 Worker costs', () => {
+describe('Worker costs', () => {
   afterEach(() => vi.restoreAllMocks());
 
   it('imports the HMAC key once per secret, not per sign/verify', async () => {

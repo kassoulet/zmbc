@@ -1,5 +1,5 @@
-//! D7 (OPUS.md): `verify` and `encode --from-zmbc` (catalog-sync's recompress
-//! of user uploads) must decode a GOP one frame at a time, not collect all of
+//! `verify` and `encode --from-zmbc` (e.g. a server-side recompress of user
+//! uploads) must decode a GOP one frame at a time, not collect all of
 //! its frames as RGBA first — that is 255 × w·h·4 bytes per GOP (~2 GiB at 4K
 //! 32bpp) from a file of a few KB of SKIP deltas.
 //!

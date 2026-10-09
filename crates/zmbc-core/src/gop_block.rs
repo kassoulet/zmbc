@@ -5,7 +5,7 @@
 //! continuous FLAC stream per GOP** (`gop_audio_payload`). This means the
 //! `fLaC` + STREAMINFO header (~42 bytes) is paid once per GOP rather than
 //! once per frame, which at 60 fps was ~2.5 KiB/s of constant-rate overhead.
-//! `K` is capped at 255 by the §E.7 index's `u8 frame_count`.
+//! `K` is capped at 255 by the seek index's `u8 frame_count`.
 //!
 //! ## Lead-in byte layout (28 bytes, fixed)
 //!
@@ -13,10 +13,10 @@
 //! |--------|------|--------------------------|-------|
 //! | `0x00` | 1 | `flags` (u8) | bit 0 = keyframe, set on **every** GOPBlock (each GOP opens with a keyframe); bit 2 = [`FrameFlags::FRAME_FLAG_GOP_BLOCK`], also set on every GOPBlock — it is the per-GOP wire-layout marker `read_container_block` dispatches on; bits 1 and 3–7 reserved (see E2) |
 //! | `0x01` | 4 | `gop_video_compressed` | u32 LE — bytes of the zlib/zstd-compressed GOP video stream |
-//! | `0x05` | 4 | `gop_video_uncompressed` | u32 LE — pre-compression video size; also the §3.2 bomb cap |
+//! | `0x05` | 4 | `gop_video_uncompressed` | u32 LE — pre-compression video size; also the decompression-bomb cap |
 //! | `0x09` | 4 | `keyframe_decompressed` | u32 LE — within `gop_video_uncompressed` bytes, the prefix consumed by the keyframe body |
-//! | `0x0D` | 2 | `frame_count` | u16 LE — number of video frames in this GOP (typically `K`, may vary for the trailing GOP). u16 caps at 65,535 frames per GOP — far above the §E.7 index cap of 255. |
-//! | `0x0F` | 4 | `gop_audio_compressed` | u32 LE — bytes of the GOP audio payload (raw codec stream since §R.9, or zlib/zstd-wrapped for legacy; `0` if `AudioCodec = None`) |
+//! | `0x0D` | 2 | `frame_count` | u16 LE — number of video frames in this GOP (typically `K`, may vary for the trailing GOP). u16 caps at 65,535 frames per GOP — far above the seek index cap of 255. |
+//! | `0x0F` | 4 | `gop_audio_compressed` | u32 LE — bytes of the GOP audio payload (raw codec stream when header flag bit 6 is set, or zlib/zstd-wrapped for legacy; `0` if `AudioCodec = None`) |
 //! | `0x13` | 4 | `gop_audio_uncompressed` | u32 LE — bytes of the decoded PCM (per-frame boundary computed at decode time via the header's rational framerate + `audio_sample_rate`; `0` if `AudioCodec = None`) |
 //! | `0x17` | 2 | `gop_width` | u16 LE — actual width of this GOP's frames. MUST be ≤ header `width`. |
 //! | `0x19` | 2 | `gop_height` | u16 LE — actual height of this GOP's frames. MUST be ≤ header `height`. |
@@ -25,7 +25,7 @@
 //! Integrity of the entire GOP block is provided by the `"GOP\0"` fourcc
 //! chunk wrapper's CRC-32C — no internal CRC field.
 //!
-//! ## extended lead-in (29 bytes) — optional per-GOP pixel format
+//! ## Per-GOP pixel format extended lead-in (29 bytes) — optional per-GOP pixel format
 //!
 //! When the owning file's `HeaderFlags::has_per_gop_pixel_format()` is
 //! true, a 1-byte `gop_pixel_format` field follows `gop_par` at offset
@@ -33,16 +33,16 @@
 //! `0x10` = RGB565). When the flag is clear, all GOPs use the header's
 //! global `pixel_format` and this byte is absent.
 //!
-//! ## §6.35 extended lead-in (43 bytes total) — optional per-GOP framerate/audio
+//! ## Time/audio extended lead-in (43 bytes total) — optional per-GOP framerate/audio
 //!
-//! After the 28-byte lead-in (and after the optional 
+//! After the 28-byte lead-in (and after the optional per-GOP pixel format
 //! `gop_pixel_format` byte when present), an **optional** 15-byte
 //! [`GopTimeAudio`] block is present iff
 //! `HeaderFlags::has_per_gop_time_audio_block()` is true.
 //! Reachable lead-in sizes: **28** (neither), **29** (pixel format only),
 //! **43** (time-audio only), **44** (both).
 //!
-//! When the §6.35 block's `gop_audio_codec` is `Opus` (`0x03`), a
+//! When the time/audio block's `gop_audio_codec` is `Opus` (`0x03`), a
 //! [`GopOpusPackets`] table follows it: `u16 LE pre_skip` +
 //! `u32 LE gop_audio_samples` + `u16 LE packet_count` + that many
 //! `u16 LE` packet byte-lengths. The GOP's audio payload is then the
@@ -52,7 +52,7 @@
 //! framerate; only the GOP's trailing packets may be padded, since the
 //! count covers the span plus `pre_skip` (see
 //! [`GopOpusPackets::packets_for_span`]). The encoder always emits the
-//! §6.35 block (and sets the corresponding header flags) for Opus files
+//! time/audio block (and sets the corresponding header flags) for Opus files
 //! so decoders can locate the table.
 //!
 //! Followed by `gop_video_compressed` bytes (one zlib/zstd stream
@@ -135,7 +135,7 @@ pub struct GopVideoStream {
     /// Bytes of the zlib/zstd-compressed GOP video stream.
     pub gop_video_compressed: u32,
     /// Bytes the GOP video compressed payload decompresses to.
-    /// Used as the §3.2 bomb cap and the inner byte-range boundary.
+    /// Used as the decompression-bomb cap and the inner byte-range boundary.
     pub gop_video_uncompressed: u32,
     /// Bytes within `gop_video_uncompressed` consumed by the
     /// keyframe body. The remainder is the `frame_count - 1`
@@ -154,29 +154,29 @@ pub struct GopVideoStream {
 /// core library has no FLAC dependency.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct GopAudioStream {
-    /// Bytes of the GOP audio payload (the codec stream raw since §R.9,
+    /// Bytes of the GOP audio payload (the codec stream raw when header flag bit 6 is set,
     /// or the zlib/zstd-wrapped stream for legacy files). `0` if
     /// `AudioCodec = None`.
     pub gop_audio_compressed: u32,
     /// Bytes of the decoded PCM (per-frame boundaries are NOT stored
     /// on disk; they're recovered at decode time from the header's
-    /// rational framerate + `audio_sample_rate` via R.8's
+    /// rational framerate + `audio_sample_rate` via the rational-framerate
     /// `floor((n+1)·R) − floor(n·R)` math). `0` if `AudioCodec = None`.
     pub gop_audio_uncompressed: u32,
-    /// The GOP's audio payload. For §R.9 raw-audio files
+    /// The GOP's audio payload. For raw-audio files
     /// (`FLAG_AUDIO_PAYLOAD_RAW` set) this is the codec's native stream
     /// verbatim — one continuous FLAC stream, or the concatenated raw
-    /// §6.35 Opus packets. For legacy files it is one zlib or zstd
+    /// Opus packets. For legacy files it is one zlib or zstd
     /// stream wrapping that same content.
     /// Empty if `AudioCodec = None`.
     pub gop_audio_payload: Vec<u8>,
 }
 
-// ── GopOpusPackets (§6.35 Opus extension) ───────────────────────────────────
+// ── GopOpusPackets (Opus packet table) ──────────────────────────────────────
 
-/// Fixed-duration raw Opus packet table (§6.35 Opus extension).
+/// Fixed-duration raw Opus packet table.
 ///
-/// Present on a [`GopBlock`] iff its §6.35 [`GopTimeAudio`] block
+/// Present on a [`GopBlock`] iff its [`GopTimeAudio`] block
 /// declares `gop_audio_codec = Opus`. Written immediately after that
 /// block's 15 fixed bytes:
 ///
@@ -203,7 +203,7 @@ pub struct GopAudioStream {
 /// difference, so those files still play.
 ///
 /// **Packets are not aligned to video frames.** Per-frame audio
-/// boundaries are recovered from the R.8 floor math
+/// boundaries are recovered from the rational-framerate floor math
 /// (`crate::cumulative_samples`) over the GOP's continuous PCM, exactly
 /// as they already are for FLAC — packet framing is a codec detail with
 /// no relationship to frame framing.
@@ -213,7 +213,7 @@ pub struct GopAudioStream {
 /// the audio bitrate at the framerates this project actually encodes
 /// (28.6 % at 70.086 fps, 49.8 % at 49.851 fps — only exact divisors of
 /// 48000 escaped). It was measured as *acoustically* transparent, so this
-/// is a compression change, not an audio-quality one; see `OPUS.md`.
+/// is a compression change, not an audio-quality one.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct GopOpusPackets {
     /// Opus encoder delay (pre-skip) in samples at the audio sample
@@ -260,7 +260,7 @@ impl GopOpusPackets {
     /// and every decoder then zero-pads the hole: up to 6.5 ms of silence
     /// spliced in at the GOP boundary, heard as a click.
     pub fn packets_for_span(samples: usize, pre_skip: u16) -> usize {
-        // D6: saturating — `samples` comes off the wire as a u32, and on
+        // Saturating — `samples` comes off the wire as a u32, and on
         // wasm32 (usize = u32) the sum wrapped to a tiny count in release.
         samples
             .saturating_add(pre_skip as usize)
@@ -294,13 +294,13 @@ impl GopOpusPackets {
     }
 }
 
-// ── GopTimeAudio (§6.35) ────────────────────────────────────────────────────
+// ── GopTimeAudio (per-GOP time/audio block) ─────────────────────────────────
 
-/// Per-GOP framerate + audio parameters (§6.35). Present on a
+/// Per-GOP framerate + audio parameters. Present on a
 /// [`GopBlock`] iff the owning file's `HeaderFlags::has_per_gop_time_audio_block()`
 /// is true — callers thread that bool into [`read_gop_block`] via
 /// `expect_time_audio` since a `GopBlock` carries no self-describing
-/// bit of its own for this block (unlike §6.34's `gop_width`/
+/// bit of its own for this block (unlike the per-GOP dimensions `gop_width`/
 /// `gop_height`/`gop_par`, which are unconditional and need no such
 /// bit). This module has no dependency on `crate::header` — the bool
 /// is derived by the caller, not looked up here.
@@ -317,7 +317,7 @@ impl GopOpusPackets {
 /// | `0x0E` | 1 | `gop_audio_bits_per_sample` (u8) |
 ///
 /// No sentinel values — every field always carries a real value
-/// (unlike §6.34's `gop_par = 0xFF` "inherit from header" convention,
+/// (unlike the per-GOP dimensions' `gop_par = 0xFF` "inherit from header" convention,
 /// which this block does not reuse).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct GopTimeAudio {
@@ -368,7 +368,7 @@ impl GopTimeAudio {
 pub struct GopBlock {
     /// Container-layer flags byte (bit 0 = keyframe; for this struct
     /// the bit MUST be set on every constructor call — each GOP opens
-    /// with a keyframe). The bit is preserved per O.9b so the reader
+    /// with a keyframe). The bit is preserved so the reader
     /// can classify a GOP's beginning **without decompressing its
     /// payload**.
     pub flags: FrameFlags,
@@ -389,15 +389,15 @@ pub struct GopBlock {
     /// Pixel aspect ratio for this GOP. Same encoding as the header's
     /// `display_aspect_ratio` byte. `0xFF` = inherit from header.
     pub gop_par: u8,
-    /// §6.35 per-GOP framerate/audio metadata. `None` when the owning
+    /// Per-GOP framerate/audio metadata. `None` when the owning
     /// file has neither `HeaderFlags::PER_GOP_FRAMERATE` nor
     /// `PER_GOP_AUDIO` set — see [`GopTimeAudio`].
     pub time_audio: Option<GopTimeAudio>,
-    /// §6.35 Opus extension: per-frame raw-packet table. `Some` iff
+    /// Opus extension: per-frame raw-packet table. `Some` iff
     /// `time_audio`'s `gop_audio_codec` is `Opus`. Written (and read)
     /// immediately after the 15-byte block.
     pub opus_packets: Option<GopOpusPackets>,
-    /// per-GOP pixel format. `None` = inherit from the header's
+    /// Per-GOP pixel format. `None` = inherit from the header's
     /// global `PixelFormat` (the byte is absent on disk). When the
     /// owning file's `HeaderFlags::has_per_gop_pixel_format()` is true,
     /// this carries the `PixelFormat` byte for this GOP's video
@@ -407,7 +407,7 @@ pub struct GopBlock {
 }
 
 impl GopBlock {
-    /// the pixel format this GOP's video payload is encoded in — its
+    /// The pixel format this GOP's video payload is encoded in — its
     /// own stamp when the file carries per-GOP formats, else `header_pf`
     /// (the header's global format). Decoders must be sized from this, not
     /// from the header: a PAL8 GOP inside an XRGB8888 file is 1 byte/pixel.
@@ -454,7 +454,7 @@ impl GopBlock {
         }
     }
 
-    /// Attach §6.35 per-GOP framerate/audio metadata (builder-style, so
+    /// Attach per-GOP framerate/audio metadata (builder-style, so
     /// none of `with_audio`'s existing call sites need to change).
     /// `None` (the default from [`Self::with_audio`]) means the block
     /// is omitted entirely on write.
@@ -463,7 +463,7 @@ impl GopBlock {
         self
     }
 
-    /// Attach per-GOP pixel format (builder-style). `None` (the
+    /// Attach the per-GOP pixel format (builder-style). `None` (the
     /// default) means inherit from the header and the byte is absent
     /// on disk.
     pub fn with_per_gop_pixel_format(mut self, gop_pixel_format: Option<u8>) -> Self {
@@ -471,7 +471,7 @@ impl GopBlock {
         self
     }
 
-    /// Attach the §6.35 Opus per-frame packet table (builder-style).
+    /// Attach the Opus per-frame packet table (builder-style).
     /// `Some` only when the audio codec is Opus. Must be paired with
     /// [`Self::with_time_audio`] carrying `gop_audio_codec = Opus`.
     pub fn with_opus_packets(mut self, opus_packets: Option<GopOpusPackets>) -> Self {
@@ -489,7 +489,7 @@ impl GopBlock {
     /// Write the block in canonical wire format: 28-byte lead-in,
     /// optionally followed by the 1-byte `gop_pixel_format` field
     /// (when [`Self::gop_pixel_format`] is `Some`), optionally followed
-    /// by the 15-byte §6.35 [`GopTimeAudio`] block when present, then
+    /// by the 15-byte [`GopTimeAudio`] block when present, then
     /// `gop_video_payload`, then `gop_audio_payload`.
     pub fn write(&self, mut writer: impl Write) -> Result<(), ZmbzError> {
         writer.write_u8(self.flags.as_byte())?;
@@ -508,7 +508,7 @@ impl GopBlock {
         if let Some(ta) = &self.time_audio {
             ta.write(&mut writer)?;
         }
-        // §6.35 Opus extension: pre_skip + sample count + packet table.
+        // Opus extension: pre_skip + sample count + packet table.
         if let Some(op) = &self.opus_packets {
             writer.write_u16::<LittleEndian>(op.pre_skip)?;
             writer.write_u32::<LittleEndian>(op.gop_audio_samples)?;
@@ -522,7 +522,7 @@ impl GopBlock {
         Ok(())
     }
 
-    /// §3.2 parser safety: check this GOP's dimensions against the owning
+    /// Parser safety: check this GOP's dimensions against the owning
     /// header's, the spec's normative `gop_width <= header.width` rule.
     ///
     /// [`read_gop_block`] enforces the absolute [`crate::header::MAX_DIMENSION`]
@@ -564,7 +564,7 @@ impl GopBlock {
 
     /// Total on-wire byte length: [`GOP_LEADIN_SIZE`]-byte lead-in +
     /// optional 1-byte `gop_pixel_format` (when `Some`) +
-    /// optional 15-byte §6.35 block + video + audio payloads
+    /// optional 15-byte time/audio block + video + audio payloads
     /// (back-to-back, in that order).
     pub fn on_wire_len(&self) -> usize {
         GOP_LEADIN_SIZE
@@ -592,7 +592,7 @@ impl GopBlock {
 /// 2b. **Conditionally read the `gop_pixel_format` byte**
 /// when `expect_per_gop_pixel_format` is true (sourced by the caller
 /// from `HeaderFlags::has_per_gop_pixel_format()`).
-/// 2c. **Conditionally read the 15-byte §6.35 [`GopTimeAudio`] block**
+/// 2c. **Conditionally read the 15-byte [`GopTimeAudio`] block**
 /// when `expect_time_audio` is true.
 /// 3. **Read `gop_video_payload`** — exact read of `gop_video_compressed`
 /// bytes.
@@ -630,7 +630,7 @@ pub fn read_gop_block<R: Read + Seek>(
     let video_uncompressed = u32::from_le_bytes([rest[4], rest[5], rest[6], rest[7]]);
     let keyframe_decompressed = u32::from_le_bytes([rest[8], rest[9], rest[10], rest[11]]);
     let frame_count_u16 = u16::from_le_bytes([rest[12], rest[13]]);
-    // D7: reject frame_count > 255 (u8 in ZIDX index entry, §E.7).
+    // Reject frame_count > 255 (u8 in the ZIDX index entry).
     if frame_count_u16 > u8::MAX as u16 {
         return Err(ZmbzError::InvalidFrameCount(frame_count_u16));
     }
@@ -640,11 +640,11 @@ pub fn read_gop_block<R: Read + Seek>(
     let gop_height = u16::from_le_bytes([rest[24], rest[25]]);
     let gop_par = rest[26];
 
-    // 2b. Conditionally read the gop_pixel_format byte.
+    // 2b. Conditionally read the per-GOP gop_pixel_format byte.
     let gop_pixel_format = if expect_per_gop_pixel_format {
         let mut buf = [0u8; 1];
         reader.read_exact(&mut buf)?;
-        // D15: FORMAT.md — the byte uses the header's `PixelFormat`
+        // The byte uses the header's `PixelFormat`
         // encoding, whose unknown values the header reader rejects. Reject
         // here too, once, rather than each decoder guessing (some fell back
         // to the header format, pack errored).
@@ -655,14 +655,14 @@ pub fn read_gop_block<R: Read + Seek>(
         None
     };
 
-    // 2c. Conditionally read the 15-byte §6.35 block. Must happen
+    // 2c. Conditionally read the 15-byte time/audio block. Must happen
     // before the "remaining bytes in stream" bounds check below —
     // that check re-derives the current position via
     // `stream_position()`, so it naturally accounts for these extra
     // bytes once this read has happened.
     let time_audio = if expect_time_audio {
         let ta = GopTimeAudio::read(&mut reader)?;
-        // D6: the per-GOP channel count is off the wire; hold it to the
+        // The per-GOP channel count is off the wire; hold it to the
         // header's limits (≤ 32, Opus mono/stereo).
         if ta.gop_audio_channels > 32
             || (ta.gop_audio_codec == u8::from(crate::AudioCodec::Opus)
@@ -679,7 +679,7 @@ pub fn read_gop_block<R: Read + Seek>(
         None
     };
 
-    // 2d. §6.35 Opus extension: when the block declares Opus, read the
+    // 2d. Opus extension: when the block declares Opus, read the
     // packet table (`u16 pre_skip` + `u32 gop_audio_samples` +
     // `u16 packet_count` + that many `u16` lengths). The count is on the
     // wire because packet framing is independent of `frame_count` —
@@ -723,7 +723,7 @@ pub fn read_gop_block<R: Read + Seek>(
         _ => None,
     };
 
-    // §3.2 parser safety: `gop_width` / `gop_height` are what every decode
+    // Parser safety: `gop_width` / `gop_height` are what every decode
     // path sizes its framebuffer allocations from
     // (`ZmbzDecoder::new_with_pixel_format`, whose own comment states it
     // relies on a `MAX_DIMENSION` bound holding). That bound is enforced on
@@ -750,7 +750,7 @@ pub fn read_gop_block<R: Read + Seek>(
         });
     }
 
-    // §3.2 / parser-safety sanity: frame_count MUST be > 0 (an empty
+    // Parser-safety sanity: frame_count MUST be > 0 (an empty
     // GOP is malformed).
     if frame_count_u16 == 0 {
         return Err(ZmbzError::GopInnerByteRangeInvalid {
@@ -758,7 +758,7 @@ pub fn read_gop_block<R: Read + Seek>(
             gop_video_uncompressed: video_uncompressed,
         });
     }
-    // §3.2 parser-safety sanity: keyframe body cannot claim more bytes
+    // Parser-safety sanity: keyframe body cannot claim more bytes
     // than the GOP video stream holds.
     if keyframe_decompressed > video_uncompressed {
         return Err(ZmbzError::GopInnerByteRangeInvalid {
@@ -766,7 +766,7 @@ pub fn read_gop_block<R: Read + Seek>(
             gop_video_uncompressed: video_uncompressed,
         });
     }
-    // D8: a keyframe body is at most 1 byte (frame type) + 768 (palette) +
+    // A keyframe body is at most 1 byte (frame type) + 768 (palette) +
     // w×h×4 (raw 32bpp frame) — the physical bound for the GOP's own dims
     // (≤ 256 MiB at MAX_DIMENSION², ~33 MB for 4K 32bpp). No fixed ceiling:
     // a 1 MiB one rejected every 640×480 32bpp keyframe. The allocation
@@ -783,7 +783,7 @@ pub fn read_gop_block<R: Read + Seek>(
         });
     }
 
-    // D7: the declared GOP stream can be no larger than `frame_count`
+    // The declared GOP stream can be no larger than `frame_count`
     // worst-case frames at the GOP's dims (4 B/px: the format byte may not
     // be known here). Without it a 255-frame GOP could demand up to 4 GiB.
     let max_video =
@@ -795,7 +795,7 @@ pub fn read_gop_block<R: Read + Seek>(
         });
     }
 
-    // §3.2 / parser-safety sanity: find the remaining bytes in the stream to prevent huge allocations for malformed files.
+    // Parser-safety sanity: find the remaining bytes in the stream to prevent huge allocations for malformed files.
     let current_pos = reader.stream_position()?;
     let end_pos = reader.seek(SeekFrom::End(0))?;
     reader.seek(SeekFrom::Start(current_pos))?;
@@ -899,7 +899,7 @@ mod tests {
 
         // Build three deterministic RGB565 frames: gradient + single-pixel
         // mutations on the second and third frames (matches the existing
-        // O.9b synthetic test pattern so we can verify round-trip).
+        // synthetic test pattern so we can verify round-trip).
         let make_pixel = |i: usize| -> u16 { ((i as u16) & 0x1F) << 11 };
         let mut f0 = vec![0u8; (w as usize) * (h as usize) * 2];
         for i in 0..(w as usize * h as usize) {
@@ -952,7 +952,7 @@ mod tests {
         (video, k)
     }
 
-    /// §3.2 parser safety: `gop_width` / `gop_height` come straight off the
+    /// Parser safety: `gop_width` / `gop_height` come straight off the
     /// wire and are used to size the decoder's framebuffer allocations
     /// (`ZmbzDecoder::new_with_pixel_format`, which documents that it relies
     /// on the `MAX_DIMENSION` bound holding). Nothing else caps them, so a
@@ -1070,7 +1070,7 @@ mod tests {
         );
     }
 
-    /// D8: patch the lead-in's dims and keyframe/video sizes to `w`×`h` and
+    /// Patch the lead-in's dims and keyframe/video sizes to `w`×`h` and
     /// `keyframe` bytes, then parse.
     fn read_with_keyframe(w: u16, h: u16, keyframe: u32) -> Result<Option<GopBlock>, ZmbzError> {
         let (video, k) = build_synthetic_gop_video();
@@ -1084,7 +1084,7 @@ mod tests {
         read_gop_block(Cursor::new(&buf), 0, false, false)
     }
 
-    /// D8: the keyframe bound is physical (1 + 768 + w×h×4), with no fixed
+    /// The keyframe bound is physical (1 + 768 + w×h×4), with no fixed
     /// ceiling — 4K 32bpp (~33 MB) and 640×480 32bpp (> 1 MiB) must parse.
     #[test]
     fn read_gop_block_accepts_large_legitimate_keyframes() {
@@ -1105,7 +1105,7 @@ mod tests {
         );
     }
 
-    /// D7: the GOP stream itself is bounded by `frame_count` worst-case
+    /// The GOP stream itself is bounded by `frame_count` worst-case
     /// frames. 320×200 all-RAW 32bpp deltas (65 B per 4×4 block) exceed a
     /// raw frame + palette, so the bound must admit them — and nothing more.
     #[test]
@@ -1166,7 +1166,7 @@ mod tests {
         );
 
         // First byte = KEYFRAME | GOP_BLOCK (0x05) — every GopBlock carries
-        // both bits per the O.9b contract.
+        // both bits by contract.
         assert_eq!(buf[0], FrameFlags::KEYFRAME_GOP.as_byte());
 
         // Read back via read_gop_block.
@@ -1287,7 +1287,7 @@ mod tests {
 
     #[test]
     fn gop_block_dims_are_always_present_no_flag_bit() {
-        // §6.34 pinning test: gop_width/gop_height/gop_par are written
+        // Per-GOP dimensions pinning test: gop_width/gop_height/gop_par are written
         // and read UNCONDITIONALLY — no HeaderFlags bit gates them.
         // on_wire_len must reflect exactly 28 bytes of lead-in.
         let (video, k) = build_synthetic_gop_video();
@@ -1346,7 +1346,7 @@ mod tests {
 
     #[test]
     fn gop_block_round_trips_with_opus_packets_table() {
-        // §6.35 Opus extension: a time-audio block declaring codec Opus
+        // Opus extension: a time-audio block declaring codec Opus
         // must carry pre_skip + gop_audio_samples + packet_count + that
         // many lengths, and read_gop_block must round-trip them.
         //
@@ -1421,7 +1421,7 @@ mod tests {
         );
     }
 
-    /// D6: per-GOP channels come off the wire — same limits as the header.
+    /// Per-GOP channels come off the wire — same limits as the header.
     #[test]
     fn read_gop_block_rejects_out_of_range_per_gop_channels() {
         for (codec, channels) in [(crate::AudioCodec::Opus, 3), (crate::AudioCodec::Flac, 33)] {
@@ -1448,7 +1448,7 @@ mod tests {
         }
     }
 
-    /// D15: an unknown per-GOP pixel format byte is rejected at read,
+    /// An unknown per-GOP pixel format byte is rejected at read,
     /// like the header's, so no decoder has to pick a fallback.
     #[test]
     fn read_gop_block_rejects_an_unknown_per_gop_pixel_format() {
@@ -1467,7 +1467,7 @@ mod tests {
 
     #[test]
     fn gop_block_flac_time_audio_has_no_opus_table() {
-        // A non-Opus §6.35 block must NOT trigger the table read — the
+        // A non-Opus time/audio block must NOT trigger the table read — the
         // payload bytes after the 15-byte block belong to video/audio.
         let (video, k) = build_synthetic_gop_video();
         let audio = GopAudioStream {

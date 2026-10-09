@@ -5,7 +5,7 @@
  * range server (no WASM, no DOM).
  *
  * Covers:
- *   - open() issues ONE request (header + file size + §E.7 index + first
+ *   - open() issues ONE request (header + file size + ZIDX index + first
  *     GOP blocks), not the old four-request sequence
  *   - fetchFrameRange fetches the exact GOP-aligned byte span in ONE
  *     request — no fixed 1 MiB grid alignment (request sizing is the
@@ -23,8 +23,8 @@ import { DEFAULT_FETCH_POLICY } from "./fetch-policy";
 
 const CHUNK = 1024 * 1024; // MIN_BATCH_FETCH_SIZE
 
-/** Build a minimal chunked-format .zmbc: header chunk (12+32), §E.7 ZIDX
- *  chunk (12 + 4 + 5·N), then N GOP blocks. Each block's first byte is
+/** Build a minimal chunked-format .zmbc: header chunk (12+32), at-start
+ *  ZIDX chunk (12 + 4 + 5·N), then N GOP blocks. Each block's first byte is
  *  stamped with its block index and its last byte with 0xEE so tests can
  *  verify slices land exactly. */
 function buildZmbc(gopCount: number, gopSize: number): Uint8Array {
@@ -40,7 +40,7 @@ function buildZmbc(gopCount: number, gopSize: number): Uint8Array {
   dv.setUint32(8, 0, true);
   buf.set([0x5a, 0x4d, 0x42, 0x43], 12); // chunked content begins with magic
 
-  // §E.7 ZIDX chunk at 44: name, length, CRC-32C of the content.
+  // ZIDX chunk at 44: name, length, CRC-32C of the content.
   const zidxStart = 44;
   const contentStart = zidxStart + 12;
   buf.set([0x5a, 0x49, 0x44, 0x58], zidxStart); // "ZIDX"
@@ -308,7 +308,7 @@ describe("ZmbcRemoteFile read batching", () => {
     expect(calls[1].end).toBe(end);
   });
 
-  it("refuses an index entry larger than MAX_GOP_BLOCK_BYTES (D13)", async () => {
+  it("refuses an index entry larger than MAX_GOP_BLOCK_BYTES", async () => {
     const file = buildZmbc(20, 4096);
     setEntrySize(file, 0, MAX_GOP_BLOCK_BYTES + 1);
     vi.stubGlobal("fetch", makeRangeServer(file).fetchMock);
@@ -316,7 +316,7 @@ describe("ZmbcRemoteFile read batching", () => {
     await expect(ZmbcRemoteFile.open("mock://video.zmbc")).rejects.toThrow(/GOP 0 declares/);
   });
 
-  it("drops an index whose GOPs run past the end of the file (D6)", async () => {
+  it("drops an index whose GOPs run past the end of the file", async () => {
     const file = buildZmbc(20, 4096);
     setEntrySize(file, 19, 4096 * 2); // last GOP ends one GOP past EOF
     vi.stubGlobal("fetch", makeRangeServer(file).fetchMock);
@@ -325,7 +325,7 @@ describe("ZmbcRemoteFile read batching", () => {
     expect(rf.indexEntries).toHaveLength(0);
   });
 
-  it("never fetches a ZIDX chunk declared longer than the file (D6)", async () => {
+  it("never fetches a ZIDX chunk declared longer than the file", async () => {
     const file = buildZmbc(20, 4096);
     new DataView(file.buffer).setUint32(44 + 4, 0xfffffff0, true);
     const { fetchMock, calls } = makeRangeServer(file);

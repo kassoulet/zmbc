@@ -5,7 +5,7 @@ use crc32c::crc32c_append;
 use zmbc_core::chunk::{compute_chunk_crc, ChunkHeader, CHUNK_HEADER_SIZE};
 use zmbc_core::{GopBlock, IndexEntry, ZIDX_AT_START_COUNT_SIZE};
 
-// ── Frame-count reconciliation (R.11) ────────────────────────────────────
+// ── Frame-count reconciliation ───────────────────────────────────────────
 
 /// Assert `footer.entries.len() == declared` and, if they disagree (should
 /// never happen in the current code but guards against future bugs),
@@ -44,7 +44,7 @@ pub(crate) fn reconcile_written_frame_count(
 
     // Flush buffered writes so the on-disk file is up to date, then
     // seek to the frame_count field in the header.
-    // the header is wrapped in a 12-byte ZMBC chunk, so
+    // The header is wrapped in a 12-byte ZMBC chunk, so
     // frame_count at content offset 0x17 is at file offset 0x23.
     writer
         .flush()
@@ -59,7 +59,7 @@ pub(crate) fn reconcile_written_frame_count(
         .flush()
         .map_err(|e| format!("flush after back-patch: {e}"))?;
 
-    // the frame_count back-patch modified the ZMBC chunk content,
+    // The frame_count back-patch modified the ZMBC chunk content,
     // so the chunk CRC-32C at file offset 8..11 is now stale. Recompte
     // the CRC from the header content snapshot stored at construction
     // time (frame_count at content offset 0x17), with frame_count patched
@@ -106,7 +106,7 @@ pub(crate) fn reconcile_written_frame_count(
 
 /// Tracks per-GOP byte offsets for the seek index.
 ///
-/// §E.7: the `"ZIDX"` chunk is **reserved right after the ZMBC header** at
+/// The `"ZIDX"` chunk is **reserved right after the ZMBC header** at
 /// a fixed size (`u32 entry_count` prefix + 5-byte entries, no ZMBC
 /// sentinel) so the GOP stream can be written without knowing its own
 /// length, then rewritten by [`Self::finalize`] once all GOPs are on disk.
@@ -129,13 +129,13 @@ pub(crate) struct FooterIndexTracker {
     pub(crate) entries: Vec<IndexEntry>,
     /// True if the user passed `--no-footer-index`.
     emit: bool,
-    /// §E.7: output file path — reopened read+write by [`Self::finalize`]
+    /// Output file path — reopened read+write by [`Self::finalize`]
     /// to compact the tail when the ZIDX reservation is larger than the
     /// actual index.
     output_path: String,
-    /// §E.7: number of reserved entries (chunk content = 4 + 5 × this).
+    /// Number of reserved entries (chunk content = 4 + 5 × this).
     reserved_entries: u32,
-    /// §E.7: file-absolute offset of the reserved ZIDX chunk's content
+    /// File-absolute offset of the reserved ZIDX chunk's content
     /// (chunk header at `zidx_content_offset - 12`).
     zidx_content_offset: u64,
     /// Accumulated `keyframe_block_size` for the current GOP (in bytes).
@@ -151,13 +151,13 @@ pub(crate) struct FooterIndexTracker {
     /// Used by `reconcile_written_frame_count` instead of `entries.len()`
     /// because entries are now per-GOP, not per-frame.
     pub(crate) recorded_frame_count: u32,
-    /// §E.7 defensive invariant flag: `true` when the reservation was sized
+    /// Defensive invariant flag: `true` when the reservation was sized
     /// EXACTLY from known frame counts (every input reported
     /// `frame_count`). `finalize` then asserts the written entry count
     /// equals `reserved_entries` — an under-written index would mean the
     /// reservation and the GOP seal sites have drifted apart.
     reservation_exact: bool,
-    /// the 32-byte header content (36-byte header minus 4-byte
+    /// The 32-byte header content (36-byte header minus 4-byte
     /// MAGIC) serialized at write time with frame_count=0. Used by
     /// `reconcile_written_frame_count` to recompute the ZMBC chunk CRC
     /// after the frame_count back-patch without needing to re-read the
@@ -189,7 +189,7 @@ impl FooterIndexTracker {
         }
     }
 
-    /// §E.7: reserve a fixed-size ZIDX chunk right after the ZMBC header.
+    /// Reserve a fixed-size ZIDX chunk right after the ZMBC header.
     ///
     /// Writes a placeholder chunk header (length = `4 + 5 × reserved_entries`,
     /// CRC placeholder) followed by that many zero bytes. The caller must
@@ -291,7 +291,7 @@ impl FooterIndexTracker {
         block
             .write(&mut block_bytes)
             .map_err(|e| format!("serialize GopBlock: {e}"))?;
-        // GOP block is wrapped in a 12-byte chunk header on disk.
+        // The GOP block is wrapped in a 12-byte chunk header on disk.
         // Store the chunk-wrapped size so seekers compute correct offsets,
         // plus the GOP's frame count so backward seeks can map a target
         // frame to its containing GOP without decoding from block 0.
@@ -306,7 +306,7 @@ impl FooterIndexTracker {
     /// Write the final index array, compact the tail, and back-patch the
     /// header's GOP count.
     ///
-    /// §E.7: seeks back to the reserved ZIDX chunk and rewrites the content
+    /// Seeks back to the reserved ZIDX chunk and rewrites the content
     /// (`u32 entry_count` + 5-byte entries — **exactly** `4 + 5 × actual
     /// entries` bytes, no zero padding) and the chunk-header CRC in place.
     /// When the reservation was larger than the actual index, the file tail
@@ -342,7 +342,7 @@ impl FooterIndexTracker {
                 self.reserved_entries
             ));
         }
-        // §E.7 defensive invariant (mirror of the wasm encoder's
+        // Defensive invariant (mirror of the wasm encoder's
         // `check_gop_count_invariant`): when every input had an EXACT frame
         // count, the reservation is the exact GOP layout, so the written
         // entry count must equal it. An under-written index means the
@@ -480,7 +480,7 @@ mod tests {
         (CHUNK_HEADER_SIZE + zmbc_core::HEADER_SIZE - 4) as u64
     }
 
-    /// §E.7: an oversized ZIDX reservation must be rewritten at its exact
+    /// An oversized ZIDX reservation must be rewritten at its exact
     /// size and the tail compacted — no zero padding in or after ZIDX.
     #[test]
     fn finalize_writes_exact_zidx_and_compacts_padding() {
@@ -658,7 +658,7 @@ mod tests {
         assert_eq!(data.len(), gop_start + 3 * (CHUNK_HEADER_SIZE + 30));
     }
 
-    /// §E.7 defensive invariant (mirror of the wasm encoder's
+    /// Defensive invariant (mirror of the wasm encoder's
     /// `check_gop_count_invariant`): an EXACT reservation must find the
     /// written entry count equal to the reserved one. An under-written
     /// index means the reservation and the GOP seal sites have drifted

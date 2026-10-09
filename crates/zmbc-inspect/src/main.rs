@@ -224,7 +224,7 @@ fn scan_zmbc(input: &str, frames_n: usize, select: &str) -> Result<OwnedSide, St
         let k = block.frame_count() as usize;
         let per_frame_size = block.video_payload().len() / k.max(1);
         let is_kf = block.is_keyframe();
-        // /resolve the effective per-GOP pixel format — the
+        // Resolve the effective per-GOP pixel format — the
         // GOP lead-in's byte when the file carries per-GOP formats, else
         // the header's global format (uniform files: every frame shares it).
         let gop_pf = match &block {
@@ -263,7 +263,7 @@ fn scan_zmbc(input: &str, frames_n: usize, select: &str) -> Result<OwnedSide, St
                     g.video.gop_video_uncompressed as usize,
                 )
                 .map_err(|e| format!("decompress GOP at frame {frame_idx}: {e}"))?;
-                // /honor the GOP's own dims + pixel format when
+                // Honor the GOP's own dims + pixel format when
                 // the file carries per-GOP variants (the header holds the
                 // greedy max) — a single header-dims decoder cannot decode
                 // smaller / differently-formatted GOPs.
@@ -364,7 +364,7 @@ fn bench_zmbc(input: &str) -> Result<(), String> {
                     g.video.gop_video_uncompressed as usize,
                 )
                 .map_err(|e| format!("decompress GOP: {e}"))?;
-                // /per-GOP decoder — the header holds the greedy
+                // Per-GOP decoder — the header holds the greedy
                 // max dims/format; each GOP carries its own real values.
                 let gop_pf = g
                     .gop_pixel_format

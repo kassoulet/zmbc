@@ -17,7 +17,7 @@
  * play past its buffer end before the new source starts producing audio.
  *
  * Lives in zmbc-web-player-shared so the simple and browse-and-watch
- * players share a single implementation (§6.11 dedup — was previously
+ * players share a single implementation (was previously
  * duplicated byte-for-byte in zmbc-web-platform/src/player.ts and
  * zmbc-web-platform/src/watch.ts).
  */
@@ -78,7 +78,7 @@ declare global {
   interface Window {
     /** Debug hook installed by the players: prints the audio schedule trace
      *  and the rolled-up timeline diagnostics. Type `__zmbcAudioTrace()` in
-     *  the console while a gap is audible. Documented in OPUS.md. */
+     *  the console while a gap is audible. */
     __zmbcAudioTrace?: () => void;
   }
 }
@@ -106,7 +106,7 @@ export function installAudioTraceHook(player: AudioPlayer): () => void {
  *  `resid` is `bufferDuration − (next mediaStart − this mediaStart)` in ms, the
  *  correctness signal; `late` is the latency signal. Both zero everywhere means
  *  the scheduler is doing its job and a remaining gap is elsewhere (output
- *  path, decoder, or the encoder). See OPUS.md for the decision tree. */
+ *  path, decoder, or the encoder). */
 export function formatAudioTimelineTrace(
   trace: readonly AudioScheduleTrace[],
 ): string {
@@ -147,14 +147,14 @@ export function formatAudioTimelineTrace(
   return [head, ...rows].join("\n");
 }
 
-/** D9: per-GOP audio span ceiling — zmbc-core's `MAX_GOP_AUDIO_SECONDS`. */
+/** Per-GOP audio span ceiling — zmbc-core's `MAX_GOP_AUDIO_SECONDS`. */
 export const MAX_GOP_AUDIO_SECONDS = 30;
 /** The same ceiling in decoded sample values (samples × channels) at 48 kHz
  *  stereo — bounds what a FLAC STREAMINFO may declare. */
 export const MAX_GOP_AUDIO_SAMPLE_VALUES = MAX_GOP_AUDIO_SECONDS * 48000 * 2;
 
 /**
- * D9: true when a raw FLAC GOP payload's STREAMINFO declares more decoded
+ * True when a raw FLAC GOP payload's STREAMINFO declares more decoded
  * audio than one GOP can own, so `decodeAudioData` is never asked to
  * allocate it. A payload without a readable STREAMINFO, or with the legal
  * "unknown" total of 0, passes — the post-decode length check catches it.
@@ -241,7 +241,7 @@ export class AudioPlayer {
    *  `scheduleGop`'s butt-splice arithmetic assumes. Measured cost of the
    *  mismatch in Chromium is about −78 dB of broadband resampling error with
    *  no discontinuity at the splice, so this is correctness hygiene rather
-   *  than a fix for audible gaps — see OPUS.md.
+   *  than a fix for audible gaps.
    *
    *  Engines that reject an explicit rate (older Safari/Firefox) fall back to
    *  the device rate, which still plays correctly. */
@@ -465,7 +465,7 @@ export class AudioPlayer {
         // Not ignorable any more: a decode failure here is total silence
         // for the file, and without the log line it looks identical to a
         // browser that decoded it fine. Truncated/corrupt payloads are the
-        // usual cause (§R.9 raw-FLAC payloads have no container checksum).
+        // usual cause (raw-FLAC payloads have no container checksum).
         traceGop({
           kind: "audio-silent",
           frame: opts?.startFrame,

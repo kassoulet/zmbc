@@ -1,8 +1,5 @@
 //! `encode` subcommand dispatch + the `--input` mode encoder path.
 //!
-//! Extracted from `zmbc-encoder/src/main.rs` during the REFACTOR.md
-//! Task #4 split (2026-07-20).
-//!
 //! Public (bin-target) entry surfaces:
 //! - [`run_encode_dispatch`] — the single entry point called from
 //!   `main()`. Routes `--from-video` (concat/no-concat/auto) and
@@ -12,8 +9,8 @@
 //! - [`run_encode_from_flat`] — the surviving `--input` deep re-encode
 //!   path. Uses zstd (default) or zlib (with `--zlib`) via
 //!   [`write_zmbc_reencode`].
-//! - [`write_zmbc_reencode`] / [`ReencodeWriter`] — streaming re-encode
-//!   (D7): frames are delta-encoded as they arrive and each sealed GOP is
+//! - [`write_zmbc_reencode`] / [`ReencodeWriter`] — streaming re-encode:
+//!   frames are delta-encoded as they arrive and each sealed GOP is
 //!   compressed on a worker pool, so `--from-zmbc` never holds the whole
 //!   file. Inlines the per-GOP pipeline of
 //!   `crate::encode_one_gop::encode_one_gop` rather than calling it, since
@@ -235,7 +232,7 @@ fn rgba_to_native(rgba: &[u8], pf: PixelFormat) -> Result<Vec<u8>, String> {
     }
 }
 
-/// a decoder matching this GOP's format + dims, and the GOP's
+/// A decoder matching this GOP's format + dims, and the GOP's
 /// decompressed video body. Each GOP block is self-contained (starts with a
 /// keyframe), so a fresh decoder is safe — and required when formats vary.
 fn decompress_gop_video(
@@ -558,7 +555,7 @@ fn run_encode_from_video_dispatch(
     per_gop_zoom: bool,
     meta_pairs: &[(String, String)],
 ) -> Result<(), String> {
-    // per-GOP variants: BOTH concat entry points — auto-detected
+    // Per-GOP variants: BOTH concat entry points — auto-detected
     // `prefix_NNN` sequences AND explicit `--concat` — may concat
     // heterogeneous inputs by keeping each GOP's native resolution +
     // pixel format (per-GOP `gop_width`/`gop_height` + FLAG_PER_GOP_PIXEL_FORMAT)
@@ -1152,8 +1149,7 @@ fn derive_report_path(zmbc_output: &str) -> String {
 }
 
 /// Derive the thumbnail-grid AVIF path from a resolved `.zmbc` output:
-/// `outdir/capture.zmbc` → `outdir/capture-thumbgrid.avif` (
-/// naming). Used by the bare `--thumbgrid` form (no explicit path), so a
+/// `outdir/capture.zmbc` → `outdir/capture-thumbgrid.avif`. Used by the bare `--thumbgrid` form (no explicit path), so a
 /// folder output produces one grid per input next to its `.zmbc`.
 pub(crate) fn derive_thumbgrid_path(zmbc_output: &str) -> String {
     let p = Path::new(zmbc_output);
@@ -1179,7 +1175,7 @@ pub(crate) fn derive_card_thumbnail_path(zmbc_output: &str) -> String {
 /// Keyframe interval in frames for the re-encode path. `explicit == 0`
 /// selects the default of 255 frames (1 keyframe + 254 deltas).
 ///
-/// §E.7 caps GOP size at 255 frames because the at-start index entry stores
+/// GOP size is capped at 255 frames because the at-start index entry stores
 /// the per-GOP frame count as a single byte. Explicit values above 255 are
 /// clamped (with a warning) rather than rejected, keeping existing CLI
 /// invocations with larger intervals working.
@@ -1187,7 +1183,7 @@ pub(crate) fn keyframe_interval_frames(explicit: usize, _framerate: Framerate) -
     if explicit > 0 {
         if explicit > u8::MAX as usize {
             eprintln!(
-                "[zmbc-encoder] warning: keyframe interval {explicit} exceeds the §E.7 max of \
+                "[zmbc-encoder] warning: keyframe interval {explicit} exceeds the max of \
                  {max} frames per GOP — clamping to {max}",
                 max = u8::MAX
             );
@@ -1420,7 +1416,7 @@ fn run_encode_from_flat(
         per_gop_time_audio,
         128, // opus_bitrate: FLAC-only path, value is unused
     )?;
-    // thumbnails (per-GOP grid + layout.json + card) from the output.
+    // Thumbnails (per-GOP grid + layout.json + card) from the output.
     let card_path = derive_card_thumbnail_path(output_path);
     crate::thumbgrid::emit_thumbnails(output_path, thumbgrid_path, &card_path)?;
     Ok(n)
@@ -1474,8 +1470,8 @@ fn run_encode_from_zmbc(
         header.frame_count,
     );
 
-    // Pass 1 — the output GOP layout. D7: frames are re-encoded as they are
-    // decoded (pass 2) and never held for the whole file, but §E.7 reserves
+    // Pass 1 — the output GOP layout. Frames are re-encoded as they are
+    // decoded (pass 2) and never held for the whole file, but the encoder reserves
     // the at-start ZIDX at its exact size before the first GOP is written,
     // and the layout depends on the frame count and, for pal8, on every
     // frame's palette. Only a pal8 target needs a decode here.
@@ -1489,7 +1485,7 @@ fn run_encode_from_zmbc(
     // mapping into the writer so output GOPs split at palette changes.
     let mut palettes = Pal8PaletteMap::default();
 
-    // / §6.34: the re-encode output carries ONE header pixel format.
+    // The re-encode output carries ONE header pixel format.
     // Source files may stamp a per-GOP format (farm concat with per-GOP
     // PAL8 auto-detect): each GOP is decoded with its OWN format (fresh
     // decoder sized to `gop_width` × `gop_height`, exactly like the wasm
@@ -1510,7 +1506,7 @@ fn run_encode_from_zmbc(
         let gop_pf = g.pixel_format(pixel_format);
         let target = *target_pf.get_or_insert(gop_pf);
 
-        // §6.34: per-GOP dimension variants (multi-res concat) are not
+        // Per-GOP dimension variants (multi-res concat) are not
         // re-encodable by this path — every frame re-encodes to the
         // header's single width/height. Reject clearly rather than
         // producing a corrupt output.
@@ -1561,8 +1557,8 @@ fn run_encode_from_zmbc(
     let has_audio = audio_codec_has_audio(audio_codec) && src_audio_has_audio;
     // Output format: the first GOP's effective format when the source
     // carried per-GOP formats (farm files), else the header format. When
-    // the source GOPs are all pal8 under an Xrgb8888 header (farm 
-    // concat), this keeps the tighter format — re-compression must never
+    // the source GOPs are all pal8 under an Xrgb8888 header (farm
+    // per-GOP PAL8 concat), this keeps the tighter format — re-compression must never
     // balloon a pal8 capture to 32 bpp.
     let out_pixel_format = target_pf.unwrap_or(pixel_format);
     if !palettes.is_empty() && palettes.distinct() > 1 {
@@ -1617,12 +1613,12 @@ fn run_encode_from_zmbc(
         let mut gop_audio: Vec<Vec<u8>> = Vec::with_capacity(k as usize);
 
         // Decode audio: decompress GOP audio → decode by SOURCE codec
-        // (FLAC via claxon, Opus via raw §6.35 packets) → split into
+        // (FLAC via claxon, Opus via raw packets) → split into
         // per-frame PCM segments → re-encode each as per-frame FLAC.
-        // §R.9: raw-audio sources (FLAG_AUDIO_PAYLOAD_RAW) carry the
+        // Raw-audio sources (FLAG_AUDIO_PAYLOAD_RAW) carry the
         // native FLAC/Opus stream verbatim; legacy sources decompress.
         if src_audio_has_audio && !g.audio.gop_audio_payload.is_empty() {
-            // D2: cap by the GOP's physical timeline span, not the
+            // Cap by the GOP's physical timeline span, not the
             // lead-in's untrusted u32.
             let audio_cap =
                 header.gop_audio_cap(abs_frame, g.frame_count, g.audio.gop_audio_uncompressed);
@@ -1636,13 +1632,13 @@ fn run_encode_from_zmbc(
 
             match header.audio_codec {
                 AudioCodec::Flac => {
-                    // Decode FLAC → PCM. D10: a FLAC stream can declare far
+                    // Decode FLAC → PCM. A FLAC stream can declare far
                     // more samples than its bytes; every sample is ≥ 1 PCM
                     // byte, so the byte cap also caps the sample count.
                     let pcm = crate::audio::decode_flac_to_pcm(&decompressed, audio_cap)
                         .map_err(|e| format!("decode audio GOP #{gop_idx}: {e}"))?;
 
-                    // Split into per-frame PCM segments using R.8 floor math.
+                    // Split into per-frame PCM segments using the rational-framerate floor math.
                     let total_samples = pcm.len(); // number of i32 interleaved samples
                     let offsets = compute_pcm_frame_offsets(
                         total_samples / src_channels as usize,
@@ -1661,7 +1657,7 @@ fn run_encode_from_zmbc(
                                 .take(sample_count * src_channels as usize)
                                 .flat_map(|&s| (s as i16).to_le_bytes())
                                 .collect();
-                            // §opus-slices: an Opus target keeps raw s16le
+                            // An Opus target keeps raw s16le
                             // PCM slices (the splice encodes them directly —
                             // no FLAC intermediate round trip).
                             if audio_codec == AudioCodec::Opus {
@@ -1681,15 +1677,15 @@ fn run_encode_from_zmbc(
                     }
                 }
                 AudioCodec::Opus => {
-                    // Decode raw §6.35 packets via the stream-accumulate
+                    // Decode raw Opus packets via the stream-accumulate
                     // model (drop pre_skip once, then carve each frame's
-                    // exact R.8 count advancing by the packet's padded
+                    // exact sample count advancing by the packet's padded
                     // length) — the same model the player and wasm
                     // decoders use, so a re-encode of an Opus-source file
                     // aligns exactly with playback. Files encoded before
                     // the raw-packet switch carry a per-GOP Ogg stream
                     // instead (no packet table); decode that and slice by
-                    // R.8 to match.
+                    // the same floor math to match.
                     let frames = match &g.opus_packets {
                         Some(op) => decode_opus_gop_frames(
                             &decompressed,
@@ -1717,7 +1713,7 @@ fn run_encode_from_zmbc(
                         }
                         let pcm_bytes: Vec<u8> =
                             frame.iter().flat_map(|&s| s.to_le_bytes()).collect();
-                        // §opus-slices: an Opus target keeps raw s16le PCM
+                        // An Opus target keeps raw s16le PCM
                         // slices (no FLAC intermediate round trip).
                         if audio_codec == AudioCodec::Opus {
                             gop_audio.push(pcm_bytes);
@@ -1755,7 +1751,7 @@ fn run_encode_from_zmbc(
 
         let (mut gop_decoder, body) = decompress_gop_video(g, gop_pf, src_compression)
             .map_err(|e| format!("decode GOP #{gop_idx}: {e}"))?;
-        // D7: stream the GOP one frame at a time and convert each frame to
+        // Stream the GOP one frame at a time and convert each frame to
         // the target format as it comes out, so the decode never holds a
         // whole GOP of RGBA (~2 GiB for 255 frames of 4K 32bpp).
         let mut stream = GopStreamDecoder::new(
@@ -1791,17 +1787,17 @@ fn run_encode_from_zmbc(
         gop_idx += 1;
     }
     let n = out.finish()?;
-    // thumbnails (per-GOP grid + layout.json + card) from the output.
+    // Thumbnails (per-GOP grid + layout.json + card) from the output.
     let card_path = derive_card_thumbnail_path(output_path);
     crate::thumbgrid::emit_thumbnails(output_path, thumbgrid_path, &card_path)?;
     Ok(n)
 }
 
-/// Decode one GOP's §6.35 Opus packet stream into per-frame interleaved i16 PCM.
+/// Decode one GOP's Opus packet stream into per-frame interleaved i16 PCM.
 ///
 /// Table validation and the pre-skip/trim arithmetic come from
 /// `zmbc_core::opus`, shared with the browser and desktop decoders; only the
-/// libopus call is local. Per-frame boundaries are `gop_frame_spans` — R.8 floor
+/// libopus call is local. Per-frame boundaries are `gop_frame_spans` — floor
 /// math over the continuous stream — because packets are a fixed 20 ms and carry
 /// no frame-boundary information.
 fn decode_opus_gop_frames(
@@ -1845,7 +1841,7 @@ fn decode_opus_gop_frames(
     stream.drain(..trim.drop.min(stream.len()));
     stream.resize(trim.want, 0);
 
-    // Slice per video frame by R.8 offsets over the continuous stream.
+    // Slice per video frame by floor-math offsets over the continuous stream.
     //
     // The offset advances by each FRAME's own count. Advancing by the packet's
     // decoded length was correct only while packets were frames: at 70.086 fps a
@@ -1869,7 +1865,7 @@ fn decode_opus_gop_frames(
             Vec::new()
         };
         // Pad a short tail (trailing video-only frames) to the frame's exact
-        // R.8 count, so every frame still fills its slot.
+        // sample count, so every frame still fills its slot.
         frame.resize(hi - lo, 0);
         frames.push(frame);
     }
@@ -1877,12 +1873,12 @@ fn decode_opus_gop_frames(
 }
 
 /// Decode one legacy per-GOP Ogg Opus stream into per-frame interleaved
-/// i16 PCM slices (files encoded before the §6.35 raw-packet switch).
+/// i16 PCM slices (files encoded before the raw-packet switch).
 ///
 /// Ogg pages are walked directly (OpusHead + OpusTags skipped, the
 /// remaining audio packets decoded through a single `opus::Decoder` kept
 /// alive across the GOP), then the continuous PCM is sliced per frame by
-/// R.8 floor math — the same model the FLAC path uses, so both source
+/// the rational-framerate floor math — the same model the FLAC path uses, so both source
 /// codecs produce identical per-frame slices for the re-encode.
 fn decode_ogg_opus_gop_frames(
     ogg_data: &[u8],
@@ -1957,7 +1953,7 @@ fn decode_ogg_opus_gop_frames(
         return Err("no Opus audio packets decoded".to_string());
     }
 
-    // Slice the continuous PCM per frame using R.8 floor math (same as
+    // Slice the continuous PCM per frame using the floor math (same as
     // the FLAC path).
     let total_per_channel = all_pcm.len() / ch_usize;
     let offsets = compute_pcm_frame_offsets(total_per_channel, framerate, sample_rate);
@@ -1971,7 +1967,7 @@ fn decode_ogg_opus_gop_frames(
             } else {
                 Vec::new()
             };
-            // Zero-pad a short tail to the frame's R.8 count.
+            // Zero-pad a short tail to the frame's exact sample count.
             let want = (e - s) * ch_usize;
             frame.resize(want, 0);
             frames.push(frame);
@@ -2059,7 +2055,7 @@ fn write_zmbc_reencode(
 /// slices, absolute start frame).
 type ReencodeJob = (usize, Vec<u8>, u32, Vec<Vec<u8>>, usize);
 
-/// Streaming `.zmbc` re-encode writer (D7).
+/// Streaming `.zmbc` re-encode writer.
 ///
 /// Frames arrive one at a time ([`Self::push_frame`]) and are delta-encoded
 /// on the spot into the current output GOP's uncompressed stream
@@ -2068,7 +2064,7 @@ type ReencodeJob = (usize, Vec<u8>, u32, Vec<Vec<u8>>, usize);
 /// zstd/zlib pass and the audio splice — and blocks are written in file
 /// order as they come back. Peak memory is O(GOP × workers), not O(file).
 ///
-/// The output GOP layout must be known up front: §E.7 reserves the
+/// The output GOP layout must be known up front: the encoder reserves the
 /// at-start ZIDX at its exact size before the first GOP is written, the
 /// same as the `--from-video` path.
 struct ReencodeWriter {
@@ -2129,7 +2125,7 @@ impl ReencodeWriter {
             File::create(output_path).map_err(|e| format!("cannot create '{output_path}': {e}"))?;
         let mut writer = BufWriter::new(out_file);
 
-        // §6.35 Opus: raw per-frame packets live in the per-GOP time-audio
+        // Opus: raw per-frame packets live in the per-GOP time-audio
         // block, so Opus files ALWAYS carry it (regardless of the CLI flag).
         let emit_time_audio = per_gop_time_audio || audio_codec == AudioCodec::Opus;
         let header = build_header(
@@ -2146,7 +2142,7 @@ impl ReencodeWriter {
             emit_time_audio,
             emit_time_audio,
         );
-        // wrap header content (36 bytes = 40-byte header minus 4-byte
+        // Wrap header content (36 bytes = 40-byte header minus 4-byte
         // MAGIC) in a ZMBC chunk. The MAGIC is now the chunk fourcc at byte 0.
         // The header `gop_count` u24 is back-patched at finalize.
         let mut header_bytes = Vec::new();
@@ -2181,7 +2177,7 @@ impl ReencodeWriter {
             .map(|&(start, _)| palettes.for_frame(start).copied())
             .collect();
 
-        // §E.7: reserve the ZIDX chunk, sized from the layout just computed —
+        // Reserve the ZIDX chunk, sized from the layout just computed —
         // palette splits can push the GOP count above ceil(total/interval), so
         // deriving the reservation from the interval alone would under-reserve.
         // The layout is exact, so `finalize` must find
@@ -2249,7 +2245,7 @@ impl ReencodeWriter {
                                         source_audio_sample_rate,
                                     )
                                         as u64,
-                                    // R.8 span of this GOP's frames at 48 kHz —
+                                    // Exact span of this GOP's frames at 48 kHz —
                                     // the slot the player will schedule for it.
                                     target_samples: cumulative_samples(
                                         start + frame_count,
@@ -2386,7 +2382,7 @@ impl ReencodeWriter {
             self.footer
                 .record_gop_block(&block)
                 .map_err(|e| format!("GOP {chunk_idx}: footer record: {e}"))?;
-            // wrap GOP in a GOP\0 chunk.
+            // Wrap GOP in a GOP\0 chunk.
             let mut gop_bytes = Vec::new();
             block
                 .write(&mut gop_bytes)
@@ -2579,7 +2575,7 @@ mod tests {
 
     #[test]
     fn derive_thumbgrid_path_and_card_path() {
-        // grid naming: <stem>-thumbgrid.avif next to the .zmbc.
+        // Grid naming: <stem>-thumbgrid.avif next to the .zmbc.
         assert_eq!(
             derive_thumbgrid_path("outdir/capture.zmbc"),
             "outdir/capture-thumbgrid.avif"
@@ -3153,7 +3149,7 @@ mod pal8_palette_tests {
     }
 }
 
-// ── §6.35 re-encode decode (--from-zmbc) ────────────────────────────────
+// ── Opus re-encode decode (--from-zmbc) ─────────────────────────────────
 #[cfg(test)]
 mod opus_reencode_tests {
     use super::decode_opus_gop_frames;
@@ -3204,10 +3200,10 @@ mod opus_reencode_tests {
         )
     }
 
-    /// Every video frame must get a slice, and each slice must be its exact R.8
-    /// length — even though packets are 960 samples and frames are not.
+    /// Every video frame must get a slice, and each slice must be its exact
+    /// floor-math length — even though packets are 960 samples and frames are not.
     ///
-    /// Regression for the N1 fallout: this path still carved per frame while
+    /// Regression for the raw-packet switch fallout: this path still carved per frame while
     /// advancing the read offset by each *packet's* decoded length, which was
     /// only correct while packets WERE frames. At 70.086 fps a frame is ~685
     /// samples against a 960-sample packet, so every frame read 275 samples too
@@ -3257,7 +3253,7 @@ mod opus_reencode_tests {
             assert_eq!(
                 slice.len(),
                 span(f, f + 1) * channels as usize,
-                "frame {f} slice must be its exact R.8 length"
+                "frame {f} slice must be its exact span length"
             );
         }
         // Total audio equals the GOP's span: no gaps, no overlap.

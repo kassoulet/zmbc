@@ -305,7 +305,7 @@ class WatchApp {
   //
   // The Web Audio timeline, the pending-PCM queue, the startup gate and the
   // hidden-tab keep-alive live in the shared `AudioTimeline` — they were
-  // duplicated byte-for-byte with simple-player.ts (OPUS-REVIEW.md R1). Frame
+  // duplicated byte-for-byte with simple-player.ts. Frame
   // rendering and its serialisation stay here: this view guards with
   // `_decodingFrame`, simple-player chains onto a promise, and merging those
   // silently would be a re-entrancy bug neither player had.
@@ -475,7 +475,7 @@ class WatchApp {
    *  but not currently plotted by `_drawPerfPlot` (only indices 0-2 are drawn) —
    *  retained for a future series rather than dropped, unlike the retired
    *  `nextQueueLen` slot this array used to also carry, which always read 0
-   *  once Task 7 deleted the whole-GOP decode-ahead queue it measured. */
+   *  once the whole-GOP decode-ahead queue it measured was deleted. */
   private _plotHistory: number[][] = [];
   /** Timer handle for periodic performance plot redraw. */
   private _perfPlotTimer: ReturnType<typeof requestAnimationFrame> | null = null;
@@ -528,8 +528,7 @@ class WatchApp {
   }
 
   /** Details overlay visible? */
-  /** F1 overlay — visibility + data plumbing live in the shared controller
-   *  (OPUS-REVIEW.md R1, presentation half). */
+  /** F1 overlay — visibility + data plumbing live in the shared controller. */
   private overlay!: DetailsOverlayController;
 
   /** Metadata resolved from the .meta.json sidecar / catalog: the full
@@ -841,9 +840,8 @@ class WatchApp {
       this.startPlayLoop();
     } else {
       // Space / Play button is the PRIMARY pause path — suspend the
-      // AudioContext here too, or the current GOP's audio keeps playing out
-      // (see OPUS-REVIEW finding 3). Seeking (arrow keys / scrubber) does
-      // NOT pause: it re-opens the gate in seekTo() and keeps playing.
+      // AudioContext here too, or the current GOP's audio keeps playing out.
+      // Seeking (arrow keys / scrubber) does NOT pause: it re-opens the gate in seekTo() and keeps playing.
       this.timeline.stopBackground();
       this.audio.pause();
       this.timeline.releaseGate();
@@ -894,7 +892,7 @@ class WatchApp {
     this.timeline.stopBackground();
     // Suspend the AudioContext — otherwise the current GOP's audio keeps
     // playing out (up to a full GOP, ~10 s at the default 500-frame GOP)
-    // after the video pauses. See OPUS-REVIEW finding 3.
+    // after the video pauses.
     this.audio.pause();
     this.timeline.releaseGate();
   }
@@ -1419,7 +1417,7 @@ class WatchApp {
     // Release the WebGL context — wasm-bindgen objects aren't the only
     // thing that isn't GC'd: browsers cap live WebGL contexts and force-lose
     // the oldest past the limit, so every watch visit that skips this leaks
-    // a context and its GPU memory. See OPUS-REVIEW finding 2.
+    // a context and its GPU memory.
     this.renderer.dispose();
     this._thumbGrid = null;
     // Free the WASM decoder (and its decode worker) — wasm-bindgen objects
@@ -1530,10 +1528,10 @@ class WatchApp {
     this._decodingFrame = true;
     try {
       const t0 = performance.now();
-      // ROADMAP use `decodeFrameAt()` to receive per-GOP dims alongside
+      // Use `decodeFrameAt()` to receive per-GOP dims alongside
       // the pixel buffer, so the WebGL texture + canvas can resize when the
       // underlying container's GOPs carry different dimensions (multi-res files
-      // per ROADMAP §6.34 / ). `decodeFrame()` remains in the API but only
+      // with per-GOP dimensions). `decodeFrame()` remains in the API but only
       // returns the pixel buffer — single-res callers can keep using it.
       const dec = await this.decoder.decodeFrameAt(index);
       const decodeMs = performance.now() - t0;
@@ -1554,7 +1552,7 @@ class WatchApp {
       // position available for tests and the details overlay, so it tracks
       // every frame; the visible timecode only changes about once a second,
       // so writing it every frame is ~29 redundant reflows out of 30 at
-      // 30 fps (RPI.md §3.5).
+      // 30 fps (docs/PERF.md, Pi 4 render path, 3.5).
       const infoEl = this._infoEl();
       infoEl.dataset.frame = String(index);
       const timecode = `${formatTimecode(index, this.header)} / ${formatTimecode(this.decoder.frameCount - 1, this.header)}`;
@@ -1571,7 +1569,7 @@ class WatchApp {
 
       // Only start audio while playing. Frame-stepping / scrubbing while
       // paused must stay silent — starting a new source per step would
-      // audibly play every GOP crossed (see OPUS-REVIEW finding 3).
+      // audibly play every GOP crossed.
       const audio = this.decoder.lastAudio;
       if (this.playing && !dec.audioPcm && audio && audio.length > 0) {
         const gopStart = this.decoder.lastAudioStartFrame;

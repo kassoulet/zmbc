@@ -143,7 +143,7 @@ _FORM_OVERHEAD_BYTES = 64 * 1024
 # Lifetime of the grant a `.zmbc` upload returns for its own sidecars.
 GRANT_TTL_S = 3600
 
-# ── server-side upload validation + thumbnails ───────────────────────
+# ── Server-side upload validation + thumbnails ─────────────────────────────
 # Before relaying a `.zmbc` upload to S3, the relay runs the fast
 # accept/reject checks (`zmbc-inspect validate` — header chunk + ZIDX
 # walk + first-GOP CRC spot-check) on a temp file. Invalid or corrupt
@@ -153,7 +153,7 @@ GRANT_TTL_S = 3600
 # After validation passes, the relay also renders the per-GOP keyframe
 # thumbnails (`zmbc-inspect thumbgrid`) and stores the AVIF contact
 # sheet alongside the `.zmbc` — the canonical server-side grid that
-# moderation email and PDQ screening consume. The grid is
+# moderation emails and PDQ screening consume. The grid is
 # always 8 columns × N rows of 160×120 cells (fixed geometry — no
 # layout.json sidecar) and every GOP is rendered (no cap).
 #
@@ -169,7 +169,7 @@ GRANT_TTL_S = 3600
 #   THUMBGRID_TIMEOUT_S — per-file thumbgrid timeout (default: 120s).
 ZMBC_INSPECT_BIN = os.environ.get("ZMBC_INSPECT_BIN", "zmbc-inspect")
 
-# ── stamp .meta.json metadata into the sibling .zmbc's META chunk ──
+# ── Stamp .meta.json metadata into the sibling .zmbc's META chunk ────────
 # When a `.meta.json` sidecar is uploaded (the studio and upload portal both
 # save metadata this way), the relay rewrites the sibling `<stem>.zmbc`'s
 # META chunk so the metadata lives inside the .zmbc file itself — not only
@@ -272,7 +272,7 @@ def get_s3_client():
     return _s3_client
 
 
-# ── upload validation + thumbnails ──────────────────────────────────────
+# ── Upload validation + thumbnails ────────────────────────────────────────────
 
 
 def _new_temp_zmbc_path() -> str:
@@ -404,7 +404,7 @@ def generate_thumbgrid(src_path: str) -> bytes | None:
                 pass
 
 
-# ── stamp sidecar metadata into the .zmbc META chunk ──────────────
+# ── Stamp sidecar metadata into the .zmbc META chunk ────────────────────
 
 
 def _sidecar_const_fields(sidecar: dict) -> list[tuple[str, str]]:
@@ -553,7 +553,7 @@ _check_manifest_key_alignment()
 # Every catalog entry gets a stable `id` — `"<title-slug>-<4-hex>"` — used
 # as the web player's `#/watch?id=...` route key so links survive file
 # renames. The algorithm is shared with the web player (`entryId()` in
-# manifest.ts), the encode farm, and catalog-sync: FNV-1a 32-bit over the
+# manifest.ts), the encode farm, and the operator catalog tooling: FNV-1a 32-bit over the
 # object key / url (low 16 bits) for uniqueness, plus a slug of the title
 # for readability. Deterministic per (title, url), so regenerating a
 # manifest keeps ids stable — and a writer that preserves existing entries
@@ -648,7 +648,7 @@ def parse_zmbc_header_from_bytes(data: bytes) -> dict | None:
 
 # Serialises the manifest read-modify-write. Two concurrent uploads each
 # read the old manifest and the last write won, dropping the other entry.
-# (One relay process; a second writer such as catalog-sync is not covered.)
+# (One relay process; a second writer such as the operator catalog tooling is not covered.)
 _manifest_lock = asyncio.Lock()
 
 
@@ -748,7 +748,7 @@ async def _update_manifest_in_s3_locked(
 # group / uploader / party / year) from manifest entries only. Without this merge
 # relay-written catalogs render every filter menu empty even though the watch
 # page shows the tags (it reads the sidecar directly). Mirror the field set the
-# catalog-sync regenerator preserves; `uploader` and `rankStatus` are frontend-only
+# operator catalog regenerator preserves; `uploader` and `rankStatus` are frontend-only
 # (the META chunk has no slot for them).
 
 _SIDECAR_MANIFEST_FIELDS = (
@@ -1161,7 +1161,7 @@ async def upload_file(
         raise HTTPException(status_code=422, detail="empty upload")
     thumb_key: str | None = None
     try:
-        # ── server-side validation before the object hits S3 ──
+        # ── Server-side validation before the object hits S3 ──
         # Only `.zmbc` payloads are validated; sidecars (.meta.json,
         # thumbnails) pass through as before. The temp file spooled above is
         # reused by validation AND thumbgrid, so the payload is only written to
@@ -1206,7 +1206,7 @@ async def upload_file(
             log.error("S3 upload failed: key=%s error=%s", key, exc)
             raise HTTPException(status_code=500, detail="S3 upload failed")
 
-        # ── stamp .meta.json metadata into the sibling .zmbc ──
+        # ── Stamp .meta.json metadata into the sibling .zmbc ──
         # Metadata edits land as `.meta.json` sidecars. When one arrives,
         # rewrite the sibling `<stem>.zmbc`'s META chunk so the metadata
         # lives inside the file itself, not only in the sidecar. Best-
@@ -1284,7 +1284,7 @@ async def upload_file(
                     client, UPLOAD_BUCKET, zmbc_key, meta_fields
                 )
 
-        # ── server-side thumbgrid alongside the .zmbc ─────────
+        # ── Server-side thumbgrid alongside the .zmbc ─────────
         # Best-effort: the .zmbc is already in the bucket; a thumbgrid
         # failure must never fail the upload (logged above/below). Grid
         # key follows the CLI naming: `<stem>-thumbgrid.avif` (fixed

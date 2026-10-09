@@ -32,9 +32,9 @@ pub enum ZmbzError {
     /// The `AudioCodec` byte was not recognised.
     UnknownAudioCodec(u8),
     /// The `display_aspect_ratio` byte was not one of the closed enum
-    /// values `PAR_SQUARE` (0x00) or `PAR_4_3` (0x01). See SPEC §3.1
-    /// and FORMAT.md §"Display Aspect Ratio (PAR)" — any other value
-    /// is treated as malformed and rejected at read time (E6 follow-up).
+    /// values `PAR_SQUARE` (0x00) or `PAR_4_3` (0x01). See FORMAT.md
+    /// §"Display Aspect Ratio (PAR)" — any other value
+    /// is treated as malformed and rejected at read time.
     UnknownDisplayAspectRatio(u8),
 
     // ── Per-frame decoding ──────────────────────────────────────────────
@@ -43,12 +43,12 @@ pub enum ZmbzError {
     /// Frame decompressed length is inconsistent with what the header asserts.
     TruncatedFrame { expected: usize, got: usize },
     /// Frame lead-in declares a video/audio size that exceeds the max allowed
-    /// payload bytes (framebuffer cap — see SPEC §3.2).
+    /// payload bytes (framebuffer cap — see FORMAT.md §"Parser Safety").
     BlockSizeExceedsFile { declared: u64, remaining: u64 },
     /// Decoder was asked to apply a delta before seeing a keyframe.
     NoKeyframeYet,
-    /// GOP lead-in declares frame_count > 255, exceeding the §E.7 index
-    /// entry's u8 frame_count field (D7).
+    /// GOP lead-in declares frame_count > 255, exceeding the ZIDX index
+    /// entry's u8 frame_count field.
     InvalidFrameCount(u16),
     /// Frame lead-in CRC-32C did not match (corruption / bitrot).
     FrameChecksumMismatch {
@@ -86,7 +86,7 @@ pub enum ZmbzError {
     /// Inner-ZMBV delta opcode stream contained an unrecognised opcode byte.
     UnknownDeltaOpcode(u8),
 
-    // ── GOP-atomic (O.9) ────────────────────────────────────────────────
+    // ── GOP-atomic ────────────────────────────────────────────────
     /// `read_gop_atomic` hit EOF mid-keyframe-lead-in (no full 21-byte
     /// lead-in consumed) — clean end-of-stream; surfaces as `Ok(None)`
     /// at the API layer.
@@ -102,7 +102,7 @@ pub enum ZmbzError {
     },
     /// The GOP lead-in's `gop_width` / `gop_height` are out of range.
     ///
-    /// §3.2 parser safety: these two fields come straight off the wire and
+    /// Parser safety: these two fields come straight off the wire and
     /// are what every decode path sizes its framebuffer allocations from
     /// (`ZmbzDecoder::new_with_pixel_format`). `MAX_DIMENSION` is enforced on
     /// the *header* dims in `ZmbcHeader::read`, but nothing capped the
@@ -129,7 +129,7 @@ pub enum ZmbzError {
         gop_audio_compressed: u32,
         gop_audio_uncompressed: u32,
     },
-    /// The §6.35 Opus packet table's `packet_count` disagrees with the
+    /// The Opus packet table's `packet_count` disagrees with the
     /// count implied by `gop_audio_samples`. Packets are a fixed 20 ms
     /// each, so the count is fully determined by the sample count —
     /// a mismatch means a corrupt or hand-built table, and is rejected
@@ -149,7 +149,7 @@ pub enum ZmbzError {
     /// well-formed future file).
     UnknownContainerVariant(u8),
 
-    // ── Metadata (§6.5) ────────────────────────────────────────────
+    // ── Metadata ────────────────────────────────────────────
     /// Metadata block magic bytes did not match `b"META"`.
     BadMetadataMagic([u8; 4]),
     /// Metadata presence is determined by walking fourcc chunks for a
@@ -271,7 +271,7 @@ impl std::fmt::Display for ZmbzError {
             // ── Decoder ──
             Self::UnknownDeltaOpcode(b) => write!(f, "unknown delta opcode: 0x{b:02X}"),
 
-            // ── GOP-atomic (O.9) ──
+            // ── GOP-atomic ──
             Self::GopTruncatedLeadIn => {
                 write!(f, "GOP keyframe lead-in truncated (clean EOF mid-read)")
             }

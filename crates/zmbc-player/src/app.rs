@@ -137,7 +137,7 @@ pub(crate) struct PlayerApp {
 
     // ── stats-for-nerds overlay ──
     /// `Ctrl+D` — toggle the YouTube-style buffer-history sparkline
-    /// overlay (stats-for-nerds, ). Independent of the F1 debug
+    /// overlay (stats-for-nerds). Independent of the F1 debug
     /// dashboard; can be toggled on/off at any time.
     pub(crate) show_stats_for_nerds: bool,
 
@@ -190,7 +190,7 @@ impl PlayerApp {
         let mut reader =
             SeekableZmbcReader::new(file).map_err(|e| format!("invalid .zmbc file: {e}"))?;
 
-        // Walk all container units (GopBlock — O.9b+ only).
+        // Walk all container units (GopBlock only).
         let mut frames: Vec<zmbc_core::ContainerBlock> = Vec::new();
         while let Some(block) = reader
             .next_frame()
@@ -336,7 +336,7 @@ impl PlayerApp {
             verbose,
             error_message: None,
         };
-        // record initial stats-for-nerds snapshot after first frame.
+        // Record initial stats-for-nerds snapshot after first frame.
         app.gop_cache.record_snapshot();
         if let Some(ref a) = app.audio {
             a.record_snapshot();
@@ -364,7 +364,7 @@ impl PlayerApp {
         let t0 = Instant::now();
         let target = self.current_idx + 1;
         let (unit_idx, offset) = self.frame_for_idx(target);
-        // D7: the cache streams the GOP one frame at a time (and prefetches
+        // The cache streams the GOP one frame at a time (and prefetches
         // the next GOP the same way) instead of holding whole decoded GOPs.
         let frame_rgba = match self.gop_cache.frame(
             unit_idx,
@@ -408,7 +408,7 @@ impl PlayerApp {
         // and audio/video desync.
         self.last_decode_ms = ms;
         self.record_decode_time(ms);
-        // record stats-for-nerds snapshots after each frame advance.
+        // Record stats-for-nerds snapshots after each frame advance.
         self.gop_cache.record_snapshot();
         if let Some(ref audio) = self.audio {
             audio.record_snapshot();
@@ -560,7 +560,7 @@ impl PlayerApp {
         self.pts = Duration::ZERO;
         self.last_decode_ms = final_ms;
         self.record_decode_time(final_ms);
-        // record stats-for-nerds snapshots after retreat.
+        // Record stats-for-nerds snapshots after retreat.
         self.gop_cache.record_snapshot();
         if let Some(ref audio) = self.audio {
             audio.record_snapshot();
@@ -693,7 +693,7 @@ impl PlayerApp {
         self.pts = Duration::ZERO;
         self.last_decode_ms = final_ms;
         self.record_decode_time(final_ms);
-        // record stats-for-nerds snapshots after seek.
+        // Record stats-for-nerds snapshots after seek.
         self.gop_cache.record_snapshot();
         if let Some(ref audio) = self.audio {
             audio.record_snapshot();
@@ -852,7 +852,7 @@ impl PlayerApp {
         self.pts = Duration::ZERO;
         self.last_decode_ms = ms;
         self.record_decode_time(ms);
-        // record stats-for-nerds snapshots on loop wrap.
+        // Record stats-for-nerds snapshots on loop wrap.
         self.gop_cache.record_snapshot();
         if let Some(ref audio) = self.audio {
             audio.record_snapshot();

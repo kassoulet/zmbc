@@ -173,7 +173,7 @@ impl<R: Read + Seek> AviReader<R> {
         }
         let padded = size as u64 + (size as u64 & 1);
 
-        // D5 (OPUS.md 2026-09-28): the declared size must also fit in the
+        // The declared size must also fit in the
         // bytes actually remaining in `movi` — a 100-byte file used to be
         // able to force a 1 GiB zeroed allocation here before the read
         // failed. Grow-with-read instead of pre-zeroing the full size.

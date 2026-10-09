@@ -55,7 +55,7 @@ pub(crate) fn probe_native(path: &str) -> Result<Option<NativeInput>, String> {
     if !avi::is_zmbv_fourcc(&info.codec_fourcc) {
         return Ok(None);
     }
-    // The per-GOP audio splice is hardcoded to 16-bit s16le (O.9b); a
+    // The per-GOP audio splice is hardcoded to 16-bit s16le; a
     // non-16-bit track (e.g. 8-bit PCM) is routed back to ffmpeg, which
     // converts to s16le for us.
     if let Some(a) = &audio {
@@ -113,7 +113,7 @@ pub(crate) fn probe_native(path: &str) -> Result<Option<NativeInput>, String> {
         width: info.width,
         height: info.height,
         framerate,
-        // §E.7: the header-only chunk count IS the exact frame count (the
+        // The header-only chunk count IS the exact frame count (the
         // encode loop skips empty chunks identically), so the ZIDX
         // reservation can be sized exactly rather than per-frame worst case.
         frame_count: Some(video_count),
@@ -516,7 +516,7 @@ mod tests {
         assert!(probe_native(&path).unwrap().is_none());
     }
 
-    /// DoD gap 2 — the native probe must handle 15/16-bpp streams.
+    /// The native probe must handle 15/16-bpp streams.
     /// Uses a DOSBox-realistic wrong BITMAPINFO (biBitCount=32) so the
     /// asserted format can only come from decoding the first keyframe.
     #[test]
@@ -540,7 +540,7 @@ mod tests {
         }
     }
 
-    /// DoD gap 2 — the native frame reader must emit 2-byte-per-pixel
+    /// The native frame reader must emit 2-byte-per-pixel
     /// raw frames for 16-bpp streams (pal8 is 1 byte/pixel, so a bpp
     /// confusion would show up as a wrong frame size or shifted pixels).
     #[test]

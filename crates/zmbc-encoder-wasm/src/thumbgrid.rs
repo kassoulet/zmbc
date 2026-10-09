@@ -47,8 +47,8 @@ const CELL_H: u32 = 120;
 /// `zmbc-inspect/src/thumbgrid.rs` (`MAX_CELLS`) and the web player's
 /// `thumbnail-grid.ts` (`MAX_SERVER_THUMBS` = 64).
 const MAX_CELLS: u32 = 64;
-/// AVIF encode quality (0–100) — matches the server-side bump (
-/// render): high quality keeps the small capture thumbnails artefact-free
+/// AVIF encode quality (0–100) — matches the server-side render:
+/// high quality keeps the small capture thumbnails artefact-free
 /// at 2× DPI while staying a fraction of the PNG size.
 const AVIF_QUALITY: f32 = 95.0;
 /// AVIF encode speed (0–10, lower = slower/better). Same as the CLI.
@@ -128,7 +128,7 @@ pub fn render_zmbc_thumbgrid(zmbc_bytes: &[u8]) -> Result<Vec<u8>, String> {
         if sampled.contains(&gop_index) && cells.len() < cell_count {
             let df = decode_keyframe(&header, &g, gop_index)?;
 
-            // stretch the keyframe to the fixed cell (160×120 = 4:3)
+            // Stretch the keyframe to the fixed cell (160×120 = 4:3)
             // so cells always fill the browse-card box.
             let cell = resample_bilinear(
                 &df.pixels,
@@ -180,9 +180,9 @@ pub fn render_zmbc_thumbgrid(zmbc_bytes: &[u8]) -> Result<Vec<u8>, String> {
     Ok(encoded.avif_file)
 }
 
-/// Decode exactly a GOP's keyframe: the early-stop over
+/// Decode exactly a GOP's keyframe: the keyframe early-stop over
 /// `[0..keyframe_decompressed]` (no delta decoding), honoring the GOP's
-/// own pixel format.
+/// own pixel format (the header holds the greedy max).
 /// Shared by the grid cells and the card poster.
 fn decode_keyframe(
     header: &zmbc_core::ZmbcHeader,
@@ -215,9 +215,9 @@ fn decode_keyframe(
         .ok_or_else(|| format!("GOP #{gop_index}: empty keyframe"))
 }
 
-/// Render the browse-card poster (`<stem>.thumb.avif`, ): GOP
+/// Render the browse-card poster (`<stem>.thumb.avif`): GOP
 /// `gop`'s keyframe (clamped to the last GOP) stretched to the fixed 4:3
-/// 320×240 card size — the same convention as `zmbc-encoder`'s
+/// 320×240 card size — the same 4:3 convention as `zmbc-encoder`'s
 /// card thumbnail and `zmbc-inspect thumbgrid --poster`. One keyframe
 /// decode; earlier GOPs are only read, never decompressed.
 pub fn render_zmbc_poster(zmbc_bytes: &[u8], gop: u32) -> Result<Vec<u8>, String> {

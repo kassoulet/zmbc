@@ -51,7 +51,7 @@ const MAX_THUMBS = 50;
 const MAX_SERVER_THUMBS = 64;
 /** Quality setting for AVIF export (0–1). 0.95 keeps the small capture
  *  thumbnails artefact-free at 2× DPI while staying a fraction of the PNG
- *  size. Mirrors the server-side AVIF quality bump. */
+ *  size. Mirrors the server-side AVIF quality. */
 const GRID_QUALITY = 0.95;
 
 // ── Types ──────────────────────────────────────────────────────────────

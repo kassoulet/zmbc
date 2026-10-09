@@ -8,12 +8,12 @@
 //! bit 0 — KEYFRAME (1 = full framebuffer snapshot)
 //! bit 1 — HAS_PALETTE (1 = next 768 bytes are a 256xRGB palette patch)
 //! bit 2 — SUB_FILTER_FLAG (1 = planar body is PNG-Sub filtered; keyframe only)
-//! bit 3 — INNER_FLAG_SKIP_FRAME (§6.15: 1-byte in-band short-circuit;
+//! bit 3 — INNER_FLAG_SKIP_FRAME (1-byte in-band short-circuit;
 //!         delta only — signals pixel buffer is byte-identical to prior)
 //!
 //! If HAS_PALETTE: 768 bytes of palette (256 × 3 = RGB).
 //!
-//! §6.15 SKIP-frame semantics: an inner-ZMBV per-frame chunk whose
+//! SKIP-frame semantics: an inner-ZMBV per-frame chunk whose
 //! flags byte has bit 3 set AND bit 0 unset AND bit 1 unset consumes
 //! exactly 1 byte on the wire. The decoder advances the cursor past
 //! the flags byte and skips the per-block walk entirely — `prev_frame`
@@ -52,7 +52,7 @@
 /// Bit 2 of the inner keyframe flags byte — planar body is PNG-Sub filtered.
 pub const SUB_FILTER_FLAG: u8 = 0x04;
 
-/// Bit 3 of the inner per-frame flags byte — §6.15 SKIP-frame.
+/// Bit 3 of the inner per-frame flags byte — SKIP-frame.
 ///
 /// When set on a delta-only chunk (`bit 0` unset), the chunk is a
 /// 1-byte in-band short-circuit signalling that the pixel buffer is
@@ -68,7 +68,7 @@ pub const SUB_FILTER_FLAG: u8 = 0x04;
 /// (`bit 1`): SKIP precludes pixel mutation and a palette patch
 /// would change pixel reproduction for unchanged indices.
 ///
-/// See ROADMAP §6.15 + FORMAT.md §Decoder + §Spec Notes E8. The bit
+/// See FORMAT.md (Inner Video Bitstream, Spec Notes). The bit
 /// is forward-readable: a decoder that ignores it treats the chunk
 /// as an empty 1-byte delta — which is byte-identical to the prior
 /// pixel buffer because the SKIP-flag chunk carries zero pixel data.
@@ -105,7 +105,7 @@ pub fn deplanarize_pixels(planes: &[u8], n: usize, bppb: usize) -> Vec<u8> {
 /// Write de-planarized R,G,B planes directly into an existing buffer.
 /// Same semantics as [`deplanarize_pixels`] but avoids allocating a new `Vec`.
 /// `dest` must be at least `n * bppb` bytes. For XRGB8888 (`bppb == 4`), the
-/// X channel at offset 3 is written as 0. See .
+/// X channel at offset 3 is written as 0.
 pub fn deplanarize_pixels_into(planes: &[u8], n: usize, bppb: usize, dest: &mut [u8]) {
     debug_assert!(
         dest.len() >= n * bppb,
@@ -237,12 +237,11 @@ pub struct ZmbzDecoder {
     /// Pre-allocated scratch buffer for `copy_motion_block` — sized to hold
     /// one full block (`bw × bh × bppb` bytes, max 64). Reused across all
     /// motion-vector calls within a delta frame to avoid per-call `Vec::vec!`
-    /// allocation (see ).
+    /// allocation.
     scratch: Vec<u8>,
     /// Pre-allocated scratch buffer for per-frame keyframe body data
     /// (planar R/G/B planes or pal8-sub body). Reused across calls to
-    /// `decode_keyframe` to avoid `data.to_vec()` on every keyframe
-    /// — see .
+    /// `decode_keyframe` to avoid `data.to_vec()` on every keyframe.
     body_scratch: Vec<u8>,
     /// Pre-allocated scratch buffer for RGBA output — sized to
     /// `width × height × 4` bytes. Reused across frames via
@@ -323,7 +322,7 @@ impl ZmbzDecoder {
     /// Decode a compressed inner ZMBV frame payload into RGBA8888.
     /// `compression` selects the decompression algorithm.
     ///
-    /// §3.2 parser safety: decompression is capped to
+    /// Parser safety: decompression is capped to
     /// `width × height × bytes_per_pixel × 4 (delta worst-case) +
     /// 1 (flag byte) + 768 (palette)`, rounded up to 512 MiB.
     /// A decompression bomb (payload that decompresses beyond the cap)
@@ -333,7 +332,7 @@ impl ZmbzDecoder {
         compressed: &[u8],
         compression: CompressionType,
     ) -> Result<DecodedFrame, ZmbzError> {
-        // §3.2 cap: framebuffer + flag + palette. Computed via u64
+        // Bomb cap: framebuffer + flag + palette. Computed via u64
         // to avoid overflow on 32-bit targets (wasm32). The
         // `MAX_DIMENSION` bound enforced at header read time
         // guarantees the result fits in `usize` on all supported
@@ -351,7 +350,7 @@ impl ZmbzDecoder {
         if is_keyframe {
             // apply_inner_keyframe_body owns the leading flags-byte
             // + palette consumption and the keyframe body decode.
-            // RGBA buffer is taken from the pre-allocated
+            // The RGBA buffer is taken from the pre-allocated
             // `rgba_scratch` — no per-frame alloc inside
             // `apply_inner_keyframe_body`.
             let rgba = self.apply_inner_keyframe_body(&decompressed)?;
@@ -364,7 +363,7 @@ impl ZmbzDecoder {
 
         // DELTA: apply_delta owns the full inner chunk (leading
         // flags byte + optional palette + per-block opcode stream).
-        // The §6.15 SKIP-frame early-return sits inside apply_delta
+        // The SKIP-frame early-return sits inside apply_delta
         // — a 1-byte chunk with INNER_FLAG_SKIP_FRAME-set returns
         // `Ok(1)` without touching prev_frame. The returned cursor
         // is discarded here (we've consumed all of `decompressed`);
@@ -372,7 +371,7 @@ impl ZmbzDecoder {
         // chain-appends cursors across N-1 delta streams (see
         // `decode_gop_atomic`).
         let _gop_unused = self.apply_delta(&decompressed)?;
-        // write into pre-allocated `rgba_scratch` and take.
+        // Write into pre-allocated `rgba_scratch` and take.
         Ok(DecodedFrame {
             width: self.width,
             height: self.height,
@@ -393,7 +392,7 @@ impl ZmbzDecoder {
     /// without exposing the internal `prev_frame` Vec to
     /// `zmbc-player`. Capacity tracks the `width × height × bppb`
     /// reservation the decoder holds across GOP-atomic decodes —
-    /// the post-streaming decoder takes ownership of this Vec
+    /// the streaming decoder takes ownership of this Vec
     /// without re-allocating it on every frame, so the same
     /// capacity persists across many GOPs.
     pub fn prev_frame_capacity(&self) -> usize {
@@ -480,7 +479,7 @@ impl ZmbzDecoder {
     /// leading flags byte at `data[0]`, including any HAS_PALETTE 768B
     /// palette prefix, followed by the per-block opcode stream.**
     /// `apply_delta` reads + consumes the flags byte itself (early-
-    /// returning 1 for §6.15 SKIP-frame, `cursor` ≥ 1 in all other
+    /// returning 1 for SKIP-frame, `cursor` ≥ 1 in all other
     /// cases). This contract changed from "post-flags opcode stream
     /// only" — callers MUST NOT pre-strip the flags byte. Both current
     /// call sites (`decode()` delta branch and `decode_gop_atomic`'s
@@ -492,7 +491,7 @@ impl ZmbzDecoder {
         if data.is_empty() {
             return Err(ZmbzError::TruncatedDeltaOpcode);
         }
-        // §6.15 SKIP-frame: bit 3 (0x08) on a delta-only chunk is a
+        // SKIP-frame: bit 3 (0x08) on a delta-only chunk is a
         // 1-byte in-band short-circuit signalling the pixel buffer is
         // byte-identical to the prior delta's decoded buffer. Advance
         // past the 1-byte inner flags and return without touching
@@ -649,7 +648,7 @@ impl ZmbzDecoder {
     /// `compressed_gop_video` is the on-disk keyframe block's
     /// `gop_video_payload` (one zlib or zstd stream per GOP).
     /// `gop_video_uncompressed` is the declared uncompressed byte
-    /// count and the §3.2 bomb cap. `n_minus_one` is `N - 1`.
+    /// count and the bomb cap. `n_minus_one` is `N - 1`.
     ///
     /// Returns a `Vec<DecodedFrame>` of length `n_minus_one + 1`.
     /// Each frame's RGBA is the post-frame state of `prev_frame`.
@@ -692,7 +691,7 @@ impl ZmbzDecoder {
 
     /// The validation + decompression half of [`Self::decode_gop_atomic`]:
     /// returns the GOP's inner stream for a [`GopStreamDecoder`] to walk one
-    /// frame at a time. D7: callers that only consume frames in order
+    /// frame at a time. Callers that only consume frames in order
     /// (`verify`, `pack`, `seek_to_frame`) use this instead of
     /// `decode_gop_atomic`, so peak memory is one RGBA frame, not
     /// `frame_count` of them (~2 GiB for a 255-frame 4K 32bpp GOP).
@@ -711,7 +710,7 @@ impl ZmbzDecoder {
             self.bppb,
             n_minus_one.saturating_add(1),
         );
-        // D1 (OPUS.md 2026-09-28): 0 is not a valid declaration — a real
+        // 0 is not a valid declaration — a real
         // GOP always decompresses to at least one frame's bytes, and the
         // decompressors would have treated 0 as "uncapped" (a 16 KB payload
         // was reproduced inflating to 512 MiB). Reject it outright.
@@ -806,7 +805,7 @@ impl ZmbzDecoder {
     /// `rgba_scratch`, then taking ownership of the buffer. After this
     /// call, `rgba_scratch` is replaced with an uninitialised buffer of
     /// the same capacity (no zeroing). On the next call, `resize` will
-    /// zero-initialise as needed. See .
+    /// zero-initialise as needed.
     fn convert_prev_frame_to_rgba_take(&mut self) -> Vec<u8> {
         let size = self.width as usize * self.height as usize * 4;
         if self.rgba_scratch.len() < size {
@@ -823,7 +822,7 @@ impl ZmbzDecoder {
         // `take` + `vec![0u8; size]` does on every frame — the
         // zeroing cost is deferred to the next call's `resize` if the
         // Vec has grown (typically only the first few frames). The
-        // caller gets ownership of the filled buffer. See .
+        // caller gets ownership of the filled buffer.
         std::mem::replace(&mut self.rgba_scratch, Vec::with_capacity(size))
     }
 }
@@ -979,7 +978,7 @@ impl<'a> GopStreamDecoder<'a> {
     }
 
     /// The palette the most recently yielded frame was decoded against
-    /// (a delta frame may update it, §6.15 `0x02`).
+    /// (a delta frame may update it, `0x02`).
     pub fn palette(&self) -> &[u8; 768] {
         self.decoder.palette()
     }
@@ -1050,7 +1049,7 @@ impl<'a> GopStreamDecoder<'a> {
         }
         // No pre-check on the inner-flags byte here: `apply_delta` is the
         // single source of truth for valid delta flag combinations (plain
-        // delta `0x00`, delta-with-palette `0x02`, §6.15 SKIP-frame `0x08`;
+        // delta `0x00`, delta-with-palette `0x02`, SKIP-frame `0x08`;
         // KEYFRAME / SUB_FILTER / SKIP+HAS_PALETTE combinations are rejected
         // inside `apply_delta` as `UnknownDeltaOpcode`). A prior version of
         // this code carried an allow-list of `0x00` + `0x08` that incorrectly
@@ -1063,7 +1062,7 @@ impl<'a> GopStreamDecoder<'a> {
             .apply_delta(&self.decompressed[self.cursor..])?;
         self.cursor += consumed;
 
-        // write into decoder's pre-allocated `rgba_scratch` and take.
+        // Write into decoder's pre-allocated `rgba_scratch` and take.
         self.frames_remaining -= 1;
         if self.frames_remaining == 0 {
             // Validate cursor consumed exactly the remaining bytes.
@@ -1095,7 +1094,7 @@ pub fn block_dims_for_bpp(bpp: u8) -> (u16, u16) {
 
 /// `out[block_dst] = out[block_src]` — used by motion-vector opcodes.
 ///
-/// §3.2 / R.6: clips the destination write on the right and bottom edges
+/// Parser safety: clips the destination write on the right and bottom edges
 /// so a partial edge block doesn't overflow the row boundary.
 ///
 /// `scratch` must be at least `copy_bytes × bh_clipped` bytes (i.e., one
@@ -1126,7 +1125,7 @@ pub fn copy_motion_block(
     if bx_src < 0 || by_src < 0 || bx_src + bw as i32 > w || by_src + bh as i32 > h {
         return; // out-of-bounds source: skip silently (FFmpeg clips too).
     }
-    // §3.2 / R.6: clip the destination write on the right/bottom edges.
+    // Parser safety: clip the destination write on the right/bottom edges.
     let bw_clipped = (bw as i32).min(w - bx as i32).max(0) as usize;
     let bh_clipped = (bh as i32).min(h - by as i32).max(0) as usize;
     if bw_clipped == 0 || bh_clipped == 0 {
@@ -1179,7 +1178,7 @@ pub fn copy_block_raw(
     debug_assert_eq!(data.len(), expected, "raw block size mismatch");
     let w = width as i32;
     let h = height as i32;
-    // §3.2 / R.6: clip at the right edge so a partial end-of-row block
+    // Parser safety: clip at the right edge so a partial end-of-row block
     // doesn't write past the row boundary (width % bw != 0).
     let bw_clipped = (bw as i32).min(w - bx as i32).max(0) as usize;
     if bw_clipped == 0 {
@@ -1205,7 +1204,7 @@ pub fn copy_block_raw(
 /// `local_pi` is the block-local pixel index (0..bw*bh), `bytes` has length
 /// `bppb` and is the new pixel value (NOT the XOR mask).
 ///
-/// §3.2 / R.6: silently skips records whose global pixel coordinates fall
+/// Parser safety: silently skips records whose global pixel coordinates fall
 /// outside the framebuffer (crafted delta targeting an OOB partial edge block).
 ///
 /// Optimized by Bolt: Uses bitwise shift (`>>`) and AND (`&`) for standard block
@@ -1234,7 +1233,7 @@ pub fn apply_xor_record(
     };
     let gx = bx as usize + lx;
     let gy = by as usize + ly;
-    // §3.2: a crafted delta can target a local pixel within bw×bh whose
+    // Parser safety: a crafted delta can target a local pixel within bw×bh whose
     // global coordinate lies beyond the right/bottom edges (partial block).
     if gx >= w || gy >= h {
         return;
@@ -1287,7 +1286,7 @@ pub fn bpp_bytes(bpp: u8) -> usize {
 
 /// Decompress a `.zmbc` payload (zlib or zstd) into the inner raw bytes.
 ///
-/// The `max_output` cap is the §3.2 decompression-bomb guard: a payload
+/// The `max_output` cap is the decompression-bomb guard: a payload
 /// that decompresses beyond `max_output` returns
 /// [`ZmbzError::Io`] with a clear "decompressed output exceeds …
 /// byte limit" message and the partially-decoded buffer is discarded.
@@ -1303,10 +1302,10 @@ pub fn bpp_bytes(bpp: u8) -> usize {
 /// `claxon::FlacReader`. Centralising the codec dispatch here
 /// keeps the player and encoder in lockstep with the video path.
 /// Largest decompressed GOP video stream a GOP of `frame_count` frames at
-/// `width`×`height`, `bytes_per_pixel` can legitimately declare — the §3.2
+/// `width`×`height`, `bytes_per_pixel` can legitimately declare — the
 /// bomb bound [`ZmbzDecoder::decode_gop_atomic`] enforces, exposed so other
 /// decode paths (the wasm decoder) apply the same check before
-/// decompressing. D7: this is the exact encoder worst case per frame, the
+/// decompressing. This is the exact encoder worst case per frame, the
 /// larger of a keyframe (1 flags + 768 palette + raw frame) and an all-RAW
 /// delta (1 flags + per block 1 opcode + the full, unclipped `bw×bh` block —
 /// edge blocks are padded). XOR records are < ½ a RAW block by
@@ -1337,22 +1336,22 @@ pub fn decompress(
     }
 }
 
-/// Decompress a GOP audio payload, honoring the §R.9 raw-storage flag.
+/// Decompress a GOP audio payload, honoring the raw-audio-storage flag (header flag bit 6).
 ///
 /// When `raw` is true (files with `FLAG_AUDIO_PAYLOAD_RAW` set) the
-/// payload is the codec's native stream (continuous FLAC, raw §6.35
-/// Opus packets, or s16le PCM) and is returned verbatim — the modern
+/// payload is the codec's native stream (continuous FLAC, raw
+/// Opus packet table, or s16le PCM) and is returned verbatim — the modern
 /// encoder stores audio raw because FLAC/Opus are already entropy-coded
 /// and the zlib/zstd wrapper bought ~1% or less. When `raw` is false
-/// (legacy files written before §R.9) the payload is zlib/zstd-wrapped
+/// (legacy files written before raw audio storage) the payload is zlib/zstd-wrapped
 /// and is decompressed with the file's [`CompressionType`], exactly like
-/// the pre-§R.9 format.
+/// the older wrapped format.
 ///
-/// `max_output` keeps the same §3.2 decompression-bomb meaning as
+/// `max_output` keeps the same decompression-bomb meaning as
 /// [`decompress`]: for raw payloads it bounds the passthrough length
 /// (the payload is already on disk, so this is defense in depth against
 /// a crafted lead-in `gop_audio_compressed`); for wrapped payloads it caps
-/// the decompression. 0 is refused (D1) — callers derive the cap from
+/// the decompression. 0 is refused — callers derive the cap from
 /// [`ZmbcHeader::max_gop_audio_payload_bytes`], never trust the file's
 /// declared u32 alone.
 pub fn decompress_audio(
@@ -1376,7 +1375,7 @@ pub fn decompress_audio(
     decompress(payload, compression, max_output)
 }
 
-/// D8: initial reserve for `decompress_prefix`. `limit` comes from the
+/// Initial reserve for `decompress_prefix`. `limit` comes from the
 /// file, so reserving it up front lets a tiny bomb claim hundreds of MiB
 /// before a byte decodes; past this the `Vec` grows only as data arrives.
 const PREFIX_RESERVE_CAP: usize = 1 << 20;
@@ -1428,7 +1427,7 @@ pub fn decompress_prefix(
 }
 
 fn zlib_decompress(data: &[u8], max_output: usize) -> Result<Vec<u8>, ZmbzError> {
-    // D1 (OPUS.md 2026-09-28): 0 used to mean "uncapped" — a crafted payload
+    // 0 used to mean "uncapped" — a crafted payload
     // could inflate without bound. A decompression with no cap is now an
     // internal invariant violation: callers must always pass a real bound.
     if max_output == 0 {
@@ -1455,7 +1454,7 @@ fn zlib_decompress(data: &[u8], max_output: usize) -> Result<Vec<u8>, ZmbzError>
 }
 
 fn zstd_decompress(data: &[u8], max_output: usize) -> Result<Vec<u8>, ZmbzError> {
-    // D1: same as zlib — 0 is no longer "uncapped", it is an error.
+    // Same as zlib — 0 is no longer "uncapped", it is an error.
     if max_output == 0 {
         return Err(ZmbzError::Io(std::io::Error::new(
             std::io::ErrorKind::InvalidData,
@@ -1481,7 +1480,7 @@ fn zstd_decompress(data: &[u8], max_output: usize) -> Result<Vec<u8>, ZmbzError>
 /// Convert raw pixels (in source BPP) → RGBA8888, writing directly into
 /// a pre-allocated `dest` buffer. `dest` must have at least
 /// `raw.len() / bppb_for(bpp) * 4` bytes. See [`raw_to_rgba`] for the
-/// allocating convenience wrapper. See .
+/// allocating convenience wrapper.
 /// Pre-computed compile-time 15bpp (RGB555) → RGBA8888 lookup table.
 ///
 /// Optimized by Bolt: Replaces per-pixel bit shifting, masking, and bit replication
@@ -1618,7 +1617,7 @@ pub fn raw_to_rgba(raw: &[u8], bpp: u8, palette: &[u8; 768]) -> Vec<u8> {
 
 #[cfg(test)]
 mod tests {
-    /// D1 (OPUS.md 2026-09-28): a GOP declaring `gop_video_uncompressed == 0`
+    /// A GOP declaring `gop_video_uncompressed == 0`
     /// must be rejected — 0 previously flowed into the decompressor as the
     /// "uncapped" sentinel (reproduced: 16 KB payload → 512 MiB inflate).
     #[test]
@@ -1636,7 +1635,7 @@ mod tests {
     use flate2::Compression;
     use std::io::{Read, Write};
 
-    /// D7: `max_gop_video_uncompressed` must hold the encoder's real worst
+    /// `max_gop_video_uncompressed` must hold the encoder's real worst
     /// case — pure-noise frames (every block RAW, edge blocks padded) at
     /// non-block-aligned dims — or a legitimate GOP would be refused.
     #[test]
@@ -1699,7 +1698,7 @@ mod tests {
     //
     // The player depends on `zmbc_core::decompress` to undo the
     // zlib/zstd wrapping the encoder applies to per-GOP audio
-    // payloads. The O.9b audio path is:
+    // payloads. The wrapped audio path is:
     //   encode: PCM → FLAC stream → zlib/zstd → `gop_audio_payload`
     //   decode: `gop_audio_payload` → zlib/zstd → FLAC stream → PCM
     // These tests pin the public decompress half of that contract.
@@ -1728,7 +1727,7 @@ mod tests {
 
     #[test]
     fn decompress_max_output_cap_rejects_bomb() {
-        // §3.2 bomb cap: a payload that decompresses beyond the cap
+        // Bomb cap: a payload that decompresses beyond the cap
         // returns an error rather than allocating unbounded memory.
         let original = vec![0xCCu8; 1024 * 1024]; // 1 MiB
         let compressed = zlib_compress(&original);
@@ -1743,7 +1742,7 @@ mod tests {
 
     #[test]
     fn decompress_max_output_zero_is_an_error_not_uncapped() {
-        // D1 (OPUS.md 2026-09-28): max_output=0 used to mean "uncapped" —
+        // max_output=0 used to mean "uncapped" —
         // the vector behind the reproduced 16 KB → 512 MiB bomb. It must now
         // fail closed instead of reading the stream to end.
         let compressed = zlib_compress(&[0xAAu8; 64 * 1024]);
@@ -1763,7 +1762,7 @@ mod tests {
 
     #[test]
     fn decompress_prefix_returns_only_first_limit_bytes_zlib() {
-        // keyframe early-stop: a single zlib stream over
+        // Keyframe early-stop: a single zlib stream over
         // `keyframe ++ deltas`; reading `[0..limit]` must yield exactly
         // the first `limit` decompressed bytes and never the deltas.
         let original: Vec<u8> = (0..4096u32).map(|i| (i & 0xFF) as u8).collect();
@@ -1898,7 +1897,7 @@ mod tests {
 
     #[test]
     fn peek_frame_type_handles_large_delta_past_64k_cap() {
-        // Regression test for issue #2 / ROADMAP O.1: the previous
+        // Regression test for issue #2: the previous
         // implementation capped `peek_frame_type` at 64 KiB. A delta
         // frame whose decompressed payload exceeds 64 KiB would return
         // `Err`, and the encoder's fallback classified it as a keyframe,
@@ -2164,11 +2163,11 @@ mod tests {
         }
     }
 
-    // ── §6.15 SKIP-frame tests ────────────────────────────────────────
+    // ── SKIP-frame tests ────────────────────────────────────────
 
     #[test]
     fn skip_frame_inner_chunk_early_returns_cursor_one_prev_unchanged() {
-        // After a keyframe decode, a §6.15 SKIP-frame chunk
+        // After a keyframe decode, a SKIP-frame chunk
         // (inner flags byte = `INNER_FLAG_SKIP_FRAME`) must be
         // consumed in exactly 1 byte and leave `prev_frame`
         // untouched.
@@ -2287,7 +2286,7 @@ mod tests {
 
     #[test]
     fn gop_atomic_skip_frame_chunk_advances_cursor_by_one_byte() {
-        // A §6.15 SKIP-frame chunk in the GOP body advances the
+        // A SKIP-frame chunk in the GOP body advances the
         // walker cursor by exactly 1 byte (the inner flags byte).
         // The walker must NOT double-count the flag byte the way it
         // does for DELTA_MARKER (0x00) deltas where the post-flags
@@ -2306,7 +2305,7 @@ mod tests {
         let mut raw = Vec::with_capacity(1 + pixels_bytes.len() + 1);
         raw.push(0x01); // KEYFRAME flags
         raw.extend_from_slice(&pixels_bytes); // 128 B pixels (8*8*2)
-        raw.push(INNER_FLAG_SKIP_FRAME); // §6.15 skip-frame chunk
+        raw.push(INNER_FLAG_SKIP_FRAME); // skip-frame chunk
 
         let keyframe_decompressed = 1 + pixels_bytes.len();
         let gop_video_uncompressed = raw.len() as u32;
@@ -2353,7 +2352,7 @@ mod tests {
         raw.push(0x01); // KEYFRAME flags
         raw.extend_from_slice(&pixels);
 
-        // Delta 1: SKIP frame (§6.15)
+        // Delta 1: SKIP frame
         raw.push(INNER_FLAG_SKIP_FRAME);
 
         // Delta 2: full-frame RAW_BLOCK delta — one opcode per block
@@ -2428,7 +2427,7 @@ mod tests {
         let mut raw = Vec::new();
         raw.push(0x01); // KEYFRAME flags
         raw.extend_from_slice(&keyframe_pixels);
-        // Two skip frames (1 byte each, §6.15)
+        // Two skip frames (1 byte each)
         raw.push(INNER_FLAG_SKIP_FRAME);
         raw.push(INNER_FLAG_SKIP_FRAME);
 
@@ -2499,7 +2498,7 @@ mod tests {
 
     #[test]
     fn gop_stream_decoder_byte_parity_against_decode_gop_atomic() {
-        // ROADMAP acceptance #2 ("Every frame produced is
+        // Streaming-decoder acceptance ("Every frame produced is
         // byte-identical to the corresponding element of
         // `decode_gop_atomic`'s returned `Vec`"): pin the pixel-exact
         // parity between the bulk entry-point and the streaming
@@ -2566,7 +2565,7 @@ mod tests {
         // The streaming decoder requires an already-decompressed GOP
         // body; mirror production callers (player retreat / server
         // seek) and decompress up to `gop_video_uncompressed` so the
-        // §3.2 bomb cap is enforced. Use a FRESH decoder state —
+        // bomb cap is enforced. Use a FRESH decoder state —
         // sharing would forbid a fair A-vs-B comparison because
         // path A's bulk decode mutates `prev_frame` in-place.
         let mut dec_b = ZmbzDecoder::new(w, h, bpp);
@@ -2665,7 +2664,7 @@ mod tests {
         f2_inner.extend_from_slice(&palette_b);
         f2_inner.push(OP_SKIP);
 
-        // Concatenate uncompressed-byte-for-byte (the O.9b GOP layout).
+        // Concatenate uncompressed-byte-for-byte (the GOP-atomic layout).
         let kf_inner_len = kf_inner.len() as u32;
         let total_inner_len = kf_inner.len() + d1_inner.len() + f2_inner.len();
         let mut combined: Vec<u8> = Vec::with_capacity(total_inner_len);
@@ -3011,7 +3010,7 @@ mod tests {
 
     #[test]
     fn gop_stream_decoder_byte_parity_skip_frame_mid_gop() {
-        // Forces the §6.15 INNER_FLAG_SKIP_FRAME path mid-GOP in both
+        // Forces the INNER_FLAG_SKIP_FRAME path mid-GOP in both
         // decoder paths. Frame 2 is byte-identical to frame 1, so the
         // encoder's `encode_gop_atomic_video` emits a 1-byte inner
         // `[INNER_FLAG_SKIP_FRAME]` chunk for it (the shortest encoding
@@ -3023,7 +3022,7 @@ mod tests {
         // Frame 1 (delta): solid green (RGB565 0x07E0) — all pixels
         //   change, forces a non-trivial opcode stream.
         // Frame 2 (SKIP-frame): byte-identical to frame 1 — encoder
-        //   emits `[INNER_FLAG_SKIP_FRAME]` per §6.15.
+        //   emits `[INNER_FLAG_SKIP_FRAME]`.
         use crate::ZmbzEncoder;
 
         let (w, h) = (8u16, 8u16);
@@ -3109,7 +3108,7 @@ mod tests {
             assert_eq!(
                 fa.pixels, fb.pixels,
                 "frame {i}/3 RGBA differs between decode_gop_atomic and \
-                 GopStreamDecoder::try_next — divergence on §6.15 \
+                 GopStreamDecoder::try_next — divergence on \
                  SKIP-frame pinpoints the decoder's early-return on \
                  INNER_FLAG_SKIP_FRAME in `apply_delta` (or the \
                  streaming decoder's per-byte validation in `try_next`'s \
@@ -3334,7 +3333,7 @@ mod tests {
         //   │          │ +1px Blu │   BL 100% changed → OP_RAW
         //   └──────────┴──────────┘   BR 1/16 pixels changed → OP_XOR_DELTA
         //
-        // Frame 2 = Frame 1 (byte-identical) → §6.15 INNER_FLAG_SKIP_FRAME
+        // Frame 2 = Frame 1 (byte-identical) → INNER_FLAG_SKIP_FRAME
         // (the 1-byte inner chunk the decoder short-circuits on).
         let (w, h) = (8u16, 8u16);
         let bppb = 2usize;
@@ -3388,7 +3387,7 @@ mod tests {
         // bytes for the opcode markers.
         //
         // Wire layout: raw_concat = keyframe_inner || delta1_inner ||
-        // delta2_inner. Delta 2 is the §6.15 SKIP-frame (1-byte inner
+        // delta2_inner. Delta 2 is the SKIP-frame (1-byte inner
         // chunk `[INNER_FLAG_SKIP_FRAME]`), so its size is known
         // exactly. We therefore slice delta1_inner off the end.
         let mut compressed = gop.gop_video_payload.as_slice();
@@ -3397,9 +3396,9 @@ mod tests {
             .read_to_end(&mut raw_concat)
             .unwrap();
         let kf_len = gop.keyframe_decompressed as usize;
-        // §6.15 invariant: the SKIP-frame inner chunk is exactly the
+        // Invariant: the SKIP-frame inner chunk is exactly the
         // 1-byte `[INNER_FLAG_SKIP_FRAME]` payload, so delta 2's
-        // uncompressed size is known exactly. If a future §6.15
+        // uncompressed size is known exactly. If a future
         // refactor adds CRC/header bytes to the SKIP-frame format,
         // this slice math must be updated to match.
         let d2_len = 1usize;
@@ -3428,7 +3427,7 @@ mod tests {
         // Delta 2 must be the 1-byte SKIP-frame inner chunk.
         assert_eq!(
             raw_concat[d1_end], 0x08,
-            "delta 2 must be the §6.15 INNER_FLAG_SKIP_FRAME (0x08) \
+            "delta 2 must be the INNER_FLAG_SKIP_FRAME (0x08) \
              single-byte inner chunk; got 0x{:02x}",
             raw_concat[d1_end]
         );
@@ -3496,7 +3495,7 @@ mod tests {
 
     #[test]
     fn gop_stream_decoder_byte_parity_multi_gop_sequential_decoder_state() {
-        // ROADMAP acceptance — fence the actual production call
+        // Streaming-decoder acceptance — fence the actual production call
         // pattern that's currently only covered by SeekableZmbcReader:
         // walking multiple GOPs sequentially through ONE persistent
         // `ZmbzDecoder` with a fresh `GopStreamDecoder::new` per GOP.

@@ -79,7 +79,7 @@ pub(crate) fn run_verify_with_writer<W: Write>(
 
     // ── 2. Header summary ────────────────────────────────────────────
     let file_size = reader.get_ref().metadata().map(|m| m.len()).unwrap_or(0);
-    let at_start_index = true; // §E.7: at-start ZIDX is the only layout
+    let at_start_index = true; // at-start ZIDX is the only layout
 
     emit!(w, "=== VERIFY: {path} ===");
     emit!(w, "Magic:                ZMBC (fourcc-chunked)");
@@ -139,10 +139,7 @@ pub(crate) fn run_verify_with_writer<W: Write>(
             header.frame_count.to_string()
         }
     );
-    emit!(
-        w,
-        "Index:                fourcc-chunked (ZIDX at start §E.7)"
-    );
+    emit!(w, "Index:                fourcc-chunked (ZIDX at start)");
     emit!(
         w,
         "Integrity:            per-chunk CRC-32C (no global stream CRC)"
@@ -160,8 +157,8 @@ pub(crate) fn run_verify_with_writer<W: Write>(
     let mut fr_mismatches: Vec<String> = Vec::new();
     let mut audio_mismatches: Vec<String> = Vec::new();
     let mut dim_mismatches: Vec<String> = Vec::new();
-    // §6.35 Opus span audit: DIAGNOSTIC ONLY, deliberately never folded into
-    // `audit_failed`. The decoders now fit a GOP's PCM to its R.8 span, so an
+    // Opus span audit: DIAGNOSTIC ONLY, deliberately never folded into
+    // `audit_failed`. The decoders now fit a GOP's PCM to its exact span, so an
     // off-by-one table (the relative-vs-absolute encoder defect) plays
     // correctly — the file is not broken, only stale. This is how you find
     // that stale bucket from the CLI instead of by playing every file.
@@ -232,7 +229,7 @@ pub(crate) fn run_verify_with_writer<W: Write>(
                 };
 
                 let k = g.frame_count;
-                // Captured BEFORE the increment: R.8 spans are computed at a
+                // Captured BEFORE the increment: spans are computed at a
                 // GOP's absolute start frame, and `floor` is non-linear, so the
                 // position in the file is part of the answer.
                 let gop_start_frame = total_frames;
@@ -242,7 +239,7 @@ pub(crate) fn run_verify_with_writer<W: Write>(
                 let audio_present = !g.audio.gop_audio_payload.is_empty();
 
                 // Video decode.  When the file has per-GOP pixel formats
-                //, each GOP was
+                // (FLAG_PER_GOP_PIXEL_FORMAT), each GOP was
                 // potentially encoded with a different pixel format
                 // (e.g. PAL8 for low-colour GOPs inside an XRGB8888
                 // file).  Respect the per-GOP field; fall back to the
@@ -255,7 +252,7 @@ pub(crate) fn run_verify_with_writer<W: Write>(
                 let mut decoder =
                     ZmbzDecoder::new_with_pixel_format(g.gop_width, g.gop_height, gop_pf);
                 let frame_rgba_bytes = g.gop_width as usize * g.gop_height as usize * 4;
-                // D7: walk the GOP one frame at a time — peak memory is one
+                // Walk the GOP one frame at a time — peak memory is one
                 // RGBA frame, not the whole GOP (~2 GiB at 4K 32bpp).
                 let n_minus_one = k.saturating_sub(1) as u32;
                 let video_ok = match decoder.decompress_gop(
@@ -284,7 +281,7 @@ pub(crate) fn run_verify_with_writer<W: Write>(
                     Err(_) => false,
                 };
 
-                // Audio sanity check (per codec). §R.9: raw-audio files
+                // Audio sanity check (per codec). Raw-audio files
                 // (FLAG_AUDIO_PAYLOAD_RAW) carry the native FLAC/Opus
                 // stream verbatim — no zlib/zstd decompress; legacy files
                 // decompress as before.
@@ -293,7 +290,7 @@ pub(crate) fn run_verify_with_writer<W: Write>(
                         &g.audio.gop_audio_payload,
                         header.compression,
                         header.flags.has_audio_payload_raw(),
-                        // D2: the declared u32 is untrusted.
+                        // The declared u32 is untrusted.
                         header.gop_audio_cap(
                             gop_start_frame,
                             g.frame_count,
@@ -368,7 +365,7 @@ pub(crate) fn run_verify_with_writer<W: Write>(
                     failed_blocks += 1;
                 }
 
-                // per-GOP dimension audit.
+                // Per-GOP dimension audit.
                 if (g.gop_width != header.width || g.gop_height != header.height)
                     && !header.flags.has_per_gop_variants()
                 {
@@ -378,7 +375,7 @@ pub(crate) fn run_verify_with_writer<W: Write>(
                     ));
                 }
 
-                // §6.35 per-GOP time/audio audit.
+                // Per-GOP time/audio audit.
                 if let Some(ta) = &g.time_audio {
                     let fr_differs = ta.gop_framerate_num != header.framerate.num
                         || ta.gop_framerate_den != header.framerate.den;
@@ -414,8 +411,8 @@ pub(crate) fn run_verify_with_writer<W: Write>(
                     }
                 }
 
-                // §6.35 Opus span audit (diagnostic — see the accumulator).
-                // `gop_audio_samples` must be the R.8 floor span at this GOP's
+                // Opus span audit (diagnostic — see the accumulator).
+                // `gop_audio_samples` must be the floor-math span at this GOP's
                 // ABSOLUTE start frame, which is the slot a player schedules
                 // for it. An encoder that sized the GOP relative to its own
                 // first frame is off by one; anything wider is a different bug.
@@ -430,7 +427,7 @@ pub(crate) fn run_verify_with_writer<W: Write>(
                     if fit.verdict != zmbc_core::SpanVerdict::Exact {
                         opus_span_mismatches.push(format!(
                             "GOP #{block_idx} (frames {}..{}): gop_audio_samples={} vs \
-                             R.8 span {} ({:+}, {:?})",
+                             expected span {} ({:+}, {:?})",
                             gop_start_frame,
                             gop_start_frame + k as u32,
                             fit.declared,
@@ -453,7 +450,7 @@ pub(crate) fn run_verify_with_writer<W: Write>(
                 }
 
                 if at_start_index {
-                    // §E.7: `u32 entry_count` + 5-byte entries, no sentinel.
+                    // `u32 entry_count` + 5-byte entries, no sentinel.
                     if idx_content.len() < 4 {
                         emit!(
                             w,
@@ -466,7 +463,7 @@ pub(crate) fn run_verify_with_writer<W: Write>(
                             u32::from_le_bytes(idx_content[0..4].try_into().unwrap()) as usize;
                         let expected = 4 + count * 5;
                         if expected <= idx_content.len() {
-                            emit!(w, "  [OK]   IDX   {count} entries (5-byte §E.7 at-start)");
+                            emit!(w, "  [OK]   IDX   {count} entries (5-byte, at-start)");
                             ok_blocks += 1;
                         } else {
                             emit!(
@@ -478,7 +475,7 @@ pub(crate) fn run_verify_with_writer<W: Write>(
                         }
                     }
                     total_blocks += 1;
-                    // §E.7: ZIDX sits at the START — GOPs and META follow.
+                    // ZIDX sits at the START — GOPs and META follow.
                     continue;
                 } else {
                     // Legacy at-EOF ZIDX with ZMBC sentinel.
@@ -557,8 +554,8 @@ pub(crate) fn run_verify_with_writer<W: Write>(
         emit!(w, "");
         emit!(
             w,
-            "  [WARN] Opus span audit: {} of {total_blocks} GOP(s) declare a §6.35 sample \
-             count that is not the R.8 span (decoders fit to the span; re-encode to clear)",
+            "  [WARN] Opus span audit: {} of {total_blocks} GOP(s) declare an Opus sample \
+             count that is not the exact span (decoders fit to the span; re-encode to clear)",
             opus_span_mismatches.len()
         );
         if verbose {
@@ -608,8 +605,8 @@ mod tests {
         GopTimeAudio, HeaderFlags, PixelFormat, ZmbzEncoder,
     };
 
-    /// Build a one-GOP Opus `.zmbc` whose §6.35 table declares
-    /// `declared_samples` for a GOP whose R.8 span is something else.
+    /// Build a one-GOP Opus `.zmbc` whose Opus packet table declares
+    /// `declared_samples` for a GOP whose exact span is something else.
     ///
     /// `verify` never decodes Opus (its audio check is "payload non-empty"),
     /// so the payload bytes need only be present and consistent with the
@@ -630,7 +627,7 @@ mod tests {
             audio_bits_per_sample: 16,
             framerate,
             frame_count: frame_count as u32,
-            // PER_GOP_AUDIO is what makes the reader expect the §6.35
+            // PER_GOP_AUDIO is what makes the reader expect the
             // time/audio block — and the Opus packet table is only parsed
             // when that block declares Opus, so it is required here.
             flags: HeaderFlags::EMPTY
@@ -710,8 +707,8 @@ mod tests {
     /// but whose GOP lead-in stamps `gop_w` x `gop_h`.
     ///
     /// Bit 2 (`FLAG_HAS_PER_GOP_VARIANTS`) is set, since the dims differ from
-    /// the header's — that is the contract the existing audit checks,
-    /// and leaving it clear would make both cases fail for that reason
+    /// the header's — that is the per-GOP dimension contract the existing
+    /// audit checks, and leaving it clear would make both cases fail for that reason
     /// instead of the one under test.
     fn build_zmbc_with_gop_dims(hdr_w: u16, hdr_h: u16, gop_w: u16, gop_h: u16) -> Vec<u8> {
         let pixel_format = PixelFormat::Rgb565;

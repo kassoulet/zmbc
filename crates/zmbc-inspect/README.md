@@ -5,13 +5,19 @@ Multiformat analyzer for `.zmbc` files. Emits HTML reports with frame-size chart
 ## Subcommands
 
 ```bash
-# Inspect a .zmbc file
+# HTML report (or --json)
 zmbc-inspect zmbc demo.zmbc -n 16 --select spaced
+
+# Fast accept/reject: header, ZIDX walk, first-GOP CRC spot-check
+zmbc-inspect validate demo.zmbc
+
+# Per-GOP keyframe thumbnails as one AVIF grid
+zmbc-inspect thumbgrid demo.zmbc
 ```
 
 ## Output
 
-Writes a self-contained HTML report to stdout:
+`zmbc` writes a self-contained HTML report (default `<input-stem>.report.html`, `-o` to override):
 
 - **Format table** — header fields, compression, audio params
 - **Frame-size chart** — per-frame (or per-GOP) byte-size distribution

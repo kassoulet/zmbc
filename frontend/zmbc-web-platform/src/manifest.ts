@@ -200,7 +200,7 @@ export function entryId(entry: ManifestEntry): string {
 
 /**
  * Find a catalog entry by its video id. With a Worker API, asks it for that
- * one id first (P3: a deep link no longer waits for the whole catalog);
+ * one id first (a deep link no longer waits for the whole catalog);
  * otherwise, or when the server has no such persisted id, scans the
  * (memoized) manifest, matching the persisted `id` or the deterministic
  * `entryId()` derivation so legacy entries without ids still resolve.
@@ -325,7 +325,7 @@ function toManifestEntry(entry: WorkerCatalogEntry, base: string): ManifestEntry
 const MAX_CATALOG_PAGES = 100;
 
 /**
- * Load catalog from Worker API: ONE `?all=1` request (P3; edge-cached and
+ * Load catalog from Worker API: ONE `?all=1` request (edge-cached and
  * ETag'd by the Worker). A response that fills the server's cap is followed
  * by limit/offset pages. Replaces the static manifest.json in production.
  */

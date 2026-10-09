@@ -26,8 +26,8 @@ const GOP_COUNT = 50;
 const GOP_BLOCK_SIZE = 4096; // 4 KB per compressed GOP block
 
 /** Build a footer index with `count` sequential entries of `blockSize`
- *  bytes each, optionally stamped with a per-GOP `frame_count` (as the §E.7
- *  at-start 5-byte entries always carry). */
+ *  bytes each, optionally stamped with a per-GOP `frame_count` (as the at-start
+ *  ZIDX 5-byte entries always carry). */
 function makeMockIndexEntries(
   count: number,
   blockSize: number = GOP_BLOCK_SIZE,
@@ -694,10 +694,10 @@ describe("GOP-batched request sizing under real GOP sizes", () => {
 });
 
 // ═══════════════════════════════════════════════════════════════════════
-// Normalised backend state (OPUS-REVIEW R2c)
+// Normalised backend state
 // ═══════════════════════════════════════════════════════════════════════
 
-describe("normalised backend state (OPUS-REVIEW R2c)", () => {
+describe("normalised backend state", () => {
   it("answers accessors from the view, whichever backend is live", () => {
     const { decoder } = createStreamingDecoder();
     // Stand in for a loaded backend: the accessors must not care which one.
@@ -744,8 +744,8 @@ describe("normalised backend state (OPUS-REVIEW R2c)", () => {
       channels: 2,
       startFrame: 42,
     };
-    // R2a gave audio one home; R2c must not reintroduce a second copy in the
-    // backend view for these to disagree with.
+    // `GopAudio` gave audio one home; the normalised backend view must not
+    // reintroduce a second copy for these to disagree with.
     expect(decoder.lastAudioPcm).toBe(true);
     expect(decoder.lastAudioSampleRate).toBe(48_000);
     expect(decoder.lastAudioChannels).toBe(2);
@@ -753,7 +753,7 @@ describe("normalised backend state (OPUS-REVIEW R2c)", () => {
   });
 });
 
-describe("GopAudio tuple integrity (OPUS-REVIEW R2a)", () => {
+describe("GopAudio tuple integrity", () => {
   it("reports a consistent all-zero view when there is no audio", () => {
     const { decoder } = createStreamingDecoder();
     decoder._lastAudio = null;
@@ -931,12 +931,12 @@ describe("bounded frame window", () => {
 // Both getters used to read `_windowStartFrame`/`_window.length` — the
 // sliding window's own bookkeeping, which is capped at `WINDOW_FRAMES` and
 // drifts forward as frames evict. For a GOP longer than the window (the
-// normal case exists for), that reported "frames 130-145 (16 frames)"
+// normal case the bounded window exists for), that reported "frames 130-145 (16 frames)"
 // for a 255-frame GOP, with the start creeping forward during playback. The
 // correct source is `_openGopStartFrame`/`_openGopFrameCount`, which name
 // the GOP itself and stay fixed for as long as it is open.
 
-describe("currentGopStartFrame / currentGopFrameCount", () => {
+describe("currentGopStartFrame / currentGopFrameCount (open-GOP identity)", () => {
   beforeEach(() => {
     vi.clearAllMocks();
   });
@@ -1109,8 +1109,8 @@ describe("streamed seek behaviour", () => {
     expect(closes.length).toBeGreaterThan(0);
   });
 
-  // Step 6 of the brief ("keep the frame cache from aliasing an evicted
-  // buffer") turned out to already be closed by Task 5: `decodeFrameAt`
+  // Keeping the frame cache from aliasing an evicted buffer is already
+  // guaranteed by the bounded window: `decodeFrameAt`
   // (decoder.ts ~2826-2834) clones into `_cachedFramePixels` on EVERY path
   // that populates it — there is only one other assignment site, and that
   // one sets it to `null` (decoder.ts:2473, `resetStreamingState`). Since
@@ -1143,7 +1143,7 @@ describe("streamed seek behaviour", () => {
 });
 
 // ═══════════════════════════════════════════════════════════════════════
-// decodeFrameAt pixel ownership
+// decodeFrameAt pixel ownership (bounded window)
 // ═══════════════════════════════════════════════════════════════════════
 //
 // The cache-hit branch of `decodeFrameAt` has always returned an owned copy
@@ -1153,7 +1153,7 @@ describe("streamed seek behaviour", () => {
 // to the worker for reuse. Both branches must give the caller the same
 // ownership contract.
 
-describe("decodeFrameAt pixel ownership", () => {
+describe("decodeFrameAt pixel ownership (bounded window)", () => {
   beforeEach(() => {
     vi.clearAllMocks();
   });
@@ -1190,7 +1190,7 @@ describe("decodeFrameAt pixel ownership", () => {
   });
 
   it("reuses one owned buffer across frames instead of allocating per frame", async () => {
-    // P3 (OPUS.md 2026-09-24): `new Uint8Array(pixels)` per frame was a
+    // `new Uint8Array(pixels)` per frame was a
     // steady stream of garbage. The copy now lands in one decoder-owned
     // buffer — still never a window view, and holding the right frame.
     const d = makeStreamingDecoder();
@@ -1539,11 +1539,11 @@ function flush(): Promise<void> {
 //
 // Drives `decodeFrameStreaming` frame by frame exactly as `watch.ts::showFrame`
 // does (decode, then `refreshPrefetch()`), across several GOPs. The original
-// (pre-) bug was that the whole-GOP decode-ahead's stale results could
+// (pre-bounded-window) bug was that the whole-GOP decode-ahead's stale results could
 // win a race against the synchronous path and replay an already-played GOP;
 // this asserts every frame still comes from the GOP it belongs to.
 //
-// Since Task 5's bounded window, `decodeFrameStreaming` no longer calls
+// Since the bounded window, `decodeFrameStreaming` no longer calls
 // `_decodeBlock` at all on its serving path — a GOP boundary opens a
 // resumable stream in the worker (`openGopStream`) and pulls batches
 // (`nextFrameBatch`), so the old race is structurally gone: `_window` is only
@@ -1551,7 +1551,7 @@ function flush(): Promise<void> {
 // mock `_callWorker` (via `makeMultiGopStreamingDecoder`) instead of
 // `_decodeBlock`, and check `_openStream` call counts in place of the old
 // `_decodeBlock` spy — the decode-ahead machinery those old tests exercised
-// is a still-running but now-inert bridge (kept until Task 7) that does not
+// is a still-running but now-inert bridge (since deleted) that does not
 // feed playback anymore.
 
 describe("sequential playback across GOP boundaries", () => {
@@ -1603,7 +1603,7 @@ describe("sequential playback across GOP boundaries", () => {
 // ═══════════════════════════════════════════════════════════════════════
 //
 // Used to also count a second, whole-GOP decode-ahead queue (`_nextQueue`);
-// Task 7 deleted that queue, so this now reports `_window` alone.
+// That queue was deleted, so this now reports `_window` alone.
 
 describe("decodedQueueBytes", () => {
   it("is 0 with no frames queued", () => {
@@ -1622,8 +1622,8 @@ describe("decodedQueueBytes", () => {
 // batchesPulled — replaces the retired backgroundDecodesLaunched/Skipped
 // ═══════════════════════════════════════════════════════════════════════
 //
-// Task 7 deleted the whole-GOP decode-ahead pipeline those two counters
-// measured; they never incremented afterwards and always read 0. This is
+// The whole-GOP decode-ahead pipeline those two counters measured was
+// deleted; they never incremented afterwards and always read 0. This is
 // the sliding window's real-activity analogue: one worker round trip per
 // `nextFrameBatch` call that actually lands frames.
 
@@ -1645,16 +1645,16 @@ describe("batchesPulled", () => {
 });
 
 // ═══════════════════════════════════════════════════════════════════════
-// Audio-only GOP prefetch (OPUS.md F6)
+// Audio-only GOP prefetch
 // ═══════════════════════════════════════════════════════════════════════
 //
 // `_maybeStartAudioOnlyPreDecode` used to be reached only through the
-// whole-GOP decode-ahead's pixel-ceiling branch; Task 7 deleted that
-// machinery and calls it directly, once per GOP, from
+// whole-GOP decode-ahead's pixel-ceiling branch; that machinery was
+// deleted and it is now called directly, once per GOP, from
 // `_ensurePrefetchPipeline` — so it now runs unconditionally rather than
 // only when a GOP was too large to double-buffer.
 
-describe("audio-only GOP prefetch (OPUS.md F6)", () => {
+describe("audio-only GOP prefetch", () => {
   /** Streaming decoder with an Opus header and a stub worker RPC. */
   function opusDecoder() {
     const { decoder } = createStreamingDecoder();
@@ -1818,7 +1818,7 @@ describe("audio-only GOP prefetch (OPUS.md F6)", () => {
     expect(ready).toHaveBeenCalledTimes(1);
   });
 
-  // The F6 prefetch delivers N+1's PCM to the timeline, but `openGopStream`
+  // The audio-only prefetch delivers N+1's PCM to the timeline, but `openGopStream`
   // used to decode that SAME GOP's audio again before answering
   // `gopStreamOpened` — a duplicate whole-GOP Opus decode on the video
   // critical path at every boundary, which is what the 27-120 ms boundary
@@ -1951,7 +1951,7 @@ describe("audio-only GOP prefetch (OPUS.md F6)", () => {
 // Per-GOP frame counts — backward-seek jump (at-start 5-byte entries)
 // ═══════════════════════════════════════════════════════════════════════
 //
-// The §E.7 at-start ZIDX entries always carry per-GOP frame counts
+// The at-start ZIDX entries always carry per-GOP frame counts
 // (`u32 size | u8 frame_count`). A seek maps its target frame to the
 // containing GOP via cumulative counts and jumps straight there instead
 // of decoding every GOP linearly from block 0 (the deferred backward-seek
@@ -2053,7 +2053,7 @@ describe("per-GOP frame counts (backward-seek jump)", () => {
   });
 
   // The five tests below drive `decodeFrameStreaming` end to end. Since
-  // Task 5's bounded window, the "which block did we load" signal is no
+  // the bounded window, the "which block did we load" signal is no
   // longer a `_decodeBlock` call (the sync path doesn't call it — only the
   // now-inert decode-ahead bridge does, and only for the *next* block) — it's
   // an `_openStream` call, tracked here via `makeMultiGopStreamingDecoder`'s
@@ -2130,7 +2130,7 @@ describe("per-GOP frame counts (backward-seek jump)", () => {
     expect(decoder._currentBlockIndex).toBe(0);
   });
 
-  // Task 5's four-way order (decodeFrameStreaming) maps a seek target to a
+  // The four-way order (decodeFrameStreaming) maps a seek target to a
   // block via `_blockIndexForFrame` only when `_indexHasFrameCounts()` is
   // true; without per-GOP counts, `targetBlock` falls back to whatever
   // `_currentBlockIndex` already is, so cross-block seeking is not attempted
@@ -2138,11 +2138,10 @@ describe("per-GOP frame counts (backward-seek jump)", () => {
   // for legacy (no-frame-count) indexes is gone from this path — a deferred
   // narrowing, not an oversight: `ZmbcRemoteFile`'s index parser (decoder.ts,
   // `#parseAtStartZidx`) always populates `frame_count` for every entry of a
-  // real §E.7 index, so `_indexHasFrameCounts()` is false in production only
+  // real ZIDX index, so `_indexHasFrameCounts()` is false in production only
   // for a genuinely empty index (nothing to seek within regardless). Seek
-  // correctness for that residual case is Task 6's charter ("seek, failure
-  // and cache aliasing"), not Task 5's — this test now documents the actual
-  // guarantee Task 5 provides instead of asserting behaviour the four-way
+  // correctness for that residual case is out of scope for the four-way
+  // order — this test documents the actual guarantee it provides instead of asserting behaviour the four-way
   // order doesn't implement.
   it("legacy indexes (no frame counts): a resident frame short-circuits without touching the worker", async () => {
     const { decoder } = createStreamingDecoder(); // legacy: no frame_count on entries
@@ -2172,7 +2171,7 @@ describe("per-GOP frame counts (backward-seek jump)", () => {
 });
 
 // ═══════════════════════════════════════════════════════════════════════
-// ZmbcRemoteFile at-start ZIDX (§E.7)
+// ZmbcRemoteFile at-start ZIDX
 // ═══════════════════════════════════════════════════════════════════════
 //
 // The ZIDX chunk always sits immediately after the ZMBC header chunk
@@ -2202,7 +2201,7 @@ describe("ZmbcRemoteFile at-start ZIDX", () => {
     return out;
   }
 
-  /** Build a §E.7 at-start chunked .zmbc: ZMBC | ZIDX | GOPs [| META]. */
+  /** Build an at-start-ZIDX chunked .zmbc: ZMBC | ZIDX | GOPs [| META]. */
   function buildChunkedFile(
     gopSizes: number[],
     opts: { withZidx?: boolean; zidxCrcOk?: boolean; metaContentLen?: number } = {},
@@ -2222,7 +2221,7 @@ describe("ZmbcRemoteFile at-start ZIDX", () => {
     dv.setUint32(27, gopSizes.length, true); // gop_count
     const parts: Uint8Array[] = [chunk("ZMBC", flat.subarray(4))];
 
-    // §E.7 at-start ZIDX: u32 count + 5-byte entries, no sentinel.
+    // At-start ZIDX: u32 count + 5-byte entries, no sentinel.
     if (withZidx) {
       const zidx = new Uint8Array(4 + gopSizes.length * 5);
       const zdv = new DataView(zidx.buffer);

@@ -1,5 +1,5 @@
 #![allow(clippy::doc_lazy_continuation)]
-//! End-to-end integration test for ROADMAP §6.32 — `encode --from-video`
+//! End-to-end integration test for `encode --from-video`
 //! repeated for multi-file concat.
 //!
 //! What this exercises:
@@ -306,9 +306,9 @@ fn e2e_concat_two_compatible_inputs_sums_frames() {
     );
 }
 
-/// per-GOP variants: a framerate mismatch under explicit `--concat`
-/// is no longer rejected — each input keeps its own frame cadence (
-/// removed the old ffmpeg `-r` coercion) while the header states the first
+/// Per-GOP variants: a framerate mismatch under explicit `--concat`
+/// is no longer rejected — each input keeps its own frame cadence (the old
+/// ffmpeg `-r` coercion is gone) while the header states the first
 /// input's rate. The binary exits 0, the total frame count is the exact
 /// sum of both inputs (no drop/duplication), and the header framerate is
 /// input 1's 30/1.
@@ -641,7 +641,7 @@ fn e2e_concat_multi_res_and_loose_concat_together() {
     );
 }
 
-/// per-GOP variants: a pixel-format mismatch under explicit `--concat`
+/// Per-GOP variants: a pixel-format mismatch under explicit `--concat`
 /// is now supported — input 2 keeps its native Rgb555 while the header
 /// becomes the greedy-max Rgb888, FLAG_PER_GOP_PIXEL_FORMAT is set, and
 /// every GOP carries a `gop_pixel_format` stamp. `--no-per-gop-pal8-detect`
@@ -760,7 +760,7 @@ fn e2e_concat_pixel_format_mismatch_uses_per_gop_variants() {
 /// `<dir>/<input-stem>.html` (one report per input in folder mode).
 ///
 /// Uses a small testsrc clip whose low colour count may trigger the
-/// encoder's per-GOP PAL8 auto-detection (— pal8 GOPs under an
+/// encoder's per-GOP PAL8 auto-detection (pal8 GOPs under an
 /// RGB24 header), the exact case the `seek_to_frame` per-GOP pixel-format
 /// fix covers (see `seek_to_frame_honors_per_gop_pixel_format` in
 /// zmbc-core), since the report capture decodes via `seek_to_frame`.
@@ -1032,7 +1032,7 @@ fn e2e_auto_mode_detects_sequence_and_encodes_solos() {
     );
 }
 
-/// per-GOP variants: auto mode must concat a heterogeneous
+/// Per-GOP variants: auto mode must concat a heterogeneous
 /// `prefix_NNN` sequence (different dimensions + pixel formats) into ONE
 /// `.zmbc` where each GOP keeps its own resolution + pixel format — instead
 /// of hard-rejecting on the spec mismatch like explicit `--concat` does
@@ -1331,12 +1331,12 @@ fn e2e_concat_streaming_decoder_byte_parity_across_gop_boundary() {
     // fine — we just need both decoders to agree on every yielded
     // frame including the input-A → input-B GOP boundary.
     //
-    // §6.36 RGB888 (bgr24) was deliberately chosen because:
+    // RGB888 (bgr24) was deliberately chosen because:
     //   1. It exercises `deplanarize_pixels` in both paths.
     //   2. RGB888 keyframes are planar (R/G/B planes), a stricter
     //      parity check than packed formats — any subtle byte-order
     //      divergence surfaces here first.
-    //   3. It also runs §6.15 SKIP-frame mid-GOP when consecutive
+    //   3. It also runs the SKIP-frame path mid-GOP when consecutive
     //      identical delta content is produced (encode ran at default
     //      GOP size — only one GOP per input on a 30-frame source).
     generate_test_clip(&clip_a, 64, 48, 30, 1, "rgb24", 1.0);
@@ -1477,7 +1477,7 @@ fn e2e_concat_streaming_decoder_byte_parity_across_gop_boundary() {
     );
 }
 
-// §regression: non-integer-fps concat must keep n_out = sum(nb).
+// Concat frame-count drift regression: non-integer-fps concat must keep n_out = sum(nb).
 //
 // Closes the 2-frame drift bug seen on opus-concat artifacts
 // (`avi-zmbc/stuff-concat-opus160.zmbc`: header.frame_count = 3838 vs
@@ -1498,7 +1498,7 @@ fn e2e_concat_streaming_decoder_byte_parity_across_gop_boundary() {
 //      longer gated on `--multi-res`. Every input transition now
 //      flushes any accumulated `gop_frames` as a sealed trailing GOP
 //      whose first frame is a fresh keyframe, so input N+1's frames
-// §regression: non-integer-fps concat must keep n_out = sum(nb).
+// Concat frame-count drift regression: non-integer-fps concat must keep n_out = sum(nb).
 //
 // Closes the 2-frame drift bug seen on opus-concat artifacts
 // (`avi-zmbc/stuff-concat-opus160.zmbc`: header.frame_count = 3838 vs
@@ -1529,7 +1529,7 @@ fn e2e_concat_streaming_decoder_byte_parity_across_gop_boundary() {
 // `header.frame_count == sum(nb_read_packets)` invariant on the
 // concat-emitted `.zmbc`. The framerate is deliberately non-integer so
 // any `MKV duration vs last-decoded-PTS` mismatch amplifies the CFR
-// duplication risk — the canonical pre-reproducer.
+// duplication risk — the canonical reproducer of the old drift bug.
 #[test]
 fn e2e_concat_non_integer_fps_avoids_frame_drift() {
     if !ffmpeg_available() || !ffprobe_available() || !cargo_available() {
@@ -1556,7 +1556,7 @@ fn e2e_concat_non_integer_fps_avoids_frame_drift() {
     assert_eq!(
         n_out,
         n_a + n_b,
-        "regression: non-integer-fps concat frame_count={n_out} \
+        "concat frame-count drift regression: non-integer-fps concat frame_count={n_out} \
          != {n_a} + {n_b} (sum of inputs); ffmpeg's rawvideo pipe \
          duplicated the last video frame due to missing -vsync 0 / \
          -fps_mode passthrough (or the input-boundary GOP flush \

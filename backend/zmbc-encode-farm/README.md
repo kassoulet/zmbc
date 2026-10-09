@@ -116,7 +116,7 @@ data_dir: "./data"
 incoming_dir: "/path/to/avi-raw"
 ```
 
-Full spec in [`specs.md`](specs.md).
+See `config.yaml` for every option and its default.
 
 ## Dashboard
 

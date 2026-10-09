@@ -193,7 +193,7 @@ async function handleMessage(e: MessageEvent): Promise<void> {
 
       // ── Full-file load ──────────────────────────────────────────────
       case "loadFromArrayBuffer": {
-        // Free any previous decoder (P9: avoid WASM memory leak on reload).
+        // Free any previous decoder (avoids a WASM memory leak on reload).
         stateful?.free();
         stateful = null; // a throwing constructor must not leave a freed handle
         const buf = new Uint8Array(data.buffer);
@@ -215,7 +215,7 @@ async function handleMessage(e: MessageEvent): Promise<void> {
 
       // ── Streaming load ──────────────────────────────────────────────
       case "loadStreaming": {
-        // Free any previous decoder (P9: avoid WASM memory leak on reload).
+        // Free any previous decoder (avoids a WASM memory leak on reload).
         stateful?.free();
         stateful = null; // a throwing constructor must not leave a freed handle
         const hb = new Uint8Array(data.headerBytes);
@@ -261,7 +261,7 @@ async function handleMessage(e: MessageEvent): Promise<void> {
         break;
       }
 
-      // ── Audio-only pre-decode (OPUS.md F6) ──────────────────────────
+      // ── Audio-only pre-decode ───────────────────────────────────────
       //
       // Decodes a GOP's audio without touching its video or the decoder's
       // streaming state, so audio can be prefetched even when the decoded-pixel
@@ -312,7 +312,7 @@ async function handleMessage(e: MessageEvent): Promise<void> {
         break;
       }
 
-      // ── Streaming GOP decode ────────────────────────────────
+      // ── Streaming GOP decode ────────────────────────────────────────
       //
       // Frames come out a batch at a time so a 467 MiB GOP never exists as
       // one buffer. `recycled` carries buffers the main thread has finished
@@ -321,7 +321,7 @@ async function handleMessage(e: MessageEvent): Promise<void> {
         const blockBytes = new Uint8Array(data.blockBytes);
         const info = stateful.open_gop_stream(blockBytes, data.gopStartFrame, data.skipAudio === true);
         // `skipAudio` is set when the main thread's audio-only prefetch
-        // (decodeGopAudioOnly, OPUS.md F6) already delivered this GOP's PCM
+        // (decodeGopAudioOnly) already delivered this GOP's PCM
         // to the timeline. Decoding it again here — a whole-GOP AudioDecoder
         // pass — would delay `gopStreamOpened`, and with it the first video
         // batch of the new GOP, by the same 27-120 ms the prefetch exists to
@@ -391,7 +391,7 @@ async function handleMessage(e: MessageEvent): Promise<void> {
 
       // ── Reset streaming state (seek) ────────────────────────────────
       case "resetState": {
-        // Free the previous decoder's WASM memory before replacing it (P9).
+        // Free the previous decoder's WASM memory before replacing it.
         stateful?.free();
         stateful = null; // a throwing constructor must not leave a freed handle
         const hb = new Uint8Array(data.headerBytes);

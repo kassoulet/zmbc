@@ -98,7 +98,7 @@ fn rgb565_frame(frame_id: u8, gop_id: u8) -> Vec<u8> {
     raw
 }
 
-/// Build the §E.7 at-start chunked `.zmbc` bytes for a GOP schedule.
+/// Build the at-start-index chunked `.zmbc` bytes for a GOP schedule.
 fn build_chunked_zmbc_bytes(frames_per_gop: &[usize]) -> Vec<u8> {
     let width = 16u16;
     let height = 16u16;
@@ -160,7 +160,7 @@ fn build_chunked_zmbc_bytes(frames_per_gop: &[usize]) -> Vec<u8> {
     header.write(&mut header_bytes).unwrap();
     write_chunk(&mut buf, b"ZMBC", &header_bytes[4..]).unwrap();
 
-    // §E.7 at-start ZIDX: u32 count + 5-byte entries, no sentinel.
+    // At-start ZIDX: u32 count + 5-byte entries, no sentinel.
     let mut zidx_content = Vec::with_capacity(
         ZIDX_AT_START_COUNT_SIZE + frames_per_gop.len() * INDEX_ENTRY_SIZE_AT_START,
     );
@@ -183,7 +183,7 @@ fn build_chunked_zmbc(dir: &Path, frames_per_gop: &[usize]) -> PathBuf {
     path
 }
 
-/// Build a §E.7 at-start chunked `.zmbc` (same content as
+/// Build an at-start-index chunked `.zmbc` (same content as
 /// `build_chunked_zmbc` but written under the `inspect_test_flat` stem).
 fn build_flat_zmbc(dir: &Path, frames_per_gop: &[usize]) -> PathBuf {
     let bytes = build_chunked_zmbc_bytes(frames_per_gop);

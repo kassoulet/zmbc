@@ -5,7 +5,7 @@ pub struct FrameRecord {
     pub index: usize,
     pub compressed_size: u32,
     pub is_keyframe: bool,
-    /// resolved per-GOP pixel-format byte for the GOP this frame
+    /// Resolved per-GOP pixel-format byte for the GOP this frame
     /// belongs to: the GOP lead-in's `gop_pixel_format` when the file
     /// carries per-GOP formats, else the header's global format. `0`
     /// (not a valid `PixelFormat`) for synthetic records that never

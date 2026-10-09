@@ -159,7 +159,7 @@ fn build_zlib_zmbc(dir: &Path, frames_per_gop: &[usize]) -> (PathBuf, u32, u16, 
     header.write(&mut header_bytes).unwrap();
     write_chunk(&mut buf, b"ZMBC", &header_bytes[4..]).unwrap();
 
-    // §E.7 at-start ZIDX: u32 count + 5-byte entries, no sentinel.
+    // At-start ZIDX: u32 count + 5-byte entries, no sentinel.
     let mut zidx_content = Vec::with_capacity(
         ZIDX_AT_START_COUNT_SIZE + frames_per_gop.len() * INDEX_ENTRY_SIZE_AT_START,
     );
@@ -231,7 +231,7 @@ fn build_audio_zmbc(dir: &Path, frames_per_gop: &[usize]) -> (PathBuf, u32, u16,
         gop_count: frames_per_gop.len() as u32,
     };
 
-    // Pre-compute per-frame sample counts using R.8 floor math.
+    // Pre-compute per-frame sample counts using the rational-framerate floor math.
     fn cumulative_samples(frame_n: usize, fr: Framerate, sr: u32) -> usize {
         ((sr as u128 * frame_n as u128 * fr.den as u128) / fr.num as u128) as usize
     }
@@ -336,7 +336,7 @@ fn build_audio_zmbc(dir: &Path, frames_per_gop: &[usize]) -> (PathBuf, u32, u16,
     header.write(&mut header_bytes).unwrap();
     write_chunk(&mut buf, b"ZMBC", &header_bytes[4..]).unwrap();
 
-    // §E.7 at-start ZIDX: u32 count + 5-byte entries, no sentinel.
+    // At-start ZIDX: u32 count + 5-byte entries, no sentinel.
     let mut zidx_content = Vec::with_capacity(
         ZIDX_AT_START_COUNT_SIZE + frames_per_gop.len() * INDEX_ENTRY_SIZE_AT_START,
     );
@@ -607,7 +607,7 @@ fn e2e_from_zmbc_recompress_flac_to_opus_with_bitrate() {
 /// GOP. Written independently of the shipping decoders on purpose — an oracle
 /// that shares their code cannot disagree with them.
 ///
-/// §6.35 fixed-packet layout: concatenate every packet's output through one
+/// Fixed-packet layout: concatenate every packet's output through one
 /// decoder, drop `pre_skip` **once** from the stream head (Opus is
 /// stream-delayed), then truncate to the table's `gop_audio_samples`.
 fn decode_opus_gops(path: &Path, channels: u8) -> Vec<Vec<i16>> {
@@ -644,7 +644,7 @@ fn decode_opus_gops(path: &Path, channels: u8) -> Vec<Vec<i16>> {
         let table = g
             .opus_packets
             .as_ref()
-            .expect("Opus GOP must carry its §6.35 packet table");
+            .expect("Opus GOP must carry its Opus packet table");
 
         let mut dec = OpusDecoder::new(DECODE_RATE, ch_cfg).expect("opus decoder init");
         // Maximum Opus frame is 120 ms.
@@ -682,13 +682,13 @@ fn rms_i16(samples: &[i16]) -> f64 {
     (sum_sq / samples.len() as f64).sqrt()
 }
 
-/// regression: a non-48 kHz source re-encoded to Opus must be
+/// Regression: a non-48 kHz source re-encoded to Opus must be
 /// **resampled**, not relabelled.
 ///
 /// `build_audio_zmbc` writes a 440 Hz sine at 44.1 kHz, 60 fps, mono. With
 /// `--keyframe-interval 4` each output GOP holds 4 frames, so it carries
 /// 44100·4/60 = 2940 source samples and owns a 48000·4/60 = 3200-sample slot
-/// on the player's timeline (R.8). Resampled, those 2940 samples fill the slot
+/// on the player's timeline. Resampled, those 2940 samples fill the slot
 /// exactly. Handed to the 48 kHz Opus encoder unresampled they cover only 2940
 /// of the 3200 and `encode_gop_opus_raw` silence-pads the remaining 260 — 8.1%
 /// of every GOP, which is both the audible periodic gap and the ~8.8% speed-up.
@@ -747,7 +747,7 @@ fn e2e_from_zmbc_opus_resamples_non_48k_source() {
         assert_eq!(
             pcm.len(),
             SLOT_SAMPLES,
-            "GOP {i}: must fill its R.8 timeline slot"
+            "GOP {i}: must fill its timeline slot"
         );
         let overall = rms_i16(pcm);
         assert!(

@@ -1,13 +1,13 @@
 // Admin endpoints — user management and video moderation.
 //
-// Fixes the 2026-09-28 review findings:
-// - W7: the admin role is read from the `users` table on EVERY request,
+// Security properties:
+// - The admin role is read from the `users` table on EVERY request,
 //   not trusted from the 30-day JWT claim. A demoted admin loses access at
 //   once; a stolen token cannot be upgraded by editing its payload.
-// - W8: moderation delete removes the `catalog` row (meta cascades), the
-//   R2 object + its sidecars, and writes a tombstone so W3-style re-uploads
-//   cannot resurrect the entry.
-// - W19: route params are percent-decoded; the users route is
+// - Moderation delete removes the `catalog` row (meta cascades), the
+//   R2 object + its sidecars, and writes a tombstone so a re-upload of the
+//   same key cannot resurrect the entry.
+// - Route params are percent-decoded; the users route is
 //   `/api/admin/users/:id/admin` to match the frontend.
 
 import { Env, jsonResponse } from './utils';
@@ -21,7 +21,7 @@ interface AdminPayload {
 }
 
 /** Route params arrive already decoded by Hono — decoding again turned
- *  `a%2541.zmbc` into `aA.zmbc` and acted on the wrong object (S13). */
+ *  `a%2541.zmbc` into `aA.zmbc` and acted on the wrong object. */
 function routeParam(raw: string | undefined): string {
   return raw ?? '';
 }
@@ -86,7 +86,7 @@ export async function toggleAdmin(req: Request, env: Env, params: Record<string,
   }
 
   // Safety rail: an admin may demote anyone, themselves included, but never
-  // the last admin. S17: the guard is in the UPDATE itself — a separate
+  // the last admin. The guard is in the UPDATE itself — a separate
   // count-then-update let two concurrent demotions both pass.
   const db = env.ZMBC_D1;
   const result = await db
@@ -142,7 +142,7 @@ export async function listVideos(req: Request, env: Env): Promise<Response> {
   return jsonResponse(200, videos);
 }
 
-/** Admin visibility → `catalog.hidden` ceiling (S11; see catalog_public). */
+/** Admin visibility → `catalog.hidden` ceiling (see catalog_public). */
 const ADMIN_HIDDEN: Record<string, number> = { public: 0, unlisted: 1, private: 2 };
 
 /// Update video visibility
@@ -167,7 +167,7 @@ export async function updateVideoVisibility(req: Request, env: Env, params: Reco
     return jsonResponse(400, { error: 'invalid visibility' });
   }
 
-  // S11: an admin's choice is a moderation decision. `catalog.hidden` (which
+  // An admin's choice is a moderation decision. `catalog.hidden` (which
   // the public view honours and owners cannot touch) carries it as a
   // ceiling — 1 = at most unlisted, 2 = private — so an owner re-publishing
   // via PATCH cannot undo it; only another admin call clears it (public → 0).
@@ -186,7 +186,7 @@ export async function updateVideoVisibility(req: Request, env: Env, params: Reco
 }
 
 /// Delete a video (admin moderation): catalog row (meta cascades), R2
-/// objects, and a tombstone (W8).
+/// objects, and a tombstone.
 export async function deleteVideo(req: Request, env: Env, params: Record<string, string>): Promise<Response> {
   const admin = await requireAdmin(env, req);
   if (!admin) return deny();
@@ -205,7 +205,7 @@ export async function deleteVideo(req: Request, env: Env, params: Record<string,
   const db = env.ZMBC_D1;
   const bucket = env.ZMBC_BUCKET;
 
-  // W8: delete the CATALOG row — meta cascades via FK. Deleting meta only
+  // Delete the CATALOG row — meta cascades via FK. Deleting meta only
   // (the old behaviour) left the catalog row alive and publicly listed.
   try {
     await db.batch([
@@ -217,7 +217,7 @@ export async function deleteVideo(req: Request, env: Env, params: Record<string,
     return jsonResponse(500, { error: 'delete failed' });
   }
 
-  // W8: remove the objects so a re-upload (W3-style) cannot resurrect the
+  // Remove the objects so a re-upload cannot resurrect the
   // content under an existing grant; failures are non-fatal (logged shape).
   const stem = key.endsWith('.zmbc') ? key.slice(0, -'.zmbc'.length) : key;
   await Promise.allSettled([key, ...SIDECARS.map((s) => stem + s)].map((k) => bucket.delete(k)));
@@ -236,7 +236,7 @@ export async function adminStats(req: Request, env: Env): Promise<Response> {
     return jsonResponse(403, { error: 'origin verification failed' });
   }
 
-  // P10: the four aggregates run concurrently, not one round trip each.
+  // The four aggregates run concurrently, not one round trip each.
   const db = env.ZMBC_D1;
   const [users, videos, storage, moderated] = await Promise.all([
     db.prepare('SELECT COUNT(*) as count FROM users').first<{ count: number }>(),

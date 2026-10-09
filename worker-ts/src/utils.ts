@@ -9,25 +9,25 @@ export interface Env {
   R2_REGION: string;
   R2_ENDPOINT: string;
   R2_PREFIX: string;
-  /** R2 bucket name, used for the presigned-PUT host/path (W6). */
+  /** R2 bucket name, used for the presigned-PUT host/path. */
   R2_BUCKET_NAME?: string;
-  /** Workers Rate Limiting binding (W15) — optional; dev falls back to
+  /** Workers Rate Limiting binding — optional; dev falls back to
    *  in-isolate windows. See ratelimit.ts. */
   RATE_LIMITER?: EdgeLimiter;
-  /** Per-policy limiters (S6): a binding's limit is fixed in wrangler.toml,
+  /** Per-policy limiters: a binding's limit is fixed in wrangler.toml,
    *  so login (10/min), upload (6/min) and register (3/min) each need one. */
   LOGIN_LIMITER?: EdgeLimiter;
   UPLOAD_LIMITER?: EdgeLimiter;
   REGISTER_LIMITER?: EdgeLimiter;
   DEV_ORIGIN: string;
-  /** Set to "development" to allow localhost origins (W14). */
+  /** Set to "development" to allow localhost origins. */
   ENVIRONMENT?: string;
   /** Daily operator digest mail (report.ts): send_email binding + its
    *  verified destination. Unset = report stored in D1 only. */
   DIGEST_EMAIL?: SendEmail;
   DIGEST_FROM?: string;
   DIGEST_TO?: string;
-  /** Cloudflare Turnstile secret (S4, `wrangler secret put
+  /** Cloudflare Turnstile secret (`wrangler secret put
    *  TURNSTILE_SECRET`). Set = register requires a valid token; unset =
    *  no captcha (local dev). */
   TURNSTILE_SECRET?: string;
@@ -63,7 +63,7 @@ export function getClientIP(req: Request): string {
 }
 
 /**
- * Public catalog limiter (W15): moved OFF D1 onto the Workers Rate Limiting
+ * Public catalog limiter: moved OFF D1 onto the Workers Rate Limiting
  * binding — the D1 upsert was a WRITE on every public GET (Free plan:
  * 100k rows/day; one viral link exhausted it and a D1 error 429'd the whole
  * site). Edge counters add no D1 cost and no latency.
@@ -71,7 +71,7 @@ export function getClientIP(req: Request): string {
  * Key = `cat:<ip>`. The docs advise against IP keys (shared NAT), but the
  * binding's counters are per-location and permissive; an abusive NAT shares
  * a 60/min window with neighbours only within one colo. Registration is
- * open (W11), so a stable per-user key does not exist for anonymous GETs.
+ * open, so a stable per-user key does not exist for anonymous GETs.
  */
 export async function checkCatalogRateLimit(identifier: string, env: Env): Promise<boolean> {
   const { rateLimit } = await import('./ratelimit');
@@ -79,7 +79,7 @@ export async function checkCatalogRateLimit(identifier: string, env: Env): Promi
 }
 
 /**
- * Upload limiter (W15): the burst dimension moved to the edge binding
+ * Upload limiter: the burst dimension moved to the edge binding
  * (6/min — abuse brake), while the hourly (10/h) and daily (50/day) quotas
  * stay in D1: they are auth-gated (a JWT'd userId, never an anonymous IP),
  * low-volume, and need >60s windows the binding does not offer. D1 writes
@@ -142,10 +142,10 @@ export async function checkUploadRateLimit(userId: string, env: Env): Promise<bo
 }
 
 /**
- * Login limiter (W11/W15, S5/S6). Burst: 10/min per network and per email
+ * Login limiter. Burst: 10/min per network and per email
  * at the edge (LOGIN_LIMITER). Failure locks in D1, hourly:
  * - 10 failures for one (network, email) pair locks that pair only — an
- *   attacker elsewhere can no longer lock a victim out (S5);
+ *   attacker elsewhere can no longer lock a victim out;
  * - 200 failures for one email from anywhere locks it (distributed spray).
  * Failures are recorded for unknown emails too, so a lock reveals nothing.
  */
@@ -187,7 +187,7 @@ export async function recordLoginFailure(ip: string, email: string, env: Env): P
 }
 
 /**
- * Registration limiter (S4): 3/min per network at the edge, 5/hour per
+ * Registration limiter: 3/min per network at the edge, 5/hour per
  * network in D1. Bounds account farming (each account multiplies the
  * upload quotas) and the 409-vs-201 email probe rate.
  */
@@ -233,7 +233,7 @@ export function randomHex(bytes: number): string {
 }
 
 /**
- * Where a presigned PUT really lands (S2): the client's handle is the final
+ * Where a presigned PUT really lands: the client's handle is the final
  * key `<prefix>u/<user>/<file>`, but its URL writes `<prefix>incoming/
  * <user>/<file>`. upload-complete validates the staged object and copies
  * exactly that version to the final key, for which no URL ever existed — so
@@ -247,7 +247,7 @@ export function stagingKey(finalKey: string, prefix: string): string {
 /** Thumbgrid AVIFs are a few hundred KB; this bounds the companion PUT. */
 export const MAX_THUMBGRID_BYTES = 16 * 1024 * 1024;
 
-/** Card posters (`<stem>.thumb.avif`, 320×240, ) measure 15–55 KB;
+/** Card posters (`<stem>.thumb.avif`, 320×240) measure 15–55 KB;
  *  a poster near this cap is not a poster. */
 export const MAX_POSTER_BYTES = 256 * 1024;
 
@@ -259,7 +259,7 @@ export function posterKey(videoKey: string): string {
 export function sanitizeStem(name: string): string {
   const sanitized = sanitizeFilename(name);
   // 200 keeps `<prefix>u/<user>/<6hex>-<stem>.thumbgrid.avif` far under R2's
-  // 1024-byte key limit (R8).
+  // 1024-byte key limit.
   return sanitized.replace(/\.zmbc$/, '').slice(0, 200).replace(/\.+$/, '');
 }
 

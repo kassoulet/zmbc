@@ -146,17 +146,17 @@ CUSTOM_SOURCES=(
     "rgb555_testsrc|testsrc=size=${WIDTH}x${HEIGHT}:rate=50:duration=$((OFFSET + DURATION))|sine=frequency=550:sample_rate=44100|rgb555le|50|"
     "vfr-ntsc_testsrc|testsrc=size=${WIDTH}x${HEIGHT}:rate=30000/1001:duration=$((OFFSET + DURATION))|sine=frequency=770:sample_rate=44100|rgb565le|30000/1001|"
     "vfr-5012_testsrc|testsrc=size=${WIDTH}x${HEIGHT}:rate=5012/100:duration=$((OFFSET + DURATION))|sine=frequency=990:sample_rate=44100|rgb565le|5012/100|"
-    # §3.3 RGB888 (24-bit) codec coverage — the encoder maps
+    # RGB888 (24-bit) codec coverage — the encoder maps
     # `bgr24` → `PixelFormat::Rgb888` via `from_pix_fmt("bgr24")`.
     # Used by `e2e_lossless_round_trip.rs` to verify the planar R+G+B
     # keyframe body + PNG-Sub filter + inverse `rgba_to_bgr24`
     # repack round-trip byte-exactly.
     "bgr24_testsrc|testsrc=size=${WIDTH}x${HEIGHT}:rate=50:duration=0.6|sine=frequency=330:sample_rate=44100|bgr24|50|short"
-    # §3.3 per-pixel VFR coverage — mirrors the bgr24 SHORT-mode for the
+    # Per-pixel VFR coverage — mirrors the bgr24 SHORT-mode for the
     # three remaining pix_fmts the e2e matrix previously covered only at
     # CFR. All three run at 5012/100 fps to match the existing
     # `vfr-5012_testsrc_long_fixture.mkv` framerate; durations are 0.6 s
-    # ≈ 30 frames so each fixture stays well under the §6.0 50 MiB
+    # ≈ 30 frames so each fixture stays well under the 50 MiB
     # pre-push guard. Distinct sine frequencies per fixture (1100/1320/1540
     # Hz) prevent cross-fixture confusion in audio lockstep diagnostics.
     "pal8_vfr_testsrc|testsrc=size=${WIDTH}x${HEIGHT}:rate=5012/100:duration=0.6|sine=frequency=1100:sample_rate=44100|pal8|5012/100|short"
@@ -193,7 +193,7 @@ generate_lavfi_fixture() {
     fi
     if [[ "$pix_fmt" == "bgr24" || "$mode_flag" == "short" ]]; then
         # Short path: ~30 frames at the given framerate, kept well
-        # under the §6.0 50 MiB pre-push guard. bgr24 sources use
+        # under the 50 MiB pre-push guard. bgr24 sources use
         # `rawvideo` + `-allow_raw_vfw 1` so the source .mkv holds
         # true 24-bit raw frames; pal8 / rgb565le / rgb555le pass
         # through the zmbv encoder (intra-only, OK at 0.6 s).
@@ -259,8 +259,8 @@ for entry in "${CUSTOM_SOURCES[@]}"; do
     generate_lavfi_fixture "$stem" "$video_filter" "$audio_filter" "$pix_fmt" "$framerate" "$mode_flag"
 done
 
-# ── xtal_004 fixture-extend (§3.3 — closes the H.6 "XRGB8888 cell skipped
-#    because fixture has <30 frames" deferral) ───────────────────────────
+# ── xtal_004 fixture-extend (so the XRGB8888 cell is not skipped because
+#    the fixture has <30 frames) ──────────────────────────────────────────
 # The pre-existing `xtal_004_long_fixture.mkv` was synthesised with
 # fewer than the e2e matrix's `ENCODE_WINDOW_FRAMES = 30` clip-cap, so
 # the XRGB8888 (bgr0) row was being gracefully skipped at `frame_count <

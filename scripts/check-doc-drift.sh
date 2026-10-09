@@ -42,25 +42,25 @@ grep -qE 'Lead-in byte layout \(28 bytes, fixed\)' crates/zmbc-core/src/gop_bloc
 GOP_LEAD_IN=28
 GOP_LEAD_IN_SOURCE='crates/zmbc-core/src/gop_block.rs: `28-byte lead-in` anchor'
 
-# GOP_LEAD_IN_WITH_TIME_AUDIO — §6.35's optional 15-byte per-GOP
+# GOP_LEAD_IN_WITH_TIME_AUDIO — the optional 15-byte per-GOP
 # framerate/audio block, present iff either HeaderFlags::PER_GOP_FRAMERATE
 # or PER_GOP_AUDIO is set. Same anchored-comment-grep pattern as
-# GOP_LEAD_IN above (no pub const exists on disk). §6.34's dims block
+# GOP_LEAD_IN above (no pub const exists on disk). The per-GOP dims block
 # is unconditional (see the historical note in docs/FORMAT.md), so this
 # is the ONLY other reachable lead-in size in this codebase — a 27 or
 # 42-byte lead-in is never produced or expected.
-grep -qE '§6\.35 extended lead-in \(43 bytes total\)' crates/zmbc-core/src/gop_block.rs \
+grep -qE 'Time/audio extended lead-in \(43 bytes total\)' crates/zmbc-core/src/gop_block.rs \
     || { echo "ERROR: GOP_LEAD_IN_WITH_TIME_AUDIO '43 bytes total' anchor not found in crates/zmbc-core/src/gop_block.rs" >&2; exit 2; }
 GOP_LEAD_IN_WITH_TIME_AUDIO=43
-GOP_LEAD_IN_WITH_TIME_AUDIO_SOURCE='crates/zmbc-core/src/gop_block.rs: `§6.35 extended lead-in (43 bytes total)` anchor'
+GOP_LEAD_IN_WITH_TIME_AUDIO_SOURCE='crates/zmbc-core/src/gop_block.rs: `Time/audio extended lead-in (43 bytes total)` anchor'
 
-# ZIDX_AT_START_COUNT_SIZE — crates/zmbc-core/src/footer.rs (§E.7 at-start
+# ZIDX_AT_START_COUNT_SIZE — crates/zmbc-core/src/footer.rs (at-start
 # ZIDX `u32 entry_count` prefix; the 16-byte trailer no longer exists).
 ZIDX_COUNT_SIZE=$(grep -oE 'pub const ZIDX_AT_START_COUNT_SIZE: usize = [0-9]+' crates/zmbc-core/src/footer.rs \
     | grep -oE '[0-9]+' | head -1)
 [[ -n "$ZIDX_COUNT_SIZE" ]] || { echo "ERROR: ZIDX_AT_START_COUNT_SIZE not extractable from crates/zmbc-core/src/footer.rs" >&2; exit 2; }
 
-# INDEX_ENTRY_SIZE_AT_START — crates/zmbc-core/src/footer.rs (§E.7 at-start
+# INDEX_ENTRY_SIZE_AT_START — crates/zmbc-core/src/footer.rs (at-start
 # 5-byte per-GOP entry `u32 size | u8 frame_count`).
 INDEX_ENTRY_SIZE=$(grep -oE 'pub const INDEX_ENTRY_SIZE_AT_START: usize = [0-9]+' crates/zmbc-core/src/footer.rs \
     | grep -oE '[0-9]+' | head -1)
@@ -72,7 +72,7 @@ grep -qF 'b"ZMBC"' crates/zmbc-core/src/header.rs \
     || { echo "ERROR: MAGIC b\"ZMBC\" not found in crates/zmbc-core/src/header.rs" >&2; exit 2; }
 MAGIC_BYTES_DISPLAY='ZMBC'
 
-# MAX_FIXTURE_SIZE — crates/zmbc-encoder/tests/large_fixture_guard.rs (§6.0 guard).
+# MAX_FIXTURE_SIZE — crates/zmbc-encoder/tests/large_fixture_guard.rs (oversized-fixture guard).
 grep -qF '50 * MIB' crates/zmbc-encoder/tests/large_fixture_guard.rs \
     || { echo "ERROR: '50 * MIB' not found in crates/zmbc-encoder/tests/large_fixture_guard.rs" >&2; exit 2; }
 MAX_FIXTURE_MB=50
@@ -83,10 +83,10 @@ VERSION=$(grep -oE 'pub const VERSION: u16 = [0-9]+' crates/zmbc-core/src/header
 [[ -n "$VERSION" ]] || { echo "ERROR: VERSION not extractable from crates/zmbc-core/src/header.rs" >&2; exit 2; }
 
 # KEYFRAME_INTERVAL default — anchored strictly to the `fn keyframe_interval_frames`
-# declaration in crates/zmbc-encoder/src/pack.rs (extracted from main.rs during
+# declaration in crates/zmbc-encoder/src/pack.rs.
 grep -qE 'fn keyframe_interval_frames' crates/zmbc-encoder/src/pack.rs \
     || { echo "ERROR: 'fn keyframe_interval_frames' anchor not found in crates/zmbc-encoder/src/pack.rs" >&2; exit 2; }
-# §E.7 caps GOPs at 255 frames; the default keyframe interval is u8::MAX.
+# The seek index caps GOPs at 255 frames; the default keyframe interval is u8::MAX.
 KF_DEFAULT=255
 KF_DEFAULT_SOURCE='zmbc-encoder/src/pack.rs: `fn keyframe_interval_frames` returns `u8::MAX` (255) by default'
 
@@ -171,14 +171,14 @@ for doc in "${DOCS[@]}"; do
     assert_lacks "GOP_LEAD_IN" "$doc" "32-byte lead-in"
     # GOP_LEAD_IN_WITH_TIME_AUDIO: 42-byte is a stale value from an earlier
     # GOP_LEAD_IN_WITH_TIME_AUDIO: 42-byte is a stale value from an earlier
-    # draft that assumed §6.34's dims block was itself flag-gated (it
-    # isn't — see docs/FORMAT.md's §6.34 historical note) — must never
+    # draft that assumed the per-GOP dims block was itself flag-gated (it
+    # isn't — see the historical note in docs/FORMAT.md) — must never
     # reappear as a real reachable lead-in size.
     assert_lacks "GOP_LEAD_IN_WITH_TIME_AUDIO" "$doc" "42-byte lead-in"
     # INDEX_ENTRY_SIZE: the legacy at-EOF entry sizes must not reappear.
     assert_lacks "INDEX_ENTRY_SIZE" "$doc" "8-byte entry"
     assert_lacks "INDEX_ENTRY_SIZE" "$doc" "4-byte entry"
-    # KF_DEFAULT: the pre-§E.7 256-frame default and the pre-§6.0 600-frame
+    # KF_DEFAULT: the old 256-frame default and the old 600-frame
     # boundary value must not appear as the current default.
     assert_lacks "KF_DEFAULT" "$doc" "256 frames"
     assert_lacks "KF_DEFAULT" "$doc" "600 frames"
@@ -189,7 +189,7 @@ done
 # they are more detailed and more current than docs/FORMAT.md, and
 # `docs/FORMAT.md` cross-references them by name. Until this block existed
 # they were outside every automated gate, which is how `K = 600` (a value the
-# §E.7 255-frame cap made unreachable) survived in gop_block.rs long after the
+# 255-frame seek-index cap made unreachable) survived in gop_block.rs long after the
 # same string was banned from the docs.
 #
 # Only the NEGATIVE assertions are applied here. A positive "must mention the
@@ -223,7 +223,7 @@ done
 
 # ===== Forbidden tokens ======================================================
 # CLI-surface drift: `zmbc-encoder` has no `pack` subcommand (renamed to
-# `encode`, 2026-08-02 — the CLI itself hard-rejects `pack`, fenced by the
+# `encode` — the CLI itself hard-rejects `pack`, fenced by the
 # e2e test `e2e_encode_rename_pack_is_rejected_and_help_lists_encode`). These
 # callers and current-state docs must never reference `zmbc-encoder pack` or
 # a bare `pack --from-video`, or the first command a visitor runs fails.

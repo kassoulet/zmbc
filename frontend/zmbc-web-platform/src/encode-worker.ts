@@ -8,7 +8,7 @@
  *   Main → Worker:  { type: "encode", …, audioCodec: 1 } — two-phase Opus:
  *                     phase 1 pre-encodes the audio with WebCodecs
  *                     `AudioEncoder` (libopus can't compile to wasm32) and
- *                     phase 2 muxes the raw §6.35 packet tables with
+ *                     phase 2 muxes the raw Opus packet tables with
  *                     `encode_avi_with_audio_codec`.
  *   Main → Worker:  { type: "thumbgrid", zmbcBytes }    — render a per-GOP
  *                     AVIF contact sheet from an already-encoded .zmbc
@@ -21,7 +21,7 @@
  *                     never canvas) rides along when rendering succeeded
  *   Worker → Main:  { type: "thumbgridResult", thumbgridBytes, posterBytes }
  *                     (posterBytes: the 320×240 `<stem>.thumb.avif` browse-
- *                     card poster of GOP 0, — null when it failed)
+ *                     card poster of GOP 0 — null when it failed)
  *   Worker → Main:  { type: "thumbgridError", message }
  *   Worker → Main:  { type: "error", message }           — failure
  *
@@ -69,7 +69,7 @@ async function encoderModule(): Promise<any> {
   return mod;
 }
 
-/** the browse-card poster (GOP 0 — a fresh upload has no
+/** The browse-card poster (GOP 0 — a fresh upload has no
  *  thumbnail selection yet). Best-effort, like the grid. */
 function renderPoster(mod: any, zmbcBytes: Uint8Array): Uint8Array | null {
   try {

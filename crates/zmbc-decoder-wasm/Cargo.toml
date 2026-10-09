@@ -24,7 +24,7 @@ wasm-bindgen-test = "0.3"
 # The `opus` crate wraps native libopus (audiopus_sys), which cannot
 # cross-compile to wasm32-unknown-unknown — its build script would fail
 # in `wasm-pack test --node`. It is used only by the native `opus_tests`
-# module (cfg-gated in decoder.rs) to synthesise raw §6.35 packet
+# module (cfg-gated in decoder.rs) to synthesise raw Opus packet
 # payloads, so it is scoped to non-wasm targets only.
 [target.'cfg(not(target_arch = "wasm32"))'.dev-dependencies]
 opus = "0.3"

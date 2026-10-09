@@ -119,12 +119,12 @@ struct OpusGopParams {
 /// Resolve and validate one GOP's Opus parameters.
 ///
 /// **The header framerate is authoritative for sample math, not the per-GOP
-/// §6.35 `GopTimeAudio` framerate.** The JS player places every GOP on the
+/// `GopTimeAudio` framerate.** The JS player places every GOP on the
 /// shared Web Audio timeline with `audioTimelineSeconds`, which is defined in
 /// terms of `header.framerate`. If the decoder sized a GOP's PCM from a
 /// *different* framerate, the decoded buffer would not fill the slot the
 /// player scheduled for it, leaving a silent hole or an overlap at every GOP
-/// boundary (OPUS.md F5). Previously this read the per-GOP rate when present
+/// boundary. Previously this read the per-GOP rate when present
 /// and applied it to the *absolute* frame index, which is wrong twice over:
 /// it disagreed with the player, and it assumed the whole preceding timeline
 /// ran at this GOP's rate.
@@ -133,8 +133,7 @@ struct OpusGopParams {
 /// `gop_framerate_* = header.framerate.*` verbatim, so a disagreement is not
 /// something the encoder can emit — it means a hand-built or corrupt file.
 /// Rejecting it is better than mis-timing every boundary, and the desktop
-/// player's divergent handling of the same field is tracked in OPUS-REVIEW.md
-/// (R3).
+/// player handles the same field differently.
 fn resolve_opus_gop_params(
     g: &zmbc_core::GopBlock,
     header_codec: zmbc_core::AudioCodec,
@@ -170,7 +169,7 @@ fn resolve_opus_gop_params(
     if sample_rate != OPUS_PCM_SAMPLE_RATE {
         return Err(format!("unsupported Opus sample rate: {sample_rate} Hz"));
     }
-    // D9: the per-GOP §6.35 channel count is off the wire; Opus as written
+    // The per-GOP channel count is off the wire; Opus as written
     // here is mono or stereo, as the header check already demands.
     if !(1..=2).contains(&channels) {
         return Err(format!("unsupported Opus channel count: {channels}"));
@@ -183,14 +182,14 @@ fn resolve_opus_gop_params(
 }
 
 /// Decode a GOP's Opus audio to planar f32, cross-checking the table's declared
-/// sample count against the R.8 expectation for this GOP's frame span.
+/// sample count against the timeline expectation for this GOP's frame span.
 ///
 /// `gop_audio_samples` is authoritative for *decoding*, so the decoder needs no
 /// framerate math — but the player schedules this buffer into a slot sized by
-/// `audioTimelineSeconds`, which is R.8 over the header framerate. If the two
+/// `audioTimelineSeconds`, which is the rational-framerate audio sample math
+/// over the header framerate. If the two
 /// disagree, a buffer sized from the file cannot fill its slot, leaving a
-/// silent hole or an overlap at this GOP boundary. That is the class of defect
-/// `OPUS.md` investigated.
+/// silent hole or an overlap at this GOP boundary.
 ///
 /// So the output is sized from the **timeline**, not from the file: the GOP
 /// fills its slot by construction and the boundary residual is structurally
@@ -212,7 +211,7 @@ fn resolve_opus_gop_params(
 /// Only a `Gross` divergence — more than one 20 ms packet — is rejected: there
 /// the table genuinely does not describe this GOP, and fitting would pad
 /// seconds of silence or discard real audio.
-/// Validate a GOP's §6.35 packet table against the R.8 span it must fill — the
+/// Validate a GOP's Opus packet table against the timeline span it must fill — the
 /// acceptance rule the WebCodecs `AudioDecoder` path applies before handing
 /// the packets to the browser. A file rejected here is a file the wasm
 /// decoder refuses to play; nothing in the wasm build decodes Opus itself.
@@ -224,7 +223,7 @@ fn fit_opus_gop<'a>(
     let table = g
         .opus_packets
         .as_ref()
-        .ok_or_else(|| "Opus GOP is missing its §6.35 packet table".to_string())?;
+        .ok_or_else(|| "Opus GOP is missing its packet table".to_string())?;
     let fit = zmbc_core::fit_gop_span(
         table,
         gop_start_frame as u64,
@@ -232,7 +231,7 @@ fn fit_opus_gop<'a>(
         params.framerate,
         params.sample_rate,
     );
-    // D9: the span sizes what JS allocates for this GOP; hold it to the
+    // The span sizes what JS allocates for this GOP; hold it to the
     // same 30 s ceiling as the payload cap (a 255-frame GOP at 1 fps
     // would otherwise claim 255 s).
     let max_span = zmbc_core::MAX_GOP_AUDIO_SECONDS as usize * params.sample_rate as usize;
@@ -244,7 +243,7 @@ fn fit_opus_gop<'a>(
     }
     if !fit.is_fittable() {
         return Err(format!(
-            "GOP audio sample count {} disagrees with the R.8 expectation {} for \
+            "GOP audio sample count {} disagrees with the timeline expectation {} for \
              frames {}..{} by {:+} samples — more than one packet, so the table does \
              not describe this GOP",
             fit.declared,
@@ -262,13 +261,13 @@ fn fit_opus_gop<'a>(
 ///
 /// The pure-Rust Opus decoder ran below real-time (~0.76×) in wasm, so the
 /// packets are always handed to the browser's `AudioDecoder` instead; this
-/// sidecar carries everything JS needs to frame them — the §6.35 lengths, the
-/// encoder lookahead, and the R.8 span the GOP's timeline slot demands.
+/// sidecar carries everything JS needs to frame them — the packet lengths, the
+/// encoder lookahead, and the timeline span the GOP's timeline slot demands.
 #[derive(Clone, Default)]
 struct RawOpusInfo {
     /// False when `last_audio` is PCM or non-Opus, i.e. the sidecar is unset.
     active: bool,
-    /// §6.35 `packet_lens[]`: byte length of each Opus packet, in order.
+    /// `packet_lens[]`: byte length of each Opus packet, in order.
     packet_lens: Vec<u16>,
     /// Encoder lookahead, dropped **once** from the head of the GOP's stream.
     pre_skip: u16,
@@ -333,7 +332,7 @@ pub struct ZmbcWasmDecoder {
     header: zmbc_core::ZmbcHeader,
     /// Footer index entries (empty vec when no footer present).
     index_entries: Vec<zmbc_core::IndexEntry>,
-    /// File-absolute byte offset of the **first GOP chunk**. §E.7 at-start
+    /// File-absolute byte offset of the **first GOP chunk**. At-start-index
     /// files place the ZIDX chunk right after the ZMBC header, so this is
     /// `FIRST_GOP_OFFSET + 12 + ZIDX content length`; legacy files use the
     /// end-of-file ZIDX chunk's `gop_base` (the META-leading walk).
@@ -373,7 +372,7 @@ pub struct ZmbcWasmDecoder {
     /// Height (in pixels) of the most recently decoded GOP block's
     /// frames. Symmetric with [`ZmbcWasmDecoder::last_gop_width`].
     last_gop_height: u16,
-    /// single-frame memoisation cache. The epoch counter
+    /// Single-frame memoisation cache. The epoch counter
     /// (`cache_seq`) is incremented on every `decode_frame_block` /
     /// `seek_and_replay` call so the cache is invalidated whenever the
     /// decoder state changes. A cache hit returns a zero-copy
@@ -401,7 +400,7 @@ pub struct ZmbcWasmDecoder {
     open_gop: Option<crate::gop_stream::GopStream>,
     /// Frames produced by the most recent `stream_next_batch`.
     stream_batch_frames: u32,
-    /// P2 (OPUS.md 2026-09-28): replay stream for sequential full-buffer
+    /// Replay stream for sequential full-buffer
     /// playback. `decode_frame(n)` used to route every non-cached frame to
     /// `seek_and_replay`, which restarts at GOP 0 and fully decodes every
     /// earlier GOP — O(n²) across a sequential walk (the PNG-export loop in
@@ -565,13 +564,13 @@ impl ZmbcWasmDecoder {
     /// instead — it doesn't require the full file buffer.
     #[wasm_bindgen(constructor)]
     pub fn new(buffer: &[u8]) -> Result<ZmbcWasmDecoder, JsValue> {
-        // auto-detect chunked format and read header accordingly.
+        // Auto-detect chunked format and read header accordingly.
         let header = read_header_from_buffer(buffer)?;
         let bpp = header.pixel_format.bpp();
-        // §E.7: the ZIDX chunk always sits right after the ZMBC header
+        // The at-start ZIDX chunk always sits right after the ZMBC header
         // (one read); a bogus index CRC falls back to sequential scanning.
         let (index_entries, gop_base) = parse_index_entries(buffer);
-        // metadata is discovered via fourcc chunk walk, not header field.
+        // Metadata is discovered via fourcc chunk walk, not header field.
         let metadata_json = parse_metadata_json(buffer);
         Self::build(
             header,
@@ -598,7 +597,7 @@ impl ZmbcWasmDecoder {
         header_buf: &[u8],
         index_entries_js: JsValue,
     ) -> Result<ZmbcWasmDecoder, JsValue> {
-        // auto-detect chunked format in header_buf.
+        // Auto-detect chunked format in header_buf.
         let header = read_header_from_buffer(header_buf).map_err(|e| format!("bad header: {e}"))?;
         let bpp = header.pixel_format.bpp();
 
@@ -696,7 +695,7 @@ impl ZmbcWasmDecoder {
         self.last_raw_opus.active
     }
 
-    /// §6.35 packet lengths for `last_audio`, in order. Empty unless
+    /// Opus packet lengths for `last_audio`, in order. Empty unless
     /// `last_audio_raw_opus` is true.
     #[wasm_bindgen(getter)]
     pub fn last_audio_packet_lens(&self) -> Uint16Array {
@@ -711,7 +710,7 @@ impl ZmbcWasmDecoder {
         self.last_raw_opus.pre_skip as u32
     }
 
-    /// Samples per channel this GOP owes its timeline slot (the R.8 span).
+    /// Samples per channel this GOP owes its timeline slot (the timeline span).
     #[wasm_bindgen(getter)]
     pub fn last_audio_span_samples(&self) -> u32 {
         self.last_raw_opus.span_samples
@@ -727,16 +726,15 @@ impl ZmbcWasmDecoder {
 
     /// Width (in pixels) of the most recently decoded GOP block's frames.
     /// For a single-resolution `.zmbc` this equals `header.width`; for a
-    /// multi-res `.zmbc` (ROADMAP §6.34) it tracks each GOP's own width
+    /// multi-res `.zmbc` (per-GOP dimensions) it tracks each GOP's own width
     /// so the JS player can size the WebGL texture correctly per frame.
-    /// ROADMAP — per-frame-dim propagation.
     #[wasm_bindgen(getter)]
     pub fn last_gop_width(&self) -> u16 {
         self.last_gop_width
     }
 
     /// Height (in pixels) of the most recently decoded GOP block's frames.
-    /// Symmetric with [`ZmbcWasmDecoder::last_gop_width`]. ROADMAP .
+    /// Symmetric with [`ZmbcWasmDecoder::last_gop_width`].
     #[wasm_bindgen(getter)]
     pub fn last_gop_height(&self) -> u16 {
         self.last_gop_height
@@ -793,7 +791,7 @@ impl ZmbcWasmDecoder {
             .into());
         }
 
-        // P2 (OPUS.md 2026-09-28): sequential-forward fast path. When a
+        // Sequential-forward fast path. When a
         // replay stream is held open and `target` is its next frame (the
         // common playback / PNG-export pattern: 0, 1, 2, …), decode exactly
         // ONE frame from the already-decompressed GOP body instead of
@@ -831,7 +829,7 @@ impl ZmbcWasmDecoder {
                 }
             };
             if next_frame != u32::MAX {
-                // Publish through the same cache contract the seek path
+                // Publish through the same memo-cache contract the seek path
                 // uses (copy into decoder-owned storage, bump the epoch).
                 self.cache_seq += 1;
                 self.cached_target = target;
@@ -849,7 +847,7 @@ impl ZmbcWasmDecoder {
             // `replay` was taken above; the seek path re-establishes it.
         }
 
-        // cached path: return the RGBA from a prior decode via a
+        // Cached path: return the RGBA from a prior decode via a
         // zero-copy `Uint8Array::view` of the cached RGBA buffer. The
         // returned Uint8Array is a view into WASM memory and is valid
         // only until the next decode/seek operation (the JS caller must
@@ -902,11 +900,11 @@ impl ZmbcWasmDecoder {
     /// little-endian f32, or `null` when the GOP carries no audio.
     ///
     /// The player's decode-ahead is bounded by decoded-*pixel* memory
-    /// (`DECODED_LOOKAHEAD_MAX_BYTES`, 192 MB of RGBA — ROADMAP ), which
+    /// (`DECODED_LOOKAHEAD_MAX_BYTES`, 192 MB of RGBA), which
     /// at the default 500-frame GOP is exceeded from 640×400 upwards. Above
     /// that ceiling the whole pre-decode was skipped, so audio prefetch died as
     /// collateral damage and every GOP boundary became a synchronous whole-GOP
-    /// fetch + decode with the audio on the critical path (`OPUS.md` F6). A
+    /// fetch + decode with the audio on the critical path. A
     /// GOP's PCM is ~2 MB against 614 MB of pixels, so it can always be decoded
     /// ahead; this entry point is how.
     ///
@@ -919,7 +917,7 @@ impl ZmbcWasmDecoder {
         block_bytes: &[u8],
         gop_start_frame: u32,
     ) -> Result<JsValue, JsValue> {
-        // the streaming path may receive either a raw GOP block or a
+        // The streaming path may receive either a raw GOP block or a
         // full fourcc chunk (`GOP\0` header + payload + CRC). Strip the chunk
         // envelope just like `decode_frame_block` / `open_gop_stream` do —
         // without it, a chunked file hands the `GOP\0` header to
@@ -940,7 +938,7 @@ impl ZmbcWasmDecoder {
         .map_err(|e| JsValue::from_str(&format!("read GOP block: {e}")))?
         .ok_or_else(|| JsValue::from_str("empty GOP block"))?;
         let zmbc_core::ContainerBlock::Gop(g) = block;
-        // §3.2: the GOP's own dims must not exceed the header's — every
+        // The GOP's own dims must not exceed the header's — every
         // decode path below sizes its framebuffer from them.
         g.validate_against_header(&self.header)
             .map_err(|e| JsValue::from_str(&format!("read GOP block: {e}")))?;
@@ -954,8 +952,8 @@ impl ZmbcWasmDecoder {
             return Ok(JsValue::NULL);
         }
 
-        // D2 (OPUS.md 2026-09-28): the declared u32 is untrusted — cap at
-        // the physical bound derived from this GOP's R.8 sample span
+        // The declared u32 is untrusted — cap at
+        // the physical bound derived from this GOP's timeline sample span
         // (`ZmbcHeader::gop_audio_cap`).
         let cap = self.header.gop_audio_cap(
             gop_start_frame,
@@ -1029,21 +1027,21 @@ impl ZmbcWasmDecoder {
         // Decompress audio payload (zlib/zstd-compressed FLAC)
         // to raw FLAC bytes for Web Audio API decoding.
         //
-        // The cap is the physical bound from the GOP's R.8 sample span,
+        // The cap is the physical bound from the GOP's timeline sample span,
         // NOT the raw declared lead-in u32 (which is untrusted up to
         // 4 GiB). The physical bound still covers multi-second GOPs
         // (256 frames @ 70 fps ≈ 701 KiB FLAC), unlike the old
         // one-second header bound.
         self.last_audio_start_frame = gop_start_frame;
         if !g.audio.gop_audio_payload.is_empty() {
-            // D2: physical cap from the GOP's R.8 sample span (see
+            // Physical cap from the GOP's timeline sample span (see
             // decode_gop_audio_only) — the declared u32 is untrusted.
             let cap = self.header.gop_audio_cap(
                 gop_start_frame,
                 g.frame_count,
                 g.audio.gop_audio_uncompressed,
             );
-            // §R.9: raw-audio files (FLAG_AUDIO_PAYLOAD_RAW) carry
+            // Raw-audio files (FLAG_AUDIO_PAYLOAD_RAW) carry
             // the native FLAC/Opus stream verbatim — no zlib/zstd
             // decompress. Legacy files decompress as before.
             match zmbc_core::decompress_audio(
@@ -1136,7 +1134,7 @@ impl ZmbcWasmDecoder {
     #[wasm_bindgen]
     pub fn decode_frame_block(&mut self, block_bytes: &[u8]) -> Result<Uint8Array, JsValue> {
         let next_frame = self.current_frame.map_or(0, |c| c + 1);
-        // the streaming path may receive either a raw GOP block or a
+        // The streaming path may receive either a raw GOP block or a
         // full fourcc chunk (`GOP\0` header + payload + CRC). Strip the
         // chunk envelope if present; leave raw blocks untouched for backward
         // compatibility with existing unit tests.
@@ -1159,14 +1157,14 @@ impl ZmbcWasmDecoder {
 
         let (frame_count, audio_payload, pixels) = match block {
             zmbc_core::ContainerBlock::Gop(g) => {
-                // ROADMAP / §6.34: size the inner ZmbzDecoder to
+                // Per-GOP dimensions: size the inner ZmbzDecoder to
                 // the current GOP's gop_width × gop_height so multi-res
                 // streaming playback works. Each GOP block is self-
                 // contained (starts with a keyframe) so recreating is
                 // safe and the right thing — a stale `prev_frame` sized
                 // for a previous GOP's dims would corrupt any smaller
                 // (or larger) current GOP's RGBA output.
-                // also honor the GOP's own pixel format when it
+                // Also honor the GOP's own pixel format when it
                 // stamps one (native-format variants concat); the header
                 // bpp is the greedy-max fallback.
                 let gop_bpp = match g.gop_pixel_format {
@@ -1227,7 +1225,7 @@ impl ZmbcWasmDecoder {
                     pixels.len() as f64 / 1048576.0,
                 ));
 
-                // ROADMAP / §6.34: capture the actual per-GOP dims
+                // Per-GOP dimensions: capture the actual per-GOP dims
                 // before the next block has a chance to overwrite the
                 // decoder's internal prev_frame. The JS player reads
                 // these via the `last_gop_width` / `last_gop_height`
@@ -1236,7 +1234,7 @@ impl ZmbcWasmDecoder {
                 self.last_gop_width = g.gop_width;
                 self.last_gop_height = g.gop_height;
 
-                // cache the last frame's RGBA from this GOP block
+                // Cache the last frame's RGBA from this GOP block
                 // so a subsequent `decode_frame(last_frame_index)` returns
                 // a zero-copy `Uint8Array::view` instead of re-decoding.
                 // Bump epoch so the cache key is fresh for this block's
@@ -1291,7 +1289,7 @@ impl ZmbcWasmDecoder {
     /// 467 MiB GOP from ever existing as a single buffer.
     ///
     /// `skip_audio` is set when the JS player's audio-only prefetch
-    /// (`decode_gop_audio_only`, OPUS.md F6) already delivered this GOP's
+    /// (`decode_gop_audio_only`) already delivered this GOP's
     /// PCM to its timeline. The inline `resolve_block_audio` is then pure
     /// duplicate work on the boundary's critical path: the browser-side
     /// `AudioDecoder` pass it feeds is the 27-120 ms stall that makes every
@@ -1342,7 +1340,7 @@ impl ZmbcWasmDecoder {
         };
         self.decoder = ZmbzDecoder::try_new(g.gop_width, g.gop_height, gop_bpp)
             .ok_or_else(|| "failed to create decoder for streaming GOP".to_string())?;
-        // `self.decoder` is now replaced, exactly the state
+        // Memo cache: `self.decoder` is now replaced, exactly the state
         // `decode_frame_block`/`seek_and_replay` mutate alongside their own
         // `cache_seq` bump — so any frame memoised from a previous
         // (possibly different-resolution) GOP must be invalidated right
@@ -1442,7 +1440,7 @@ impl ZmbcWasmDecoder {
 
 /// Compute the file-absolute byte offset of GOP entry `idx` via cumulative sum
 /// of preceding `keyframe_block_size` values, plus the decoder's `gop_base`
-/// (§E.7 at-start: after the ZIDX chunk; legacy: first GOP chunk).
+/// (at-start index: after the ZIDX chunk; legacy: first GOP chunk).
 pub(crate) fn gop_offset_from_base(
     entries: &[zmbc_core::IndexEntry],
     idx: usize,
@@ -1455,7 +1453,7 @@ pub(crate) fn gop_offset_from_base(
             .sum::<u64>()
 }
 
-/// auto-detect whether a buffer starts with a ZMBC chunk header
+/// Auto-detect whether a buffer starts with a ZMBC chunk header
 /// (chunked format: bytes 4-7 = 0x20_00_00_00 = length 32) or the
 /// flat format (bytes 4-5 = VERSION u16 LE = 1).
 ///
@@ -1464,7 +1462,7 @@ pub(crate) fn buffer_is_chunked(buffer: &[u8]) -> bool {
     zmbc_core::ZmbcHeader::is_chunked(buffer)
 }
 
-/// read a ZmbcHeader from a buffer that may be either chunked or
+/// Read a ZmbcHeader from a buffer that may be either chunked or
 /// flat format. Auto-detects and handles both.
 ///
 /// Delegates to [`zmbc_core::ZmbcHeader::read_auto`].
@@ -1498,7 +1496,7 @@ impl ZmbcWasmDecoder {
         let decoder = ZmbzDecoder::try_new(header.width, header.height, bpp)
             .ok_or_else(|| format!("unsupported bpp: {bpp} (expected 8, 15, 16, 24, or 32)"))?;
 
-        // ROADMAP capture initial dims into locals before the
+        // Per-GOP dimensions: capture initial dims into locals before the
         // struct literal moves `header` (ZmbcHeader is `Clone` but NOT
         // `Copy`). Subsequent field reads via `header.field` would
         // otherwise fail with E0382 "use of moved value: header" once
@@ -1539,7 +1537,7 @@ impl ZmbcWasmDecoder {
         })
     }
 
-    /// P2: after `seek_and_replay` lands on `target` inside GOP `gop_idx`,
+    /// After `seek_and_replay` lands on `target` inside GOP `gop_idx`,
     /// build a replay stream from that GOP so the next sequential
     /// `decode_frame(target + 1 …)` steps through the already-open GOP
     /// instead of replaying from GOP 0. Returns `None` when there is no
@@ -1625,7 +1623,7 @@ impl ZmbcWasmDecoder {
 
         let is_chunked = buffer_is_chunked(buffer);
         let base_offset = if is_chunked {
-            // §E.7: at-start files begin their GOP stream after the ZIDX
+            // At-start-index files begin their GOP stream after the ZIDX
             // chunk; legacy files start at FIRST_GOP_OFFSET (or after a
             // leading META chunk, captured in gop_base).
             self.gop_base as usize
@@ -1651,13 +1649,13 @@ impl ZmbcWasmDecoder {
             };
             let zmbc_core::ContainerBlock::Gop(g) = block;
             let rgba = {
-                // ROADMAP / §6.34: size the inner
+                // Per-GOP dimensions: size the inner
                 // ZmbzDecoder to this GOP's gop_width /
                 // gop_height so multi-res full-file seeks
                 // resolve to per-GOP-sized RGBA outputs. Each
                 // GOP block starts with a keyframe that fully
                 // overwrites prev_frame, so recreating per GOP
-                // is safe and correct. honor the GOP's
+                // is safe and correct. Honor the GOP's
                 // own pixel format when stamped (header bpp is
                 // the greedy-max fallback).
                 let gop_bpp = match g.gop_pixel_format {
@@ -1675,7 +1673,7 @@ impl ZmbcWasmDecoder {
                     // Prepare audio for the target GOP.
                     self.last_audio_start_frame = current_frame;
                     if !g.audio.gop_audio_payload.is_empty() {
-                        // D2: physical cap from the GOP's R.8 sample span
+                        // Physical cap from the GOP's timeline sample span
                         // (see decode_gop_audio_only) — the declared u32 is
                         // untrusted. Sized for multi-second GOPs (256 frames
                         // @ 70 fps ≈ 701 KiB FLAC), unlike the old
@@ -1685,7 +1683,7 @@ impl ZmbcWasmDecoder {
                             g.frame_count,
                             g.audio.gop_audio_uncompressed,
                         );
-                        // §R.9: raw-audio files carry the native FLAC/Opus
+                        // Raw-audio files carry the native FLAC/Opus
                         // stream verbatim; legacy files are zlib/zstd-wrapped.
                         match zmbc_core::decompress_audio(
                             &g.audio.gop_audio_payload,
@@ -1804,7 +1802,7 @@ impl ZmbcWasmDecoder {
                     }
                     idx += 1;
                 }
-                // ROADMAP / §6.34: capture the actual
+                // Per-GOP dimensions: capture the actual
                 // per-GOP dims so the JS player can size the
                 // WebGL texture correctly per frame. Critical
                 // for multi-res files where per-GOP dims vary.
@@ -1818,14 +1816,14 @@ impl ZmbcWasmDecoder {
 
         let rgba = last_rgba.ok_or_else(|| "no frames decoded during seek".to_string())?;
         self.current_frame = Some(target);
-        // P2: after a completed seek, hold the target GOP open (from its
+        // After a completed seek, hold the target GOP open (from its
         // own decompressed body) so subsequent sequential `decode_frame`
         // calls step through it without replaying from GOP 0 again.
         // `seek_and_replay` walks GOP-by-GOP; the target GOP's decompressed
         // body and remaining frame count are exactly what `GopStream::resume`
         // needs. The stream starts at the frame AFTER `target`.
         self.replay = self.hold_replay_after_seek(target);
-        // update cache with fresh epoch.
+        // Update the memo cache with a fresh epoch.
         self.cache_seq += 1;
         self.cached_target = target;
         self.cached_seq = self.cache_seq;
@@ -1852,13 +1850,13 @@ impl ZmbcWasmDecoder {
 
         let header = read_header_from_buffer(buffer).map_err(|e| e.to_string())?;
 
-        // ROADMAP / §6.34: each GopBlock match arm declares its
+        // Per-GOP dimensions: each GopBlock match arm declares its
         // own scoped `ZmbzDecoder` sized to that GOP's gop_width /
         // gop_height. The previous single-init at function-top used
         // header-only dims, which would corrupt multi-res file playback.
 
         let base_offset = if buffer_is_chunked(buffer) {
-            // §E.7: at-start files begin their GOP stream after the ZIDX
+            // At-start-index files begin their GOP stream after the ZIDX
             // chunk; legacy files start at FIRST_GOP_OFFSET (or after a
             // leading META chunk, captured in gop_base).
             self.gop_base as usize
@@ -1887,7 +1885,7 @@ impl ZmbcWasmDecoder {
             };
             let zmbc_core::ContainerBlock::Gop(g) = block;
             let rgba = {
-                // ROADMAP / §6.34: size the inner
+                // Per-GOP dimensions: size the inner
                 // ZmbzDecoder (local in this fallback)
                 // to this GOP's gop_width / gop_height.
                 let mut decoder = ZmbzDecoder::try_new(g.gop_width, g.gop_height, self.bpp)
@@ -2015,7 +2013,7 @@ mod opus_tests {
 
     #[test]
     fn fixed_packets_beat_per_frame_packets_on_size() {
-        // N1's payoff. At 70.086 fps a video frame is ~685 samples, which the
+        // The fixed-packet layout's payoff. At 70.086 fps a video frame is ~685 samples, which the
         // retired layout padded to 960 — 28.6 % of every packet was zeros.
         // Fixed 20 ms packets carry the same audio with no interior padding.
         let frames = 200usize;
@@ -2042,8 +2040,8 @@ mod opus_tests {
     fn per_frame_sample_counts_sum_to_gop_total() {
         // The decoder no longer carves per-frame boundaries — it returns the
         // GOP's continuous PCM and the player derives frame offsets with the
-        // same R.8 math. That only works if per-frame spans tile the GOP span
-        // exactly, so the invariant is asserted directly on cumulative_samples.
+        // same rational-framerate sample math. That only works if per-frame
+        // spans tile the GOP span exactly, so the invariant is asserted directly on cumulative_samples.
         let framerate = zmbc_core::Framerate {
             num: 30_000,
             den: 1001,
@@ -2078,7 +2076,7 @@ mod opus_tests {
         );
     }
 
-    // ── F5: one framerate source for timeline-facing sample math ────────
+    // ── One framerate source for timeline-facing sample math ────────
 
     fn gop_with(
         ta: Option<zmbc_core::GopTimeAudio>,
@@ -2140,7 +2138,7 @@ mod opus_tests {
         // A divergent per-GOP framerate used to be applied to the ABSOLUTE
         // frame index while the JS timeline stayed on the header rate, so the
         // decoded buffer silently missed its slot at every GOP boundary
-        // (OPUS.md F5). Neither encoder path can emit this.
+        // Neither encoder path can emit this.
         let g = gop_with(Some(opus_time_audio(25, 1)), 3, None);
         let err = resolve_opus_gop_params(
             &g,
@@ -2159,7 +2157,7 @@ mod opus_tests {
     /// A table off by one is the signature of an encoder that sized the GOP
     /// relative to its own first frame instead of absolutely. It used to be
     /// fatal; it must now be absorbed, with the span the passthrough path
-    /// hands to `AudioDecoder` landing on the R.8 expectation so the GOP
+    /// hands to `AudioDecoder` landing on the timeline expectation so the GOP
     /// still fills its scheduled slot.
     #[test]
     fn fit_opus_gop_absorbs_an_off_by_one_table_to_the_r8_span() {
@@ -2179,7 +2177,7 @@ mod opus_tests {
 
         let g = gop_with(None, 3, Some(table.clone()));
         let (_, exact) = fit_opus_gop(&g, 0, &params).expect("consistent table fits");
-        assert_eq!(exact.expected, SPAN, "fit is sized by the R.8 span");
+        assert_eq!(exact.expected, SPAN, "fit is sized by the timeline span");
 
         // Declare one sample fewer than the span, keeping the packet count
         // consistent so it is the SPAN that diverges, not the table's framing.
@@ -2193,12 +2191,12 @@ mod opus_tests {
         let (_, fitted) =
             fit_opus_gop(&g, 0, &params).expect("an off-by-one table is absorbed, not rejected");
 
-        // The decisive property: both tables fit to the same R.8 span, so the
+        // The decisive property: both tables fit to the same timeline span, so the
         // packets handed to AudioDecoder fill the GOP's timeline slot exactly
         // either way — a legacy off-by-one file is not mis-timed.
         assert_eq!(
             fitted.expected, SPAN,
-            "fit is sized by the R.8 span, not the declared count"
+            "fit is sized by the timeline span, not the declared count"
         );
         assert_eq!(exact.expected, fitted.expected);
     }
@@ -2224,10 +2222,10 @@ mod opus_tests {
         };
         let g = gop_with(None, 3, Some(table));
         let err = fit_opus_gop(&g, 0, &params).expect_err("a gross sample count must be rejected");
-        assert!(err.contains("R.8 expectation"), "got: {err}");
+        assert!(err.contains("timeline expectation"), "got: {err}");
     }
 
-    /// D9: per-GOP Opus channels come off the wire — only mono/stereo.
+    /// Per-GOP Opus channels come off the wire — only mono/stereo.
     #[test]
     fn opus_gop_params_reject_more_than_two_channels() {
         let fr = zmbc_core::Framerate { num: 30, den: 1 };
@@ -2239,7 +2237,7 @@ mod opus_tests {
         assert!(err.contains("channel count"), "got: {err}");
     }
 
-    /// D9: a 255-frame GOP at 1 fps claims a 255 s span; the 30 s ceiling
+    /// A 255-frame GOP at 1 fps claims a 255 s span; the 30 s ceiling
     /// must refuse it before anything is sized from it.
     #[test]
     fn fit_opus_gop_rejects_a_span_above_the_ceiling() {
@@ -2299,7 +2297,7 @@ pub(crate) fn parse_index_entries_from_js(
     Ok(entries)
 }
 
-/// Free-function fallback for parsing the §E.7 at-start index entries from
+/// Free-function fallback for parsing the at-start index entries from
 /// a full buffer.
 ///
 /// Returns `(entries, gop_base)`: the parsed entries and the file-absolute
@@ -2312,7 +2310,7 @@ pub(crate) fn parse_index_entries(buffer: &[u8]) -> (Vec<zmbc_core::IndexEntry>,
         return (Vec::new(), zmbc_core::FIRST_GOP_OFFSET);
     }
     let mut cursor = std::io::Cursor::new(buffer);
-    // §E.7: the ZIDX chunk sits right after the ZMBC header chunk.
+    // The at-start ZIDX chunk sits right after the ZMBC header chunk.
     match zmbc_core::ZmbcIndex::parse_from_start(&mut cursor, 0, 0, buffer.len() as u64) {
         Ok(idx) => {
             let gop_base = idx.gop_base;
@@ -2333,14 +2331,14 @@ pub(crate) fn parse_index_entries(buffer: &[u8]) -> (Vec<zmbc_core::IndexEntry>,
 /// string suitable for JS consumption. Returns `None` when no metadata block
 /// exists or parsing fails.
 ///
-/// scan for a `"META"` fourcc chunk in the buffer. With the
+/// Scan for a `"META"` fourcc chunk in the buffer. With the
 /// fourcc-chunked container, metadata is self-describing — no header
 /// field needed.
 /// Parse metadata from the .zmbc buffer (if present) and serialize to a JSON
 /// string suitable for JS consumption. Returns `None` when no metadata block
 /// exists or parsing fails.
 ///
-/// scan for a `"META"` fourcc chunk in the buffer. With the
+/// Scan for a `"META"` fourcc chunk in the buffer. With the
 /// fourcc-chunked container, metadata is self-describing — no header
 /// field needed.
 pub fn parse_metadata_json(buffer: &[u8]) -> Option<String> {
@@ -2353,7 +2351,7 @@ pub fn parse_metadata_json(buffer: &[u8]) -> Option<String> {
     }
 
     // Walk chunks looking for META. The ZIDX chunk may sit at the START
-    // (§E.7 at-start layout) or the END (legacy); either way it is just
+    // (at-start index layout) or the END (legacy); either way it is just
     // another chunk to skip — META now lives after the GOPs, so returning
     // None at ZIDX would miss it.
     loop {
@@ -2564,7 +2562,7 @@ mod stream_tests {
     }
 
     /// `open_gop_stream` replaces `self.decoder` and the GOP dims exactly
-    /// as `decode_frame_block` does — so a frame memoised by the 
+    /// as `decode_frame_block` does — so a frame memoised by the
     /// cache from a *previous* GOP must stop being servable once a new
     /// stream is opened. Otherwise `decode_frame`'s staleness check
     /// (`target == cached_target && cache_seq == cached_seq`) would still
@@ -2764,7 +2762,7 @@ mod stream_tests {
     }
 }
 
-/// Untrusted-input hardening (OPUS.md 2026-09-24, S9 / M5): chunk CRCs,
+/// Untrusted-input hardening: chunk CRCs,
 /// length mismatches and file-declared sizes must be clean errors, never
 /// a mis-parse or a multi-GiB allocation.
 #[cfg(test)]
@@ -2859,7 +2857,7 @@ mod hardening_tests {
         const { assert!((640 * 480 * 4 * 255) < MAX_GOP_BYTES) };
     }
 
-    /// D11: the key's closing quote was missing (`{"title:"Demo"}`).
+    /// The key's closing quote was missing (`{"title:"Demo"}`).
     #[test]
     fn metadata_to_json_is_valid_json() {
         let meta = zmbc_core::Metadata::from_pairs(&[("title", "De\"mo\n"), ("author", "A\\B")]);

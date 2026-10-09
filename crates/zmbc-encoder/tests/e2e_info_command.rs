@@ -163,7 +163,7 @@ fn build_chunked_zmbc(dir: &Path, frames_per_gop: &[usize]) -> (PathBuf, u32) {
     header.write(&mut header_bytes).unwrap();
     write_chunk(&mut buf, b"ZMBC", &header_bytes[4..]).unwrap();
 
-    // §E.7 at-start ZIDX: u32 count + 5-byte entries, no sentinel.
+    // At-start ZIDX: u32 count + 5-byte entries, no sentinel.
     let mut zidx_content = Vec::with_capacity(
         ZIDX_AT_START_COUNT_SIZE + frames_per_gop.len() * INDEX_ENTRY_SIZE_AT_START,
     );

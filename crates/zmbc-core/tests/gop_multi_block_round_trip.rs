@@ -86,7 +86,7 @@ fn build_all_frames() -> Vec<Vec<u8>> {
 /// chunk + GopBlock chunks) from the supplied source frames. Each GOP of
 /// K frames is encoded via `encode_gop_atomic_video`. The ZIDX entries
 /// store the full chunk size (12-byte chunk header + block bytes) and the
-/// per-GOP frame count, per §E.7.
+/// per-GOP frame count.
 fn build_synthetic_zmbc(all_frames: &[Vec<u8>]) -> Vec<u8> {
     use zmbc_core::{
         header::{AudioCodec, Framerate, HeaderFlags, ZmbcHeader},

@@ -6,7 +6,7 @@
  * near-verbatim between `zmbc-web-platform/src/watch.ts` and
  * `.../simple-player.ts` — 8 methods byte-identical and several more at
  * 84–99 % similarity — so every audio fix had to land twice, and the copies
- * had already drifted. See `OPUS-REVIEW.md` R1.
+ * had already drifted.
  *
  * ## What stays in the view
  *

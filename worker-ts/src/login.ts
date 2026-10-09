@@ -1,7 +1,7 @@
 // POST /api/auth/register — register new user with email/password.
-// POST /api/auth/login — email/password login; sets the session cookie (F3).
-// POST /api/auth/logout — revokes every session (S14) and clears the cookie.
-// GET  /api/auth/me — the caller's identity, for the SPA (F-D).
+// POST /api/auth/login — email/password login; sets the session cookie.
+// POST /api/auth/logout — revokes every session and clears the cookie.
+// GET  /api/auth/me — the caller's identity, for the SPA.
 
 import { Env, jsonResponse, checkLoginRateLimit, checkRegisterRateLimit, recordLoginFailure, getClientIP, randomHex } from './utils';
 import { readJsonObject } from './metadata';
@@ -15,17 +15,17 @@ interface RegisterRequest {
   email: string;
   password: string;
   name: string;
-  /** Cloudflare Turnstile response (S4); required when TURNSTILE_SECRET is set. */
+  /** Cloudflare Turnstile response; required when TURNSTILE_SECRET is set. */
   turnstile_token?: string;
 }
 
-/** S4: one answer for a taken username AND a taken email, so register does
+/** One answer for a taken username AND a taken email, so register does
  *  not say which (an email can't be fully hidden without verification). */
 const CONFLICT = 'username or email already in use';
 
 let warnedNoTurnstile = false;
 
-/** S4: verify a Turnstile token server-side. Fails closed: a missing token,
+/** Verify a Turnstile token server-side. Fails closed: a missing token,
  *  a network error or a non-success answer all reject. No secret = no
  *  captcha (local dev), logged once per isolate. */
 async function turnstileOk(token: unknown, req: Request, env: Env): Promise<boolean> {
@@ -53,14 +53,14 @@ interface LoginRequest {
 }
 
 /** A signed-in answer: the user in the body, the JWT only in the HttpOnly
- *  cookie (F3) — page JS never sees it. */
+ *  cookie — page JS never sees it. */
 function sessionResponse(status: number, token: string, user: { id: string; email: string; name: string }): Response {
   const resp = jsonResponse(status, { user });
   resp.headers.append('Set-Cookie', sessionCookie(token));
   return resp;
 }
 
-/** W14/F3: a login or register from a foreign page (login CSRF) is refused. */
+/** A login or register from a foreign page (login CSRF) is refused. */
 function foreignOrigin(env: Env, req: Request): Response | null {
   try {
     verifyCSRF(env, req);
@@ -77,7 +77,7 @@ export function generateUserId(): string {
   return 'u' + randomHex(4);
 }
 
-/** Username rules (S15), applied after NFKC normalisation: 2–32
+/** Username rules, applied after NFKC normalisation: 2–32
  *  characters; letters, marks, numbers, punctuation and symbols, with single
  *  inner spaces — no control/format characters (bidi overrides, zero-width
  *  joiners) and no exotic spaces. Uniqueness is case-insensitive
@@ -127,27 +127,27 @@ export async function register(req: Request, env: Env): Promise<Response> {
     return jsonResponse(400, { error: 'Registration failed' });
   }
 
-  // W11: cap password length — PBKDF2 hashes the whole input, and an
+  // Cap password length — PBKDF2 hashes the whole input, and an
   // unbounded password is a CPU-amplification vector.
   if (password.length > 256) {
     return jsonResponse(400, { error: 'Registration failed' });
   }
 
-  // S4: captcha before any DB lookup or PBKDF2.
+  // Captcha before any DB lookup or PBKDF2.
   if (!await turnstileOk(body.turnstile_token, req, env)) {
     return jsonResponse(403, { error: 'captcha check failed, please try again' });
   }
 
-  // S4: throttle per network (each account multiplies the upload quotas, and
+  // Throttle per network (each account multiplies the upload quotas, and
   // each attempt costs a PBKDF2) — after the captcha, so bots that fail it
-  // never write to D1 (R2).
+  // never write to D1.
   if (!await checkRegisterRateLimit(getClientIP(req), env)) {
     return jsonResponse(429, { error: 'Too many registrations. Try again later.' });
   }
 
   const db = env.ZMBC_D1;
 
-  // W11/S4 anti-enumeration: a taken username or email gets one generic
+  // A taken username or email gets one generic
   // 409, after a dummy verify that costs what a new account's hashPassword
   // does, so neither status, body nor timing says which one (or that the
   // email exists).
@@ -207,7 +207,7 @@ export async function login(req: Request, env: Env): Promise<Response> {
   if (!email || !password) {
     return jsonResponse(400, { error: 'Email and password required' });
   }
-  // R2: every failure writes D1 rows keyed by the email, so bound it (and
+  // Every failure writes D1 rows keyed by the email, so bound it (and
   // the password, which no account can exceed: register caps it at 256).
   if (email.length > MAX_EMAIL_LENGTH || password.length > 256) {
     return jsonResponse(400, { error: 'Invalid credentials' });
@@ -218,7 +218,7 @@ export async function login(req: Request, env: Env): Promise<Response> {
   }
 
   // Bursts per network and per email; failure locks per (network, email)
-  // pair, plus a high per-email ceiling (S5 — see checkLoginRateLimit).
+  // pair, plus a high per-email ceiling (see checkLoginRateLimit).
   const ip = getClientIP(req);
   if (!await checkLoginRateLimit(ip, email, env)) {
     return jsonResponse(429, { error: 'Too many login attempts. Try again later.' });
@@ -233,8 +233,8 @@ export async function login(req: Request, env: Env): Promise<Response> {
     .first<{ user_id: string; email: string; name: string; password_hash: string; admin: number; token_version: number }>();
 
   if (!user) {
-    // W11: unknown email pays the same hash cost as a known one, and is
-    // counted like one (S5: a lock must not reveal that an account exists).
+    // Unknown email pays the same hash cost as a known one, and is
+    // counted like one (a lock must not reveal that an account exists).
     await verifyPassword(password, DUMMY_HASH);
     await recordLoginFailure(ip, email, env);
     return jsonResponse(401, { error: 'Invalid credentials' });
@@ -246,8 +246,8 @@ export async function login(req: Request, env: Env): Promise<Response> {
     return jsonResponse(401, { error: 'Invalid credentials' });
   }
 
-  // P6: move a hash made at another cost to the current one, so it costs
-  // the same as the dummy (W11). Best effort — the login still succeeds.
+  // Move a hash made at another cost to the current one, so it costs
+  // the same as the dummy. Best effort — the login still succeeds.
   if (needsRehash(passwordHash)) {
     try {
       await db
@@ -270,20 +270,20 @@ export async function login(req: Request, env: Env): Promise<Response> {
   return sessionResponse(200, token, { id: userId, email: userEmail, name: userName });
 }
 
-// W11: dummy PBKDF2 hash — verified against when an email is unknown (or
+// Dummy PBKDF2 hash — verified against when an email is unknown (or
 // already registered) so both paths cost the same. Uses the CURRENT default
 // iteration count so the dummy verify matches a current real hash's cost;
 // older 600k hashes cost more until their owner's next login re-hashes them
-// (P6, `needsRehash`).
-// S3: salt (16 B) and hash (32 B) MUST be valid base64url of the sizes
+// (`needsRehash`).
+// Salt (16 B) and hash (32 B) MUST be valid base64url of the sizes
 // hashPassword() emits — an undecodable segment makes verifyPassword bail
 // out before PBKDF2 runs, which is exactly the timing oracle this exists to
 // close. The bytes are random; no password matches them.
 export const DUMMY_HASH =
   `$pbkdf2-sha256$${PBKDF2_ITERATIONS}$9GogeEUNuMGBsvBWpax0KA$SrAgjnkzT4RQKVWsMkWhUOUUSOb_7v8ycxyXQQ_Vatg`;
 
-/** Log out everywhere (S14): bump token_version, which revokes every
- *  outstanding token of this user, and clear the cookie (F3). Idempotent
+/** Log out everywhere: bump token_version, which revokes every
+ *  outstanding token of this user, and clear the cookie. Idempotent
  *  for an already-dead token. */
 export async function logout(req: Request, env: Env): Promise<Response> {
   const foreign = foreignOrigin(env, req);
@@ -300,10 +300,10 @@ export async function logout(req: Request, env: Env): Promise<Response> {
   return resp;
 }
 
-/** The caller's identity (F-D): the SPA asks the server instead of decoding
- *  a token. Admin comes from D1 (W7), name/email from the signed JWT. A 401
+/** The caller's identity: the SPA asks the server instead of decoding
+ *  a token. Admin comes from D1, name/email from the signed JWT. A 401
  *  never clears the cookie: a cross-site link here arrives without the
- *  SameSite=Strict cookie, and clearing it would log the victim out (R5). */
+ *  SameSite=Strict cookie, and clearing it would log the victim out. */
 export async function me(req: Request, env: Env): Promise<Response> {
   const user = await authenticate(env, req);
   if (!user) return jsonResponse(401, { error: 'not signed in' });

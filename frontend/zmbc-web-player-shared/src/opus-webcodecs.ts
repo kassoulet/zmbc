@@ -18,9 +18,10 @@
  *
  * Commit `01572ba` deleted a per-GOP **Ogg** muxing path that fed
  * `decodeAudioData` — `ensureOggOpusTags`, page assembly, CRC helpers — because
- * §6.35 made it dead weight. `AudioDecoder` is a different API that consumes
- * **raw Opus packets**, which is exactly what §6.35 stores. None of the deleted
- * Ogg machinery is needed or reintroduced here; the only header involved is the
+ * storing raw Opus packets per GOP made it dead weight. `AudioDecoder` is a
+ * different API that consumes **raw Opus packets**, which is exactly what the
+ * per-GOP Opus packet table stores. None of the deleted Ogg machinery is
+ * needed or reintroduced here; the only header involved is the
  * 19-byte `OpusHead` in {@link opusHeadDescription}, which has no pages and no
  * checksums.
  *
@@ -37,25 +38,25 @@
  * the layout the player's `AudioBuffer.copyToChannel` consumes directly.
  */
 
-/** Samples per channel in every §6.35 Opus packet: 20 ms at 48 kHz. */
+/** Samples per channel in every stored Opus packet: 20 ms at 48 kHz. */
 export const OPUS_PACKET_SAMPLES = 960;
 
 /** A GOP's undecoded Opus audio, as handed over by the wasm decoder. */
 export interface RawOpusGop {
   /** The GOP's raw Opus packets, concatenated. */
   payload: Uint8Array;
-  /** §6.35 `packet_lens[]` — byte length of each packet, in order. */
+  /** `packet_lens[]` — byte length of each packet, in order. */
   packetLens: Uint16Array | readonly number[];
   /** Encoder lookahead, dropped **once** from the head of the stream. */
   preSkip: number;
-  /** Samples per channel this GOP owes its timeline slot (the R.8 span). */
+  /** Samples per channel this GOP owes its timeline slot (from the rational-framerate audio sample math). */
   spanSamples: number;
   channels: number;
   sampleRate: number;
 }
 
 /**
- * Split the concatenated payload into packets using the §6.35 length table.
+ * Split the concatenated payload into packets using the Opus packet length table.
  *
  * A table that overruns the payload is a corrupt file, not a recoverable
  * condition: decoding the truncated remainder would emit plausible-sounding
@@ -222,7 +223,7 @@ export async function webCodecsOpusSupported(
  * Callers do **not** await one GOP before starting the next. The decode worker's
  * message handler stopped being atomic the moment audio decoding became async:
  * `openGopStream` suspends inside its audio read, and the audio-only prefetch
- * (`decodeGopAudioOnly`, which now runs at every boundary — Task 7 deleted the
+ * (`decodeGopAudioOnly`, which now runs at every boundary — the deleted
  * decode-ahead pixel ceiling that used to gate it) starts decoding on this same
  * instance while it is suspended.
  *
@@ -293,7 +294,7 @@ export class WebCodecsOpusDecoder {
 
   /** One GOP, with exclusive use of the decoder. Never call directly. */
   private async decodeGopExclusive(gop: RawOpusGop): Promise<Float32Array> {
-    // D9: per-GOP channels come from the file; Opus here is mono/stereo only,
+    // Per-GOP channels come from the file; Opus here is mono/stereo only,
     // and a bigger count would multiply every planar allocation below.
     if (!(gop.channels >= 1 && gop.channels <= 2)) {
       throw new Error(`Opus GOP declares ${gop.channels} channels (max 2)`);

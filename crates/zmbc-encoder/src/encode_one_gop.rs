@@ -1,5 +1,4 @@
-//! Shared `encode_one_gop` helper extracted from `zmbc-encoder/src/main.rs`
-//! during the REFACTOR.md Task #4 split (2026-07-20).
+//! Shared `encode_one_gop` helper.
 //!
 //! Called by `streaming::run_encode_from_video` (the only `--from-video`
 //! path; see streaming-only encode-path consolidation) via its worker
@@ -201,7 +200,7 @@ pub(crate) fn encode_one_gop(
     opus_timing: OpusGopTiming,
 ) -> Result<GopBlock, String> {
     // `opus_timing` places this GOP on the audio timeline: the resampler-phase
-    // seed and the R.8 sample span the encoded audio must fill. See
+    // seed and the exact sample span the encoded audio must fill. See
     // `audio::OpusGopTiming`.
     let mut enc;
     let video_stream;
@@ -241,7 +240,7 @@ pub(crate) fn encode_one_gop(
             .map_err(|e| format!("encode_gop_atomic_video: {e}"))?;
     }
     // ── Audio: splice_gop_atomic_audio ────────────────────────────────
-    // §6.35 Opus: fixed 20 ms raw packets over the GOP's continuous PCM —
+    // Opus: fixed 20 ms raw packets over the GOP's continuous PCM —
     // the splice returns the packet table (pre_skip + sample count +
     // packet lengths) to stamp on the block.
     let (audio_stream, opus_packets) = if audio_codec_has_audio(audio_codec) {
@@ -259,7 +258,7 @@ pub(crate) fn encode_one_gop(
     };
 
     // ── Combine ───────────────────────────────────────────────────────
-    // /per-GOP pixel format stamping. When the file-level
+    // Per-GOP pixel format stamping. When the file-level
     // FLAG_PER_GOP_PIXEL_FORMAT is set, readers unconditionally expect the
     // 1-byte field in EVERY GOP lead-in — so when `force_per_gop_pixel_format`
     // is true (variants heterogeneous inputs, or per-GOP PAL8 detect

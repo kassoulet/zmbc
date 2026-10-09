@@ -8,7 +8,7 @@
  * and the clamp tests slow down to 3–12s when they follow. In
  * isolation each clamp test finishes in ~50ms.
  *
- * See docs/MEMORY.md § Test methodology for more context.
+ * See docs/PERF.md (Memory baselines, test methodology) for more context.
  *
  * NOTE: The first test in this file (~6s) runs slower than the others
  * (~5ms) because vitest 4.x's jsdom environment re-initialization

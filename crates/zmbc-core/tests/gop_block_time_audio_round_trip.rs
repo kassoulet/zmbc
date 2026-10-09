@@ -1,11 +1,11 @@
 #![allow(clippy::doc_lazy_continuation)]
-//! End-to-end `GopBlock` + §6.35 `GopTimeAudio` round-trip test.
+//! End-to-end `GopBlock` + per-GOP `GopTimeAudio` round-trip test.
 //!
 //! Mirrors `gop_block_round_trip.rs`'s structure but exercises the
 //! optional 15-byte per-GOP framerate/audio block specifically:
 //! 1. `GopBlock::with_audio(...).with_time_audio(Some(...))` — attach
 //!    the block.
-//! 2. `GopBlock::write` — serialise to wire bytes (43-byte lead-in ).
+//! 2. `GopBlock::write` — serialise to wire bytes (43-byte lead-in).
 //! 3. `read_gop_block(..., true)` — deserialise.
 //! 4. Assert round-trip equality and the 43-byte total.
 //! 5. A second case with `time_audio: None` + `read_gop_block(..., false)`
@@ -59,7 +59,7 @@ fn gop_block_with_time_audio_round_trips_at_43_bytes() {
     assert_eq!(
         wire.len(),
         43 + block.video.gop_video_payload.len(),
-        "lead-in must be 28 (base) + 15 (§6.35 block) = 43 bytes"
+        "lead-in must be 28 (base) + 15 (time/audio block) = 43 bytes"
     );
 
     let parsed = read_gop_block(Cursor::new(&wire), 0, false, true)

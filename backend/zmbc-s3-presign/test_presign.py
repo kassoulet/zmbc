@@ -40,7 +40,7 @@ class TestZmbcHeaderParsingSecurity(unittest.TestCase):
         self.assertIsNone(parse_zmbc_header_from_bytes(data))
 
 
-# ── Object policy (OPUS.md 2026-09-24, S3 / M4) ───────────────────────────────
+# ── Object policy ─────────────────────────────────────────────────────────────
 # The upload token is public (compiled into the bundle), so these guard what
 # a token holder can and cannot write. Route coroutines are called directly
 # with a stub S3 client — no HTTP client dependency.

@@ -3,7 +3,7 @@
 // Reads JWT secret from environment variable `JWT_SECRET` (set via
 // `wrangler secret put JWT_SECRET`). In production this MUST be set.
 //
-// Session transport (F3): an HttpOnly `__Host-zmbc_session` cookie set by
+// Session transport: an HttpOnly `__Host-zmbc_session` cookie set by
 // login/register, so page JS never holds the JWT. `Authorization: Bearer`
 // still works for non-browser tooling.
 //
@@ -21,21 +21,21 @@ export interface JWTPayload {
   email: string;
   name: string;
   iat: number;
-  /** Required — tokens without `exp` are rejected (W13). */
+  /** Required — tokens without `exp` are rejected. */
   exp: number;
   admin?: boolean;
-  /** Required and pinned (S14). */
+  /** Required and pinned. */
   iss: string;
   aud: string;
-  /** users.token_version at issue time; a bump revokes the token (S14).
-   *  Absent on pre-S14 tokens, which count as version 0. */
+  /** users.token_version at issue time; a bump revokes the token.
+   *  Absent on tokens issued before revocation existed; they count as version 0. */
   tv?: number;
 }
 
-/** Session lifetime (S14: was 30 days, with no way to revoke). */
+/** Session lifetime (was 30 days, with no way to revoke). */
 const JWT_TTL_SECS = 7 * 86400;
 
-/** Session cookie (F3). `__Host-` forces Secure + Path=/ + no Domain, so it
+/** Session cookie. `__Host-` forces Secure + Path=/ + no Domain, so it
  *  is host-only on api.lowres.stream. lowres.stream and api.lowres.stream
  *  are same-site, so SameSite=Strict still rides the SPA's credentialed
  *  fetches but never a cross-site request. */
@@ -46,14 +46,14 @@ export function sessionCookie(token: string | null): string {
   return `${SESSION_COOKIE}=${token ?? ''}; Max-Age=${token ? JWT_TTL_SECS : 0}; Path=/; Secure; HttpOnly; SameSite=Strict`;
 }
 
-/** Token issuer/audience pinned by this Worker (W13). */
+/** Token issuer/audience pinned by this Worker. */
 export const JWT_ISSUER = 'lowres-stream';
 export const JWT_AUDIENCE = 'lowres-stream-api';
 
-/** Minimum HMAC secret length — shorter secrets fail closed (W13). */
+/** Minimum HMAC secret length — shorter secrets fail closed. */
 const MIN_SECRET_LENGTH = 32;
 
-/** The placeholder hardcoded in the frontend's mock auth (F2): long enough
+/** The placeholder hardcoded in the frontend's mock auth: long enough
  *  to pass the length check, but public — anyone could mint tokens. */
 const KNOWN_PUBLIC_SECRET = 'zmbc-auth-secret-change-in-production';
 
@@ -96,7 +96,7 @@ function base64urlDecode(str: string): Uint8Array {
 
 /// Expected origins for origin validation — exact match only.
 /// Localhost dev origins are included ONLY when ENVIRONMENT=development is
-/// explicitly configured (W14: they must never be valid in production).
+/// explicitly configured (they must never be valid in production).
 function getAllowedOrigins(env: Env): string[] {
   const origins = [
     'https://lowres.stream',
@@ -116,12 +116,12 @@ function isOriginAllowed(origin: string, allowed: string[]): boolean {
   return allowed.some(a => a === origin);
 }
 
-/** True when `origin` is on the W14 allowlist — shared with CORS (index.ts). */
+/** True when `origin` is on the origin allowlist — shared with CORS (index.ts). */
 export function isAllowedOrigin(env: Env, origin: string | null): boolean {
   return !!origin && isOriginAllowed(origin, getAllowedOrigins(env));
 }
 
-/** The session token a request presents: the cookie (F3) — on an unsafe
+/** The session token a request presents: the cookie — on an unsafe
  *  method only with an allowlisted Origin, see the header — else a Bearer
  *  header. */
 function requestToken(env: Env, req: Request): string | null {
@@ -136,9 +136,9 @@ function requestToken(env: Env, req: Request): string | null {
 /**
  * The caller of an authenticated route: a valid session JWT (cookie or
  * Bearer, see `requestToken`) whose user still
- * exists with the same token_version (S14 \u2014 logout and a deleted account
+ * exists with the same token_version (logout and a deleted account
  * revoke every outstanding token). Returns the payload plus the user's
- * admin flag from D1 (never the JWT claim, W7), or null.
+ * admin flag from D1 (never the JWT claim), or null.
  */
 export async function authenticate(
   env: Env,
@@ -170,7 +170,7 @@ export async function verifyJWT(env: Env, token: string): Promise<JWTPayload | n
   }
 }
 
-/** The imported HMAC key, cached per isolate (P10: was re-imported on every
+/** The imported HMAC key, cached per isolate (was re-imported on every
  *  sign and verify). Keyed by the secret so a rotated secret re-imports. */
 let hmacKey: { secret: string; key: Promise<CryptoKey> } | null = null;
 function jwtKey(secret: string): Promise<CryptoKey> {
@@ -212,13 +212,13 @@ async function verifyHMAC(env: Env, token: string): Promise<JWTPayload> {
   const payloadStr = new TextDecoder().decode(payloadBytes);
   const payload = JSON.parse(payloadStr) as JWTPayload;
 
-  // `exp` is REQUIRED (W13) — a token without it is rejected.
+  // `exp` is REQUIRED — a token without it is rejected.
   const now = Math.floor(Date.now() / 1000);
   if (!payload.exp || payload.exp < now) {
     throw new Error('token expired or missing exp');
   }
 
-  // Issuer and audience are required and pinned (S14).
+  // Issuer and audience are required and pinned.
   if (payload.iss !== JWT_ISSUER || payload.aud !== JWT_AUDIENCE) {
     throw new Error('unexpected issuer or audience');
   }
@@ -226,9 +226,9 @@ async function verifyHMAC(env: Env, token: string): Promise<JWTPayload> {
   return payload;
 }
 
-/// Verify request origin (W14).
+/// Verify request origin.
 ///
-/// An exact-match Origin/Referer check. With the session in a cookie (F3)
+/// An exact-match Origin/Referer check. With the session in a cookie
 /// the request-level half of the CSRF rule lives in `authenticate()` (a
 /// cookie authenticates a mutation only with an allowlisted Origin); this
 /// rejects a mismatching header on any request, Bearer ones included.
@@ -248,7 +248,7 @@ function verifyOrigin(env: Env, req: Request): void {
     throw new Error('Invalid Origin');
   }
 
-  // Fallback to Referer (not swallowed by its own try/catch — W14)
+  // Fallback to Referer (not swallowed by its own try/catch)
   const referer = req.headers.get('Referer');
   if (referer) {
     let refererOrigin = '';
@@ -303,21 +303,21 @@ export async function generateJWT(
 
 /// PBKDF2 parameters for password hashing (using Web Crypto API)
 ///
-/// P6 (OPUS.md 2026-10-06): 100k iterations — Cloudflare's own guidance for
+/// 100k iterations — Cloudflare's own guidance for
 /// Workers, and a fraction of the Free plan's 10 ms CPU budget (600k measured
 /// ~66 ms locally). The site is not a high-value target; the per-network and
-/// per-email login limits (S5) bound online guessing far more than the
+/// per-email login limits bound online guessing far more than the
 /// iteration count does. The count is stored IN the hash string and
 /// `verifyPassword` honours it, so older 600k hashes keep verifying; login
 /// re-hashes them at this cost (`needsRehash`) so every account converges
-/// on the dummy hash's cost (W11 timing parity).
+/// on the dummy hash's cost (timing parity for the anti-enumeration dummy verify).
 export const PBKDF2_ITERATIONS = 100_000;
 const PBKDF2_KEY_LENGTH = 32; // 256 bits
 const PBKDF2_ALGORITHM = 'PBKDF2';
 const PBKDF2_HASH = 'SHA-256';
 
 /// Floor for a stored hash's iteration count. login.ts DUMMY_HASH follows
-/// PBKDF2_ITERATIONS, so the anti-enumeration dummy verify (W11) always
+/// PBKDF2_ITERATIONS, so the anti-enumeration dummy verify always
 /// costs the current default.
 export const PBKDF2_MIN_ITERATIONS = 10_000;
 
@@ -356,7 +356,7 @@ export function needsRehash(hash: string): boolean {
 }
 
 /// Verify password against PBKDF2 hash.
-/// W12 hardening: the hash's own iteration count is honoured, but bounded —
+/// The hash's own iteration count is honoured, but bounded —
 /// a malicious record claiming 2**31 iterations would otherwise turn any
 /// login attempt into a CPU-amplification DoS against our own Worker.
 export async function verifyPassword(password: string, hash: string): Promise<boolean> {

@@ -1,13 +1,13 @@
 #![allow(clippy::doc_lazy_continuation)]
 //! In-process integration test for the `--footer-details` wire-up.
 //!
-//! removed the global stream CRC in favor of per-block (chunk)
+//! The format removed the global stream CRC in favor of per-block (chunk)
 //! CRCs. This file tests structural footer index invariants that remain
 //! valid: index entry counts, per-GOP size round-trips, partition
 //! invariant (sum of GOP sizes == GOP stream bytes), and GOP offset
 //! computation via prefix-sum.
 //!
-//! 1. Build a §E.7 at-start `.zmbc` in-process — ZMBC header chunk +
+//! 1. Build an at-start `.zmbc` in-process — ZMBC header chunk +
 //!    ZIDX chunk (u32 count + 5-byte entries, no sentinel) + N GOP chunks.
 //! 2. The footer index is **per-GOP** (current GOP-atomic/9b). Each index entry
 //! is a `u32 LE keyframe_block_size` + `u8 frame_count`. Reader computes
@@ -70,7 +70,7 @@ fn rgb565_frame_with_id(w: u16, h: u16, frame_id: u8, gop_id: u8) -> Vec<u8> {
     raw
 }
 
-/// Construct a §E.7 at-start `.zmbc` byte buffer by hand with N GOPs of
+/// Construct an at-start `.zmbc` byte buffer by hand with N GOPs of
 /// K frames each. Layout: ZMBC header chunk | ZIDX chunk (`u32 count` +
 /// 5-byte entries, no sentinel) | GOP chunks. Returns the assembled
 /// bytes and the per-GOP chunk-wrapped block-size vector — the same
@@ -180,11 +180,7 @@ fn footer_index_structural_invariants_for_uniform_gops() {
         .expect("at-start ZIDX present in the assembled fixture");
 
     // ── 3. Per-entry byte-exact round-trip
-    assert_eq!(
-        index.entries.len(),
-        num_gops,
-        "index has one entry per GOP (per O.9a per-GOP index)"
-    );
+    assert_eq!(index.entries.len(), num_gops, "index has one entry per GOP");
     for (i, entry) in index.entries.iter().enumerate() {
         assert_eq!(
             entry.keyframe_block_size, expected_gop_sizes[i],
@@ -206,7 +202,7 @@ fn footer_index_structural_invariants_for_uniform_gops() {
 
     // ── 5. Per-GOP relationship: M × K == header.frame_count. ──────────
     //
-    // The post-O.9a footer index is per-GOP (one entry per GOP), so
+    // The ZIDX index is per-GOP (one entry per GOP), so
     // `entries.len()` is the GOP count and `header.frame_count` is
     // total frames. The implied GOP size is `K = frame_count / M`.
     let k: usize = (header.frame_count as usize) / index.entries.len();

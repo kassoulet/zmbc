@@ -16,4 +16,4 @@ pub mod estimate;
 // wasm32-unknown-unknown, which broke the `zmbc-decoder-wasm` test
 // build. The encoder binary keeps its own `pub(crate)` copies in
 // main.rs for the bin-target paths. See the `build_header` doc
-// comment + REFACTOR.md §Task #3 for the audio-conditional logic.
+// comment for the audio-conditional logic.

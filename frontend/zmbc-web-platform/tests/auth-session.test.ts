@@ -1,7 +1,7 @@
 /**
  * @vitest-environment jsdom
  *
- * F3 / F-D: the session is an HttpOnly cookie the Worker sets — the SPA keeps
+ * The session is an HttpOnly cookie the Worker sets — the SPA keeps
  * no token anywhere, sends every API call with credentials, reads its identity
  * from GET /api/auth/me (never by decoding a JWT), drops its state on any 401,
  * logs out server-side, and escapes what it renders.
@@ -36,7 +36,7 @@ afterEach(() => {
   delete window.ZMBC_API_BASE_URL;
 });
 
-describe("F3 cookie session", () => {
+describe("cookie session", () => {
   it("drops the legacy localStorage token on load", async () => {
     localStorage.setItem("zmbc-auth-token", "old.jwt.value");
     await auth();
@@ -55,7 +55,7 @@ describe("F3 cookie session", () => {
   });
 });
 
-describe("F-D identity from the server", () => {
+describe("identity from the server", () => {
   it("asks /api/auth/me once, with credentials, and caches the answer", async () => {
     const { getCurrentUser } = await auth();
     const [a, b] = await Promise.all([getCurrentUser(), getCurrentUser()]);

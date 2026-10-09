@@ -36,7 +36,7 @@ function uploadedFileParts(raw: string | null): string[] {
   return names;
 }
 
-// The mocked hosts are outside the app's CSP connect-src (F3).
+// The mocked hosts are outside the app's CSP connect-src.
 test.use({ bypassCSP: true });
 
 test.describe("direct .zmbc upload thumbgrid", () => {

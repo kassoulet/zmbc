@@ -162,7 +162,7 @@ fn probe_image_dims(path: &Path) -> Option<(u32, u32)> {
     Some((w, h))
 }
 
-/// the card poster is a fixed 4:3 320×240 stretch (not the old
+/// The card poster is a fixed 4:3 320×240 stretch (not the old
 /// aspect-preserving max-edge downscale), so it always fills the
 /// browse-card box. Assert the `<stem>.thumb.avif` decodes at exactly
 /// 320×240.
@@ -174,7 +174,7 @@ fn assert_card_poster_is_320x240(path: &Path) {
     assert_eq!(
         (w, h),
         (320, 240),
-        "card poster {} must be exactly 320×240; got {w}x{h}",
+        "card poster {} must be exactly 320×240 (fixed 4:3 poster); got {w}x{h}",
         path.display()
     );
 }
@@ -334,7 +334,7 @@ fn e2e_thumbgrid_folder_output_derives_per_input_grid() {
     assert!(!out_dir
         .join("folder_clip-thumbgrid.avif.layout.json")
         .exists());
-    // the card poster is a fixed 4:3 320×240 stretch in folder
+    // The card poster is a fixed 4:3 320×240 stretch in folder
     // mode too.
     assert_card_poster_is_320x240(&out_dir.join("folder_clip.thumb.avif"));
 

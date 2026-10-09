@@ -1,4 +1,4 @@
-//! Estimated peak decode memory (§6.31).
+//! Estimated peak decode memory.
 //!
 //! Computes an upper bound on the RAM needed to decode and play a `.zmbc`
 //! file, broken down by component (frame RGBA, GOP cache, audio ring,
@@ -73,7 +73,7 @@ pub struct MemoryReport {
     /// Whether this estimate used the piecewise-max-over-GOPs path
     /// (true) or the v1 header-uniform path (false). For the current
     /// format all files are v1, so this is always `false` unless the
-    /// per-GOP flags (§6.34/§6.35) are set.
+    /// per-GOP dimension or time/audio flags are set.
     pub per_gop_piecewise: bool,
 }
 

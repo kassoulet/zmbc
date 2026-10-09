@@ -577,7 +577,7 @@ describe("loadServerThumbgrid", () => {
     );
   }
 
-  it("skips the HEAD probe with probe: false (browse cards, )", async () => {
+  it("skips the HEAD probe with probe: false (browse cards)", async () => {
     stubGridPresent();
     const grid = await loadServerThumbgrid("https://x.example/np-thumbgrid.avif", {
       gopCount: 3,

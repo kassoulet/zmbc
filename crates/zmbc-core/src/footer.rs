@@ -2,7 +2,7 @@
 //! Seek index for `.zmbc` files — see [`docs/FORMAT.md`](../docs/FORMAT.md).
 //!
 //! The seek index is stored as a `"ZIDX"` fourcc chunk that sits
-//! **immediately after the ZMBC header chunk** (the only layout since §E.7;
+//! **immediately after the ZMBC header chunk** (the only layout;
 //! there is no at-EOF legacy). Content:
 //!
 //! ```text
@@ -24,7 +24,7 @@
 //!
 //! ## Entry format
 //!
-//! The §E.7 5-byte entry: `u32 keyframe_block_size | u8 frame_count`.
+//! The 5-byte index entry: `u32 keyframe_block_size | u8 frame_count`.
 //! Frame count is a single byte, so GOPs are capped at 255 frames.
 
 use byteorder::{LittleEndian, ReadBytesExt, WriteBytesExt};
@@ -36,20 +36,20 @@ use crate::error::ZmbzError;
 /// ASCII `"ZIDX"` fourcc name for the seek index chunk.
 pub const FOOTER_MAGIC: [u8; 4] = *b"ZIDX";
 
-/// Size of the §E.7 at-start index entry: `u32 keyframe_block_size` +
+/// Size of the at-start index entry: `u32 keyframe_block_size` +
 /// `u8 frame_count` = 5 bytes.
 pub const INDEX_ENTRY_SIZE_AT_START: usize = 5;
 
-/// Size of the `u32 entry_count` prefix at the head of the §E.7 at-start
+/// Size of the `u32 entry_count` prefix at the head of the at-start
 /// ZIDX content.
 pub const ZIDX_AT_START_COUNT_SIZE: usize = 4;
 
-/// §E.7: recover the first-GOP offset from a full-file buffer whose
+/// Recover the first-GOP offset from a full-file buffer whose
 /// at-start ZIDX chunk failed CRC (bogus index). Trusts the ZIDX chunk
 /// header length (outside the CRC-covered content) to skip over it.
 /// Returns `None` when the chunk at `FIRST_GOP_OFFSET` is not a ZIDX
 /// header, the buffer is too short, or the declared length runs past the
-/// buffer (D6: callers slice `buffer[base..]`, and a bad-CRC ZIDX declaring
+/// buffer (callers slice `buffer[base..]`, and a bad-CRC ZIDX declaring
 /// `0x7FFFFFF0` bytes panicked the wasm full-buffer seek).
 pub fn zidx_gop_base_from_buffer(buffer: &[u8]) -> Option<u64> {
     use crate::chunk::CHUNK_HEADER_SIZE;
@@ -77,7 +77,7 @@ pub fn zidx_gop_base_from_buffer(buffer: &[u8]) -> Option<u64> {
 /// `i in 0..j`.
 ///
 /// `frame_count` is the number of video frames in that GOP, capped at
-/// 255 by the §E.7 5-byte wire form.
+/// 255 by the 5-byte wire form.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct IndexEntry {
     pub keyframe_block_size: u32,
@@ -86,8 +86,8 @@ pub struct IndexEntry {
 }
 
 impl IndexEntry {
-    /// Write the §E.7 5-byte wire form: `u32 keyframe_block_size` +
-    /// `u8 frame_count`. D4 (OPUS.md 2026-09-28): a frame count above 255
+    /// Write the 5-byte wire form: `u32 keyframe_block_size` +
+    /// `u8 frame_count`. A frame count above 255
     /// used to SILENTLY SATURATE, so the on-disk index disagreed with the
     /// real GOP (wrong seeks, misplaced audio). It is now a hard error —
     /// the format simply cannot represent it.
@@ -96,7 +96,7 @@ impl IndexEntry {
             return Err(ZmbzError::Io(std::io::Error::new(
                 std::io::ErrorKind::InvalidData,
                 format!(
-                    "GOP frame_count {} exceeds the §E.7 index u8 maximum of 255",
+                    "GOP frame_count {} exceeds the seek index's u8 maximum of 255",
                     self.frame_count
                 ),
             )));
@@ -105,7 +105,7 @@ impl IndexEntry {
         writer.write_u8(self.frame_count as u8)?;
         Ok(())
     }
-    /// Read the §E.7 5-byte wire form.
+    /// Read the 5-byte wire form.
     pub fn read<R: Read>(reader: &mut R) -> Result<Self, ZmbzError> {
         let keyframe_block_size = reader.read_u32::<LittleEndian>()?;
         let frame_count = reader.read_u8()? as u16;
@@ -118,8 +118,8 @@ impl IndexEntry {
 
 // ── ZmbcIndex ──────────────────────────────────────────────────────────────
 
-/// A seek index parsed from the ZIDX chunk of a `.zmbc` file (at start for
-/// §E.7 files, at EOF for legacy files).
+/// A seek index parsed from the ZIDX chunk of a `.zmbc` file (immediately
+/// after the header chunk).
 ///
 /// The index is per-GOP (one entry per GOP unit). Each entry's
 /// `keyframe_block_size` is the on-disk byte length of that GOP's chunk
@@ -143,7 +143,7 @@ pub struct ZmbcIndex {
 }
 
 impl ZmbcIndex {
-    /// Parse the §E.7 at-start ZIDX chunk, located immediately after the
+    /// Parse the at-start ZIDX chunk, located immediately after the
     /// ZMBC header chunk at [`crate::header::FIRST_GOP_OFFSET`]. This is
     /// the only index layout.
     ///
@@ -160,7 +160,7 @@ impl ZmbcIndex {
     ///
     /// `declared_count` is a **leftover from the retired per-frame index** and
     /// every production caller passes `0`. It is compared against the entry
-    /// count, which under §E.7 counts **GOPs, not frames** — so passing the
+    /// count, which counts **GOPs, not frames** — so passing the
     /// header's real `frame_count` would reject every multi-frame file. Do
     /// not wire it up; use `declared_gops`.
     pub fn parse_from_start<R: Read + Seek>(
@@ -211,7 +211,7 @@ impl ZmbcIndex {
             });
         }
         if declared_gops > 0 && entry_count != declared_gops as usize {
-            // §E.7: the header's u24 gop_count disagrees with the ZIDX
+            // The header's u24 gop_count disagrees with the ZIDX
             // entry count — the index is stale/bogus.
             return Err(ZmbzError::FooterIndexWrongCount {
                 header_count: declared_gops,
@@ -241,7 +241,7 @@ impl ZmbcIndex {
         // header's declared length (not derived from the entry count).
         let gop_base = FIRST_GOP_OFFSET + CHUNK_HEADER_SIZE as u64 + hdr.length as u64;
 
-        // §3.2 parser safety: the index's offsets must be in-bounds. The
+        // Parser safety: the index's offsets must be in-bounds. The
         // entries are cumulative sizes, so strict monotonicity comes free
         // from the `size == 0` rejection above; what is left is proving the
         // walk stays inside the file. Without this, `gop_offset()` and
@@ -280,7 +280,7 @@ impl ZmbcIndex {
         self.entries[idx].keyframe_block_size
     }
 
-    /// §E.7 5-byte entries always carry per-GOP frame counts.
+    /// The 5-byte entries always carry per-GOP frame counts.
     pub fn has_frame_counts(&self) -> bool {
         self.entries.first().is_some_and(|e| e.frame_count > 0)
     }
@@ -408,23 +408,23 @@ pub struct GopStat {
     pub audio_compressed_bytes: u32,
     /// `video_compressed_bytes / frame_count` as `f64`. `0.0` when `frame_count == 0` (parser-safety sanity normally rejects this case, but the field is defensive).
     pub avg_frame_size_bytes: f64,
-    /// §6.35 resolved per-GOP framerate numerator/denominator — the
+    /// Resolved per-GOP framerate numerator/denominator — the
     /// on-disk `GopTimeAudio` value when present, else the header's
     /// value (uniform fallback). `(0, 0)` is never returned; callers
     /// get a consistent "effective per-GOP" view regardless of
-    /// whether §6.35 is active for this file.
+    /// whether the per-GOP time/audio block is present in this file.
     pub gop_framerate_num: u32,
     pub gop_framerate_den: u32,
-    /// §6.35 resolved per-GOP audio sample rate (Hz) — same
+    /// Resolved per-GOP audio sample rate (Hz) — same
     /// resolved-or-header-fallback contract as the framerate fields.
     pub gop_audio_sample_rate: u32,
-    /// resolved per-GOP video dimensions — the GOP lead-in's
+    /// Resolved per-GOP video dimensions — the GOP lead-in's
     /// `gop_width`/`gop_height` (each input keeps its own resolution in
     /// per-GOP variants concat; equal to the header for uniform files).
     /// `(0, 0)` for synthetic/legacy stats that never populated them.
     pub gop_width: u16,
     pub gop_height: u16,
-    /// /resolved per-GOP pixel format byte — the lead-in's
+    /// Resolved per-GOP pixel format byte — the lead-in's
     /// `gop_pixel_format` when `FLAG_PER_GOP_PIXEL_FORMAT` is set, else the
     /// header's global `pixel_format`. `0` (not a valid `PixelFormat`) for
     /// synthetic/legacy stats that never populated it.
@@ -447,11 +447,11 @@ impl GopStat {
         )
     }
 
-    /// Construct with §6.35's resolved per-GOP framerate/sample-rate
+    /// Construct with the resolved per-GOP framerate/sample-rate
     /// (see the field docs above for the resolution contract). Callers
     /// pass `(0, 0, 0)` when neither the on-disk block nor a header
     /// fallback is available (matches [`Self::new`]'s behaviour for
-    /// callers that don't need the R.8 piecewise math).
+    /// callers that don't need the piecewise rational-framerate audio sample math).
     pub fn new_with_time_audio(
         frame_count: u16,
         video_compressed_bytes: u32,
@@ -518,7 +518,7 @@ mod tests {
     use super::*;
     use std::io::Cursor;
 
-    /// Build a §E.7 at-start fixture: ZMBC header chunk + ZIDX chunk
+    /// Build an at-start fixture: ZMBC header chunk + ZIDX chunk
     /// (`u32 count` + 5-byte entries, no sentinel) + GOP chunks. Each
     /// `gop_size` is the chunk **content** size; the ZIDX entries store
     /// the full chunk size (= CHUNK_HEADER_SIZE + gop_size).
@@ -673,7 +673,7 @@ mod tests {
 
     #[test]
     fn parse_from_start_rejects_wrong_gop_count_vs_header() {
-        // §E.7: header gop_count (u24) must match the ZIDX entry count.
+        // Header gop_count (u24) must match the ZIDX entry count.
         let buf = build_chunked_zmbc_at_start(&[10, 20], &[5, 5]);
         let total = buf.len() as u64;
         let mut cursor = Cursor::new(buf);
@@ -787,7 +787,7 @@ mod tests {
 
     #[test]
     fn zidx_gop_base_from_buffer_skips_bogus_index() {
-        // §E.7: a bogus (CRC-mismatched) ZIDX is skipped via its chunk
+        // A bogus (CRC-mismatched) ZIDX is skipped via its chunk
         // header length so the first GOP can still be located.
         let buf = build_chunked_zmbc_at_start(&[10, 20], &[5, 5]);
         let zidx_content_len = 4 + 2 * INDEX_ENTRY_SIZE_AT_START;

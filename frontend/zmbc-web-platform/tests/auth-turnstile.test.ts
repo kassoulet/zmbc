@@ -1,7 +1,7 @@
 /**
  * @vitest-environment jsdom
  *
- * S4: the register form renders Cloudflare Turnstile when a site key is
+ * The register form renders Cloudflare Turnstile when a site key is
  * configured, sends its token, and resets the widget after a failed attempt
  * (tokens are single-use). Login and key-less deployments never load it.
  */
@@ -24,7 +24,7 @@ const submit = (root: HTMLElement) =>
 const sentBody = (fetch: ReturnType<typeof vi.fn>, call: number) =>
   JSON.parse((fetch.mock.calls[call][1] as RequestInit).body as string);
 
-describe("register captcha (S4)", () => {
+describe("register captcha", () => {
   let turnstile: { render: any; getResponse: any; reset: any; remove: any };
   let fetch: ReturnType<typeof vi.fn>;
 

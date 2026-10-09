@@ -156,7 +156,7 @@ export function apiBase(): string {
 }
 
 /**
- * Cloudflare Turnstile site key for the register form (S4). Must match the
+ * Cloudflare Turnstile site key for the register form. Must match the
  * Worker's `TURNSTILE_SECRET`; set it at BUILD time so scripts/csp.mjs
  * allows challenges.cloudflare.com.
  *

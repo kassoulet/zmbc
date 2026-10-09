@@ -1,13 +1,13 @@
 // zmbc-worker TypeScript entry point
 // Cloudflare Worker with Hono router
 //
-// 2026-09-28 review fixes wired here:
-// - W14: an exact-origin CORS allowlist with OPTIONS preflight answers.
-//   F3: the session is an HttpOnly cookie, so allowlisted origins get
+// Security properties wired here:
+// - An exact-origin CORS allowlist with OPTIONS preflight answers.
+//   The session is an HttpOnly cookie, so allowlisted origins get
 //   `Allow-Credentials: true` (always with the exact Origin, never `*`).
-// - W19: `/api/admin/users/:id/admin` matches the frontend call.
-// - W2: `/api/process` is admin-gated and returns 501 — the Rust
-//   counterpart was an unauthenticated R2-writing decode oracle.
+// - `/api/admin/users/:id/admin` matches the frontend call.
+// - `/api/process` is admin-gated and returns 501 — it must never become an
+//   unauthenticated R2-writing decode oracle.
 
 import { Hono } from 'hono';
 import { Env } from './utils';
@@ -32,7 +32,7 @@ import { adminReport, runReport, sweepStaging, pruneD1 } from './report';
 
 const app = new Hono<{ Bindings: Env }>();
 
-// ── CORS (W14) ─────────────────────────────────────────────────────────────
+// ── CORS ───────────────────────────────────────────────────────────────────
 // Exact-match allowlist shared with the origin checker in auth.ts.
 function corsHeaders(req: Request, env: Env): Record<string, string> {
   const origin = req.headers.get('Origin');
@@ -77,7 +77,7 @@ app.post('/api/presign-upload', async (c) => presignUpload(c.req.raw, c.env));
 app.post('/api/upload-complete', async (c) => uploadComplete(c.req.raw, c.env));
 app.patch('/api/catalog/:key', async (c) => updateMetadata(c.req.raw, c.env, c.req.param()));
 
-// Legacy processing endpoint — W2: admin-gated stub. The real pipeline is
+// Legacy processing endpoint — admin-gated stub. The real pipeline is
 // upload-complete's server-side validation; this route exists only so old
 // clients get a clean 501 instead of an R2-writing decode oracle.
 app.post('/api/process', async (c) => {

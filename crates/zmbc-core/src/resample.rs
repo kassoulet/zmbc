@@ -302,7 +302,7 @@ mod tests {
     }
 
     /// A hard red/blue boundary must keep its position under the stretch
-    /// mapping (geometry preservation — the full-bleed rule): rows
+    /// mapping (geometry preservation — the full-bleed 4:3 rule): rows
     /// far from the boundary stay pure (no letterbox bars), and the first
     /// blue row lands at the same place NN put it (src boundary 100 → dst
     /// ~60). Bilinear blends only the two nearest rows, so a single step

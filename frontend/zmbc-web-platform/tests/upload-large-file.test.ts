@@ -4,7 +4,7 @@
  * A multi-gigabyte `.zmbc` used to crash the tab: `handleFile` called
  * `file.arrayBuffer()`, materialising the whole file as one contiguous
  * ArrayBuffer and then holding it in `state.bytes` for the life of the page.
- * Nothing on this page needs that — the header and the §E.7 at-start ZIDX are
+ * Nothing on this page needs that — the header and the at-start ZIDX index are
  * at the front, and the upload body streams straight off the `File`.
  *
  * These tests pin the property that keeps it fixed: **the whole file is never

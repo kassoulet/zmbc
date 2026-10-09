@@ -101,7 +101,7 @@ fn encode_avif_base64(rgba: &[u8], width: u32, height: u32) -> Result<String, St
 }
 
 /// Stretch a frame into a thumbnail grid cell with the shared
-/// bilinear resampler.
+/// bilinear resampler (`zmbc-core`).
 ///
 /// Every cell is the frame stretched to the fixed cell size (default
 /// 160×120 = 4:3), so cells always fill the browse-card box regardless of

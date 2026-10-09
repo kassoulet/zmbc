@@ -4,7 +4,7 @@
 //! `PaintCallback` system. Three platform presets (MS-DOS, Amiga,
 //! C64) each with independent details and destruction levels.
 //!
-//! — Design spec: `docs/spec/CRT_SHADERS.md`
+//! Design spec: `docs/spec/CRT_SHADERS.md`
 
 use std::collections::HashMap;
 
@@ -703,7 +703,7 @@ pub(crate) struct CrtRenderer {
     pub(crate) intensities: CrtIntensities,
     /// Time accumulator for animated effects (noise, flicker).
     start_time: std::time::Instant,
-    // ── Frame accumulator resources (§6.4 ghosting + burn-in) ──
+    // ── Frame accumulator resources (ghosting + burn-in) ──
     /// Temporary off-screen FBO for raw CRT output.
     temp_fbo: Option<glow::Framebuffer>,
     temp_tex: Option<glow::Texture>,

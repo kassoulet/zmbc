@@ -3,17 +3,17 @@
 // Called after the browser completes the direct-to-R2 presigned PUT. This is
 // the security boundary between "bytes in a bucket" and "public catalog row".
 //
-// Fixes the 2026-09-28 review findings:
-// - W3 (Critical): the caller can no longer name an arbitrary key. The key
+// Security properties:
+// - The caller cannot name an arbitrary key. The key
 //   must match a `pending_uploads` grant issued to *this* user and not yet
 //   consumed; ownership is never taken over on conflict (`owner_id` is left
 //   untouched by the upsert and a conflicting owner is rejected outright).
-// - W4 (High): the header and at-start ZIDX index are parsed with the real
+// - The header and at-start ZIDX index are parsed with the real
 //   FORMAT.md offsets (32-byte header content inside the 12-byte "ZMBC"
 //   chunk; "ZIDX" chunk immediately after, u32 count + 5-byte entries), the
 //   chunk CRC-32C fields are verified, and every count (gops, frames, dims)
 //   comes from the file — never from the request body.
-// - W9: the client can no longer set `featured` / `popularity` / `ranked` /
+// - The client cannot set `featured` / `popularity` / `ranked` /
 //   `rank_status` / `uploader` / arbitrary `thumbnail`; visibility is an
 //   enum; catalog + meta are written in one `db.batch`.
 
@@ -49,16 +49,16 @@ interface UploadCompleteResponse {
   thumbnail: string;
 }
 
-// ── Container parsing (W4) ────────────────────────────────────────────────
+// ── Container parsing ────────────────────────────────────────────────
 //
-// Fourcc-chunked container (FORMAT.md ):
+// Fourcc-chunked container (docs/FORMAT.md):
 //   [12-byte chunk header: name(4) length(u32 LE) crc32c(u32 LE)][content]
 // The first chunk is "ZMBC" (file magic) with a 32-byte header content;
-// the second chunk is always "ZIDX" (at-start index, §E.7).
+// the second chunk is always "ZIDX" (the at-start index).
 
 const HEADER_CONTENT_SIZE = 32;
 const CHUNK_HEADER_SIZE = 12;
-/** D13: largest single GOP block an index entry may declare. A GOP is
+/** Largest single GOP block an index entry may declare. A GOP is
  *  fetched and buffered whole by every viewer, so one upload-sized entry
  *  would cost gigabytes in the tab. Real high-entropy captures reach
  *  ~134 MiB in a 255-frame GOP (hplus_003), hence 256 MiB, not 64. */
@@ -177,11 +177,11 @@ function parseZmbcStart(bytes: Uint8Array, fileSize: number): ParsedFile | strin
     const blockSize = dv.getUint32(entryOff, true);
     if (blockSize > MAX_GOP_BLOCK_BYTES) return 'ZIDX entry exceeds max GOP block size';
     totalKeyframeBytes += blockSize;
-    // S19: cross-check header frame_count against sum of per-GOP frame counts.
+    // Cross-check header frame_count against sum of per-GOP frame counts.
     const gopFrameCount = dv.getUint8(entryOff + 4);
     indexFrameCount += gopFrameCount;
   }
-  // S19: if header declares a non-zero frame_count, it must match the index sum.
+  // If header declares a non-zero frame_count, it must match the index sum.
   if (frame_count !== 0 && frame_count !== indexFrameCount) {
     return 'header frame_count does not match ZIDX sum';
   }
@@ -214,8 +214,8 @@ function jsonStr(v: unknown, fallback = '[]'): string {
 }
 
 /** Stable `#/watch?id=` key: `<title-slug>-<4 hex>`, FNV-1a 32 over the
- *  object key. Same algorithm as catalog-sync's `make_media_id()` and the
- *  player's `titleSlug()`, so every writer assigns the same id (P3). */
+ *  object key. Same algorithm as the operator catalog tooling's `make_media_id()` and the
+ *  player's `titleSlug()`, so every writer assigns the same id. */
 export function makeMediaId(title: string, key: string): string {
   const slug = title.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '')
     .slice(0, 48).replace(/-+$/g, '') || 'video';
@@ -224,9 +224,9 @@ export function makeMediaId(title: string, key: string): string {
   return `${slug}-${(h & 0xffff).toString(16).padStart(4, '0')}`;
 }
 
-/** P5: browser + edge TTL for published media (the edge honours it via the
+/** Browser + edge TTL for published media (the edge honours it via the
  *  Cache Rule in scripts/cf-media-cache-rule.sh). NOT `immutable`:
- *  catalog-sync's recompress rewrites a key in place and purges the edge, so
+ *  the operator tooling's recompress rewrites a key in place and purges the edge, so
  *  one day bounds how long a browser may still hold Range responses of the
  *  old bytes (per-GOP CRC-32C catches a mix), while replays stay free. */
 export const MEDIA_CACHE_CONTROL = 'public, max-age=86400';
@@ -241,14 +241,14 @@ async function r2Body(obj: R2ObjectBody): Promise<ReadableStream | ArrayBuffer> 
 }
 
 export async function uploadComplete(req: Request, env: Env): Promise<Response> {
-  // ── Auth first (W19: never parse the body before auth) ─────────────
+  // ── Auth first (never parse the body before auth) ──────────────────
   const payload = await authenticate(env, req);
   if (!payload) {
     return jsonResponse(401, { error: 'invalid or expired token' });
   }
   const userId = payload.sub;
 
-  // Origin check (W14).
+  // Origin check.
   try {
     verifyCSRF(env, req);
   } catch {
@@ -267,7 +267,7 @@ export async function uploadComplete(req: Request, env: Env): Promise<Response> 
     return jsonResponse(400, { error: metaProblem });
   }
 
-  // ── W3: the key must be this user's unconsumed pending grant ────────
+  // ── The key must be this user's unconsumed pending grant ───────────
   const prefix = env.R2_PREFIX || 'lowres-stream/';
   const expectedPrefix = `${prefix}u/${userId}/`;
   if (!body.key.startsWith(expectedPrefix) || !body.key.endsWith('.zmbc')) {
@@ -280,7 +280,7 @@ export async function uploadComplete(req: Request, env: Env): Promise<Response> 
   const db = env.ZMBC_D1;
   const bucket = env.ZMBC_BUCKET;
 
-  // W8: a moderated (deleted) key must never be re-catalogued.
+  // A moderated (deleted) key must never be re-catalogued.
   const tombstoned = await db
     .prepare('SELECT 1 FROM moderation_tombstones WHERE object_key = ?1')
     .bind(body.key)
@@ -302,15 +302,15 @@ export async function uploadComplete(req: Request, env: Env): Promise<Response> 
   }
 
   // ── Read + validate the object ──────────────────────────────────────
-  // Head only (S16): the parse needs < 330 KiB, so object size never
+  // Head only: the parse needs < 330 KiB, so object size never
   // touches Worker memory. `object.size` is still the full object's size.
-  // The upload sits at its staging twin (S2, utils.stagingKey).
+  // The upload sits at its staging twin (utils.stagingKey).
   const staged = stagingKey(body.key, prefix);
   const finalGrid = `${body.key.slice(0, -'.zmbc'.length)}-thumbgrid.avif`;
   const stagedGrid = stagingKey(finalGrid, prefix);
   const finalPoster = posterKey(body.key);
   const stagedPoster = stagingKey(finalPoster, prefix);
-  // S1: a rejected upload is deleted, never left on the public bucket.
+  // A rejected upload is deleted, never left on the public bucket.
   const reject = async (status: number, payload: unknown): Promise<Response> => {
     await Promise.allSettled([bucket.delete(staged), bucket.delete(stagedGrid), bucket.delete(stagedPoster)]);
     return jsonResponse(status, payload);
@@ -333,7 +333,7 @@ export async function uploadComplete(req: Request, env: Env): Promise<Response> 
     return reject(422, { error: 'too many GOPs' });
   }
 
-  // W3: ownership. An existing row with a different owner is a takeover
+  // Ownership. An existing row with a different owner is a takeover
   // attempt — reject instead of rebinding `owner_id`.
   const existing = await db
     .prepare('SELECT owner_id FROM catalog WHERE object_key = ?1')
@@ -356,12 +356,12 @@ export async function uploadComplete(req: Request, env: Env): Promise<Response> 
     return reject(409, { error: 'already uploaded', key: duplicate.object_key });
   }
 
-  // ── W9: server-owned fields; client may set only descriptive metadata ─
+  // ── Server-owned fields; client may set only descriptive metadata ───
   const visibility =
     body.visibility && VISIBILITIES.has(body.visibility) ? body.visibility : 'public';
 
   const stem = body.key.slice(0, -'.zmbc'.length);
-  // ── S2: publish exactly the validated version ─────────────────────
+  // ── Publish exactly the validated version ──────────────────────────
   // `etagMatches` pins the copy to the object the parse read; a re-PUT in
   // between fails the precondition (no body) instead of slipping through.
   const full = await bucket.get(staged, { onlyIf: { etagMatches: object.etag } });
@@ -379,7 +379,7 @@ export async function uploadComplete(req: Request, env: Env): Promise<Response> 
     });
     thumbnail = finalGrid;
   }
-  // the browse-card poster. Optional — browse falls back to the
+  // The browse-card poster. Optional — browse falls back to the
   // grid when it 404s — and size-capped like the grid.
   const poster = await bucket.get(stagedPoster);
   if (poster && 'body' in poster && poster.size <= MAX_POSTER_BYTES) {
@@ -397,7 +397,7 @@ export async function uploadComplete(req: Request, env: Env): Promise<Response> 
   const duration = durationMS(parsed.framerate_num, parsed.framerate_den, frameCount);
 
   // Catalog row: moderated = 0 until an admin (or the sheet pipeline)
-  // approves; owner_id is set only on fresh INSERT, never on UPDATE (W3).
+  // approves; owner_id is set only on fresh INSERT, never on UPDATE.
   const catalogSql = `
     INSERT INTO catalog
         (object_key, status, size, etag, last_modified, first_seen,
@@ -464,7 +464,7 @@ export async function uploadComplete(req: Request, env: Env): Promise<Response> 
     makeMediaId(body.title, body.key),
   ];
 
-  // Catalog + meta + grant consumption in ONE atomic batch (W3/W9): a
+  // Catalog + meta + grant consumption in ONE atomic batch: a
   // partial write can never leave a catalogued-but-unowned row.
   try {
     await db.batch([

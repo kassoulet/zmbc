@@ -1,4 +1,4 @@
-// S18: D1 is built and changed only by `wrangler d1 migrations apply`, while
+// D1 is built and changed only by `wrangler d1 migrations apply`, while
 // docs/schema.sql stays the reference + local schema. This pins the two
 // together: a fresh database migrated 0000..NNNN must equal schema.sql.
 
@@ -27,7 +27,7 @@ function shape(db: any): unknown {
     );
 }
 
-describe('S18 migrations', () => {
+describe('migrations', () => {
   const files = readdirSync(dir).filter((f) => f.endsWith('.sql')).sort();
 
   it('start from a baseline', () => {

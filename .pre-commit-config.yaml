@@ -86,7 +86,7 @@ repos:
       # boundary. Inspects only files added or modified in the push range
       # (deletions filtered) and aborts with exit 1 if any exceed the limit.
       # See scripts/large-fixture-guard.sh for the implementation.
-      # Integration tests: tests/large_fixture_guard.rs.
+      # Integration tests: crates/zmbc-encoder/tests/large_fixture_guard.rs.
       - id: large-fixture-guard
         name: large-fixture-guard (block pushes adding files > 50 MiB)
         entry: scripts/large-fixture-guard.sh
@@ -126,8 +126,8 @@ repos:
       # the whole class of stray-brace / unclosed-heredoc /
       # `local`-out-of-function / unbalanced-quote regressions at commit
       # time so they don't reach CI or — worse — a downstream batch run.
-      # Round-5 §6.32 review caught a `}# ── Main encode loop` line-703
-      # stray brace by chance; this hook makes the same class of bug
+      # A stray `}# ── Main encode loop` brace once slipped through and
+      # was caught only by chance; this hook makes that class of bug
       # unmissable. The `files:` filter gates the trigger to commits that
       # touch any script, but the inner loop syntax-checks ALL
       # scripts/*.sh so cross-file regressions (e.g. a function rename

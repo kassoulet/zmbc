@@ -1203,7 +1203,7 @@ async function saveMeta(): Promise<void> {
     if (payload.thumbnail !== undefined) updatePayload.thumbnail = payload.thumbnail;
     if (payload.pouet_id !== undefined) updatePayload.pouet_id = payload.pouet_id;
     
-    // The session cookie authenticates (F3); apiFetch sends it.
+    // The session cookie authenticates; apiFetch sends it.
     const resp = await apiFetch(`${api}/api/catalog/${encodeURIComponent(fullKey)}`, {
       method: "PATCH",
       headers: { "Content-Type": "application/json" },

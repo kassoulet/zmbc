@@ -41,6 +41,12 @@ The following are **in scope**:
 - Remote code execution vectors in the decoder or encoder
 - Audio or video payloads that cause excessive resource consumption (CPU,
   memory) beyond documented bounds
+- `worker-ts/` — the production API (a Cloudflare Worker on D1 + R2):
+  authentication and sessions (login, JWT, password hashing, Turnstile),
+  admin-role checks, presigned uploads and upload completion (nothing the
+  browser uploads is trusted), catalog/metadata writes, and edge rate
+  limiting. Auth bypass, privilege escalation, injection, or writing outside
+  the caller's allowed object keys are all in scope
 - The Python backends under `backend/`:
   - `zmbc-s3-presign` — the presigned-upload relay. Authentication /
     authorization bypass (the bearer-token gate on write routes), SSRF or

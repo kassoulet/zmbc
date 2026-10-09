@@ -41,7 +41,7 @@ const ROWS: [string, string, string, string][] = [
 
 afterEach(() => vi.unstubAllGlobals());
 
-describe('P3 catalog reads', () => {
+describe('catalog reads', () => {
   it('?all=1 lists everything public in one query, without COUNT', async () => {
     const w = world(ROWS);
     const body = (await (await w.get('?all=1&limit=1&offset=1')).json()) as any;
@@ -62,9 +62,9 @@ describe('P3 catalog reads', () => {
     const w = world(ROWS);
     const ids = async (q: string) => ((await (await w.get(q)).json()) as any).entries.map((e: any) => e.id);
     expect(await ids('?id=a-0001&limit=1')).toEqual(['a-0001']);
-    // R1: a repeated param answers its FIRST value, the one the cache key holds.
+    // A repeated param answers its FIRST value, the one the cache key holds.
     expect(await ids('?id=a-0001&id=b-0002&limit=1')).toEqual(['a-0001']);
-    expect(await ids('?id=c-0003&limit=1')).toEqual([]); // unlisted: exact key only (S10)
+    expect(await ids('?id=c-0003&limit=1')).toEqual([]); // unlisted: exact key only
     const plan = w.db
       .prepare("EXPLAIN QUERY PLAN SELECT * FROM catalog_public WHERE id = ? AND (visibility IS NULL OR visibility = 'public')")
       .all('a-0001')

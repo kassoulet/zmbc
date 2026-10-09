@@ -486,7 +486,7 @@ describe("Layout", () => {
 });
 
 // ═══════════════════════════════════════════════════════════════════════
-// Audio timeline diagnostics rows (audio-gap attribution — see OPUS.md)
+// Audio timeline diagnostics rows (audio-gap attribution)
 // ═══════════════════════════════════════════════════════════════════════
 
 describe("audioTimelineRows", () => {

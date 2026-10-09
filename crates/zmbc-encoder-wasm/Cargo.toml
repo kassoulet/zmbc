@@ -29,7 +29,7 @@ default-target = "wasm32-unknown-unknown"
 
 # Excluded from the root workspace (see root Cargo.toml `exclude`), so this
 # manifest is its own root and the root `[profile.release]` does not reach it
-#. Mirror it here; keep the two in sync.
+# Mirror it here; keep the two in sync.
 [profile.release]
 lto = true
 codegen-units = 1

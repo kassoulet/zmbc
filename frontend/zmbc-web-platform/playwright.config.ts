@@ -17,9 +17,9 @@ export default defineConfig({
   testMatch: "**/*.spec.ts",
   // The three measurement specs (audio-boundary-glitch,
   // backward-scrub-latency, decoded-residency) load real captures from the
-  // gitignored lowres-platform catalog media dir (see e2e-helpers.ts
-  // `mediaFixturePath`) — a sibling private repo that is NOT present on a
-  // fresh public zmbc checkout. They still run locally where that dir
+  // gitignored catalog media dir of the operator tooling (see e2e-helpers.ts
+  // `mediaFixturePath`) — not part of this repo, so NOT present on a
+  // fresh zmbc checkout. They still run locally where that dir
   // exists; CI skips them and runs the 9 self-contained specs instead.
   testIgnore: process.env.CI
     ? [

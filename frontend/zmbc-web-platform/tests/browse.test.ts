@@ -103,7 +103,7 @@ beforeEach(() => {
   // restore + applyFilters pass.
   resetBrowsePreferences();
   // Cards render metadata straight from the manifest entry; thumbnails are
-  // <img>/Image loads (no fetch — dropped the HEAD probe). Stub
+  // <img>/Image loads (no fetch — browse cards skip the HEAD probe). Stub
   // fetch so unit tests never touch the network.
   vi.stubGlobal("fetch", vi.fn().mockResolvedValue({ ok: false }));
 });
@@ -496,7 +496,7 @@ describe("multi-group support", () => {
     expect(badges.filter((b) => b === "Fairlight")).toHaveLength(1);
   });
 
-  it("renders a featured entry that has a thumbnail (F-A: TDZ crash blanked browse)", async () => {
+  it("renders a featured entry that has a thumbnail (TDZ crash blanked browse)", async () => {
     loadManifest.mockResolvedValue({
       version: 1,
       entries: [{ url: "feat.zmbc", title: "Featured", featured: true, thumbnail: "feat-thumbgrid.avif" }],
@@ -633,7 +633,7 @@ describe("party and year filtering", () => {
 });
 
 // ═══════════════════════════════════════════════════════════════════
-describe("thumbgrid card display", () => {
+describe("thumbgrid card display (poster first, sheet on demand)", () => {
   // Fixed 8-col grid: 10 GOPs of 100 frames each (1000 total) — the cell
   // count equals the manifest `gopCount`; no layout.json sidecar exists.
   const GOP_COUNT = 10;
@@ -695,7 +695,7 @@ describe("thumbgrid card display", () => {
     expect(poster?.getAttribute("loading")).toBe("lazy");
     expect(poster?.getAttribute("decoding")).toBe("async");
     expect([poster?.getAttribute("width"), poster?.getAttribute("height")]).toEqual(["320", "240"]);
-    expect(thumb.getAttribute("style")).toBeNull(); // no inline url() (F-F)
+    expect(thumb.getAttribute("style")).toBeNull(); // no inline url()
     expect(FakeImage.made).toHaveLength(0);
     expect(fetchMock).not.toHaveBeenCalled();
   });
@@ -960,8 +960,8 @@ describe("XSS safety", () => {
     expect(html).toContain("&lt;script&gt;");
 
     // The edit-button aria-label is set via setAttribute with the RAW title
-    // — HTML-escaping it would double-encode "&" for screen readers
-    // (OPUS-REVIEW finding 9a). An attribute value is inert: it is never
+    // — HTML-escaping it would double-encode "&" for screen readers.
+    // An attribute value is inert: it is never
     // re-parsed as HTML, even though HTML serialization leaves "<" / ">"
     // unescaped inside attribute values. Assert the value round-trips and
     // that the script payload never appears as a parsed element.
@@ -974,7 +974,7 @@ describe("XSS safety", () => {
     expect(scriptOccurrences.length).toBe(1);
   });
 
-  it("escapes non-numeric catalog values in the card + featured meta line (F-I)", async () => {
+  it("escapes non-numeric catalog values in the card + featured meta line", async () => {
     // Manifest fields are typed but never validated: a string width/height
     // passes formatMeta's truthy checks and lands in innerHTML.
     loadManifest.mockResolvedValue({

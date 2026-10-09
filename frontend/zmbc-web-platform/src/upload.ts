@@ -50,7 +50,7 @@ declare const __ZMBC_API_BASE_URL__: string;
 /**
  * How much of a `.zmbc` to read for inspection.
  *
- * Covers the 44-byte header plus the §E.7 at-start ZIDX, whose entries are
+ * Covers the 44-byte header plus the at-start ZIDX index, whose entries are
  * 5 bytes each — 8 MiB holds well over a million GOPs, far past anything real,
  * while staying a rounding error against a multi-gigabyte file. The rest of the
  * file is never read: the upload body streams from the `File` itself.
@@ -97,7 +97,7 @@ interface UploadState {
    *  Null when rendering failed or was skipped (the relay's server-side
    *  grid then stands). */
   thumbgridAvif: Blob | null;
-  /** 320×240 browse-card poster (`<stem>.thumb.avif`, ), rendered
+  /** 320×240 browse-card poster (`<stem>.thumb.avif`), rendered
    *  by the same worker call as `thumbgridAvif`. Null when not rendered. */
   posterAvif: Blob | null;
   /** Blob URL of `thumbgridAvif` kept alive for the on-page transcode
@@ -206,7 +206,7 @@ export async function renderUpload(container: HTMLElement): Promise<void> {
       "ZMBC_S3_UPLOAD_URL (build)": (typeof __ZMBC_S3_UPLOAD_URL__ === "string" ? __ZMBC_S3_UPLOAD_URL__ : "(not set)"),
       "ZMBC_S3_UPLOAD_BUCKET (window)": window.ZMBC_S3_UPLOAD_BUCKET ?? "(not set)",
       "ZMBC_S3_UPLOAD_BUCKET (build)": (typeof __ZMBC_S3_UPLOAD_BUCKET__ === "string" ? __ZMBC_S3_UPLOAD_BUCKET__ : "(not set)"),
-      "ZMBC_S3_UPLOAD_TOKEN": "removed (F-B: was repo var baked into bundle)",
+      "ZMBC_S3_UPLOAD_TOKEN": "removed (was a repo var baked into the bundle)",
       "ZMBC_CDN_BASE_URL (window)": window.ZMBC_CDN_BASE_URL ?? "(not set)",
       "ZMBC_CDN_BASE_URL (build)": (typeof __ZMBC_CDN_BASE_URL__ === "string" ? __ZMBC_CDN_BASE_URL__ : "(not set)"),
       "ZMBC_MEDIA_BASE_URL (window)": window.ZMBC_MEDIA_BASE_URL ?? "(not set)",
@@ -852,7 +852,7 @@ async function handleFile(file: File): Promise<void> {
 
   try {
     // Read only the head. Everything this page needs from a `.zmbc` — the
-    // 44-byte header and the complete §E.7 at-start ZIDX — lives at the front,
+    // 44-byte header and the complete at-start ZIDX index — lives at the front,
     // and the upload body streams straight off `state.file`. Reading the whole
     // file here used to crash the tab on multi-gigabyte uploads: it materialises
     // one contiguous multi-GB ArrayBuffer (over V8's per-buffer cap) and then
@@ -1240,7 +1240,7 @@ function renderGopTable(stats: GopStatsResult): void {
     // Capture the PREVIOUS values into locals BEFORE the prev* reassignment
     // below — otherwise both sides of the arrow render the current GOP's
     // values ("fmt: PAL8 → PAL8"). Change detection above reads the real
-    // prev values, so only the message was wrong (OPUS-REVIEW finding 4).
+    // prev values, so only the message was wrong.
     const prevPfLabel = prevPf !== null ? gopPixelLabel(prevPf) : null;
     const prevDims = prevW !== null && prevH !== null ? `${prevW}×${prevH}` : null;
 
@@ -1501,7 +1501,7 @@ function finishAviTranscode(
   state.bytes = zmbcBytes;
   state.file = new File([zmbcBytes as BlobPart], zmbcFileName, { type: "application/octet-stream" });
 
-  // client thumbgrid: the encode worker rendered the real-AVIF per-GOP
+  // Client thumbgrid: the encode worker rendered the real-AVIF per-GOP
   // contact sheet (Rust ravif — no canvas-AVIF dependency) before posting
   // the result, so the upload ships it alongside the .zmbc and the studio
   // (metadata page) has thumbnails the moment it loads — no server-side
@@ -1536,7 +1536,7 @@ function finishAviTranscode(
   if (abortSignal?.aborted) return;
   if (!document.getElementById("upload-progress-section")) return;
 
-  // Show the download result card
+  // Show the download result card (download-only mode)
   showTranscodeResult(zmbcBytes, zmbcFileName, abortSignal);
 }
 
@@ -1569,8 +1569,8 @@ async function startUpload(): Promise<void> {
   if (!state.file || state.uploading || state.result === "done") return;
 
   // Require a session for a Worker upload. The local-dev relay (no API base)
-  // has its own token and never sees the user's session (F-G), and without
-  // a Worker there is no server to sign in against (F3: no client-side
+  // has its own token and never sees the user's session, and without
+  // a Worker there is no server to sign in against (and no client-side
   // token to fake one with either).
   const uploadContent = document.getElementById("upload-content")!;
   if (apiBase() && !(await requireAuth(uploadContent, "upload videos"))) return;
@@ -1592,7 +1592,7 @@ async function startUpload(): Promise<void> {
   resultSection.hidden = true;
 
   try {
-    // Prod: the Worker is the only API (W18) — presign, direct R2 PUT,
+    // Prod: the Worker is the only API — presign, direct R2 PUT,
     // upload-complete. The presigned-POST relay is the local dev stack.
     const api = apiBase();
     if (api) await uploadViaWorker(api);
@@ -1616,7 +1616,7 @@ async function startUpload(): Promise<void> {
 
 // ── S3 Upload (Presigned POST) ────────────────────────────────────────
 
-/** POST JSON to a Worker endpoint with the session cookie (F3); throws on
+/** POST JSON to a Worker endpoint with the session cookie; throws on
  *  non-2xx. */
 async function workerPost<T>(url: string, body: unknown): Promise<T> {
   const resp = await apiFetch(url, {
@@ -1704,7 +1704,7 @@ async function uploadViaWorker(api: string): Promise<void> {
       console.warn("[upload] Thumbgrid upload failed (non-fatal):", e.message);
     }
   }
-  // the browse-card poster rides the same pending grant;
+  // The browse-card poster rides the same pending grant;
   // upload-complete publishes it next to the grid.
   const poster = state.posterAvif;
   if (poster) {
@@ -1783,7 +1783,7 @@ async function uploadToS3(): Promise<void> {
 
   try {
     // The dev relay authenticates with its own PRESIGN_API_TOKEN, never the
-    // user's session (F-G): no credentials go to it.
+    // user's session: no credentials go to it.
     dbg("[upload] Requesting presigned POST token…");
     const resp = await fetch(uploadUrl, {
       method: "POST",
@@ -2466,7 +2466,7 @@ async function renderThumbgridForUpload(): Promise<Blob | null> {
   });
 }
 
-// ── Transcode Result (Download-only mode, ) ─────────────────────
+// ── Transcode Result (Download-only mode) ────────────────────────────
 
 /** Show the transcode download result card after AVI encoding completes. */
 function showTranscodeResult(

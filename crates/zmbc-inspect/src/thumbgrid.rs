@@ -18,7 +18,7 @@
 //!   pictures"), always ending on the final GOP's keyframe. The web player
 //!   recomputes the same stride from the manifest `gopCount` — no sidecar.
 //!
-//! The same keyframe RGBA buffers are what PDQ screening will hash
+//! The same keyframe RGBA buffers are what a PDQ perceptual-hash screening pass would hash
 //! (this subcommand is the reference extractor); this CLI keeps them
 //! transient (grid only) and never stores raw frames.
 
@@ -75,7 +75,7 @@ fn grid_cell_count(gop_count: u32) -> u32 {
 /// every Nth beyond — see [`grid_stride`]).
 ///
 /// `poster` = `(path, gop)`: also write the browse-card poster
-/// (`<stem>.thumb.avif`, ) — GOP `gop`'s keyframe (clamped to the
+/// (`<stem>.thumb.avif`) — GOP `gop`'s keyframe (clamped to the
 /// last GOP) stretched to the fixed 4:3 [`POSTER_W`]×[`POSTER_H`]. The
 /// keyframe is already decoded for the grid, so it costs one small encode.
 pub(crate) fn run_thumbgrid(
@@ -99,7 +99,7 @@ pub(crate) fn run_thumbgrid(
     {
         let ContainerBlock::Gop(g) = block;
 
-        // keyframe early-stop: decompress only [0..keyframe_decompressed].
+        // Keyframe early-stop: decompress only [0..keyframe_decompressed].
         let prefix = decompress_prefix(
             &g.video.gop_video_payload,
             header.compression,
@@ -116,7 +116,7 @@ pub(crate) fn run_thumbgrid(
         }
 
         // Decode exactly the keyframe (n_minus_one = 0 → one frame).
-        // /honor the GOP's own pixel format when the file
+        // Honor the GOP's own pixel format when the file
         // carries per-GOP formats (the header holds the greedy max).
         let gop_pf = g
             .gop_pixel_format
@@ -129,7 +129,7 @@ pub(crate) fn run_thumbgrid(
             .map_err(|e| format!("decode keyframe GOP #{gop_index}: {e}"))?
             .ok_or_else(|| format!("GOP #{gop_index}: empty keyframe"))?;
 
-        // stretch the keyframe to the fixed cell (160×120 = 4:3) so
+        // Stretch the keyframe to the fixed cell (160×120 = 4:3) so
         // cells always fill the browse-card box — see render.rs.
         let cell = crate::render::stretch_to_cell(
             &df.pixels,
@@ -237,7 +237,7 @@ pub(crate) fn run_thumbgrid(
     Ok(())
 }
 
-/// card poster: the keyframe stretched to the fixed 4:3 poster size.
+/// Card poster: the keyframe stretched to the fixed 4:3 poster size.
 fn poster_pixels(df: &zmbc_core::DecodedFrame) -> Vec<u8> {
     crate::render::stretch_to_cell(
         &df.pixels,
@@ -334,7 +334,7 @@ mod tests {
         let mut buf = Vec::new();
         write_chunk(&mut buf, b"ZMBC", &header_content).unwrap();
 
-        // §E.7 at-start ZIDX: u32 count + 5-byte entries.
+        // At-start ZIDX: u32 count + 5-byte entries.
         let mut zidx_content = Vec::with_capacity(
             ZIDX_AT_START_COUNT_SIZE + gop_count as usize * INDEX_ENTRY_SIZE_AT_START,
         );

@@ -1,6 +1,6 @@
 ## Summary
 
-What this PR does and why. Reference the relevant § ID / tracking issue where
+What this PR does and why. Reference the tracking issue where
 applicable (see `CONTRIBUTING.md` — non-trivial changes should have a tracking
 issue first).
 

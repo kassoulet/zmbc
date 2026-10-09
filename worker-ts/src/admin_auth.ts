@@ -1,5 +1,5 @@
 // Shared admin gate for routes outside admin.ts (e.g. /api/process).
-// W7: the admin role is read from the users table, never from the JWT claim.
+// The admin role is read from the users table, never from the JWT claim.
 
 import { Env } from './utils';
 import { authenticate } from './auth';

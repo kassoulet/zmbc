@@ -1,7 +1,10 @@
-# ZMBC Video Platform — Production Deployment
+# Self-hosted production example (nginx + object store)
 
-This directory contains example production-grade deployment configuration
-for the ZMBC Video Platform web player.
+**Community example, not built or tested by CI.** The supported deployment is
+Cloudflare — the `worker-ts/` API plus the static SPA on Pages, deployed by
+`.github/workflows/deploy-worker.yml` and `deploy-web-platform.yml`; see
+[`docs/DOWNSTREAM.md`](../../../docs/DOWNSTREAM.md) §5.3. This directory is for
+people who would rather serve the read-only SPA from their own nginx.
 
 ## Architecture
 
@@ -23,13 +26,11 @@ for the ZMBC Video Platform web player.
                     └─────────────────────────┘
 ```
 
-> **This is one of two supported topologies.** It puts a reverse proxy in front
-> of the object store, so media is same-origin and no CORS is involved. The
-> alternative is a **static host** — publish `frontend/zmbc-web-platform/dist` to
-> Cloudflare Pages / Vercel / Netlify / S3 website hosting, set
-> `ZMBC_MEDIA_BASE_URL` to the bucket's public URL, and let the browser read
-> media directly (requires bucket CORS). Neither is deprecated; see
-> `docs/DOWNSTREAM.md` §5.
+> It puts a reverse proxy in front of the object store, so media is
+> same-origin and no CORS is involved. The alternative is a static host
+> (Cloudflare Pages / Vercel / Netlify / S3 website hosting) with
+> `ZMBC_MEDIA_BASE_URL` set to the bucket's public URL and bucket CORS
+> configured — see `docs/DOWNSTREAM.md` §5.
 
 **Components:**
 - **nginx** — serves the built web player SPA, proxies media requests to S3,
@@ -48,56 +49,9 @@ cp .env.example .env
 docker compose up -d
 ```
 
-## Cloudflare Pages — static-host deployment (no server)
-
-This is the other supported prod topology and the one the upstream
-`lowres.stream` instance uses: **Cloudflare Pages** serves the static SPA,
-**Cloudflare R2** (with a public custom domain) serves the media. No nginx,
-no TLS termination to operate. See `docs/DOWNSTREAM.md` §5.3 for the full
-theory.
-
-> **Dev vs prod.** Local development (`scripts/dev/up.sh`) is
-> completely separate: it launches RustFS + the farm + the presign relay +
-> the Vite dev server on localhost and never touches Cloudflare. The config
-> below exists only for the prod publish.
-
-### Continuous deployment
-
-`.github/workflows/deploy-web-platform.yml` builds the WASM decoder + encoder
-and the SPA, then publishes `frontend/zmbc-web-platform/dist` with the
-`cloudflare/wrangler-action`. It is **opt-in**: the job is skipped entirely
-unless the repo defines the `PAGES_PROJECT` variable, and it triggers on push
-to `main` (or manual `workflow_dispatch`).
-
-### One-time setup — GitHub repo settings
-
-The workflow reads configuration from **Settings → Secrets and variables →
-Actions** (not from a local `.env`); `examples/self-host/prod/cloudflare.env.example`
-is a reference card for the exact names. Everything is scoped to the repo:
-
-| Type | Name | Value |
-|---|---|---|
-| Variable | `PAGES_PROJECT` | existing Cloudflare Pages project name — **enables the workflow** |
-| Variable | `ZMBC_MEDIA_BASE_URL` | public URL of the media bucket, e.g. `https://media.lowres.stream` — required (build fails if unset) |
-| Variable | `ZMBC_CDN_BASE_URL` | optional; defaults to `ZMBC_MEDIA_BASE_URL` |
-| Variable | `VITE_SITE_TITLE` | optional; site branding |
-| Secret | `CLOUDFLARE_API_TOKEN` | token with "Cloudflare Pages: Edit" permission |
-| Secret | `CLOUDFLARE_ACCOUNT_ID` | account the Pages project belongs to |
-
-### Prerequisites on the bucket (R2)
-
-- Attach a **public custom domain** to the R2 bucket (`r2.cloudflarestorage.com`
-  is the credentialed API endpoint, not the browser URL) and hand that URL to
-  `ZMBC_MEDIA_BASE_URL`.
-- CORS allowing the site origin with `ExposeHeaders` including
-  `Content-Range`, `Content-Length` **and** `Accept-Ranges` — omit any and
-  seeking breaks silently (§4.2 in `docs/DOWNSTREAM.md`).
-
-### First-deployment policy
-
-The build bakes `ZMBC_DISABLE_UPLOAD=1` + `ZMBC_DISABLE_STUDIO=1` in: the
-public site is **read-only**. Catalog edits happen only through the local
-operator's catalog-admin application, which holds the S3 credentials.
+The site is **read-only**: build with `ZMBC_DISABLE_UPLOAD=1` and
+`ZMBC_DISABLE_STUDIO=1`. `cloudflare.env.example` lists the variable names the
+Cloudflare Pages workflow reads, for reference.
 
 ## SSL / TLS
 

@@ -74,7 +74,7 @@ function fakeGlobals(opts: {
 }
 
 describe("splitOpusPackets", () => {
-  it("splits the concatenated payload by the §6.35 length table", () => {
+  it("splits the concatenated payload by the Opus packet length table", () => {
     const payload = Uint8Array.from([1, 2, 3, 4, 5, 6]);
     const parts = splitOpusPackets(payload, [1, 2, 3]);
     expect(parts.map((p) => [...p])).toEqual([[1], [2, 3], [4, 5, 6]]);
@@ -141,7 +141,7 @@ describe("fitPlanar", () => {
   });
 
   it("pads a short stream with silence rather than shifting the next GOP", () => {
-    // A hole here is exactly the defect class OPUS.md investigated: sizing to
+    // A hole here is exactly the audio-gap defect class: sizing to
     // the actual PCM instead of the slot leaves a gap at the NEXT boundary.
     const out = fitPlanar(1, 0, 5, [[chunk(1, 2)]]);
     expect([...out]).toEqual([1, 2, 0, 0, 0]);
@@ -208,7 +208,7 @@ describe("WebCodecsOpusDecoder", () => {
     expect(seen.every((c) => c.duration === 20000)).toBe(true);
   });
 
-  it("returns planar f32 sized to the GOP's R.8 span", async () => {
+  it("returns planar f32 sized to the GOP's timeline span", async () => {
     const dec = new WebCodecsOpusDecoder(fakeGlobals());
     const pcm = await dec.decodeGop(gop());
     expect(pcm).toBeInstanceOf(Float32Array);
@@ -240,7 +240,7 @@ describe("WebCodecsOpusDecoder", () => {
     await expect(dec.decodeGop(gop())).rejects.toThrow("bad packet");
   });
 
-  it("rejects a GOP declaring more than 2 channels before configuring (D9)", async () => {
+  it("rejects a GOP declaring more than 2 channels before configuring", async () => {
     const seen: any[] = [];
     const dec = new WebCodecsOpusDecoder(fakeGlobals({ seen }));
     await expect(dec.decodeGop(gop({ channels: 255 }))).rejects.toThrow(/255 channels/);
@@ -265,8 +265,8 @@ describe("WebCodecsOpusDecoder", () => {
   // handler became re-entrant the moment audio decoding stopped being
   // synchronous: `openGopStream` suspends inside `readAudio`, and the
   // audio-only prefetch (`decodeGopAudioOnly`, which now runs at every
-  // boundary — Task 7 deleted the decode-ahead pixel ceiling that used to
-  // gate it) starts decoding on the *same* instance while it is suspended.
+  // boundary — the decode-ahead pixel ceiling that used to gate it was
+  // deleted) starts decoding on the *same* instance while it is suspended.
   //
   // `AudioDecoder` is one stateful object and the collector arrays are
   // per-instance, so the second call reconfigures the decoder and swaps the

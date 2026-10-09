@@ -1,8 +1,9 @@
--- D1 schema for zmbc catalog
--- Mirrors the local SQLite schema from catalog-sync/db.py
+-- D1 schema for the zmbc catalog
+-- The operator tooling (not part of this repo) keeps a local SQLite mirror
+-- with the same schema.
 -- Reference + local schema: worker-ts/migrations/0000_baseline.sql + every
 -- later migration, in order (enforced by worker-ts migrations.test.ts). D1 is
--- only ever changed through `wrangler d1 migrations apply` (S18) — never run
+-- only ever changed through `wrangler d1 migrations apply` — never run
 -- this file against an existing database: CREATE TABLE IF NOT EXISTS never
 -- adds a column. A schema change = a new migration + the same edit here.
 
@@ -15,7 +16,7 @@ CREATE TABLE IF NOT EXISTS users (
     admin         INTEGER NOT NULL DEFAULT 0,
     created_at    INTEGER NOT NULL,
     updated_at    INTEGER NOT NULL,
-    token_version INTEGER NOT NULL DEFAULT 0  -- JWT `tv`; logout bumps it (S14)
+    token_version INTEGER NOT NULL DEFAULT 0  -- JWT `tv`; logout bumps it
 );
 
 -- Users are identified by their username: unique, case-insensitively.
@@ -44,7 +45,7 @@ CREATE TABLE IF NOT EXISTS catalog (
     moderated        INTEGER NOT NULL DEFAULT 0,  -- 1 = server-verified (Worker validated)
     catalog_version  INTEGER NOT NULL DEFAULT 1,
     owner_id         TEXT REFERENCES users(user_id),  -- User who uploaded/owns this video
-    hidden           INTEGER NOT NULL DEFAULT 0  -- admin visibility ceiling (S11): 1 = max unlisted, 2 = private; owners cannot change it
+    hidden           INTEGER NOT NULL DEFAULT 0  -- admin visibility ceiling: 1 = max unlisted, 2 = private; owners cannot change it
 );
 
 -- Manifest-facing metadata: one row per video, CASCADE-deleted with catalog row
@@ -84,7 +85,7 @@ CREATE INDEX IF NOT EXISTS idx_catalog_meta_pouet_id ON catalog_meta(pouet_id);
 CREATE INDEX IF NOT EXISTS idx_catalog_meta_visibility ON catalog_meta(visibility);
 CREATE INDEX IF NOT EXISTS idx_catalog_meta_featured ON catalog_meta(featured);
 CREATE INDEX IF NOT EXISTS idx_catalog_meta_version ON catalog_meta(catalog_version);
-CREATE INDEX IF NOT EXISTS idx_catalog_meta_id ON catalog_meta(id);  -- `?id=` lookup (P3, migration 0005)
+CREATE INDEX IF NOT EXISTS idx_catalog_meta_id ON catalog_meta(id);  -- `?id=` lookup (migration 0005)
 
 -- Trigger to maintain catalog_version on catalog_meta changes
 CREATE TRIGGER IF NOT EXISTS trg_catalog_meta_version
@@ -113,7 +114,7 @@ CREATE TABLE IF NOT EXISTS rate_limits (
     PRIMARY KEY (user_id, action, window_start)
 );
 
--- Pending upload grants (W3/W5, 2026-09-28): one row per presign issued by
+-- Pending upload grants: one row per presign issued by
 -- /api/presign-upload. upload-complete requires an unconsumed, unexpired
 -- grant for the exact key before it will catalogue anything, so an upload
 -- can only ever be finalised for a key the granter issued to that user.
@@ -126,7 +127,7 @@ CREATE TABLE IF NOT EXISTS pending_uploads (
 );
 CREATE INDEX IF NOT EXISTS idx_pending_uploads_expiry ON pending_uploads(expires_at);
 
--- Moderation tombstones (W8, 2026-09-28): deleted keys are recorded here so
+-- Moderation tombstones: deleted keys are recorded here so
 -- upload-complete can refuse to re-catalogue removed content.
 CREATE TABLE IF NOT EXISTS moderation_tombstones (
     object_key TEXT PRIMARY KEY,
@@ -172,7 +173,7 @@ SELECT
     m.rank_status,
     m.popularity,
     m.featured,
-    -- S11: hidden = 1 caps the effective visibility at unlisted.
+    -- hidden = 1 caps the effective visibility at unlisted.
     CASE WHEN c.hidden = 1 AND (m.visibility IS NULL OR m.visibility = 'public')
          THEN 'unlisted' ELSE m.visibility END AS visibility,
     m.uploader,

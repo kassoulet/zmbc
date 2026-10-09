@@ -3,7 +3,7 @@
  *
  * The upload page must be able to inspect a multi-gigabyte file without reading
  * it into memory, which works only because everything it needs — the header and
- * the complete §E.7 at-start ZIDX — lives at the front of the file. These tests
+ * the complete at-start ZIDX index — lives at the front of the file. These tests
  * pin that: the same buffer truncated to a head slice must still report every
  * GOP's size and frame count, and must not silently under-report totals the way
  * deriving them from a partial lead-in walk would.
@@ -46,7 +46,7 @@ function buildZmbc(gops: GopSpec[], opts: { width?: number; height?: number } = 
   buf[12 + 27] = 0; // flags: no per-GOP blocks
   buf[12 + 29] = gops.length & 0xff;
 
-  // ── ZIDX chunk (at-start, §E.7) ──
+  // ── ZIDX chunk (at-start) ──
   let p = HEADER_CHUNK;
   buf.set([0x5a, 0x49, 0x44, 0x58], p); // "ZIDX"
   dv.setUint32(p + 4, zidxContent, true);

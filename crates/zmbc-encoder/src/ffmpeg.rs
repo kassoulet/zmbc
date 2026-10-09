@@ -22,7 +22,7 @@ pub(crate) struct VideoProbe {
     /// Exact video frame count when the source reports one: ffprobe's
     /// `stream=nb_frames` for the ffmpeg path, the header-only chunk
     /// count for native ZMBV AVIs. `None` when unavailable — the
-    /// duration×fps estimate is used then. Feeds the §E.7 ZIDX
+    /// duration×fps estimate is used then. Feeds the at-start ZIDX
     /// reservation, which sizes the index from the GOP layout
     /// (`div_ceil(frames, interval)`) instead of a per-frame worst case.
     pub(crate) frame_count: Option<u64>,
@@ -104,7 +104,7 @@ pub(crate) fn ffprobe_video(video_path: &str) -> Result<VideoProbe, String> {
         .as_str();
     // Format fields: duration / bit_rate / format_name.
     // Populated by the second `-show_entries format=...` clause in the
-    // ffprobe invocation above. The originals (and pre-O.9b versions)
+    // ffprobe invocation above. Earlier versions
     // only parsed stream= and discarded the format= fields; the HTML
     // report's `InputStats` needs all three to fill the input section.
     let duration_str = fields.get("duration").map(String::as_str).unwrap_or("");
@@ -131,7 +131,7 @@ pub(crate) fn ffprobe_video(video_path: &str) -> Result<VideoProbe, String> {
     // above. All three are defensive: ffprobe's `-show_entries format=...`
     // returns blank for sources that don't report a value, so we fall
     // back to `None` / `0.0` rather than erroring the whole probe.
-    // §E.7: ffprobe's `stream=nb_frames` (video stream) is the exact frame
+    // ffprobe's `stream=nb_frames` (video stream) is the exact frame
     // count for containers that store it (AVI/MKV). Sources that don't
     // (MPEG-TS, NUT, cues-less live captures → `N/A`) get a second ffprobe
     // pass with `-count_frames`, which decodes the stream and reports the
@@ -176,7 +176,7 @@ pub(crate) fn ffprobe_video(video_path: &str) -> Result<VideoProbe, String> {
 }
 
 /// Force-count video frames via `ffprobe -count_frames` (a decode pass),
-/// reported as `stream=nb_read_frames`. This is the §E.7 fallback for
+/// reported as `stream=nb_read_frames`. This is the frame-count fallback for
 /// sources that do not store a frame count (`stream=nb_frames` absent or
 /// `N/A` — MPEG-TS, NUT, cues-less live captures): decoding the whole
 /// video stream yields an exact count, so the ZIDX reservation stays exact

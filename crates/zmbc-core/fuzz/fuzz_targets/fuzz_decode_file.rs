@@ -124,7 +124,7 @@ fn audio(h: &ZmbcHeader, g: &GopBlock, start: u32) {
             let _ = fit.trim(table, ch);
             let _ = gop_frame_spans(start.into(), g.frame_count, h.framerate, 48_000, ch);
         }
-        // pack's R.8 split of decoded PCM (the FLAC decode lives in
+        // pack's rational-framerate split of decoded PCM (the FLAC decode lives in
         // zmbc-encoder; ≥ 1 byte per sample, so bytes bound the count).
         None => {
             let _ = compute_pcm_frame_offsets(pcm.len() / ch, h.framerate, h.audio_sample_rate);

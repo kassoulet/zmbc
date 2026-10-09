@@ -6,7 +6,7 @@
 //! 1. **Header chunk** — first fourcc chunk must be `"ZMBC"`, content
 //!    length must cover `HEADER_SIZE - 4`, and `ZmbcHeader::read`
 //!    hard-rejects unknown magic/version/enums and reserved flag bits.
-//! 2. **ZIDX walk** — `ZmbcIndex::parse_from_start` reads the §E.7
+//! 2. **ZIDX walk** — `ZmbcIndex::parse_from_start` reads the
 //!    at-start ZIDX chunk right after the header and verifies its CRC-32C,
 //!    entry-count sanity (vs. header `gop_count`), and zero-size entries.
 //!    A missing / corrupt index is itself a reject case.
@@ -59,7 +59,7 @@ pub(crate) fn run_validate(input: &str, verbose: bool) -> Result<(), String> {
         ZmbcHeader::read(&mut Cursor::new(&full_hdr)).map_err(|e| format!("bad header: {e}"))?;
 
     // ── 2. ZIDX walk ─────────────────────────────────────────────────
-    // §E.7: the index always sits right after the ZMBC header chunk. The
+    // The index always sits right after the ZMBC header chunk. The
     // parse verifies the chunk CRC and rejects zero-size /
     // mismatched-partition entries. A missing index is a reject case.
     // Passing 0 as declared_frames intentionally selects the
@@ -83,7 +83,7 @@ pub(crate) fn run_validate(input: &str, verbose: bool) -> Result<(), String> {
     }
 
     // ── 3. First-GOP CRC spot-check ──────────────────────────────────
-    // §E.7 at-start files place the ZIDX chunk right after the header, so
+    // At-start files place the ZIDX chunk right after the header, so
     // the walk starts at the index's gop_base; legacy files may have a
     // leading META chunk. Skip non-GOP chunks until the
     // first `GOP\0` is found.
@@ -97,7 +97,7 @@ pub(crate) fn run_validate(input: &str, verbose: bool) -> Result<(), String> {
             break payload;
         }
         // Skip META / ZIDX / unknown leading chunks — resilient to the
-        // §E.7 at-start index and future metadata-like chunks.
+        // at-start index and future metadata-like chunks.
     };
     // `read_chunk` above already verified the stored CRC-32C against the
     // payload (it returns ChunkCrcMismatch on corruption), so the first-GOP
@@ -217,7 +217,7 @@ mod tests {
         let mut buf = Vec::new();
         write_chunk(&mut buf, b"ZMBC", &header_content).unwrap();
 
-        // §E.7 at-start ZIDX: u32 count + 5-byte entries.
+        // At-start ZIDX: u32 count + 5-byte entries.
         let mut zidx_content =
             Vec::with_capacity(ZIDX_AT_START_COUNT_SIZE + n_gops * INDEX_ENTRY_SIZE_AT_START);
         zidx_content.extend_from_slice(&(n_gops as u32).to_le_bytes());
@@ -254,7 +254,7 @@ mod tests {
 
     #[test]
     fn validate_accepts_meta_chunk_after_gops() {
-        // §E.7: the META chunk is **appended after the GOP stream** (the
+        // The META chunk is **appended after the GOP stream** (the
         // at-start ZIDX gives the GOP stream end from the Σ of entry
         // sizes), so the validator must accept a trailing META chunk and
         // still spot-check the first GOP.

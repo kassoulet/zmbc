@@ -3,7 +3,7 @@
 // Returns catalog entries from the `catalog_public` view.
 // Query params:
 // - `all` — "1": the whole listing (up to ALL_CAP rows) in ONE request with
-//   no COUNT (P3); `limit`/`offset` are ignored and `total` = entries.length
+//   no COUNT; `limit`/`offset` are ignored and `total` = entries.length
 // - `limit` (default 50, max 200)
 // - `offset` (default 0)
 // - `id` — exact stable video id (`#/watch?id=`); public only, like listings
@@ -19,7 +19,7 @@ import { Env, jsonResponse, getClientIP, checkCatalogRateLimit } from './utils';
 
 const DEFAULT_LIMIT = 50;
 const MAX_LIMIT = 200;
-// P3: `?all=1` row cap. A full response (entries.length === ALL_CAP) means
+// `?all=1` row cap. A full response (entries.length === ALL_CAP) means
 // there may be more: the client pages the rest with limit/offset.
 const ALL_CAP = 5000;
 // D1 caps LIKE/GLOB patterns at 50 bytes ("pattern too complex" past that).
@@ -98,7 +98,7 @@ function parseOptionalNumber(s: string | null): number | undefined {
   return isNaN(n) ? undefined : n;
 }
 
-/** Edge cache for the public catalog (S12/P3): the response never depends
+/** Edge cache for the public catalog: the response never depends
  *  on the caller (no Authorization, no cookies are read), so a hit costs no
  *  D1 read and no rate-limit token. Edits show up within CACHE_SECS at the
  *  edge plus CACHE_SECS in the browser. Absent outside the Workers runtime. */
@@ -153,7 +153,7 @@ export async function getCatalog(req: Request, env: Env): Promise<Response> {
     CACHE_PARAMS.flatMap((p) => { const v = url.searchParams.get(p); return v === null ? [] : [[p, v]]; }),
   );
 
-  // S20: validate numeric query params — parseInt returns NaN for 'abc',
+  // Validate numeric query params — parseInt returns NaN for 'abc',
   // which would bind as NaN and break the query.
   const rawLimit = params.limit || String(DEFAULT_LIMIT);
   const rawOffset = params.offset || '0';
@@ -223,7 +223,7 @@ export async function getCatalog(req: Request, env: Env): Promise<Response> {
     whereParts.push('featured = 1');
   }
 
-  // S10: listings show public videos only. "Unlisted" means reachable by
+  // Listings show public videos only. "Unlisted" means reachable by
   // its exact key, never listed — so it is returned only for `?key=`. The
   // client-supplied `visibility` param is no longer honoured.
   whereParts.push(params.key ? "(visibility IS NULL OR visibility IN ('public', 'unlisted'))"
@@ -231,9 +231,9 @@ export async function getCatalog(req: Request, env: Env): Promise<Response> {
 
   const whereClause = whereParts.length > 0 ? ` WHERE ${whereParts.join(' AND ')}` : '';
 
-  // ONE round trip (S12); MAX(catalog_version) is served by
+  // ONE round trip; MAX(catalog_version) is served by
   // idx_catalog_meta_version (migration 0003). `all` skips the COUNT and the
-  // OFFSET (P3): a browse load is one query instead of three per 200 rows.
+  // OFFSET: a browse load is one query instead of three per 200 rows.
   const all = params.all === '1';
   const pageStmt = db
     .prepare(`SELECT * FROM catalog_public${whereClause} ORDER BY last_modified DESC LIMIT ? OFFSET ?`)

@@ -25,7 +25,7 @@ Shell and Python helpers for working with the ZMBC pipeline.
 
 | Script | Does |
 |---|---|
-| `check-doc-drift.sh` | Wire-format constants in the Rust sources must appear in `docs/FORMAT.md` / `ARCHITECTURE.md` / `ROADMAP.md`; also fails on any `zmbc-encoder pack` reference (the subcommand is `encode`) |
+| `check-doc-drift.sh` | Wire-format constants in the Rust sources must appear in `docs/FORMAT.md` / `docs/ARCHITECTURE.md`; also fails on any `zmbc-encoder pack` reference (the subcommand is `encode`) |
 | `check-mermaid.sh` | Mermaid diagrams must render on GitHub (contiguous `packet-beta` ranges, valid types) |
 | `check-element-ids.sh` | Every `getElementById("…")` has a matching `id=` in the same file's template |
 | `large-fixture-guard.sh` | Pre-push hook: reject files > 50 MiB |
@@ -36,7 +36,7 @@ Shell and Python helpers for working with the ZMBC pipeline.
 |---|---|
 | `zmbv-gen-fixtures.sh` | Regenerate the synthetic test fixtures (`testsrc`, `testsrc2`, `mandelbrot`, `vfr-*`) from lavfi patterns |
 | `clear.sh` | Remove local dev junk (`node_modules`, `.venv`, `target/`, wasm `pkg*`, caches; `--data` also clears farm/benchmark data) |
-| [`local/`](local/) | Personal benchmarking scripts: `zmbv-benchmark.sh`, `zmbv-historical-benchmark.sh`, `gen_bench_gops.sh`, `_regenerate_history.py` |
+| [`bench/`](bench/) | Benchmarking scripts: `zmbv-benchmark.sh`, `zmbv-historical-benchmark.sh`, `gen_bench_gops.sh` |
 
 ## Catalog stress testing (browse grid at scale)
 
@@ -47,7 +47,7 @@ thumbgrid AVIF (same bytes, new key) while keeping the `.zmbc` video URL
 unchanged. [`dev/measure-browse-memory.mjs`](dev/measure-browse-memory.mjs)
 drives headless Chrome (via the frontend's playwright-core) and reports
 JS heap / DOM nodes / renderer RSS per scale — the numbers that motivated
-paging for the browse grid (see docs/MEMORY.md "Catalog Scale Stress Test").
+paging for the browse grid (see `docs/PERF.md`, "Memory baselines").
 
 ```bash
 # Requires the local stack: scripts/dev/up.sh (or at least RustFS

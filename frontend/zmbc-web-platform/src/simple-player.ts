@@ -86,7 +86,7 @@ export class Player {
   //
   // The Web Audio timeline, the pending-PCM queue, the startup gate and the
   // hidden-tab keep-alive all live in the shared `AudioTimeline` — they were
-  // duplicated byte-for-byte with watch.ts (OPUS-REVIEW.md R1). Frame
+  // duplicated byte-for-byte with watch.ts. Frame
   // rendering and its serialisation stay here: this view chains onto
   // `pendingShowFrame`, watch.ts guards with `_decodingFrame`, and merging
   // those silently would be a re-entrancy bug neither player had.
@@ -176,8 +176,7 @@ export class Player {
   private _presentPending = false;
 
   /** Whether the details overlay is visible. */
-  /** F1 overlay — visibility + data plumbing live in the shared controller
-   *  (OPUS-REVIEW.md R1, presentation half). */
+  /** F1 overlay — visibility + data plumbing live in the shared controller. */
   private overlay!: DetailsOverlayController;
 
   /** Console profile + rolling performance summary — see the watch view's
@@ -617,7 +616,7 @@ export class Player {
       this.startPlayLoop();
     } else {
       // Suspend the AudioContext so a paused video doesn't keep playing out
-      // up to a full GOP of audio. See OPUS-REVIEW finding 3.
+      // up to a full GOP of audio.
       this.timeline.stopBackground();
       this.audio.pause();
       this.timeline.releaseGate();
@@ -836,10 +835,10 @@ export class Player {
     if (!this.header) return;
 
     try {
-      // ROADMAP use `decodeFrameAt()` to receive the per-GOP dims
+      // Use `decodeFrameAt()` to receive the per-GOP dims
       // alongside the pixel buffer, so the WebGL texture + canvas can
       // resize when the underlying container's GOPs carry different
-      // dimensions (multi-res files per ROADMAP §6.34). `decodeFrame`
+      // dimensions (multi-res files with per-GOP dimensions). `decodeFrame`
       // (Promise<Uint8Array>) remains in the API but only returns the
       // pixel buffer — single-res callers can keep using it.
       const t0 = performance.now();
@@ -863,7 +862,7 @@ export class Player {
 
       // Only start audio while playing. Scrubbing / frame-stepping while
       // paused must stay silent — starting a new source per step would
-      // audibly play every GOP crossed (see OPUS-REVIEW finding 3).
+      // audibly play every GOP crossed.
       const audio = this.decoder.lastAudio;
       if (this.playing && !dec.audioPcm && audio && audio.length > 0) {
         const gopStart = this.decoder.lastAudioStartFrame;
@@ -884,7 +883,7 @@ export class Player {
       // its boundary then falls back to a synchronous decode. `refreshPrefetch`
       // is documented as "call periodically during playback" and watch.ts has
       // always done so from here; this view did not, which is the kind of
-      // divergence duplicated code accumulates (OPUS-REVIEW.md R1).
+      // divergence duplicated code accumulates.
       if (this.decoder.streaming) {
         this.decoder.refreshPrefetch();
       }
@@ -1062,7 +1061,7 @@ export class Player {
     this.audio.close();
     // Release the WebGL context — browsers cap live contexts and force-lose
     // the oldest past the limit, so every /player visit that skips this
-    // leaks a context and its GPU memory. See OPUS-REVIEW finding 2.
+    // leaks a context and its GPU memory.
     this.renderer.dispose();
     this._decodeTimes = [];
     if (this._dragDropCleanup) {

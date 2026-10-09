@@ -1,5 +1,5 @@
 /**
- * Content-Security-Policy construction (F3, OPUS.md 2026-09-28).
+ * Content-Security-Policy construction.
  *
  * One source of truth, consumed by three places:
  *  1. `vite.config.ts` — a build plugin injects a `<meta
@@ -28,7 +28,7 @@
  * restrict those. API searches hit `api.pouet.net`, which is allowed in
  * connect-src.
  *
- * Cloudflare-injected scripts (F-E, OPUS.md; checked live 2026-10-08):
+ * Cloudflare-injected scripts:
  *  - Web Analytics automatic injection is an EXTERNAL `<script src=
  *    "https://static.cloudflareinsights.com/beacon.min.js">` reporting to
  *    same-origin `/cdn-cgi/rum` — covered by the script-src origin and
@@ -97,7 +97,7 @@ export function extraSourcesFromEnv(env = process.env) {
   return [...new Set(sources)];
 }
 
-/** Cloudflare Turnstile (S4 register captcha): its script and its iframe. */
+/** Cloudflare Turnstile (register captcha): its script and its iframe. */
 const TURNSTILE = "https://challenges.cloudflare.com";
 
 /**

@@ -23,7 +23,7 @@ import { apiFetch, getCurrentUser } from "./auth";
 import { apiBase } from "./media-base";
 import { crtOptionsHtml, scaleOptionsHtml } from "zmbc-web-player-shared/display-controls";
 
-// Lazy-loaded route modules (P8: bundle splitting by route).
+// Lazy-loaded route modules (bundle splitting by route).
 // These are only imported when the user navigates to the corresponding route.
 let encodeModule: typeof import("./encode") | null = null;
 let studioModule: typeof import("./studio") | null = null;

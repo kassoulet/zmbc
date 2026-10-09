@@ -400,7 +400,7 @@ fn render_per_gop_section_emits_when_present_and_suppresses_when_empty() {
     // Detail table header + all 3 GOPs present.
     assert!(html.contains("GOP #"));
     assert!(html.contains("Avg frame size"));
-    // resolution + pixel format columns are part of the header.
+    // Resolution + pixel format columns are part of the header.
     assert!(html.contains("Resolution"));
     assert!(html.contains("Pix fmt"));
     // Total frames = 600 + 600 + 123 = 1323.
@@ -409,7 +409,7 @@ fn render_per_gop_section_emits_when_present_and_suppresses_when_empty() {
     assert!(html.contains("84000"), "total video bytes in aggregates");
 }
 
-/// the Per-GOP detail table renders each GOP's own resolution +
+/// The Per-GOP detail table renders each GOP's own resolution +
 /// pixel format (from `GopStat::gop_width`/`gop_height`/`gop_pixel_format`)
 /// — the per-GOP variants case where heterogeneous inputs vary per GOP.
 /// Synthetic stats with unknown dims show an em-dash for both.
@@ -456,7 +456,7 @@ fn per_gop_table_renders_resolution_and_pixel_format() {
     );
 }
 
-/// the terminal (non-HTML) per-GOP summary mirrors the HTML
+/// The terminal (non-HTML) per-GOP summary mirrors the HTML
 /// detail table — each GOP's own resolution + pixel format from its
 /// lead-in, in plain text for the encode stdout. Empty stats (no
 /// footer index) produce an empty string so the caller can skip the
@@ -515,7 +515,7 @@ fn render_per_gop_terminal_summary_lists_resolution_and_pixel_format() {
     assert_eq!(render_per_gop_terminal_summary(&[], &[]), "");
 }
 
-/// the Per-GOP detail table's Zoom column surfaces the encode-time
+/// The Per-GOP detail table's Zoom column surfaces the encode-time
 /// integer-zoom decisions — "2× (640×400 → 320×200)" for a downscaled GOP,
 /// an em-dash when the GOP kept its source resolution (or no notes exist).
 #[test]
@@ -704,7 +704,7 @@ fn render_per_gop_chart_svg_handles_single_gop() {
     assert!(svg.contains("class=\"chart-mean\""), "mean line present");
 }
 
-/// per-GOP pixel formats: when a heterogeneous concat mixes
+/// Per-GOP pixel formats: when a heterogeneous concat mixes
 /// formats (≥2 distinct `gop_pixel_format` bytes), each bar's video
 /// segment gets a per-format CSS class + a format tag in its tooltip,
 /// and a format legend is emitted below the SVG.
@@ -794,7 +794,7 @@ fn render_per_gop_chart_svg_single_color_when_uniform_format() {
     );
 }
 
-/// in multi-format files, a GOP whose pixel format is unknown (0,
+/// In multi-format files, a GOP whose pixel format is unknown (0,
 /// synthetic/legacy stats) must NOT produce a duplicate `chart-bar
 /// chart-bar` class — it falls back to the plain single class.
 #[test]
@@ -815,7 +815,7 @@ fn render_per_gop_chart_svg_unknown_gop_in_multi_pf_stays_single_class() {
     );
 }
 
-/// §6.34: when a multi-res concat varies per-GOP dimensions (≥2 distinct
+/// When a multi-res concat varies per-GOP dimensions (≥2 distinct
 /// non-zero `gop_width`×`gop_height` pairs at a uniform pixel format),
 /// each bar's video segment gets a per-resolution CSS class + a
 /// `WxH` tag in its tooltip, and a resolution legend is emitted below
@@ -874,7 +874,7 @@ fn render_per_gop_chart_svg_colors_bars_by_resolution_when_multi_res() {
     assert!(svg.contains("background:#d85a4a"), "first swatch color");
 }
 
-/// + §6.34 combined: when a heterogeneous concat varies BOTH per-GOP
+/// Pixel format + resolution combined: when a heterogeneous concat varies BOTH per-GOP
 /// pixel formats AND per-GOP resolutions, bars are colored by the combined
 /// (format × resolution) variant. Tooltips and the legend carry the
 /// combined label (e.g. `Pal8 320×200`).
@@ -1483,7 +1483,7 @@ fn make_full_layout_ctx() -> ReportContext {
         generated_at: Some("2026-07-11T12:00:00Z".to_string()),
     }
 }
-// ── §E.7 ZIDX reservation note tests ─────────────────────────────────────
+// ── ZIDX reservation note tests ──────────────────────────────────────────
 
 /// The HTML report surfaces an encode-time ZIDX compaction note only when
 /// the reservation actually had to be compacted (estimate-only input frame
@@ -1517,7 +1517,7 @@ fn zidx_compaction_note_renders_only_when_compaction_ran() {
         "compacted reservation → note with the byte count"
     );
 }
-// ── b thumbgrid tests ──────────────────────────────────────────────
+// ── Thumbgrid tests ─────────────────────────────────────────────────────
 
 /// Build a real 2-GOP chunked .zmbc fixture (vertical gradient keyframes
 /// so the downscale path is exercised), mirroring the inspect-side fixture.
@@ -1589,7 +1589,7 @@ fn build_two_gop_fixture() -> Vec<u8> {
     let mut buf = Vec::new();
     write_chunk(&mut buf, b"ZMBC", &header_content).unwrap();
 
-    // §E.7 at-start ZIDX: u32 count + 5-byte entries.
+    // At-start ZIDX: u32 count + 5-byte entries.
     let mut zidx_content =
         Vec::with_capacity(ZIDX_AT_START_COUNT_SIZE + 2 * INDEX_ENTRY_SIZE_AT_START);
     zidx_content.extend_from_slice(&2u32.to_le_bytes());
@@ -1662,7 +1662,7 @@ fn build_thumbgrid_returns_none_for_gopless_file() {
     header.write(&mut header_buf).unwrap();
     let mut buf = Vec::new();
     write_chunk(&mut buf, b"ZMBC", &header_buf[4..]).unwrap();
-    // §E.7 at-start ZIDX with zero entries.
+    // At-start ZIDX with zero entries.
     let mut zidx_content = Vec::new();
     zidx_content.extend_from_slice(&0u32.to_le_bytes());
     write_chunk(&mut buf, b"ZIDX", &zidx_content).unwrap();

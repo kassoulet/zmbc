@@ -348,7 +348,7 @@ describe("loadManifest (Worker catalog)", () => {
     expect(entry.type).toBe("64k");
   });
 
-  it("loads the whole catalog in one `?all=1` request (P3)", async () => {
+  it("loads the whole catalog in one `?all=1` request", async () => {
     (window as any).ZMBC_API_BASE_URL = "https://api.example";
     stubFetch({ total: 1, limit: 5000, offset: 0, catalog_version: 1, entries: [{ object_key: "a.zmbc", title: "a", visibility: "public" }] });
     expect((await loadManifest()).entries).toHaveLength(1);
@@ -371,7 +371,7 @@ describe("loadManifest (Worker catalog)", () => {
     ]);
   });
 
-  it("resolves `#/watch?id=` with one `?id=` lookup, not the whole catalog (P3)", async () => {
+  it("resolves `#/watch?id=` with one `?id=` lookup, not the whole catalog", async () => {
     (window as any).ZMBC_API_BASE_URL = "https://api.example";
     stubFetch({ total: 1, limit: 1, offset: 0, catalog_version: 1, entries: [{ object_key: "a.zmbc", id: "vid-a", title: "A", visibility: "public" }] });
     expect((await loadEntryById("vid-a"))?.title).toBe("A");

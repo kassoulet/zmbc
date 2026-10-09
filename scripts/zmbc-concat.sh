@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# scripts/zmbc-concat.sh — ROADMAP §6.32 multi-input concat helper.
+# scripts/zmbc-concat.sh — multi-input concat helper.
 #
 # Builds per-family `*-concat.zmbc` artifacts from
 # `avi-repack/<prefix>*.{mkv,avi}`. Each input is ffprobe-probed and
@@ -312,19 +312,14 @@ for family in $FAMILIES; do
                 # aborting the script. Array-form invocation matches
                 # the pack step above (consistency over cleverness).
                 #
-                # As of ROADMAP (commit `f5307cba`, 2026-07-19,
-                # branch `feature/streaming-gop-decoder`) `verify` branches
-                # on `header.audio_codec` so Opus + FLAC + Pcm walk
-                # clean. Prior to that closure, Opus
-                # outputs produced a "FLAC magic / size" per-GOP FAIL
-                # even on bit-rot-free files; the orchestrator's
-                # `do_verify=1` is therefore now a real integrity gate
-                # rather than a strict-but-noisy verify. The audit
-                # documented a 2-frame `header.frame_count` divergence
-                # on concat artifacts (`streaming.rs` rawvideo pipe vs
-                # `extract_per_frame_flac` audio slices — fix deferred
-                # to ); verify ignores that divergence so it's not
-                # surfaced here.
+                # `verify` branches on `header.audio_codec` so Opus +
+                # FLAC + Pcm walk clean; the orchestrator's
+                # `do_verify=1` is therefore a real integrity gate
+                # rather than a strict-but-noisy verify. Concat
+                # artifacts may show a 2-frame `header.frame_count`
+                # divergence (`streaming.rs` rawvideo pipe vs
+                # `extract_per_frame_flac` audio slices); verify
+                # ignores that divergence so it's not surfaced here.
                 verify_cmd=( "$CARGO" run --release --quiet
                              --bin zmbc-encoder -- verify -i "$out" )
                 if verify_out=$("${verify_cmd[@]}" 2>&1); then

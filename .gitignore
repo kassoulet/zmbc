@@ -31,9 +31,7 @@ target/
 frontend/zmbc-web-platform/pnpm-lock.yaml
 frontend/zmbc-web-player-shared/pnpm-lock.yaml
 .visualarch.html
-# Wrangler local dev state + build artifacts.
-# The Rust `crates/zmbc-worker/` was deleted (retired, OPUS.md W18); the
-# production API is `worker-ts/`.
+# Wrangler local dev state + build artifacts (production API: `worker-ts/`).
 .wrangler/
 worker-ts/dist/
 
@@ -86,7 +84,7 @@ scripts/dev/.env
 # Stray copy of the test fixture (tests use tests/fixtures/); kept local only
 /frontend/zmbc-web-platform/public/test-fixtures/
 
-# Secrets (R7): compose `env_file: .env`, wrangler's local `.dev.vars`.
+# Secrets: compose `env_file: .env`, wrangler's local `.dev.vars`.
 .env
 .env.*
 !*.example

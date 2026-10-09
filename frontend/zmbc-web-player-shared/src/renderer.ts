@@ -77,8 +77,7 @@ export class Renderer {
   /** Source-space CRT-tier program (all presets are uniform sets over it). */
   private crtProgram: WebGLProgram;
   /** Cached uniform locations, fetched once per program — fetching them on
-   *  every `draw()` (i.e. every rendered frame) is wasted work. ROADMAP
-   *  audit (finding 9c). */
+   *  every `draw()` (i.e. every rendered frame) is wasted work. */
   private mainTexLoc: WebGLUniformLocation;
   private scaleLoc: Record<"tex" | "videoSize" | "canvasSize" | "sharp", WebGLUniformLocation | null>;
   private crtLoc: Record<"tex" | "videoSize" | "canvasSize" | "scan" | "mask" | "geom", WebGLUniformLocation | null>;
@@ -98,17 +97,17 @@ export class Renderer {
   private videoH = 0;
   /** Width (px) of the most recent texture upload. Tracks dims that
    *  `texImage2D` was called with so future uploads of the same
-   *  dimensions skip the GPU reallocation (see `uploadFrame`). ROADMAP . */
+   *  dimensions skip the GPU reallocation (see `uploadFrame`). */
   private _texW = 0;
   /** Height (px) of the most recent texture upload. Symmetric with
-   *  [`Renderer._texW`]. ROADMAP . */
+   *  [`Renderer._texW`]. */
   private _texH = 0;
 
   /** Memoized result of [`Renderer._fitSize`], in device pixels.
    *
    *  Computing it reads `getComputedStyle(parent)` and `parent.clientWidth`,
    *  both of which flush pending style and layout. That ran once per rendered
-   *  frame (RPI.md §3.4) to recompute a value that only moves when the parent
+   *  frame (docs/PERF.md, Pi 4 render path, 3.4) to recompute a value that only moves when the parent
    *  box or the DPR does — so it is cached, and invalidated from the events
    *  that actually change it. `null` means "recompute on next use". */
   private _fitCache: { w: number; h: number } | null = null;
@@ -150,7 +149,7 @@ export class Renderer {
 
   constructor(canvas: HTMLCanvasElement) {
     // Context attributes are a bandwidth decision, not a cosmetic one, on a
-    // tiled memory-bound GPU (RPI.md §3.2):
+    // tiled memory-bound GPU (docs/PERF.md, Pi 4 render path, 3.2):
     //  - `alpha: false` — the player draws an opaque picture, so the
     //    compositor can blit it instead of blending it over the page every
     //    frame. Left at its `true` default this is the costliest of the three.
@@ -295,7 +294,7 @@ export class Renderer {
    *  the GPU-side storage automatically when the dimensions differ from
    *  the prior upload — that's the multi-res path: a 32×32 GOP
    *  followed by a 16×16 GOP reuses the same texture handle, the driver
-   *  resizes the underlying memory. ROADMAP .
+   *  resizes the underlying memory.
    *
    *  The viewport (`videoW`/`videoH`) stays pinned to the header's max
    *  dimensions (set via [`Renderer.setViewport`]) so the canvas never
@@ -357,8 +356,8 @@ export class Renderer {
     // GPU-side storage every call; `texSubImage2D` writes into what is
     // already there. For a single-resolution file — the overwhelming
     // majority — that is every frame after the first. This is the
-    // optimization `_texW`/`_texH` were introduced for and, until RPI.md
-    // §3.3, never actually performed.
+    // optimization `_texW`/`_texH` were introduced for and, until the Pi 4 render
+    // path work (docs/PERF.md, 3.3), never actually performed.
     const sameSize = uploadW === this._texW && uploadH === this._texH;
     this._texW = uploadW;
     this._texH = uploadH;
@@ -447,7 +446,7 @@ export class Renderer {
    *  backing store and resampling the whole picture to bridge the two. With
    *  `image-rendering: pixelated` that resample is nearest at a non-integer
    *  ratio — uneven pixel columns and moiré on dithered content, in every
-   *  scaling mode (ROADMAP ). */
+   *  scaling mode. */
   private _availableSpace(parent: Element | null): { w: number; h: number } {
     if (!parent) return { w: 0, h: 0 };
     let padX = 0;
@@ -479,7 +478,7 @@ export class Renderer {
    *  compositor blows the canvas up by 1.25 on its way to the screen, and
    *  `image-rendering: pixelated` makes that a NEAREST resample. A perfect
    *  integer 2× canvas then reaches the eye as 2.5× — source rows rendered
-   *  3, 2, 3, 2 device rows tall (ROADMAP ). So the scale math below
+   *  3, 2, 3, 2 device rows tall. So the scale math below
    *  runs in device pixels and `_reconcileCanvasSize` divides back out. */
   private _dpr(): number {
     const d = typeof window === "undefined" ? 1 : window.devicePixelRatio;
@@ -539,7 +538,7 @@ export class Renderer {
    *  `canvas.width`/`canvas.height` clears the drawing buffer, so doing it
    *  after `drawArrays` wipes the frame that was just rendered — the canvas
    *  stays blank until the next draw (invisible during playback, persistent
-   *  while paused). ROADMAP audit (finding 7). */
+   *  while paused). */
   private _reconcileCanvasSize(): void {
     if (this.videoW === 0 || this.videoH === 0) return;
     // `_fitSize` is in device pixels — the backing store's own unit. The CSS
@@ -631,7 +630,7 @@ export class Renderer {
    *  `b0 == b1`; all four taps read the same texel and both `mix`es return it
    *  unchanged. That texel is `floor((i, j) / s)` — the nearest-neighbour
    *  source pixel. So this is a pure fragment-cost saving with no visual
-   *  difference (RPI.md §3.1). Excludes factors below 1 — a downscale is a
+   *  difference (docs/PERF.md, Pi 4 render path, 3.1). Excludes factors below 1 — a downscale is a
    *  different sampling problem and keeps the full shader. */
   private _isIntegerScale(cw: number, ch: number): boolean {
     const [texW, texH] = this._texSize();
@@ -825,7 +824,7 @@ export class Renderer {
    *  constructs a `Renderer` without disposing it eventually starts dropping
    *  contexts and holds GPU memory until non-deterministic GC. Call this
    *  from view teardown (`destroy()`), alongside `decoder.free()`.
-   *  Safe to call multiple times. ROADMAP audit (finding 2). */
+   *  Safe to call multiple times. */
   dispose(): void {
     const gl = this.gl;
     // Before the GL teardown: a live ResizeObserver keeps the canvas's parent

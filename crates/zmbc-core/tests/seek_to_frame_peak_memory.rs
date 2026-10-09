@@ -1,4 +1,4 @@
-//! D7 (OPUS.md): `seek_to_frame` must stream the GOP up to the target frame,
+//! `seek_to_frame` must stream the GOP up to the target frame,
 //! not decode all of its frames as RGBA first (255 × w·h·4 — ~2 GiB at 4K
 //! 32bpp — from a few KB of SKIP deltas). A counting allocator records the
 //! peak live heap during the seek; its own binary keeps other tests out.

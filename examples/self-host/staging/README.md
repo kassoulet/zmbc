@@ -1,7 +1,10 @@
-# lowres.stream — Deployment
+# Self-hosted staging example (nginx + object store + upload)
 
-Deploy the web player with any **S3-compatible object store** as the media
-backend, using **podman** and **podman-compose**.
+**Community example, not built or tested by CI.** The supported deployment is
+Cloudflare (`worker-ts/` + Pages, see
+[`docs/DOWNSTREAM.md`](../../../docs/DOWNSTREAM.md)). This example deploys the
+web player with any **S3-compatible object store** as the media backend, using
+**podman** and **podman-compose**.
 
 ## Architecture
 
@@ -30,9 +33,9 @@ backend, using **podman** and **podman-compose**.
               └──────────────────────────┘
 ```
 
-> **One of two supported topologies.** This one proxies media through nginx so
-> it stays same-origin. The alternative is a static host reading media directly
-> from the bucket over CORS — see `docs/DOWNSTREAM.md` §5.
+> This topology proxies media through nginx so it stays same-origin. The
+> alternative is a static host reading media directly from the bucket over
+> CORS — see `docs/DOWNSTREAM.md` §5.
 
 - **web** — nginx container serving the built web player SPA, proxying media
   requests to the S3-compatible object store
@@ -60,7 +63,7 @@ The catalog manifest (`lowres-stream/manifest.json`) is **written by the
 presign relay** (`backend/zmbc-s3-presign/`) after each `.zmbc` upload, and
 nginx serves it to the web player by proxying `/manifest.json` to that key.
 It must not be written at the bucket root — see `MANIFEST_KEY` in the
-Configuration table above.
+Configuration table below.
 
 ## Prerequisites
 
@@ -68,7 +71,7 @@ Configuration table above.
 - [podman-compose](https://github.com/containers/podman-compose) (or `pip install podman-compose`)
 - **S3-compatible object store** with a bucket created, public-read access
   configured, and CORS policy set
-- Encode farm running locally (see project root README)
+- Encode farm running locally (see [`backend/zmbc-encode-farm/`](../../../backend/zmbc-encode-farm/README.md))
 
 ## S3 Bucket Setup (One-Time)
 

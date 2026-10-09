@@ -6,7 +6,7 @@
 //! player. It constructs a synthetic `.zmbc` file with multiple GOPs,
 //! each carrying a continuous FLAC stream. After reading the file back
 //! via `SeekableZmbcReader`, it decompresses each GOP's audio payload,
-//! decodes it with `claxon::FlacReader`, and uses the same R.8 floor
+//! decodes it with `claxon::FlacReader`, and uses the same rational-framerate floor
 //! math (`cumulative_samples`) the player uses to split the continuous
 //! stream into per-frame slices. Every slice must be non-empty.
 //!
@@ -66,7 +66,7 @@ fn run_audio_test(compression: CompressionType) {
         let k = g.frame_count as usize;
         let gop_start_frame = global_frame;
 
-        // Decompress the GOP's continuous FLAC stream. §R.9: the synthetic
+        // Decompress the GOP's continuous FLAC stream. The synthetic
         // fixture stores the FLAC stream raw (FLAG_AUDIO_PAYLOAD_RAW set),
         // so `decompress_audio` passes it through; legacy files decompress.
         let decompressed = zmbc_core::decompress_audio(
@@ -85,7 +85,7 @@ fn run_audio_test(compression: CompressionType) {
             .expect("decode FLAC samples");
 
         // Split the continuous PCM stream into per-frame slices using
-        // the same R.8 floor math the player uses. `pcm` contains
+        // the same rational-framerate floor math the player uses. `pcm` contains
         // only this GOP's audio, so offsets are relative to the
         // GOP's first sample.
         let gop_start_samples =

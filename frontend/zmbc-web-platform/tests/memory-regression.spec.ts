@@ -6,7 +6,7 @@
  * unexpectedly high allocations.
  *
  * These are soft assertions: thresholds are set generously above the
- * measured baselines (see docs/MEMORY.md) so the tests are stable across
+ * measured baselines (see docs/PERF.md, Memory baselines) so the tests are stable across
  * Chrome versions and dev vs prod WASM builds. A failing test indicates a
  * SIGNIFICANT regression (e.g., 2×+ the expected baseline).
  *
@@ -50,14 +50,14 @@ const ZMBC_AUDIO_BODY = readFileSync(TEST_ZMBC_AUDIO);
 
 /**
  * Maximum allowed JS heap for the browse page in idle state.
- * Baseline from MEMORY.md: 4.72 MB. Threshold set at 3× baseline
+ * Baseline from docs/PERF.md (Memory baselines): 4.72 MB. Threshold set at 3× baseline
  * (14 MB) to accommodate dev WASM builds and Chrome variations.
  */
 const MAX_BROWSE_JS_HEAP_MB = 14;
 
 /**
  * Maximum allowed JS heap for the player page with a small .zmbc loaded.
- * Baseline from MEMORY.md: videos with audio ~18 MB (XRGB8888 + FLAC).
+ * Baseline from docs/PERF.md (Memory baselines): videos with audio ~18 MB (XRGB8888 + FLAC).
  * The test fixture (gop_3frames.zmbc, no audio) is much smaller, but
  * the WASM decoder adds ~488 KB. Threshold set at 2× the audio-enabled
  * baseline (36 MB) as a generous regression fence.
@@ -67,14 +67,14 @@ const MAX_PLAYER_JS_HEAP_MB = 36;
 /**
  * Maximum allowed JS heap for the encode page with an AVI loaded
  * but NOT encoding (idle after file parse).
- * Baseline from MEMORY.md: ~6 MB after AVI load. Threshold at 5×
+ * Baseline from docs/PERF.md (Memory baselines): ~6 MB after AVI load. Threshold at 5×
  * (30 MB) to allow for encoder WASM and worker startup overhead.
  */
 const MAX_ENCODE_IDLE_JS_HEAP_MB = 30;
 
 /**
  * Maximum allowed JS heap during an active encoding (main-thread only).
- * Baseline from MEMORY.md: peak ~7.67 MB (main thread only — the worker's
+ * Baseline from docs/PERF.md (Memory baselines): peak ~7.67 MB (main thread only — the worker's
  * WASM heap is separate). Threshold at 5× (40 MB) to catch serious leaks.
  */
 const MAX_ENCODE_ACTIVE_JS_HEAP_MB = 40;
@@ -415,7 +415,7 @@ test.describe("concurrent page memory", () => {
    * combined heap of both pages. Using `Math.max()` gives us the true
    * process-wide footprint regardless of Chrome's process model.
    *
-   * Baseline from MEMORY.md: a single page with audio is ~9.54 MB.
+   * Baseline from docs/PERF.md (Memory baselines): a single page with audio is ~9.54 MB.
    * Two pages simultaneously is expected to be ~19-25 MB (shared WASM
    * module may reduce the total). The threshold at 50 MB provides
    * >2× headroom to catch significant leaks.

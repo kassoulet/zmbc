@@ -141,7 +141,7 @@ describe("classifyInnerChunkFlag (valid inputs)", () => {
     expect(result.isSkipFrame).toBe(false);
   });
 
-  it("0x08 → isSkipFrame only (§6.15 short-circuit delta)", () => {
+  it("0x08 → isSkipFrame only (SKIP-frame short-circuit delta)", () => {
     const result = classifyInnerChunkFlag(0x08);
     expect(result.isKeyframe).toBe(false);
     expect(result.hasPalette).toBe(false);

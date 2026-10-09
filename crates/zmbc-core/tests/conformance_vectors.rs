@@ -1,5 +1,5 @@
 #![allow(clippy::doc_lazy_continuation)]
-//! Conformance vectors (O.6 / E1 / §2.3) — golden `.zmbc` files per pixel
+//! Conformance vectors — golden `.zmbc` files per pixel
 //! format + seek case, each with expected RGBA, so an independent
 //! implementation can be validated against the wire format.
 //!
@@ -395,7 +395,7 @@ fn decode_frame0_from_zmbc(fmt: &VectorFormat, zmbc_bytes: &[u8]) -> Vec<u8> {
     let expected_gops = (fmt.frames as u32).div_ceil(fmt.frames_per_gop as u32);
     assert_eq!(h.gop_count, expected_gops, "gop_count mismatch");
 
-    // whole-stream CRC was removed in favor of per-block (chunk)
+    // The whole-stream CRC was removed in favor of per-block (chunk)
     // CRCs. The SeekableZmbcReader constructor still verifies integrity
     // via whatever mechanism is present (chunk CRCs or flat trailer).
 

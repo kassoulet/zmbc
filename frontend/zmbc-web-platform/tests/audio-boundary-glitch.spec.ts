@@ -1,7 +1,7 @@
 /**
  * Audio boundary glitch — browser e2e regression test.
  *
- * The F6 audio-only prefetch decodes the next GOP's PCM ahead of the
+ * The audio-only prefetch decodes the next GOP's PCM ahead of the
  * boundary, but `openGopStream` used to decode that SAME GOP's audio again
  * before answering `gopStreamOpened` — a duplicate whole-GOP Opus decode on
  * the video critical path at every boundary (27-120 ms, heard/seen as a
@@ -31,7 +31,7 @@ import { loadMediaFixture, serveZmbcWithRangeSupport } from "./e2e-helpers";
 /** Real Opus stereo multi-GOP capture (7.5 MB — small enough to intercept). */
 const ZMBC_BODY = loadMediaFixture(
   "andropolis.zmbc",
-  "This is a real capture shipped in the catalog media dir — a fresh checkout of lowres-platform must have it.",
+  "This is a real capture from the catalog media dir (operator tooling, not part of this repo).",
 );
 
 /** How long to play (wall clock) — ~3 GOP boundaries at 10 s/GOP. */

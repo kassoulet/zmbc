@@ -1,4 +1,4 @@
-//! Batch-at-a-time GOP frame delivery (ROADMAP ).
+//! Batch-at-a-time GOP frame delivery.
 //!
 //! `decode_frame_block` decodes a whole GOP into one buffer — 467 MiB at
 //! 800x600 x 255 frames, of which the player needs one frame every ~14 ms.
@@ -72,7 +72,7 @@ impl GopStream {
             at_start: true,
             width,
             height,
-            // D3: no eager reserve — `next_batch` grows it to what a batch
+            // No eager reserve — `next_batch` grows it to what a batch
             // actually needs (a 64 MiB-frame GOP used to claim ~511 MiB here).
             scratch: Vec::new(),
             batch_max: Self::compute_batch_max(width, height, batch_max),
@@ -84,7 +84,7 @@ impl GopStream {
         self.frames_remaining
     }
 
-    /// P2: bytes of the most recent batch. The sequential-replay path in
+    /// Bytes of the most recent batch. The sequential-replay path in
     /// `decoder.rs` copies exactly one frame from here per `decode_frame`
     /// call (`batch_bytes(1)` after a `next_batch(decoder, 1)`).
     pub(crate) fn last_batch_bytes(&self) -> &[u8] {
@@ -340,7 +340,7 @@ mod tests {
         assert_eq!(stream.next_batch(&mut dec, 64).expect("batch"), 0);
     }
 
-    /// D3: opening a stream allocates nothing; the scratch grows to the
+    /// Opening a stream allocates nothing; the scratch grows to the
     /// batch actually decoded, never past `batch_max` frames.
     #[test]
     fn scratch_is_allocated_lazily_and_capped_by_batch_max() {

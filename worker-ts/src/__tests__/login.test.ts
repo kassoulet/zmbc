@@ -33,7 +33,7 @@ describe('register', () => {
     expect(user.name).toBe('Kassoulet');
   });
 
-  it('S4: a taken username and a taken email get the identical 409', async () => {
+  it('a taken username and a taken email get the identical 409', async () => {
     const answer = async (body: object) => {
       const r = await call(d1({ taken: true }), body);
       return [r.status, await r.text()];
@@ -44,7 +44,7 @@ describe('register', () => {
     expect(byEmail).toEqual(byName);
   });
 
-  it('S4: racing duplicates (unique index) map to that same 409', async () => {
+  it('racing duplicates (unique index) map to that same 409', async () => {
     const race = async (col: string) => {
       const r = await call(d1({ insert: () => { throw new Error(`UNIQUE constraint failed: users.${col}`); } }));
       return [r.status, await r.text()];
@@ -75,7 +75,7 @@ describe('register', () => {
   });
 });
 
-describe('S3 anti-enumeration dummy hash', () => {
+describe('anti-enumeration dummy hash', () => {
   afterEach(() => vi.restoreAllMocks());
 
   it('runs a full-cost PBKDF2 (an undecodable dummy bailed out before it)', async () => {
@@ -98,7 +98,7 @@ describe('S3 anti-enumeration dummy hash', () => {
   });
 });
 
-describe('S4 Turnstile on register', () => {
+describe('Turnstile on register', () => {
   afterEach(() => vi.unstubAllGlobals());
 
   /** register with TURNSTILE_SECRET set (unless null) and siteverify mocked. */
@@ -120,7 +120,7 @@ describe('S4 Turnstile on register', () => {
     expect(r.status).toBe(403);
     expect(r.fetch).not.toHaveBeenCalled();
     expect(r.usersQueried).toBe(false);
-    expect(r.d1Statements).toBe(0); // R2: not even the rate-limit row
+    expect(r.d1Statements).toBe(0); // not even the rate-limit row
   });
 
   it('rejects a token siteverify refuses, before any users lookup', async () => {
@@ -159,7 +159,7 @@ async function hashAt(password: string, iterations: number): Promise<string> {
   return `$pbkdf2-sha256$${iterations}$${b64(salt)}$${b64(new Uint8Array(bits))}`;
 }
 
-describe('P6 login re-hashes an older-cost hash', () => {
+describe('login re-hashes an older-cost hash', () => {
   async function loginWith(stored: string) {
     const updates: unknown[][] = [];
     const db = new FakeD1({
@@ -196,7 +196,7 @@ describe('P6 login re-hashes an older-cost hash', () => {
   });
 });
 
-describe('R2 anonymous login failures stay small', () => {
+describe('anonymous login failures stay small', () => {
   it('refuses an oversized email before any D1 row is written', async () => {
     const db = new FakeD1({ lenient: true, routes: [] });
     const resp = await login(

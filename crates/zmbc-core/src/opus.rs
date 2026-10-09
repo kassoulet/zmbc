@@ -1,27 +1,26 @@
-//! Shared §6.35 Opus packet-table handling.
+//! Shared Opus packet-table handling.
 //!
 //! The two shipping decoders cannot share their *decode call*: `zmbc-decoder-wasm`
 //! does not decode Opus at all — it hands raw packets to the browser's WebCodecs
 //! `AudioDecoder` (libopus is C, so it cannot go in a wasm build, and the
-//! pure-Rust `opus-decoder` fallback was dropped in 2026-08 after measuring
+//! pure-Rust `opus-decoder` fallback was dropped after measuring
 //! 0.76× real-time). `zmbc-player` uses libopus via `opus`. `zmbc-core` must
 //! stay wasm-safe, so it hosts neither.
 //!
 //! What it does host is everything *around* the decode — the table validation
 //! and the trim arithmetic. That is where this format's bugs have actually
 //! lived: the defect `1c4e80b` fixed was dropping `pre_skip` per packet instead
-//! of once, and `OPUS.md` F5 was two sides disagreeing about which framerate
+//! of once, and another was two sides disagreeing about which framerate
 //! sizes a GOP. Both are arithmetic, not codec, and both were duplicated.
 //!
 //! The `zmbc-encoder` e2e test deliberately keeps its own independent copy —
 //! an oracle that shares code with the implementation cannot disagree with it.
-//! See `OPUS-REVIEW.md` R3.
 
 use crate::gop_block::GopOpusPackets;
 use crate::header::Framerate;
 
-/// Exact number of audio samples per channel a GOP's frames span, from the R.8
-/// floor math at the GOP's **absolute** start frame.
+/// Exact number of audio samples per channel a GOP's frames span, from the
+/// rational-framerate floor math at the GOP's **absolute** start frame.
 ///
 /// Absolute, not GOP-relative: `floor` is non-linear, so
 /// `cumulative_samples(k)` is not `cumulative_samples(start + k) −
@@ -102,7 +101,7 @@ pub fn split_opus_packets<'a>(
 /// sample units (already × channels).
 ///
 /// Packets carry no frame-boundary information — they are a fixed 20 ms each,
-/// unrelated to the video framerate — so per-frame boundaries are R.8 floor math
+/// unrelated to the video framerate — so per-frame boundaries are floor math
 /// over the decoded stream, exactly as they are for FLAC. Offsets advance by
 /// each frame's *own* count.
 ///
@@ -171,7 +170,7 @@ pub fn opus_trim(table: &GopOpusPackets, channels: usize) -> OpusTrim {
 /// Anything wider is a *different* bug and must stay visible.
 pub const SPAN_ROUNDING_TOLERANCE: i64 = 1;
 
-/// How a GOP's declared sample count compares to the R.8 span it must fill.
+/// How a GOP's declared sample count compares to the timeline span it must fill.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SpanVerdict {
     /// The table and the timeline agree.
@@ -188,10 +187,10 @@ pub enum SpanVerdict {
     Gross,
 }
 
-/// A GOP's declared count measured against the R.8 span it is scheduled into.
+/// A GOP's declared count measured against the timeline span it is scheduled into.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct GopSpanFit {
-    /// R.8 span at the GOP's absolute start frame, per channel. This is the
+    /// Timeline span at the GOP's absolute start frame, per channel. This is the
     /// slot the player schedules, so it is the length to produce.
     pub expected: usize,
     /// The table's `gop_audio_samples`, per channel.
@@ -202,7 +201,7 @@ pub struct GopSpanFit {
 }
 
 impl GopSpanFit {
-    /// Classify a table against an already-computed R.8 span.
+    /// Classify a table against an already-computed timeline span.
     ///
     /// [`fit_gop_span`] is the usual entry point; this exists for callers that
     /// already have the span in hand (the desktop player computes it for its
@@ -238,7 +237,7 @@ impl GopSpanFit {
     }
 
     /// Trim offsets that make the GOP fill its scheduled slot **by
-    /// construction**: `want` is the R.8 span, never the declared count.
+    /// construction**: `want` is the timeline span, never the declared count.
     ///
     /// This is the difference from [`opus_trim`]. Sizing the output from the
     /// timeline instead of from the file turns "the boundary residual is zero"
@@ -252,13 +251,13 @@ impl GopSpanFit {
     }
 }
 
-/// Measure a GOP's declared sample count against the R.8 span of its frames and
+/// Measure a GOP's declared sample count against the timeline span of its frames and
 /// classify the divergence.
 ///
 /// `gop_audio_samples` drives decoding, so a decoder needs no framerate math —
 /// but if the file's count and the timeline's expectation disagree, a buffer
 /// sized from the file cannot fill its slot and the boundary gains a hole or an
-/// overlap. That is the defect class `OPUS.md` investigated. Rather than only
+/// overlap. That is a defect class this format has hit before. Rather than only
 /// detecting it, [`GopSpanFit::trim`] lets a caller size the output from the
 /// timeline and make the boundary correct regardless.
 pub fn fit_gop_span(
@@ -272,7 +271,7 @@ pub fn fit_gop_span(
     GopSpanFit::from_span(table, expected)
 }
 
-/// Check the table's declared sample count against the R.8 span of the GOP's
+/// Check the table's declared sample count against the timeline span of the GOP's
 /// frames, which is the slot the player schedules for it.
 ///
 /// Strict: anything but an exact match is an error. Callers that would rather
@@ -288,7 +287,7 @@ pub fn check_gop_sample_count(
     let fit = fit_gop_span(table, gop_start_frame, frame_count, fr, sample_rate);
     if fit.verdict != SpanVerdict::Exact {
         return Err(format!(
-            "GOP audio sample count {} disagrees with the R.8 expectation {} for \
+            "GOP audio sample count {} disagrees with the timeline expectation {} for \
              frames {}..{}",
             fit.declared,
             fit.expected,
@@ -419,7 +418,7 @@ mod tests {
         check_gop_sample_count(&table(4800, vec![]), 0, 3, fr, 48_000).expect("exact span");
         let e = check_gop_sample_count(&table(4801, vec![]), 0, 3, fr, 48_000)
             .expect_err("off by one must be caught");
-        assert!(e.contains("R.8 expectation"), "got: {e}");
+        assert!(e.contains("timeline expectation"), "got: {e}");
     }
 
     #[test]
@@ -498,7 +497,7 @@ mod tests {
     #[test]
     fn fit_trim_wants_the_span_not_the_declared_count() {
         let fr = Framerate { num: 30, den: 1 };
-        // Declared is off by one; the trim must still ask for the R.8 span, so
+        // Declared is off by one; the trim must still ask for the timeline span, so
         // the GOP fills its scheduled slot by construction.
         let t = table(4801, vec![]);
         let fit = fit_gop_span(&t, 0, 3, fr, 48_000);

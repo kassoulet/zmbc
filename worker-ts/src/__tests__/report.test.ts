@@ -40,7 +40,7 @@ function reportEnv(objects: { key: string; size: number }[], runAt = 1000) {
   return { d1, env: { ...makeEnv({ d1 }), ZMBC_BUCKET: bucket } as unknown as Parameters<typeof buildReport>[0] };
 }
 
-describe('S8 planted orphans cannot blind the report', () => {
+describe('planted orphans cannot blind the report', () => {
   it('stores counts plus the first N orphans, keys clipped', async () => {
     const planted = Array.from({ length: 2500 }, (_, i) => ({ key: `${P}incoming/u1/${i}-${'x'.repeat(1000)}.zmbc`, size: 1 }));
     const { env } = reportEnv([{ key: VIDEO, size: 10 }, ...planted]);
@@ -54,7 +54,7 @@ describe('S8 planted orphans cannot blind the report', () => {
   });
 });
 
-describe('S9 digest watermark', () => {
+describe('digest watermark', () => {
   const storedRunAt = async (mail: boolean) => {
     const { d1, env } = reportEnv([{ key: VIDEO, size: 10 }]);
     await runReport(env, 5000, mail);
@@ -67,7 +67,7 @@ describe('S9 digest watermark', () => {
   });
 });
 
-describe('pruneD1 (S20)', () => {
+describe('pruneD1', () => {
   it('drops ended rate-limit windows and long-dead grants', async () => {
     const d1 = new FakeD1({ routes: [{ match: /^DELETE FROM (rate_limits|pending_uploads)/, rows: [] }] });
     await pruneD1(makeEnv({ d1 }), 1_000_000);
@@ -158,7 +158,7 @@ describe('digestText', () => {
     expect(digestText(r, false)).toContain('Demo by Kassoulet');
   });
 
-  it('S8: CRLF lines only, ≤ 998 octets, no smuggled controls or bidi', () => {
+  it('CRLF lines only, ≤ 998 octets, no smuggled controls or bidi', () => {
     const title = 'Evil\r\nBcc: x@y.test\u202Egpj.exe' + 'é'.repeat(2000);
     const text = digestText({ ...empty, new_videos: [{ key: 'k', title, uploader: '😀'.repeat(400) }] }, false);
     expect(text).toContain('EvilBcc: x@y.testgpj.exe');

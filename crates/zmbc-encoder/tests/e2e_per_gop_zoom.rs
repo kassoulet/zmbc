@@ -1,4 +1,4 @@
-//! end-to-end: per-GOP integer-zoom detection.
+//! End-to-end: per-GOP integer-zoom detection.
 //!
 //! An ambiguous DOS resolution (640×400 — native, or a 2× capture of
 //! 320×200?) cannot be decided from a probe-time sample: the capture may
@@ -165,7 +165,7 @@ fn encode(
     );
 }
 
-/// §E.7 regression fence: an encode whose inputs carry an EXACT frame
+/// At-start ZIDX regression fence: an encode whose inputs carry an EXACT frame
 /// count (ffprobe `nb_frames` / native chunk count) must reserve the ZIDX
 /// at exactly the GOP layout — the finalize-time tail compaction (the
 /// "compacted N padding byte(s)" stderr note) must NOT fire. This is the
@@ -239,7 +239,7 @@ fn exact_frame_counts_never_trigger_zidx_tail_compaction() {
     assert_eq!(dims.len(), 3, "40 frames @ interval 15 → 3 GOPs");
 }
 
-/// §E.7 regression fence (follow-up): a source that does NOT store a frame
+/// At-start ZIDX regression fence (follow-up): a source that does NOT store a frame
 /// count (`ffprobe stream=nb_frames` = `N/A` — MPEG-TS, NUT, cues-less
 /// live captures) must get an exact count from the `ffprobe -count_frames`
 /// fallback (a decode pass reporting `nb_read_frames`), so the ZIDX
@@ -398,7 +398,7 @@ fn per_gop_zoom_downscales_scaled_content() {
     );
 }
 
-/// report surface: `encode --report` writes an HTML report whose
+/// Report surface: `encode --report` writes an HTML report whose
 /// Per-GOP table's Zoom column carries the ENCODE-TIME zoom decisions
 /// (the on-disk stats alone can't distinguish a zoomed GOP from a
 /// natively-smaller one). The scaled fixture's two GOPs must both show
@@ -457,7 +457,7 @@ fn per_gop_zoom_mixed_solid_intro_and_scaled_content() {
     assert_eq!((w, h), (640, 400), "header keeps the source/max dims");
     assert_eq!(dims, vec![(640, 400), (320, 200)]);
 
-    // report surface: the Zoom column distinguishes the solid GOP
+    // Report surface: the Zoom column distinguishes the solid GOP
     // (kept 640×400 → "—") from the scaled GOP (dropped to 320×200 → "2×").
     let html = std::fs::read_to_string(&report).expect("report file written");
     assert!(
@@ -469,7 +469,7 @@ fn per_gop_zoom_mixed_solid_intro_and_scaled_content() {
         "GOP 1 (scaled content) shows the downscale note"
     );
     // The header must advertise per-GOP variants (dimensions may differ
-    // from the header), or `verify`'s audit would flag the
+    // from the header), or `verify`'s per-GOP audit would flag the
     // mixed-dim file. Belt-and-suspenders: run the real verify binary.
     use zmbc_core::SeekableZmbcReader;
     let f = std::fs::File::open(&out).expect("open .zmbc");

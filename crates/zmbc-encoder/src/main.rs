@@ -60,7 +60,7 @@ pub(crate) fn build_header(
     per_gop_audio: bool,
 ) -> ZmbcHeader {
     let has_audio = audio_codec_has_audio(audio_codec);
-    // §E.7: at-start ZIDX is the only index layout — no header flag.
+    // The at-start ZIDX is the only index layout — no header flag.
     let mut flags = HeaderFlags::EMPTY;
     if per_gop_framerate {
         flags = flags.with_per_gop_framerate(true);
@@ -68,7 +68,7 @@ pub(crate) fn build_header(
     if per_gop_audio {
         flags = flags.with_per_gop_audio(true);
     }
-    // §R.9: this encoder stores audio payloads raw (no zlib/zstd wrapper).
+    // This encoder stores audio payloads raw (no zlib/zstd wrapper).
     if has_audio {
         flags = flags.with_audio_payload_raw(true);
     }
@@ -176,7 +176,7 @@ fn main() {
             loose_concat,
             multi_res,
             force_integer_zoom,
-            !no_per_gop_pal8_detect, // auto-detection enabled by default
+            !no_per_gop_pal8_detect, // PAL8 auto-detection enabled by default
             !no_per_gop_zoom,        // per-GOP integer-zoom detection enabled by default
             &match parse_meta_pairs(&meta) {
                 Ok(pairs) => pairs,

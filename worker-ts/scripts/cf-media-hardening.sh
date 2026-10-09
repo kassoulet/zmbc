@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# S1 residual: harden the public media host so a stray object can never act
+# Harden the public media host so a stray object can never act
 # as a lowres.stream web page, and give the staging sweep a storage backstop.
 #
 #   CF_API_TOKEN=… ZONE_ID=… ACCOUNT_ID=… worker-ts/scripts/cf-media-hardening.sh

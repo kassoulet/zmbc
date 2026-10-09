@@ -1,10 +1,10 @@
 //! `tags` subcommand — display and edit metadata tags on `.zmbc` files.
 //!
-//! metadata lives in a `"META"` fourcc chunk. Because the global
+//! Metadata lives in a `"META"` fourcc chunk. Because the global
 //! stream CRC was removed, replacing the META chunk does not invalidate
 //! any existing integrity checks — each chunk carries its own CRC-32C.
 //!
-//! §C.2: metadata is a generic string→string map (`Vec<(String, String)>`).
+//! Metadata is a generic string→string map (`Vec<(String, String)>`).
 //! There are no typed fields — every entry is a free-form key-value pair.
 //! Well-known keys (title, author, capture_date, etc.) are conventions,
 //! not enforced by the data model.
@@ -136,7 +136,7 @@ fn find_and_parse_metadata(data: &[u8]) -> Result<Option<Metadata>, String> {
             }
             _ => {
                 // Skip unknown/GOP/ZIDX chunks. The ZIDX chunk may sit at
-                // the START (§E.7 at-start layout) or END (legacy); META
+                // the START (at-start layout) or END (legacy); META
                 // now lives after the GOPs, so breaking at ZIDX would miss it.
                 let _ = read_chunk_payload(&mut cursor, hdr.length);
             }
@@ -194,7 +194,7 @@ fn rewrite_with_metadata(data: &[u8], new_meta: Option<&Metadata>) -> Result<Vec
         }
     }
 
-    // §E.7: append the new META chunk after the GOPs.
+    // Append the new META chunk after the GOPs.
     if let Some(meta) = new_meta {
         let meta_content = write_metadata(meta).map_err(|e| format!("write META: {e}"))?;
         if !meta_content.is_empty() {

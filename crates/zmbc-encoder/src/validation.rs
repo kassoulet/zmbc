@@ -1,10 +1,7 @@
 //! Validation + dimension helpers for the bin target.
 //!
 //! All helpers are `pub(crate)` so `streaming.rs`, `encode_one_gop.rs`,
-//! and `pack.rs` can reach them via `crate::validation::*`. The
-//! validation logic was previously inlined in
-//! `zmbc-encoder/src/main.rs` and extracted here during the
-//! REFACTOR.md Task #4 split (2026-07-20).
+//! and `pack.rs` can reach them via `crate::validation::*`.
 //!
 //! Tests for each helper are colocated immediately below the function
 //! they cover so future readers can jump straight from the helper to
@@ -23,7 +20,7 @@ pub(crate) use zmbc_avi::zoom::{detect_zoom, gop_integer_zoom_factor, is_dos_res
 //
 // Floor-clip a (width, height) pair to the nearest multiple of the
 // codec block size for that pixel format. Mirrors the existing
-// width-side clipping in `zmbc-core/src/encode.rs` §3.2/R.6 — we
+// width-side clipping in `zmbc-core/src/encode.rs` — we
 // extend it to height for dos transcode sources where
 // `probe.height % bh != 0` (empirical failure case:
 // `avi-repack/no_003.mkv` / `stuff_002.mkv` (640×511) with bh=4
@@ -53,7 +50,7 @@ pub(crate) fn clip_to_block_aligned(width: u16, height: u16, bw: u16, bh: u16) -
 // Defensive post-clip guard. The streaming `--from-video` path
 // applies [`clip_to_block_aligned`] to the probed source dims BEFORE
 // calling this function (mirrors the existing width-clip in
-// `zmbc-core/src/encode.rs` §3.2/R.6, extended to height for non-DOS-res
+// `zmbc-core/src/encode.rs`, extended to height for non-DOS-res
 // transcode sources like `avi-repack/no_003.mkv` / `stuff_002.mkv`
 // (640×511 → 640×508)). By the time this function is called those
 // clip adjustments have already been applied, so the check that
@@ -73,8 +70,7 @@ pub(crate) fn validate_reencode_target(
     {
         return Err(format!(
             "dimensions {width}x{height} are not a multiple of the {bw}x{bh} codec block for \
-             {pf:?}; upstream call site must apply `crate::clip_to_block_aligned` first \
-             (see zmbc-encoder/src/streaming.rs §Block-align clip)"
+             {pf:?}; upstream call site must apply `crate::clip_to_block_aligned` first"
         ));
     }
     Ok(())
@@ -83,8 +79,8 @@ pub(crate) fn validate_reencode_target(
 // ── `validate_concat_inputs` ──────────────────────────────────────────────
 //
 // Reject `--from-video` batches whose inputs disagree on the wire-relevant
-// header fields. Per ROADMAP §6.32 "Hard validation (fail fast, no silent
-// coercion)". per-GOP variants — enabled by BOTH concat entry points
+// header fields: hard validation (fail fast, no silent
+// coercion). Per-GOP variants — enabled by BOTH concat entry points
 // (auto-detected `prefix_NNN` sequences and explicit `--concat`) — relaxes
 // the three video-side checks below (resolution / pixel format / framerate)
 // to a stderr warning, because heterogeneous values are representable inside
@@ -209,12 +205,12 @@ pub(crate) fn validate_concat_inputs_with_writer<W: Write>(
     let first = &probes[0];
     let first_path = &input_paths[0];
     for (idx, (p, path)) in probes.iter().zip(input_paths.iter()).enumerate().skip(1) {
-        // per-GOP variants: resolution, pixel format, and framerate
+        // Per-GOP variants: resolution, pixel format, and framerate
         // mismatches are all representable inside a single file — per-GOP
         // `gop_width`/`gop_height` (--multi-res), the per-GOP
         // `gop_pixel_format` byte (FLAG_PER_GOP_PIXEL_FORMAT), and
         // per-GOP frame cadence (the header states the first input's rate;
-        // removed the old ffmpeg `-r` coercion). Both concat entry
+        // the old ffmpeg `-r` coercion is gone). Both concat entry
         // points (auto sequences AND explicit `--concat`) therefore relax
         // those three to a single stderr warning instead of hard-rejecting.
         // Audio stays strict in all modes: the container carries ONE audio
@@ -247,7 +243,7 @@ pub(crate) fn validate_concat_inputs_with_writer<W: Write>(
                 return Err(format!(
                     "--from-video concat: input {} ({}) has pixel format {:?}, \
                      but input 1 ({}) is {:?}; pixel format must match across all inputs \
-                     (only reachable with per_gop_variants=false — concat modes relax this via )",
+                     (only reachable with per_gop_variants=false — concat modes relax this via per-GOP variants)",
                     idx + 1,
                     path,
                     p.pixel_format,
@@ -358,7 +354,7 @@ mod block_align_tests {
 
     #[test]
     fn height_511_clips_to_508_for_xrgb8888_block_4() {
-        // Empirical failure case from the §6.32 follow-ups:
+        // Empirical failure case:
         // `avi-repack/no_003.mkv` / `stuff_002.mkv` (640×511).
         // bh=4 ⟹ 511 - (511 % 4) = 511 - 3 = 508.
         assert_eq!(clip_to_block_aligned(640, 511, 4, 4), (640, 508));
@@ -380,7 +376,7 @@ mod block_align_tests {
     }
 }
 
-// ── `validate_concat_inputs` unit tests (§6.32) ───────────────────────────
+// ── `validate_concat_inputs` unit tests ───────────────────────────────────
 //
 // `#[cfg(test)]` block immediately follows `validate_concat_inputs` so
 // the table-driven tests are visible next to the function they cover.
@@ -850,7 +846,7 @@ mod validate_concat_tests {
         );
     }
 
-    /// per-GOP variants: a pixel-format mismatch that would hard-reject
+    /// Per-GOP variants: a pixel-format mismatch that would hard-reject
     /// in strict mode must pass with a stderr warning naming the relaxed
     /// field (each GOP carries its own `gop_pixel_format` byte under
     /// FLAG_PER_GOP_PIXEL_FORMAT).
@@ -879,7 +875,7 @@ mod validate_concat_tests {
         );
     }
 
-    /// per-GOP variants: framerate mismatch passes (coerced to the
+    /// Per-GOP variants: framerate mismatch passes (coerced to the
     /// first input's rate via ffmpeg `-r`), with a warning — unlike strict
     /// mode which hard-rejects on the exact rational.
     #[test]
@@ -910,7 +906,7 @@ mod validate_concat_tests {
         );
     }
 
-    /// per-GOP variants: audio specs stay strict even in variants mode
+    /// Per-GOP variants: audio specs stay strict even in variants mode
     /// — the container carries ONE audio stream for the whole file, so a
     /// sample-rate mismatch must still hard-reject.
     #[test]

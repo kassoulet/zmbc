@@ -8,12 +8,12 @@
 //   orphan (e.g. a PUT whose upload-complete failed). Catalogued videos whose
 //   object is gone are reported as `missing`. Report only — never deletes,
 //   except the staging sweep below.
-// - Staging sweep (S1): `incoming/` objects older than any grant's
+// - Staging sweep: `incoming/` objects older than any grant's
 //   completion window are deleted — a PUT whose upload-complete never came
 //   (or was refused before it could clean up) would otherwise stay forever.
-// - Digest: users, videos and removals since the previous cron run (S9:
-//   an admin "Run now" never moves that watermark).
-// - D1 pruning (S20): rate-limit windows and long-dead upload grants.
+// - Digest: users, videos and removals since the previous cron run (an
+//   admin "Run now" never moves that watermark).
+// - D1 pruning: rate-limit windows and long-dead upload grants.
 //
 // The latest report is stored in D1 (`operator_reports`, read by the admin
 // Stats tab via GET /api/admin/report). Mail goes out through the
@@ -34,7 +34,7 @@ export interface Report {
   run_at: number;
   since: number;
   scanned: number;
-  /** First REPORT_MAX_LISTED, keys clipped (S8); the totals are below. */
+  /** First REPORT_MAX_LISTED, keys clipped; the totals are below. */
   orphans: BucketObject[];
   missing: string[];
   orphan_count: number;
@@ -45,7 +45,7 @@ export interface Report {
 }
 
 const DAY = 86400;
-/** S8: the report is one D1 row (2 MB max) — planted orphans with long keys
+/** The report is one D1 row (2 MB max) — planted orphans with long keys
  *  used to overflow it, so the insert threw and the mail never went out. */
 export const REPORT_MAX_LISTED = 200;
 const KEY_MAX_CHARS = 200;
@@ -57,7 +57,7 @@ function clip(s: string, max: number): string {
   const cps = Array.from(s);
   return cps.length > max ? cps.slice(0, max - 1).join('') + '…' : s;
 }
-/** Per-video sidecar suffixes (also deleted with the video, admin.ts S2). */
+/** Per-video sidecar suffixes (also deleted with the video, see admin.ts). */
 export const SIDECARS = ['-thumbgrid.avif', '.meta.json', '.thumb.avif'];
 
 /** Every key the catalog accounts for. Pure — unit-tested. */
@@ -68,7 +68,7 @@ export function registeredKeys(
   prefix: string
 ): Set<string> {
   // In-flight uploads are registered at their final key AND at the staging
-  // twin their PUT actually writes (S2).
+  // twin their PUT actually writes.
   const keys = new Set<string>([`${prefix}manifest.json`, ...inflight, ...inflight.map((k) => stagingKey(k, prefix))]);
   for (const key of catalogKeys) {
     keys.add(key);
@@ -82,7 +82,7 @@ export function registeredKeys(
 /** The plain-text mail body; '' when there is nothing worth sending. */
 export function digestText(r: Report, weekly: boolean): string {
   const lines: string[] = [];
-  // S8: titles/names/keys are user-chosen — controls (CR/LF included), bidi
+  // Titles/names/keys are user-chosen — controls (CR/LF included), bidi
   // and line separators are stripped so every line is ours, one per item.
   const line = (s: string) => clip(s.replace(/[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/gu, ''), LINE_MAX_CHARS);
   const section = (title: string, items: string[], total = items.length) => {
@@ -121,7 +121,7 @@ async function listBucket(env: Env, prefix?: string): Promise<R2Object[]> {
  *  must follow within COMPLETE_WINDOW_SECS; an hour of margin on top. */
 export const STAGING_MAX_AGE_SECS = PRESIGN_TTL_SECS + COMPLETE_WINDOW_SECS + 3600;
 
-/** Delete stale staging objects (S1); returns the deleted keys. */
+/** Delete stale staging objects; returns the deleted keys. */
 export async function sweepStaging(env: Env, nowSecs: number): Promise<string[]> {
   const prefix = `${env.R2_PREFIX || 'lowres-stream/'}incoming/`;
   const cutoffMs = (nowSecs - STAGING_MAX_AGE_SECS) * 1000;
@@ -140,7 +140,7 @@ export async function buildReport(env: Env, nowSecs: number): Promise<Report> {
     .prepare('SELECT run_at FROM operator_reports WHERE id = 1')
     .first<{ run_at: number }>();
   const since = last?.run_at ?? nowSecs - DAY;
-  // catalog-sync stamps first_seen (ISO, no created_at); the Worker stamps
+  // The operator catalog tooling stamps first_seen (ISO, no created_at); the Worker stamps
   // created_at (unix secs). Either counts as "new".
   const sinceIso = new Date(since * 1000).toISOString().slice(0, 19);
 
@@ -216,7 +216,7 @@ async function sendDigest(env: Env, r: Report, body: string): Promise<void> {
 }
 
 /** Build, store and (when worth it) mail the report. `mail` = the cron
- *  run: only it advances the digest watermark (`run_at` column, S9) — an
+ *  run: only it advances the digest watermark (`run_at` column) — an
  *  admin "Run now" keeps it, so the next cron still mails what changed. */
 export async function runReport(env: Env, nowSecs: number, mail: boolean): Promise<Report> {
   const report = await buildReport(env, nowSecs);
@@ -232,7 +232,7 @@ export async function runReport(env: Env, nowSecs: number, mail: boolean): Promi
   return report;
 }
 
-/** S20: drop rate-limit windows past their end (the longest is a day) and
+/** Drop rate-limit windows past their end (the longest is a day) and
  *  grants long past their window — by then their staging object is swept,
  *  so presign's never-reuse-a-key check loses nothing. */
 export async function pruneD1(env: Env, nowSecs: number): Promise<void> {

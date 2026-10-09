@@ -1,130 +1,129 @@
-# Downstream Onboarding — Stand Up Your Own ZMBC Video Platform
+# Fork & Deploy Guide
 
-> **Audience:** Engineers who want to fork this repo and deploy their own
-> `.zmbc` video archive, with their own branding, S3 buckets, and content.
->
-> **Infra split (2026-08-01):** Roadmap references below to infra/platform
-> work now live in a private companion repo
-> (`lowres-platform`; milestones 0.1.0 / 0.2.0 / 0.3.0). § IDs kept
-> verbatim; `ROADMAP.md` here holds stubs pointing at them.
+> **Audience:** engineers who want to fork this repo and run their own `.zmbc`
+> video archive with their own branding, storage and content.
 
-This guide walks you through **forking this repo** → **configuring it for
-your site** → **rebranding the UI** → **deploying it** to serve your own
-collection of pixel-perfect video captures.
+The supported deployment is **Cloudflare**, the same stack the upstream
+[lowres.stream](https://lowres.stream) site runs on:
+
+| Piece | Cloudflare product | Deployed by |
+|---|---|---|
+| Media (`.zmbc`, thumbgrids, manifest) | **R2** bucket with a public custom domain | you upload; the Worker writes user uploads |
+| API (catalog, auth, upload presign/validation, admin) | **Worker** (`worker-ts/`) + **D1** | `.github/workflows/deploy-worker.yml` |
+| Web player (static SPA) | **Pages** | `.github/workflows/deploy-web-platform.yml` |
+
+Nothing in the player is Cloudflare-specific: any S3-compatible store and any
+static host work for media and the SPA. A self-hosted nginx + containers setup
+is provided as a **community example** in
+[`examples/self-host/`](../examples/self-host/README.md) (not built or tested
+by CI). The upstream site's operator tooling (catalog maintenance, digests,
+backups) is not part of this repo.
 
 ---
 
 ## 1. Fork & Clone
 
 ```bash
-# 1. Fork the repo on GitHub (https://github.com/kassoulet/zmbc)
-# 2. Clone your fork
 git clone https://github.com/YOUR_USER/zmbc.git my-zmbc-site
 cd my-zmbc-site
+cargo build --release --workspace
 
-# 3. Install dependencies
-cargo build --release --workspace    # Rust tools (~3 min first build)
-cd frontend/zmbc-web-platform && npm install   # Web player (~30 s)
-cd ../..
+cd frontend/zmbc-web-platform
+npm run build:wasm && npm run build:wasm-encoder   # before npm install: pkg/ dirs are file: deps
+npm install
 ```
 
-**Prerequisites:**
-
-| Tool | Version | Notes |
-|---|---|---|
-| Rust | ≥ 1.97.0 (see `rust-toolchain.toml`) | `rustup install 1.97.0` |
-| ffmpeg | ≥ 4.x with `zmbv` codec | `ffmpeg -codecs 2>/dev/null | grep -i zmbv` |
-| Node.js | ≥ 18 (22 recommended) | For the Vite web player |
-| npm | ≥ 8 (ships with Node ≥ 18) | `npm install` |
-| wasm-pack | ≥ 0.12 | Build WASM decoder + encoder binaries |
-| Docker/Podman | Any recent version | For production deploy |
-
----
+Prerequisites (Rust toolchain, wasm-pack, Node, ffmpeg for non-DOSBox
+sources, Linux `-dev` packages): see [`DEPS.md`](DEPS.md).
+`scripts/dev/setup.sh` checks and installs them on Debian/Ubuntu.
 
 ### 1.1 Local Dev Quick Start
-
-The fastest way to see the platform running is the local stack script,
-which launches RustFS (S3-compatible storage), the encode farm, the
-presign relay, and the web player in one command:
 
 ```bash
 bash scripts/dev/up.sh
 ```
 
-This starts:
-- **RustFS** on `localhost:9000` (S3 API) and `localhost:9001` (console)
-- **Encode farm** on `localhost:8000` (pipeline dashboard)
-- **Presign relay** on `localhost:8001` (S3 upload endpoint)
-- **Web player** on `localhost:5173` (Vite dev server with hot reload)
+Starts a local stack with dummy credentials:
 
-The script creates `lowres-media-dev` and `upload.lowres.stream` buckets
-automatically, sets dummy credentials, and wires everything together.
+- **RustFS** (S3-compatible store) on `localhost:9000`, console on `:9001`
+- **Encode farm** on `localhost:8000`
+- **Presign relay** on `localhost:8001`
+- **Web player** (Vite, hot reload) on `localhost:5173`
 
-Press `Ctrl+C` to stop everything; see the `scripts/dev/up.sh` header for env options.
+It rebuilds the WASM packages first, creates the media and upload buckets
+(override with `MEDIA_BUCKET` / `UPLOAD_BUCKET`), and stops everything on
+`Ctrl+C`. See the script header for options.
 
-## 2. Environment Variables
-
-### 2.1 Core Variables
-
-These are the minimum needed to run the platform. Copy
-[`examples/self-host/staging/.env.example`](../examples/self-host/staging/.env.example) to `.env`:
+To run the Worker locally against the dev SPA:
 
 ```bash
-cp examples/self-host/staging/.env.example .env
+cd worker-ts && npx wrangler dev --var ENVIRONMENT:development
 ```
 
-| Variable | Required | Default | What it does |
-|---|---|---|---|
-| `ZMBC_MEDIA_BASE_URL` | Static host only | — | Public base URL the browser reads media from, e.g. `https://media.my-site.example`. Leave unset behind a reverse proxy — paths then stay same-origin. See §5.3. |
-| `MEDIA_BASE_URL` | Reverse proxy only | — | S3-compatible object store endpoint for nginx `proxy_pass`. Example: `https://s3.us-east-1.amazonaws.com` |
-| `MEDIA_BUCKET` | Reverse proxy only | `media.lowres.stream` | S3 bucket for serving `.zmbc` files, thumbnails, and `catalog.json` |
-| `S3_REGION` | Yes | `us-east-1` | S3 region for path-style addressing |
-| `S3_ACCESS_KEY` | Yes | — | Write-capable S3 access key (farm uploads, presigned URL backend) |
-| `S3_SECRET_KEY` | Yes | — | Paired secret key |
-| `WEB_PORT` | No | `80` | Port for the nginx web player container |
-| `UPLOAD_BUCKET` | No | `upload.lowres.stream` | Bucket for the upload portal's presigned POST flow |
-| `NODE_VERSION` | No | `22` | Node.js version for the Docker build stage |
+`ENVIRONMENT=development` adds the `localhost:5173` origins to the Worker's
+CORS/origin allowlist; they are never valid otherwise.
+
+---
+
+## 2. Configuration
+
+### 2.1 What a fork must change in the repo
+
+The repo carries the upstream deployment's identifiers. Before your first
+deploy, replace them:
+
+| File | What to change |
+|---|---|
+| `worker-ts/wrangler.toml` | Worker `name`; `[[r2_buckets]] bucket_name`; `[[d1_databases]] database_name` + `database_id`; `[vars]` `R2_ENDPOINT` (your account's `https://<account>.r2.cloudflarestorage.com`), `R2_BUCKET_NAME`; the custom-domain comment |
+| `worker-ts/src/auth.ts` | `getAllowedOrigins()` — your site's origin(s). Cookie auth and CORS are refused for any other origin |
+| `worker-ts/src/report.ts` | Digest sender name/domain (or set `DIGEST_FROM`) |
+| `.github/workflows/deploy-worker.yml` | The D1 database name in the `d1 migrations list/apply` steps |
+| `.github/workflows/deploy-web-platform.yml` | The R2 S3 endpoint appended to `ZMBC_CSP_EXTRA_SOURCES` (browser upload PUTs go there) |
+
+The object-key prefix `lowres-stream/` is shared by the SPA
+(`MANIFEST_PATH` in `src/media-base.ts`) and the Worker (`R2_PREFIX`); leave
+it unless you change both.
 
 ### 2.2 Web Player Deployment Config
 
 | Variable / global | Purpose |
 |---|---|
-| `ZMBC_MEDIA_BASE_URL` | Public base URL the browser reads media from. Empty = same-origin (reverse proxy). |
-| `ZMBC_CDN_BASE_URL` | Base for watch/studio links generated after an upload. Defaults to `ZMBC_MEDIA_BASE_URL`; set it only if links should point somewhere else. |
-| `ZMBC_S3_UPLOAD_URL` | Presigned POST endpoint for the upload portal |
-| `ZMBC_S3_UPLOAD_BUCKET` | Bucket name shown in the upload UI (cosmetic) |
-| `ZMBC_TRANSCODE_DEFAULTS` | Optional JSON blob of default transcode settings, e.g. `{"compression":"zstd","zstdLevel":19,"gopSize":255}`. Pre-fills the `#/encode` and upload-portal transcode options; unset fields keep the built-in defaults. |
-| `ZMBC_TRANSCODE_FORCED` | Optional JSON blob of forced transcode settings (same shape). When ANY forced field is set, the transcode settings UI is hidden and the forced values are always used. |
-| `ZMBC_DISABLE_CRT` | Opt-OUT feature flag. Set to a truthy value (`1`/`true`/`yes`/`on`) to hide the CRT-effect selector in both players. Rendering is always nearest-neighbour; no CRT shader runs. Unset = CRT selector shown. |
-| `ZMBC_DISABLE_UPLOAD` | Opt-OUT feature flag. Set to a truthy value to disable the upload portal: the `#/upload` route renders a "not available" notice, and the Upload nav link + empty-state CTA are hidden. Unset = upload portal enabled. |
-| `ZMBC_DISABLE_STUDIO` | Opt-OUT feature flag. Set to a truthy value to disable the studio editor: the `#/studio` route renders a notice, and the Studio nav link, the card ✏️ edit button, and the watch-header Edit link are all hidden. Unset = studio enabled. |
+| `ZMBC_MEDIA_BASE_URL` | Public base URL the browser reads media from (§5.1). Empty = same-origin (reverse-proxy setups only). |
+| `ZMBC_API_BASE_URL` | Base URL of the Worker API. Enables the D1-backed catalog, accounts, uploads and admin. Unset = read-only site that loads the static `manifest.json` from the media base. |
+| `ZMBC_CDN_BASE_URL` | Base for watch/studio links generated after an upload. Defaults to `ZMBC_MEDIA_BASE_URL`. |
+| `ZMBC_TURNSTILE_SITE_KEY` | Cloudflare Turnstile site key for the register form; pairs with the Worker secret `TURNSTILE_SECRET`. Unset = no captcha. |
+| `ZMBC_CSP_EXTRA_SOURCES` | Build-time only. Space-separated extra origins for the CSP `img-src`/`media-src`/`connect-src` (the configured base URLs are added automatically). |
+| `VITE_SITE_TITLE` | Build-time only. Site name (§3). |
+| `ZMBC_S3_UPLOAD_URL`, `ZMBC_S3_UPLOAD_BUCKET`, `ZMBC_S3_UPLOAD_TOKEN` | Self-hosted presign relay only (`backend/zmbc-s3-presign`); not used with the Worker. |
+| `ZMBC_TRANSCODE_DEFAULTS` | Optional JSON of default transcode settings, e.g. `{"compression":"zstd","zstdLevel":19,"gopSize":255}`. Pre-fills `#/encode` and the upload portal. |
+| `ZMBC_TRANSCODE_FORCED` | Optional JSON of forced transcode settings (same shape). When any field is set, the transcode settings UI is hidden and the forced values are always used. |
+| `ZMBC_DISABLE_CRT` | Truthy (`1`/`true`/`yes`/`on`) hides the CRT-effect selector. |
+| `ZMBC_DISABLE_UPLOAD` | Truthy disables the upload portal (`#/upload` shows a notice; nav link and CTA hidden). |
+| `ZMBC_DISABLE_STUDIO` | Truthy disables the studio editor (`#/studio` shows a notice; edit links hidden). |
 
 These reach the browser two ways, resolved by the accessors in
 `frontend/zmbc-web-platform/src/media-base.ts` (URLs),
-`frontend/zmbc-web-platform/src/transcode-config.ts` (transcode settings) and
-`frontend/zmbc-web-platform/src/features.ts` (feature flags):
+`src/transcode-config.ts` (transcode settings) and `src/features.ts`
+(feature flags):
 
-**1. Build time (recommended)** — set the env var before `npm run build` and
-Vite bakes it into the bundle:
+**1. Build time (what the deploy workflow does)** — set the env var before
+`npm run build` and Vite bakes it into the bundle:
 
 ```bash
 ZMBC_MEDIA_BASE_URL=https://media.my-site.example \
-ZMBC_S3_UPLOAD_URL=https://api.my-site.example/presign \
-ZMBC_S3_UPLOAD_TOKEN=my-presign-token \
+ZMBC_API_BASE_URL=https://api.my-site.example \
   npm run build
 ```
 
 **2. Runtime** — assign the matching `window.*` global before the app script
 runs, from a server-side templating step or a `config.js`. A runtime value
-overrides the build-time one, so a single artifact can be promoted across
+overrides the build-time one, so one artifact can be promoted across
 environments:
 
 ```html
 <script>
   window.ZMBC_MEDIA_BASE_URL = "https://media.my-site.example";
-  window.ZMBC_S3_UPLOAD_URL = "https://api.my-site.example/presign";
-  window.ZMBC_S3_UPLOAD_BUCKET = "upload.my-site.example";
-  window.ZMBC_S3_UPLOAD_TOKEN = "my-presign-token"; // must match the relay's PRESIGN_API_TOKEN
+  window.ZMBC_API_BASE_URL = "https://api.my-site.example";
   window.ZMBC_TRANSCODE_DEFAULTS = { "compression": "zstd", "zstdLevel": 19, "gopSize": 255 };
   window.ZMBC_TRANSCODE_FORCED = { "compression": "zstd" }; // hides the transcode settings UI
   // Read-only deployment: hide the upload portal and studio editor.
@@ -133,147 +132,92 @@ environments:
 </script>
 ```
 
-> **Read these through the accessors in `media-base.ts` / `transcode-config.ts` /
-> `features.ts`, never as `window.ZMBC_FOO` directly.** Vite's `define` performs
-> a text substitution: a direct read gets replaced with the build-time literal at
-> compile time, so the runtime global is never consulted and mechanism 2
-> silently does nothing. The accessors exist to check `window.*` first and fall
-> back to the baked-in value.
-
-For the Docker/nginx path, pass them through the `environment` block in
-`examples/self-host/staging/compose.yaml` so they are present for the build stage:
-
-```yaml
-# compose.yaml
-services:
-  web:
-    environment:
-      ZMBC_MEDIA_BASE_URL: "${ZMBC_MEDIA_BASE_URL}"
-      ZMBC_S3_UPLOAD_URL: "${ZMBC_S3_UPLOAD_URL}"
-      ZMBC_S3_UPLOAD_BUCKET: "${ZMBC_S3_UPLOAD_BUCKET:-upload.my-site.example}"
-```
+> **Read these through the accessors, never as `window.ZMBC_FOO` directly.**
+> Vite's `define` text-substitutes that exact expression with the build-time
+> literal, so a direct read never consults the runtime global and mechanism 2
+> silently does nothing.
 
 ### 2.3 Encode Farm Variables
 
-The Python encode farm (`backend/zmbc-encode-farm/`) uses these:
+The optional Python encode farm (`backend/zmbc-encode-farm/`, batch AVI →
+`.zmbc` with a review dashboard) reads:
 
 | Variable | Default | What it does |
 |---|---|---|
 | `ZMBC_FARM_CONFIG` | `config.yaml` | Path to the farm YAML config |
 | `ZMBC_FARM_DATA_DIR` | `./data` | Root data directory for incoming/output files |
-| `ZMBC_FARM_MULTI_RES` | `true` | Enable multi-resolution per-GOP encoding |
+| `ZMBC_FARM_MULTI_RES` | `true` | Multi-resolution per-GOP encoding |
 | `ZMBC_FARM_FORCE_INTEGER_ZOOM` | `false` | Force integer zoom factors only |
 | `ZMBC_FARM_ZSTD_LEVEL` | `19` | Zstd compression level |
 | `ZMBC_FARM_EXTRACT_THUMBNAILS` | `true` | Extract thumbnails during encode |
-| `ZMBC_FARM_THUMB_INTERVAL` | `1` | Thumbnail extraction interval in seconds |
+| `ZMBC_FARM_THUMB_INTERVAL` | `1` | Thumbnail interval in seconds |
 
 ### 2.4 Scripts & Test Variables
 
 | Variable | Default | What it does |
 |---|---|---|
-| `ZMBC_KEEP_TMP` | (unset) | Set to `1` to preserve temp dirs for debugging |
-| `ZMBC_PLAYER_SCREENSHOT` | (unset) | `N` = decode frame N as PNG; `1` = first frame |
-| `ZMBC_PLAYER_HEADLESS_FRAMES` | (unset) | Decode N frames in headless mode (no GUI) |
-| `RUSTFS_CONTAINER_NAME` | `zmbv-rustfs` | Container name for local RustFS S3 dev server |
-| `RUSTFS_ACCESS_KEY` | `rustfsadmin` | Access key for local RustFS |
-| `RUSTFS_SECRET_KEY` | `rustfsadmin` | Secret key for local RustFS |
+| `ZMBC_KEEP_TMP` | (unset) | `1` preserves temp dirs for debugging |
+| `ZMBC_PLAYER_SCREENSHOT` | (unset) | Desktop player: `N` = decode frame N as PNG; `1` = first frame |
+| `ZMBC_PLAYER_HEADLESS_FRAMES` | (unset) | Desktop player: decode N frames headless |
+| `RUSTFS_CONTAINER_NAME` | `zmbv-rustfs` | Local RustFS container name (`up.sh`) |
+| `RUSTFS_ACCESS_KEY` / `RUSTFS_SECRET_KEY` | `rustfsadmin` | Local RustFS credentials |
 
 ---
 
 ## 3. Rebranding
 
-The project has several hardcoded `lowres.stream` branding strings in the
-web player UI. To brand the site for your own domain, change these:
-
-### 3.0 Quick Rebrand via `VITE_SITE_TITLE` (Preferred)
-
-All user-visible branding strings in the web player UI are now driven by
-a single `VITE_SITE_TITLE` environment variable:
-
-| What it controls | Where |
-|---|---|
-| Browser tab title | `index.html` `<title>` |
-| About page footer | `about.ts` credit line |
-
-**Set it once** in your `.env` file:
-
-```bash
-VITE_SITE_TITLE=my-site.example
-```
-
-Or pass it at build time:
+Set `VITE_SITE_TITLE` at build time (a repository variable for the deploy
+workflow). It drives the browser tab title and the About page credit line;
+the default is `lowres.stream`.
 
 ```bash
 VITE_SITE_TITLE=my-site.example npm run build
 ```
 
-The default is `lowres.stream` if not set.
+Still hardcoded — edit by hand:
 
-### 3.1 What's Still Hardcoded
+| File | Field |
+|---|---|
+| `frontend/zmbc-web-platform/public/manifest.json` | Placeholder catalog title |
+| `frontend/zmbc-web-platform/public/manifest.schema.json` | Schema `$id` URI and title |
+| `backend/zmbc-encode-farm/templates/index.html` | Farm dashboard studio link |
+| `scripts/dev/up.sh` | Default bucket names |
+| `README.md`, `CHANGELOG.md`, `VERSIONING.md` | Project description and titles |
+| `frontend/zmbc-web-player-shared/src/theme.ts`, `shaders.ts` | Doc comments only (cosmetic) |
 
-These need manual editing — they're not covered by `VITE_SITE_TITLE`:
-
-| File | Field | Example |
-|---|---|---|
-| `frontend/zmbc-web-platform/public/manifest.json` | PWA manifest `title`, `short_name` | `"lowres.stream Archive"` |
-| `frontend/zmbc-web-platform/public/manifest.schema.json` | Schema `$id` URI | `"https://lowres.stream/..."` |
-| `backend/zmbc-encode-farm/templates/index.html` | Farm dashboard link | `lowres.stream/studio` |
-| `README.md` | Project description | Links to `lowres.stream` |
-| `docs/ARCHITECTURE.md` | Deployment examples | `lowres.stream` hostnames |
-| `VERSIONING.md`, `CHANGELOG.md` | Doc titles | `— lowres.stream` |
-| `docs/TESTS.md`, `docs/DEPS.md` | Doc titles | `— lowres.stream` |
-| `rustfmt.toml`, `deny.toml` | Config comments | `lowres.stream workspace` |
-| `scripts/dev/up.sh` | Bucket defaults | `MEDIA_BUCKET`, `UPLOAD_BUCKET` |
-
-### 3.2 Module Docstrings (Cosmetic)
-
-These internal doc comments mention the domain but don't affect functionality:
-
-- `frontend/zmbc-web-player-shared/src/theme.ts` — `Theme management for the lowres.stream web players`
-- `frontend/zmbc-web-player-shared/src/shaders.ts` — `WebGL fragment shaders for the lowres.stream player`
-- `frontend/zmbc-web-platform/src/simple-player.ts` — `ZMBC web player — state machine...`
-
-### 3.3 Encode Farm Template (internal dashboard)
-
-**File:** `backend/zmbc-encode-farm/templates/index.html`
-
-```html
-— Use the Studio (<a href="/player/#/studio">lowres.stream/studio</a>) to review
-```
-
-### 3.4 Repo-level Branding (optional)
-
-These don't affect functionality but are worth updating for a clean fork.
-See the table in [`examples/self-host/staging/.env.example`](../examples/self-host/staging/.env.example) for the
-list of repo-level branding files.
+Plus the deployment identifiers in §2.1.
 
 ---
 
-## 4. S3 Setup
+## 4. Object Storage
 
-### 4.1 Bucket Architecture
+### 4.1 Bucket Layout
 
-The platform uses two S3 buckets:
+One public media bucket. Everything lives under the `lowres-stream/` key
+prefix (§2.1):
 
 ```
-upload.my-site.example    ← Upload portal targets this via presigned POST
-media.my-site.example     ← Public serving: .zmbc files, thumbnails, catalog.json
+lowres-stream/manifest.json          ← static catalog (read when no Worker API is configured)
+lowres-stream/<name>.zmbc            ← videos, plus sidecars/thumbgrids
+lowres-stream/u/<user>/…             ← uploads accepted by the Worker
+lowres-stream/incoming/…             ← Worker upload staging (validated, then moved)
 ```
 
-A lightweight backend moves completed uploads from the upload bucket to the
-media bucket (see in ROADMAP). For simple setups, you can use a single
-bucket with separate prefixes.
+With the Worker, browser uploads are presigned PUTs straight to R2 under
+`incoming/`; `upload-complete` validates the container server-side (nothing
+the browser uploads is trusted) before cataloguing it in D1.
 
 ### 4.2 CORS Configuration
 
-Both buckets need CORS headers. Example for AWS S3:
+A cross-origin bucket needs CORS. AWS-style JSON (R2 accepts the same rule
+shape in its dashboard / `wrangler r2 bucket cors`):
 
 ```json
 {
   "CORSRules": [
     {
       "AllowedOrigins": ["https://my-site.example"],
-      "AllowedMethods": ["GET", "HEAD", "POST"],
+      "AllowedMethods": ["GET", "HEAD", "PUT"],
       "AllowedHeaders": ["*"],
       "ExposeHeaders": ["Content-Range", "Content-Length", "Accept-Ranges"],
       "MaxAgeSeconds": 3600
@@ -282,19 +226,25 @@ Both buckets need CORS headers. Example for AWS S3:
 }
 ```
 
-> ⚠️ **`ExposeHeaders` matters for seeking.** The player streams `.zmbc` files
-> with Range requests. On a cross-origin bucket (the static-host topology in
-> §5.3) the browser hides every response header from JavaScript unless it is
-> listed here, so an incomplete list produces a site that loads and plays from
-> the start but cannot seek — with no console error to explain why. All three
-> of `Content-Range`, `Content-Length` and `Accept-Ranges` are required.
+`PUT` is only needed for Worker-presigned uploads (add `POST` instead if you
+use the self-hosted presign relay).
+
+> **`ExposeHeaders` matters for seeking.** The player streams `.zmbc` files
+> with Range requests. Cross-origin, the browser hides every response header
+> from JavaScript unless it is listed here, so an incomplete list produces a
+> site that loads and plays from the start but cannot seek — with no console
+> error. All three of `Content-Range`, `Content-Length` and `Accept-Ranges`
+> are required. A server that ignores `Range` and answers `200` with the whole
+> file is refused by the player.
 >
-> This does not apply when the SPA is served behind a reverse proxy (§5.1/§5.2),
-> because media is then same-origin and CORS is not involved at all.
+> This does not apply when media is proxied same-origin (the self-host
+> example), because CORS is then not involved.
 
-### 4.3 Bucket Policy (Public Read)
+### 4.3 Public Read
 
-The media bucket must allow public reads:
+The media bucket must be publicly readable. On R2: attach a **custom domain**
+to the bucket (or enable the managed `r2.dev` subdomain for testing). On AWS
+S3 and MinIO, use a bucket policy:
 
 ```json
 {
@@ -311,397 +261,259 @@ The media bucket must allow public reads:
 }
 ```
 
-### 4.4 Upload Bucket Lifecycle
+`worker-ts/scripts/cf-media-hardening.sh` adds response-header rules on the
+media host (`nosniff`, a sandboxing CSP) so a stray object can never act as a
+page on your domain, and `cf-media-cache-rule.sh` sets edge caching; both take
+your zone/bucket via environment variables (see their headers).
 
-To clean up incomplete multipart uploads from browser crashes, add a
-lifecycle rule:
+### 4.4 Upload Lifecycle
 
-```xml
-<LifecycleConfiguration>
-  <Rule>
-    <ID>AbortIncompleteMultipartUploads</ID>
-    <Status>Enabled</Status>
-    <AbortIncompleteMultipartUpload>
-      <DaysAfterInitiation>1</DaysAfterInitiation>
-    </AbortIncompleteMultipartUpload>
-  </Rule>
-</LifecycleConfiguration>
-```
+Add a lifecycle rule that aborts incomplete multipart uploads after a day, so
+abandoned browser uploads do not accumulate. The Worker's daily report also
+sweeps stale `incoming/` objects.
 
 ### 4.5 Provider Notes
 
-Any S3-compatible store works. What differs between them is the endpoint form
-and how a bucket is made publicly readable — the §4.3 bucket-policy JSON is an
-AWS mechanism and does not apply everywhere.
+Any S3-compatible store works for media. What differs is the endpoint form and
+how a bucket is made public:
 
-| Provider | Endpoint form | Public read |
+| Provider | S3 API endpoint (writes) | Public read |
 |---|---|---|
+| Cloudflare R2 | `https://{account}.r2.cloudflarestorage.com/{bucket}` | Public custom domain or `r2.dev`; no bucket policy / per-object ACL |
 | AWS S3 | `https://s3.{region}.amazonaws.com/{bucket}` | Bucket policy (§4.3) |
-| Cloudflare R2 | `https://{account}.r2.cloudflarestorage.com/{bucket}` (S3 API, writes only) | Attach a **public custom domain** to the bucket, or enable the managed `r2.dev` subdomain. R2 has no per-object ACL and ignores §4.3. |
 | MinIO | `https://{host}:9000/{bucket}` | Bucket policy (§4.3) |
 | RustFS (local dev) | `http://localhost:9000/{bucket}` | Open by default |
 
-Two URLs are in play for any provider, and they are not interchangeable:
+Two URLs are in play, and they are not interchangeable:
 
-- the **S3 API endpoint**, used by the farm and the presign relay to *write*
-  (`S3_ENDPOINT_URL`, with access keys);
+- the **S3 API endpoint**, used with credentials to *write* (the Worker's
+  presigned PUTs, `S3_ENDPOINT_URL` for the Python services);
 - the **public base URL**, used by the browser to *read*
   (`ZMBC_MEDIA_BASE_URL`, no credentials).
 
-On AWS these can be the same host. On R2 they are always different: the
-`r2.cloudflarestorage.com` endpoint is credentialed and is **not** the URL to
-hand to the browser — use the bucket's custom domain there.
-
-Whatever the provider, set CORS per §4.2 before pointing the SPA at it
-cross-origin.
+On R2 they are always different: the `r2.cloudflarestorage.com` endpoint is
+credentialed and is **not** the URL to give the browser.
 
 ### 4.6 Local Dev S3 (RustFS)
 
-For local development, `scripts/dev/up.sh` starts a RustFS S3-compatible
-server with the correct bucket layout automatically:
-
-```bash
-bash scripts/dev/up.sh
-```
-
-This creates `lowres-media-dev` and `upload.lowres.stream` buckets on
-`localhost:9000` with dummy credentials. Override the bucket names via
-`MEDIA_BUCKET` and `UPLOAD_BUCKET` env vars to match your brand.
+`scripts/dev/up.sh` (§1.1) starts RustFS with the right bucket layout on
+`localhost:9000`.
 
 ---
 
 ## 5. Deployment
 
-There are two supported topologies. Both are first-class; pick based on whether
-you want to run a server.
+The SPA must be told where media lives: build it with **`ZMBC_MEDIA_BASE_URL`
+set to the public base URL of your media bucket** — the R2 custom domain
+from §4.3, e.g. `https://media.my-site.example`, *not* the S3 API endpoint
+(§4.5). On a static host there is no proxy to fall back on; with the variable
+empty, the SPA reads the placeholder `public/manifest.json` bundled into
+`dist/` and shows an empty or stale catalog with no error. The deploy
+workflow therefore fails when it is unset.
 
-| | **Reverse proxy** (§5.1–5.2) | **Static host** (§5.3) |
+Both workflows run only from the **`Cloudflare Prod`** GitHub environment
+(Settings → Environments); without its variables and secrets they fail at
+their guard step, so forks never deploy by accident.
+
+### 5.1 Media bucket (R2)
+
+```bash
+npx wrangler r2 bucket create my-site-media
+```
+
+Then attach a custom domain (§4.3), set CORS for your site's origin (§4.2),
+and put the domain's URL in the `ZMBC_MEDIA_BASE_URL` repository variable.
+Upload content per §6.
+
+### 5.2 API Worker (`worker-ts/`)
+
+One-time setup:
+
+```bash
+cd worker-ts
+npx wrangler d1 create my-site-metadata      # copy database_id into wrangler.toml
+npx wrangler secret put JWT_SECRET           # ≥ 32 chars; the Worker fails closed without it
+npx wrangler secret put TURNSTILE_SECRET     # optional: register captcha
+npx wrangler secret put DIGEST_TO            # optional: daily report recipient
+```
+
+Edit `wrangler.toml` and `src/auth.ts` per §2.1, and add a custom domain for
+the Worker (e.g. `api.my-site.example`). `workers_dev = false` keeps the
+custom domain the only ingress.
+
+`deploy-worker.yml` runs on every push to `main` that touches `worker-ts/` or
+`docs/schema.sql` (or manually). It type-checks, runs the vitest suite,
+rehearses `wrangler deploy --dry-run` and asserts the `RATE_LIMITER` binding
+survived (wrangler < 4.36.0 drops `[[ratelimits]]` silently), applies pending
+D1 migrations (`worker-ts/migrations/`, starting from `0000_baseline.sql`, so
+a fresh database is built by migrations alone), then publishes.
+
+Environment `Cloudflare Prod` secrets: `CLOUDFLARE_API_TOKEN` (Workers
+Scripts:Edit, D1:Edit, R2 read) and `CLOUDFLARE_ACCOUNT_ID`.
+
+Run **one** API Worker per D1 database. Two Workers with different auth or
+delete rules on the same data is a security bug.
+
+To make yourself admin after registering through the site:
+
+```bash
+npx wrangler d1 execute my-site-metadata --remote \
+  --command "UPDATE users SET admin = 1 WHERE name = 'you'"
+```
+
+The admin role is read from D1 on every request, never from the JWT.
+
+### 5.3 Web Player on Cloudflare Pages
+
+`deploy-web-platform.yml` builds the WASM decoder and encoder, builds the
+bundle with the variables below, removes test fixtures from `dist/`, and
+publishes it to Pages. It runs on pushes to `main` that touch `frontend/` or
+the WASM crates, or manually.
+
+Create a Pages project (`npx wrangler pages project create my-site`), then set
+in the `Cloudflare Prod` environment:
+
+| Kind | Name | |
 |---|---|---|
-| SPA served by | nginx / Caddy container | Cloudflare Pages, Vercel, Netlify, S3 website hosting… |
-| Media reaches the browser | proxied through the same origin | directly from the object store, cross-origin |
-| Media base URL | unset (paths stay relative) | `ZMBC_MEDIA_BASE_URL` → the bucket's public URL |
-| Bucket CORS | not involved | **required**, including `ExposeHeaders` (§4.2) |
-| You operate | a server, TLS certs, the proxy config | nothing |
+| Variable | `PAGES_PROJECT` | Pages project name. **Required** — the opt-in switch |
+| Variable | `ZMBC_MEDIA_BASE_URL` | Public media URL (§5, §5.1). **Required** |
+| Variable | `ZMBC_API_BASE_URL` | Worker URL (§5.2). Unset = read-only site |
+| Variable | `VITE_SITE_TITLE`, `ZMBC_CDN_BASE_URL`, `ZMBC_TURNSTILE_SITE_KEY`, `ZMBC_CSP_EXTRA_SOURCES` | Optional (§2.2) |
+| Secret | `CLOUDFLARE_API_TOKEN` | "Cloudflare Pages: Edit" |
+| Secret | `CLOUDFLARE_ACCOUNT_ID` | |
 
-The SPA itself is identical in both cases — the only difference is whether
-`ZMBC_MEDIA_BASE_URL` is set. See `frontend/zmbc-web-platform/src/media-base.ts`.
+The workflow fails loudly if `ZMBC_MEDIA_BASE_URL` or `PAGES_PROJECT` is
+missing.
 
-### 5.1 Docker Compose (Production)
-
-```bash
-# 1. Build the web player
-cd frontend/zmbc-web-platform && npm run build && cd ..
-
-# 2. Copy and fill in your .env
-cp examples/self-host/staging/.env.example .env
-# edit .env with your MEDIA_BASE_URL, S3 credentials, etc.
-
-# 3. Deploy
-podman-compose -f examples/self-host/staging/compose.yaml up -d
-# or: docker compose -f examples/self-host/staging/compose.yaml up -d
-```
-
-The compose file builds a multi-stage Docker image:
-1. **Builder stage** — Node.js 22, builds Vite app
-2. **Runtime stage** — nginx:alpine, serves the built app + proxies S3
-
-### 5.2 nginx Configuration
-
-The nginx config (`examples/self-host/staging/nginx.conf`) serves:
-
-- **`/`** — the Vite SPA (browse grid, watch page, studio, upload portal)
-- **`/{media-bucket}/`** — proxied to S3 for `.zmbc`, thumbnails, `catalog.json`
-- **`/manifest.json`** — proxied to S3
-- Standard headers: CORS, security headers, compression
-
-Update the `proxy_pass` URLs to point to your S3 endpoint.
-
-### 5.3 Static Host + Object Store (No Server)
-
-The SPA is a plain static bundle and the player streams `.zmbc` files straight
-from the object store with Range requests, so no proxy is needed. This is how
-the upstream `lowres.stream` instance runs: **Cloudflare Pages** for the bundle,
-**Cloudflare R2** for the media.
-
-```bash
-# 1. Point the SPA at the bucket's PUBLIC base URL (not the S3 API endpoint —
-#    see §4.5). This is baked into the bundle at build time.
-export ZMBC_MEDIA_BASE_URL=https://media.my-site.example
-
-# 2. Optional: the upload portal (#/upload) needs a presign endpoint.
-#    The relay's write routes are bearer-token gated (PRESIGN_API_TOKEN on
-#    the service); the SPA sends the same value as ZMBC_S3_UPLOAD_TOKEN.
-export ZMBC_S3_UPLOAD_URL=https://api.my-site.example/presign
-export ZMBC_S3_UPLOAD_TOKEN=my-presign-token
-
-# 3. Build
-cd frontend/zmbc-web-platform
-npm run build:wasm && npm run build:wasm-encoder
-npm run build            # outputs to dist/
-
-# 4. Publish dist/ anywhere
-npx wrangler pages deploy dist --project-name=my-site   # Cloudflare Pages
-# or: npx vercel deploy --prod dist
-# or: npx netlify deploy --prod --dir dist
-# or: aws s3 sync dist/ s3://my-site.example/
-```
-
-Prerequisites on the bucket:
-
-- CORS allowing your site's origin, **with the `ExposeHeaders` list from
-  §4.2** — omit it and seeking breaks silently.
-- Public read, by whatever mechanism the provider offers (§4.5). On R2 that
-  means attaching a custom domain to the bucket.
-
-> ⚠️ **Set `ZMBC_MEDIA_BASE_URL`, or the site will look fine and serve the wrong
-> content.** `frontend/zmbc-web-platform/public/manifest.json` is a placeholder
-> that ships in `dist/`. With no media base configured the SPA falls back to
-> same-origin paths, loads that placeholder from the static host, and shows an
-> empty or stale catalog with no error. The deploy workflow in
-> `.github/workflows/deploy-web-platform.yml` fails the build rather than let this
-> ship.
-
-Routing needs no configuration: the app uses hash routes
-(`#/watch?url=…` or `#/watch?id=…` with the catalog's stable video id), so
-there are no server-side rewrite rules to add. Security headers come from
-`frontend/zmbc-web-platform/public/_headers` on hosts that read that file
-(Pages, Netlify); configure the equivalent elsewhere.
-
-#### Continuous deployment
-
-`.github/workflows/deploy-web-platform.yml` builds the WASM decoder + encoder,
-builds the bundle, and publishes it. It is skipped unless the repository
-defines a `PAGES_PROJECT` variable, so forks never deploy by accident. The
-workflow header lists the variables and secrets it expects. Only its final
-step is host-specific — replace it to deploy somewhere other than Pages.
-
-### 5.4 Manual Deploy (No Docker, Same-Origin)
-
-To serve the bundle and the media from one origin without containers, leave
-`ZMBC_MEDIA_BASE_URL` unset and put a proxy in front:
+Manual equivalent:
 
 ```bash
 cd frontend/zmbc-web-platform
-npm run build       # outputs to dist/
-npx serve dist/ -l 8080
+npm run build:wasm && npm run build:wasm-encoder && npm ci
+ZMBC_MEDIA_BASE_URL=https://media.my-site.example \
+ZMBC_API_BASE_URL=https://api.my-site.example \
+  npm run build
+rm -rf dist/fixtures dist/test-fixtures
+npx wrangler pages deploy dist --project-name=my-site
 ```
 
-You then need something to answer `/manifest.json` and `/lowres-stream/*` with
-Range support — a reverse proxy configured per
-`examples/self-host/staging/nginx.conf`, or a CDN that forwards Range requests
-(CloudFront, bunny.net, etc.).
+Routing needs no configuration: the app uses hash routes (`#/watch?id=…`), so
+there are no rewrite rules. Security headers come from
+`frontend/zmbc-web-platform/public/_headers` (read by Pages and Netlify);
+the CSP is generated at build time (`scripts/csp.mjs`).
 
-### 5.5 Local Operator Service — catalog-sync
+**Other static hosts.** `dist/` is a plain static bundle; only the final
+publish step of the workflow is Cloudflare-specific. Vercel, Netlify or S3
+website hosting work the same way, with CORS (§4.2) and public read (§4.3) on
+the bucket.
 
-Optional local tooling for keeping the bucket's catalog healthy and the
-operator informed. Shipped in the platform repo at
-`lowres-platform/catalog-sync/` (Python FastAPI + the zmbc CLI tools), it:
+### 5.4 Self-hosting (community example)
 
-- **Polls the public media bucket** and diffs against a local `state.json` in a
-  shared folder (new / changed / removed videos).
-- **Makes local thumbnails** — downloads each new video, runs
-  `zmbc-inspect validate`, and renders a per-GOP AVIF thumbgrid (fixed
-  8-col × 160×120 geometry, at most 64 cells — every GOP up to 64, else
-  every Nth keyframe — no layout.json sidecar).
-- **Optionally re-compresses** `.zmbc → .zmbc` (`zmbc-encoder encode
-  --from-zmbc`, zstd 19 + Opus) above a size threshold, replacing the bucket
-  object only when strictly smaller.
-- **Sends a daily status digest** by SMTP (log-only fallback when
-  unconfigured) with embedded thumbnails.
-- **Serves a status page** at `/` and writes `data_dir/status.html` for
-  static hosting.
-- **Edits the catalog securely** — a token-protected `POST /api/videos/remove`
-  deletes the video + sidecars from S3 and regenerates `manifest.json`; the
-  backend owns the S3 credentials, the browser never touches them.
-
-Run it with Docker (multi-stage image builds the zmbc tools + the service,
-`docker-compose up -d --build`) or natively (`pip install -r requirements.txt`,
-`python app.py`). Its README and source live in the `lowres-platform` repo
-(a private companion repo, checked out as a sibling of this one).
+[`examples/self-host/`](../examples/self-host/README.md) serves the same SPA
+from nginx in containers, proxying media from your own S3-compatible bucket so
+it stays same-origin (leave `ZMBC_MEDIA_BASE_URL` unset), with optional
+upload/encode services from `backend/`. It is not built or tested by CI.
 
 ---
 
 ## 6. Adding Content
 
-### 6.1 Manual Upload via Upload Portal
+- **Upload portal** (`#/upload`, with the Worker): signed-in users upload
+  `.zmbc` files, or DOSBox `.avi` captures that are encoded in the browser
+  first. The Worker validates and catalogs them; admins manage the catalog at
+  `#/admin`.
+- **In-browser encoder** (`#/encode`): AVI → `.zmbc` in a Web Worker; download
+  the result or upload it.
+- **CLI + direct upload**: encode with `zmbc-encoder encode` (see
+  [`CLI.md`](CLI.md)), generate a thumbgrid with `zmbc-inspect thumbgrid`, and
+  copy the files into the bucket under `lowres-stream/`:
 
-1. Navigate to `#/upload` on your deployed site
-2. Drag-and-drop `.zmbc` files
-3. The portal parses the header for metadata display
-4. After upload, auto-redirects to `#/studio?url=...` for metadata editing
-5. Download the `.meta.json` sidecar alongside the `.zmbc` file
+  ```bash
+  npx wrangler r2 object put my-site-media/lowres-stream/demo.zmbc --file demo.zmbc --remote
+  ```
 
-### 6.2 Batch Encoding with the Farm
-
-The encode farm (`backend/zmbc-encode-farm/`) is a Python FastAPI app that watches
-a directory for new AVI files and encodes them to `.zmbc`:
-
-```bash
-cd backend/zmbc-encode-farm
-pip install -r requirements.txt
-# Configure backend/zmbc-encode-farm/config.yaml
-python app.py
-```
-
-Farm workflow:
-1. AVI files land in `incoming/`
-2. Metadata worker auto-discovers Pouët production candidates
-3. Operator reviews candidates via the farm dashboard (port 8000)
-4. Confirmed jobs start → MKV/ZMBC pipeline generates output files
-5. Output: `.zmbc` + `.meta.json` + thumbnails in `outputs/lowres-stream/`
-6. Operator uploads these via the upload portal (or a bulk upload script)
-
-### 6.3 Direct S3 Upload (Scripted)
-
-```bash
-# Upload a .zmbc and its .meta.json
-aws s3 cp demo.zmbc s3://media.my-site.example/demo.zmbc
-aws s3 cp demo.meta.json s3://media.my-site.example/demo.meta.json
-```
-
-For `catalog.json` regeneration, you'll need to either:
-- Re-run the farm's catalog writer
-- Write a simple script that does `s3 ls` → `catalog.json`
-
-### 6.4 Browser-Based Transcode (AVI → ZMBC)
-
-End users with DOSBox AVI files can use the in-browser encoder at
-`#/encode`. It runs the WASM encoder in a Web Worker, showing per-GOP
-progress. The resulting `.zmbc` can be downloaded immediately or uploaded
-via the upload portal.
+  Without the Worker API, list the files in `lowres-stream/manifest.json`
+  (§7) yourself.
+- **Encode farm** (`backend/zmbc-encode-farm/`): optional batch pipeline with
+  Pouët metadata lookup; see its README.
 
 ---
 
-## 7. Content Manifest (catalog.json)
+## 7. Content Manifest
 
-The browse grid reads from `catalog.json` at the root of the media bucket.
-The authoritative schema is defined in
-[`frontend/zmbc-web-platform/public/manifest.schema.json`](../frontend/zmbc-web-platform/public/manifest.schema.json).
-
-Example entry:
+Without `ZMBC_API_BASE_URL`, the browse grid reads
+`{ZMBC_MEDIA_BASE_URL}/lowres-stream/manifest.json`. With the Worker, the
+catalog comes from `/api/catalog` (D1), and the static manifest is only a
+fallback. The schema is
+[`frontend/zmbc-web-platform/public/manifest.schema.json`](../frontend/zmbc-web-platform/public/manifest.schema.json):
 
 ```json
-[
-  {
-    "url": "https://media.my-site.example/demo.zmbc",
-    "title": "My Demo",
-    "thumbnail_url": "https://media.my-site.example/demo-thumb.png",
-    "meta_url": "https://media.my-site.example/demo.meta.json",
-    "width": 320,
-    "height": 200,
-    "frame_count": 1234,
-    "fps": "50.12",
-    "duration_sec": 24.6,
-    "size_kb": 48500,
-    "pouet_id": 12345
-  }
-]
+{
+  "version": 1,
+  "title": "My Archive",
+  "entries": [
+    {
+      "url": "lowres-stream/demo.zmbc",
+      "title": "My Demo"
+    }
+  ]
+}
 ```
 
-Generate this from the farm's `_write_catalog_json()` or write your own
-script using `s3 ls --recursive`.
-
-> **Tip:** If your browse grid shows up empty, check that your
-> `catalog.json` validates against `manifest.schema.json`. A common
-> mistake is omitting the `"type": "object"` wrapper or using wrong
-> field names.
+`version` and `entries` are required; each entry needs `url` and `title`
+(relative URLs resolve against the manifest). See the schema for the optional
+fields (id, dimensions, duration, thumbgrid, Pouët id, …). If the grid is
+empty, validate the file against the schema first.
 
 ---
 
 ## 8. Security Checklist
 
-- [ ] **CORS** — Restrict `AllowedOrigins` to your domain, not `*`
-- [ ] **Presigned URL TTL** — Short (5 min) for upload URLs
-- [ ] **Upload size limit** — `content-length-range` in presigned policy
-  (1–500 MB recommended)
-- [ ] **Auth** — SceneID OAuth 2.0 for write operations; mock JWT
-  token for local dev
-- [ ] **Rate limiting** — Greets per-user per-video (1/10s), per-user global
-  (60/h), per-video global (500/h)
-- [ ] **MIME type restriction** — Only `application/octet-stream`,
-  `image/avif`, `application/json` via upload portal
+- [ ] `getAllowedOrigins()` lists only your origins (§2.1).
+- [ ] `JWT_SECRET` set (≥ 32 chars); `workers_dev = false`; one Worker per D1.
+- [ ] The dry-run in `deploy-worker.yml` shows all `[[ratelimits]]` bindings.
+- [ ] `TURNSTILE_SECRET` + `ZMBC_TURNSTILE_SITE_KEY` if registration is open.
+- [ ] Bucket CORS restricted to your origin, not `*` (§4.2).
+- [ ] Media host hardened (`cf-media-hardening.sh`, §4.3).
+- [ ] No credentials in the repo: `.env` is gitignored; Worker secrets via
+      `wrangler secret put`; deploy tokens as GitHub environment secrets.
+- [ ] Read-only site? Build with `ZMBC_DISABLE_UPLOAD=1 ZMBC_DISABLE_STUDIO=1`
+      and leave `ZMBC_API_BASE_URL` unset.
 
 ---
 
 ## 9. Troubleshooting
 
-| Symptom | Likely Cause | Fix |
+| Symptom | Likely cause | Fix |
 |---|---|---|
-| Web player shows "Range-request streaming is not available" | S3/nginx missing `Accept-Ranges: bytes` header | Check CORS exposes `Content-Range`, `Content-Length` **and** `Accept-Ranges` (§4.2); verify nginx/cloudfront config |
-| Playback starts but seeking does nothing, no console error | Cross-origin bucket CORS omits `ExposeHeaders` — the browser hides the Range response headers from JS | Add all three headers from §4.2 |
-| Browse grid shows stale or placeholder content on a static host | `ZMBC_MEDIA_BASE_URL` unset, so the bundled `public/manifest.json` placeholder is served instead of the real catalog | Set it at build time (§5.3) |
-| `window.ZMBC_*` set in a `<script>` has no effect | Reading the global directly instead of via `media-base.ts` — Vite's `define` folded the read to the build-time literal | Use the `media-base.ts` accessors (§2.2) |
-| Upload fails with 403 | Presigned URL expired or S3 credentials wrong | Check `S3_ACCESS_KEY`/`S3_SECRET_KEY`; reduce clock skew |
-| "No seek index found" | `.zmbc` file encoded with `--no-footer-index` | Re-encode without `--no-footer-index` (the seek index is on by default) |
-| Browse grid empty | `catalog.json` missing or wrong URL | Verify `MEDIA_BASE_URL` + bucket has `catalog.json` |
-| Encoder WASM fails to load | WASM binary not built | `cd crates/zmbc-encoder-wasm && wasm-pack build` |
-| CORS error in console | S3 bucket CORS not configured | See §4.2 |
-| Health check fails in Docker | `curl` not installed in container image | Ensure `Containerfile.web` installs curl (it does as of the latest revision) |
+| Plays from the start but seeking does nothing, no console error | Bucket CORS lacks `ExposeHeaders` | Add all three headers from §4.2 |
+| "Range-request streaming is not available" | Server ignores `Range` or hides its headers | §4.2; check any proxy/CDN forwards `Range` |
+| Browse grid empty or shows placeholder content | `ZMBC_MEDIA_BASE_URL` unset or wrong, so the bundled placeholder `manifest.json` is used | §5 |
+| Browse grid empty with the Worker | API unreachable or CORS-refused (origin not in `getAllowedOrigins()`) | §2.1; the SPA logs the API failure and falls back to the static manifest |
+| `window.ZMBC_*` in a `<script>` has no effect | Code read the global directly instead of through the accessors | §2.2 |
+| Login works but writes return 403 | Request origin not allowlisted | §2.1 |
+| Deploy workflow fails at "Require …" | Environment variables/secrets missing | §5.2, §5.3 |
+| Upload PUT blocked by CSP | R2 S3 endpoint not in `ZMBC_CSP_EXTRA_SOURCES` | §2.1 |
 
 ---
 
-## 10. Feature Matrix
+## 10. Upgrading
 
-| Feature | Status | Configuration Needed |
-|---|---|---|
-| Browse grid | ✅ Works | `catalog.json` in media bucket |
-| Watch page (streaming) | ✅ Works | S3 with Range support; cross-origin also needs the §4.2 `ExposeHeaders` |
-| Static hosting (Pages/Vercel/Netlify/S3) | ✅ Works | `ZMBC_MEDIA_BASE_URL` + bucket CORS (§5.3) |
-| In-browser encoder | ✅ Works | WASM binaries built |
-| Upload portal | ✅ Works | Presigned POST endpoint, S3 bucket |
-| Studio (metadata editor) | ✅ Works | Pouët API (public, no key needed) |
-| Encode farm (batch) | ✅ Works | Python deps + ffmpeg |
-| Desktop player | ✅ Works | Native binary |
-| SceneID auth | 🔜 Planned | Backend API + OAuth client |
-| Social features (greets, viewed, trending) | 🔜 Planned | Cloudflare D1 + the Worker API. Optional — the site works as a pure static player without it. |
-| Server-side upload validation + thumbnails | 🔜 Planned | The same Worker (`workers-rs`, ). Available today as the `zmbc-inspect validate` / `thumbgrid` CLI. |
-| AVIF thumbnails | 🔜 Planned | None (optional) |
+`.zmbc` is pre-1.0 and the wire format may still change. When pulling
+upstream:
 
----
+1. Read `CHANGELOG.md` for breaking format changes; re-encode affected files
+   (`zmbc-encoder encode --from-zmbc` re-packs an existing `.zmbc`).
+2. Rebuild the WASM packages (`npm run build:wasm && npm run
+   build:wasm-encoder`) — `npm run dev` alone does not.
+3. New D1 migrations apply automatically on the next Worker deploy.
+4. Test with your existing files.
 
-## 11. Fork Hygiene
-
-Before pushing your fork to a public repo, clean up files specific to the
-upstream `lowres.stream` deployment:
-
-```bash
-# Remove demo content and test fixtures
-git rm -r avi-zmbc/ 2>/dev/null || true
-rm -rf crates/zmbc-core/tests/vectors/*.zmbc crates/zmbc-core/tests/vectors/*.rgba
-
-# Remove benchmark history (specific to upstream runs)
-git rm -r benchmark/ 2>/dev/null || true
-```
-
-Also ensure `.env` is in `.gitignore` (it should already be) — you don't
-want S3 credentials in version control.
-
-## 12. Upgrading
-
-Because `.zmbc` is pre-1.0, the wire format may change. When pulling
-upstream changes:
-
-1. Check `CHANGELOG.md` for breaking format changes
-2. Re-generate any `.zmbc` conformance vectors:
-   ```bash
-   cargo test -p zmbc-core -- conformance_vectors 2>&1 | grep "regenerating"
-   ```
-3. Rebuild WASM binaries:
-   ```bash
-   wasm-pack build crates/zmbc-decoder-wasm
-   wasm-pack build crates/zmbc-encoder-wasm
-   ```
-4. Regenerate `catalog.json` if the manifest schema changed
-5. Test with your existing `.zmbc` files
-
----
-
-## 13. Getting Help
+## 11. Getting Help
 
 | Resource | Where |
 |---|---|
-| GitHub Issues | [github.com/kassoulet/zmbc/issues](https://github.com/kassoulet/zmbc/issues) |
-| Architecture docs | [`docs/ARCHITECTURE.md`](ARCHITECTURE.md) |
-| Format spec | [`docs/FORMAT.md`](FORMAT.md) |
-| Roadmap | [`docs/ROADMAP.md`](ROADMAP.md) |
-| Example deployment | [`lowres.stream`](https://lowres.stream) |
+| Issues | [github.com/kassoulet/zmbc/issues](https://github.com/kassoulet/zmbc/issues) |
+| Architecture | [`ARCHITECTURE.md`](ARCHITECTURE.md) |
+| Format spec | [`FORMAT.md`](FORMAT.md) |
+| Live example | [lowres.stream](https://lowres.stream) |

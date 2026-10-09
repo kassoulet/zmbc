@@ -125,7 +125,7 @@ describe("simplifyProduction", () => {
     expect(meta.rank_status).toBe("disqualified");
   });
 
-  it("coerces non-string API fields so rendering never throws (F-I)", () => {
+  it("coerces non-string API fields so rendering never throws", () => {
     const meta = simplifyProduction(
       makeProd({
         name: 1337,

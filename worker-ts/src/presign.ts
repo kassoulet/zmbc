@@ -1,23 +1,23 @@
-// POST /api/presign-upload — issue a presigned upload URL (JWT-gated, ).
+// POST /api/presign-upload — issue a presigned upload URL (JWT-gated).
 //
-// Fixes the 2026-09-28 review findings:
-// - W6: issues a presigned **PUT** (R2 does not implement S3 POST Object),
+// Security properties:
+// - Issues a presigned **PUT** (R2 does not implement S3 POST Object),
 //   with a correct SigV4 query-string signature. Accepts camelCase or
 //   snake_case request fields.
-// - W5: the signature covers the **exact key** (no `starts-with $key`
+// - The signature covers the **exact key** (no `starts-with $key`
 //   prefix policy) and keys are namespaced per user.
-// - S1 (2026-10-06): `content-length` (the exact declared size, capped at
+// - `content-length` (the exact declared size, capped at
 //   MAX_UPLOAD_BYTES) and `content-type` are SIGNED headers, so R2 refuses a
 //   PUT of any other size or type — previously only `host` was signed and a
 //   1-byte grant could store 5 GiB of text/html on the public media domain.
-// - S2: the URL targets a staging key (utils.stagingKey); upload-complete
+// - The URL targets a staging key (utils.stagingKey); upload-complete
 //   copies the validated version to the final key.
-// - W3: every grant is recorded in `pending_uploads`; upload-complete
+// - Every grant is recorded in `pending_uploads`; upload-complete
 //   requires an unexpired matching row, so an upload can only ever be
 //   finalised for the key this endpoint actually granted.
 //
 // The policy allows one content-type (application/octet-stream for .zmbc);
-// thumbgrids and card posters are requested
+// thumbgrids and card posters (`kind: 'poster'`) are requested
 // with their own presign call (image/avif).
 
 import { Env, jsonResponse, sanitizeStem, randomHex, stagingKey, MAX_THUMBGRID_BYTES, MAX_POSTER_BYTES, posterKey, checkUploadRateLimit, PRESIGN_TTL_SECS, COMPLETE_WINDOW_SECS, MAX_UPLOAD_BYTES, MIN_FILE_SIZE } from './utils';
@@ -63,7 +63,7 @@ function hexEncode(bytes: Uint8Array): string {
 
 /**
  * Build a SigV4 presigned PUT URL (query-string auth, UNSIGNED-PAYLOAD).
- * Signed headers: `content-length;content-type;host` (S1) — the client must
+ * Signed headers: `content-length;content-type;host` — the client must
  * send exactly that Content-Type, and its body must be exactly that size
  * (browsers derive Content-Length from the body itself).
  */
@@ -134,13 +134,13 @@ function badRequest(error: string, extra: Record<string, unknown> = {}): Respons
 }
 
 export async function presignUpload(req: Request, env: Env): Promise<Response> {
-  // ── 1. Verify the session (cookie or Bearer, F3) ───────────────────
+  // ── 1. Verify the session (cookie or Bearer) ───────────────────────
   const payload = await authenticate(env, req);
   if (!payload) {
     return jsonResponse(401, { error: 'invalid or expired token' });
   }
 
-  // ── Origin check (W14/F3 — see verifyCSRF). ─────────────────────────
+  // ── Origin check (see verifyCSRF). ─────────────────────────────────
   try {
     verifyCSRF(env, req);
   } catch {
@@ -178,7 +178,7 @@ export async function presignUpload(req: Request, env: Env): Promise<Response> {
 
   const isThumbgrid = contentType === 'image/avif';
 
-  // ── 4. Build the object key: per-user namespace (W5) ────────────────
+  // ── 4. Build the object key: per-user namespace ────────────────────
   const prefix = env.R2_PREFIX || 'lowres-stream/';
   // The binding does not expose the bucket name; keep it configurable and
   // default to the deployment's real bucket.
@@ -254,7 +254,7 @@ async function grant(
   const secretKey = env.R2_SECRET_ACCESS_KEY || '';
   const accessKey = env.R2_ACCESS_KEY_ID || '';
   if (!secretKey || !accessKey) {
-    // W6: fail closed — never sign with empty credentials.
+    // Fail closed — never sign with empty credentials.
     throw new Error('R2 credentials not configured');
   }
   const region = env.R2_REGION || 'auto';
@@ -262,13 +262,13 @@ async function grant(
   const endpointHost = endpoint ? new URL(endpoint).host : `${bucket}.r2.cloudflarestorage.com`;
 
   // The grant (and the client's handle) is the FINAL key; the URL writes
-  // its staging twin (S2).
+  // its staging twin.
   const url = await presignPut(
     secretKey, accessKey, region, endpointHost, bucket,
     stagingKey(key, env.R2_PREFIX || 'lowres-stream/'), PRESIGN_TTL_SECS, contentLength, contentType
   );
 
-  // W3: record the grant upload-complete will require.
+  // Record the grant upload-complete will require.
   const expiresAt = Math.floor(Date.now() / 1000) + PRESIGN_TTL_SECS + COMPLETE_WINDOW_SECS;
   await env.ZMBC_D1
     .prepare(

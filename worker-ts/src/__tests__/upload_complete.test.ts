@@ -4,13 +4,13 @@
 // catalog row", so the properties under test are the ones an attacker would
 // try to break:
 //
-//   W3  the key must belong to an unexpired, unconsumed `pending_uploads`
-//       grant issued to THIS user (no naming an arbitrary key, no replay);
-//   W3  an existing catalog row owned by someone else is never rebound;
-//   W8  a tombstoned (moderation-deleted) key can never be re-catalogued;
-//   W4  the counts in the response come from the FILE, never the request.
+//   - the key must belong to an unexpired, unconsumed `pending_uploads`
+//     grant issued to THIS user (no naming an arbitrary key, no replay);
+//   - an existing catalog row owned by someone else is never rebound;
+//   - a tombstoned (moderation-deleted) key can never be re-catalogued;
+//   - the counts in the response come from the FILE, never the request.
 //
-// The `.zmbc` bytes are real containers built by `buildZmbc`, so the W4
+// The `.zmbc` bytes are real containers built by `buildZmbc`, so the container
 // parser runs for real rather than being stubbed — including its CRC-32C
 // integrity checks, which are asserted against an independent bitwise oracle.
 
@@ -88,7 +88,7 @@ async function complete(
 
 const validBytes = () => buildZmbc({ gopCount: 3, frameCount: 300, width: 320, height: 200 });
 
-/** An upload as the presigned PUT leaves it: at the key's staging twin (S2). */
+/** An upload as the presigned PUT leaves it: at the key's staging twin. */
 function objectsFor(key: string, bytes = validBytes()): Record<string, Uint8Array> {
   return { [stagingKey(key, 'lowres-stream/')]: bytes };
 }
@@ -100,7 +100,7 @@ describe('container oracle', () => {
     expect(crc32c_check_value).toBe(0xe3069283);
   });
 
-  it('builds a container the W4 parser accepts', async () => {
+  it('builds a container the container parser accepts', async () => {
     const key = keyFor(USER_A);
     const { env } = setup({ routes: happyRoutes(), objects: objectsFor(key) });
     const { res, json } = await complete(env, { key, title: 'ok' });
@@ -127,7 +127,7 @@ describe('upload-complete auth', () => {
     expect(res.status).toBe(401);
   });
 
-  it('rejects a foreign origin (W14)', async () => {
+  it('rejects a foreign origin', async () => {
     const { env } = setup({ routes: happyRoutes(), objects: objectsFor(key) });
     const res = await uploadComplete(
       jsonRequest('/api/upload-complete', {
@@ -155,9 +155,9 @@ describe('upload-complete auth', () => {
   });
 });
 
-// ── W3: the key must be granted to this user ───────────────────────────────
+// ── The key must be granted to this user ───────────────────────────────────
 
-describe('W3 key must match a pending grant', () => {
+describe('key must match a pending grant', () => {
   it('rejects a key outside the caller namespace', async () => {
     const victimKey = keyFor(USER_A);
     const { env } = setup({ routes: happyRoutes(), objects: objectsFor(victimKey) });
@@ -245,9 +245,9 @@ describe('W3 key must match a pending grant', () => {
   });
 });
 
-// ── W8: moderation tombstones ──────────────────────────────────────────────
+// ── Moderation tombstones ──────────────────────────────────────────────────
 
-describe('W8 moderation tombstone blocks re-upload', () => {
+describe('moderation tombstone blocks re-upload', () => {
   const key = keyFor(USER_A);
 
   it('refuses a tombstoned key even with a live grant', async () => {
@@ -289,9 +289,9 @@ describe('W8 moderation tombstone blocks re-upload', () => {
   });
 });
 
-// ── W3: ownership takeover ─────────────────────────────────────────────────
+// ── Ownership takeover ─────────────────────────────────────────────────────
 
-describe('W3 ownership is never taken over', () => {
+describe('ownership is never taken over', () => {
   const key = keyFor(USER_A);
 
   it('rejects a catalog row owned by another user', async () => {
@@ -343,7 +343,7 @@ describe('W3 ownership is never taken over', () => {
   });
 });
 
-// ── W4: counts come from the file ──────────────────────────────────────────
+// ── Counts come from the file ──────────────────────────────────────────────
 
 describe('duplicate upload', () => {
   const key = keyFor(USER_A);
@@ -369,7 +369,7 @@ describe('duplicate upload', () => {
   });
 });
 
-describe('W4 validation reads the file, not the request', () => {
+describe('validation reads the file, not the request', () => {
   const key = keyFor(USER_A);
 
   it('ignores client-supplied counts', async () => {
@@ -415,7 +415,7 @@ describe('W4 validation reads the file, not the request', () => {
     expect(json.reason).toMatch(/ZIDX/);
   });
 
-  it('rejects a single ZIDX entry over the 256 MiB GOP block cap (D13)', async () => {
+  it('rejects a single ZIDX entry over the 256 MiB GOP block cap', async () => {
     // The sum fits inside the file, so only the per-entry cap catches it.
     const big = 256 * 1024 * 1024 + 1;
     const bytes = buildZmbc({ gopCount: 1, entrySizes: [big], gopBytes: new Uint8Array(big) });
@@ -487,7 +487,7 @@ describe('upload-complete object handling', () => {
     expect(json.max).toBe(MAX_UPLOAD_BYTES);
   });
 
-  it('reads only the head of the object, never the whole upload (S16)', async () => {
+  it('reads only the head of the object, never the whole upload', async () => {
     const { env } = setup({ routes: happyRoutes(), objects: objectsFor(key) });
     const bucket = env.ZMBC_BUCKET as unknown as FakeR2;
     const realGet = bucket.get.bind(bucket);
@@ -499,7 +499,7 @@ describe('upload-complete object handling', () => {
     const { res } = await complete(env, { key, title: 'head only' });
     expect(res.status).toBe(200);
     // The parse reads a ranged head; the later full read is the
-    // etag-pinned copy (S2), streamed in production.
+    // etag-pinned copy, streamed in production.
     expect(ranges[0]).toEqual({ offset: 0, length: expect.any(Number) });
     expect((ranges[0] as { length: number }).length).toBeLessThan(512 * 1024);
   });
@@ -583,7 +583,7 @@ describe('upload-complete object handling', () => {
     }
   });
 
-  it('rejects a non-array tags field instead of trusting it (S7)', async () => {
+  it('rejects a non-array tags field instead of trusting it', async () => {
     const { env, d1 } = setup({ routes: happyRoutes(), objects: objectsFor(key) });
     const { res, json } = await complete(env, { key, title: 'x', tags: 'not-an-array' });
     expect(res.status).toBe(400);
@@ -592,13 +592,14 @@ describe('upload-complete object handling', () => {
   });
 });
 
-// ── P3 stable id + P5 media Cache-Control ─────────────────────────────────
+// ── Stable id + media Cache-Control ────────────────────────────────────────
 
 describe('upload-complete publish metadata', () => {
   const key = keyFor(USER_A);
 
-  it('assigns the same `#/watch?id=` id as catalog-sync, and never replaces one', async () => {
-    // Reference values from catalog-sync's make_media_id() (sync.py).
+  it('assigns the same `#/watch?id=` id as the catalog tooling, and never replaces one', async () => {
+    // Reference values from the operator catalog tooling's make_media_id()
+    // (not part of this repo).
     expect(makeMediaId('Second Reality!', key)).toBe('second-reality-1897');
     expect(makeMediaId('Ünïcode — État', key)).toBe('n-code-tat-1897');
     const { env, d1 } = setup({ routes: happyRoutes(), objects: objectsFor(key) });
@@ -608,7 +609,7 @@ describe('upload-complete publish metadata', () => {
     expect(meta.sql).toContain('id = COALESCE(catalog_meta.id, excluded.id)');
   });
 
-  it('publishes the .zmbc and its thumbgrid with a Cache-Control (P5)', async () => {
+  it('publishes the .zmbc and its thumbgrid with a Cache-Control', async () => {
     const grid = `${key.slice(0, -'.zmbc'.length)}-thumbgrid.avif`;
     const { env, bucket } = setup({
       routes: happyRoutes(),

@@ -25,8 +25,8 @@ function nowMs(): number {
  * `Content-Range` headers.
  *
  * HTTP reads are GOP-batched, never fixed-size chunks:
- * `ZmbcRemoteFile.open()` pulls the header, the §E.7 at-start index and the
- * first GOP blocks in ONE request, and every GOP block read (prefetch,
+ * `ZmbcRemoteFile.open()` pulls the header, the at-start ZIDX index and
+ * the first GOP blocks in ONE request, and every GOP block read (prefetch,
  * cold-start, seek) fetches a GOP-aligned byte span covering at least
  * `MIN_UNDECODED_GOPS` (2) GOPs — extended to the 1 MiB
  * `MIN_BATCH_FETCH_SIZE` floor when two GOPs are smaller than that, capped
@@ -50,9 +50,8 @@ function nowMs(): number {
  *  (`_lastAudio*`, `_cachedFrameAudio*`) plus the worker's mirror — hand-copied
  *  between each other at over a dozen sites. A partial copy (setting
  *  `sampleRate` but forgetting `channels`) was silent and not expressible as a
- *  type error, and both audio-gap bugs fixed in `OPUS.md` were state-desync
- *  bugs of exactly that shape. Passing one value makes the tuple indivisible.
- *  See `OPUS-REVIEW.md` R2a. */
+ *  type error, and two past audio-gap bugs were state-desync bugs of exactly
+ *  that shape. Passing one value makes the tuple indivisible. */
 /** A claim on pre-decoding one GOP block (now used only by the audio-only
  *  pre-decode, `_maybeStartAudioOnlyPreDecode` — the whole-GOP pixel
  *  decode-ahead this also once guarded was retired in favour of the sliding
@@ -68,7 +67,7 @@ function nowMs(): number {
  *  `await`. The invariant now lives at the point of mutation, so the number of
  *  awaits stops mattering. Identity also distinguishes two decodes for the same
  *  block index across a seek, which is what the old monotonic
- *  `_backgroundDecodeToken` existed to do. See `OPUS-REVIEW.md` R2b. */
+ *  `_backgroundDecodeToken` existed to do. */
 /** The last decode's published state, normalised across execution modes.
  *
  *  `Decoder` runs either worker-backed or in-process, and every accessor used to
@@ -77,7 +76,7 @@ function nowMs(): number {
  *  precedence by hand. The two backends already published the same values, just
  *  under different names (`workerState.lastAudioPcm` vs
  *  `stateful.last_audio_pcm`), so normalising them once lets the accessors read
- *  one field. See `OPUS-REVIEW.md` R2c.
+ *  one field.
  *
  *  Established when a backend loads, so reading it allocates nothing. */
 interface DecoderStateView {
@@ -130,7 +129,7 @@ export interface HeaderInfo {
   audio_bits_per_sample: number;
   flags: number;
   frame_count: number;
-  /** §E.7: GOP count (u24 LE; 0 = unknown, e.g. not yet back-patched). */
+  /** GOP count (u24 LE; 0 = unknown, e.g. not yet back-patched). */
   gop_count: number;
   /** Display aspect ratio: 0x00 = square, 0x01 = 4:3. */
   display_aspect_ratio: number;
@@ -151,8 +150,8 @@ export interface ZmbcMetadata {
 export interface FooterIndexEntry {
   offset: number;
   is_keyframe: boolean;
-  /** Number of video frames in this GOP (always present in the §E.7
-   *  at-start 5-byte entries). 0 means "use the GOP lead-in's count".
+  /** Number of video frames in this GOP (always present in the
+   *  at-start ZIDX 5-byte entries). 0 means "use the GOP lead-in's count".
    *  Per-GOP counts let far seeks map a target frame to its containing
    *  GOP without decoding GOPs linearly from block 0. */
   frame_count?: number;
@@ -245,7 +244,7 @@ type WasmAPI = WasmApiExports & WasmFallback;
  *  The ZMBC chunk wraps 32 bytes of header content (HEADER_SIZE - MAGIC.len()).
  *  Total first-chunk size = 12 + 32 = 44 bytes. */
 const CHUNK_HEADER_SIZE = 12;
-/** Size of the flat ZMBC header content in bytes (§3.1, 36 bytes):
+/** Size of the flat ZMBC header content in bytes (docs/FORMAT.md "Header", 36 bytes):
  *  magic(4) + version(2) + width(2) + height(2) +
  *  pixel_format(1) + compression(1) + audio_codec(1) +
  *  audio_channels(1) + audio_bits_per_sample(1) + audio_sample_rate(4) +
@@ -255,12 +254,12 @@ const HEADER_SIZE = 36;
 /** File-absolute byte offset where the first GOP chunk starts.
  *  CHUNK_HEADER_SIZE + (HEADER_SIZE - 4) = 12 + 32 = 44. */
 const FIRST_GOP_OFFSET = CHUNK_HEADER_SIZE + (HEADER_SIZE - 4);
-/** §E.7 at-start ZIDX chunk: `u32 entry_count` prefix size. */
+/** At-start ZIDX chunk: `u32 entry_count` prefix size. */
 const ZIDX_AT_START_COUNT_SIZE = 4;
-/** §E.7 at-start ZIDX entry size: `u32 keyframe_block_size | u8 frame_count`
+/** At-start ZIDX entry size: `u32 keyframe_block_size | u8 frame_count`
  *  (one entry per GOP block). */
 const ZIDX_AT_START_ENTRY_SIZE = 5;
-/** D13: largest GOP block an index entry may declare. A single GOP is fetched
+/** Largest GOP block an index entry may declare. A single GOP is fetched
  *  and copied whole (the batch planner cannot split it), so an upload-sized
  *  GOP would cost gigabytes in the tab. Real high-entropy captures reach
  *  ~134 MiB in a 255-frame GOP (hplus_003); keep in sync with the Worker. */
@@ -303,14 +302,14 @@ export function crc32c(data: Uint8Array): number {
  *  `fetch-policy.ts`); this constant is the default when no policy is set. */
 const MIN_BATCH_FETCH_SIZE = DEFAULT_FETCH_POLICY.minBatchFetchSize;
 
-// ── Inner-ZMBV chunk flag byte (per-delta short-circuit, §6.15) ────────────
+// ── Inner-ZMBV chunk flag byte (per-delta short-circuit) ──────────────────
 
 /**
  * Bit layout of the first decompressed byte of each inner-ZMBV chunk
  * (keyframe body, delta body). Bits 4-7 are reserved per
  * `docs/FORMAT.md` §Spec Notes E2.
  *
- * Bit 3 (`SKIP_FRAME`) was unused pre-§6.15 and is now a per-delta
+ * Bit 3 (`SKIP_FRAME`) was once unused and is now a per-delta
  * in-band short-circuit: when set on a delta-only chunk (bit 0
  * unset, bit 1 unset), the chunk is exactly 1 byte on the wire
  * (just the flag byte) and the decoder reuses the prior delta's
@@ -323,8 +322,7 @@ const MIN_BATCH_FETCH_SIZE = DEFAULT_FETCH_POLICY.minBatchFetchSize;
  *   - `0x01` and `0x02` are inline `(flags & 0x01 / 0x02)` literals
  *     throughout `apply_inner_keyframe_body` and `apply_delta`;
  *   - `0x04` is `SUB_FILTER_FLAG` (`pub const` in decode.rs);
- *   - `0x08` is `INNER_FLAG_SKIP_FRAME` (`pub const` in decode.rs,
- *     §6.15).
+ *   - `0x08` is `INNER_FLAG_SKIP_FRAME` (`pub const` in decode.rs).
  *
  * No current consumer in the JS playback path — the WASM
  * `decode_gop_atomic` already handles SKIP-frame chunks transparently
@@ -428,7 +426,7 @@ async function fetchRange(url: string, start: number, end?: number, kind = "vide
   // response. Streaming is gated on `supportsRange` at load (the initial
   // `bytes=0-N` probe throws here and flips it to false), so this is
   // unlikely to fire, but it makes the misbehaviour loud instead of
-  // producing corrupt decode (OPUS-REVIEW finding 9e).
+  // producing corrupt decode.
   //
   // NOTE: only BOUNDED ranges (`end` set) are checked. The open-ended
   // `bytes=start-` tail-scan fetches below can't verify length without the
@@ -474,7 +472,7 @@ export class ZmbcRemoteFile {
   /** True when the file uses fourcc-chunked format. */
   private _isChunked: boolean = false;
   /** Byte offset where the GOP stream ends (= end of the last GOP chunk).
-   *  Derived from the §E.7 at-start ZIDX Σ of entry sizes; META is
+   *  Derived from the at-start ZIDX Σ of entry sizes; META is
    *  appended beyond it. Used by fetchFrameRange as the end bound for the
    *  last GOP. */
   private _frameRegionEnd: number = 0;
@@ -498,7 +496,7 @@ export class ZmbcRemoteFile {
    *  The first request reads the policy's `minBatchFetchSize` (the floor,
    *  default 1 MiB). That single response doubles as the Range-support
    *  probe, reports the total file size (Content-Range), and — because the
-   *  header, the §E.7 at-start index and the first GOP blocks all sit at
+   *  header, the at-start ZIDX index and the first GOP blocks all sit at
    *  the front of the file — provides the header bytes and the index too.
    *  The old sequence of four small reads (44-byte header, 1-byte probe,
    *  12-byte chunk header, index content) is one request; the surplus is
@@ -580,7 +578,7 @@ export class ZmbcRemoteFile {
     // The TS parseHeader() is kept as a public method for test backward compat.
 
     // Retain the initial read (first GOP blocks included) so the first GOP
-    // batch is served from it, then parse the §E.7 index from the same
+    // batch is served from it, then parse the ZIDX index from the same
     // buffer when it fits, and extend the read to the policy's first-batch
     // span if that is larger than the floor.
     rf._initialChunk = initial;
@@ -671,7 +669,7 @@ export class ZmbcRemoteFile {
         && dv.getUint32(4, true) === (HEADER_SIZE - 4);
   }
 
-  /** Parse header metadata from raw bytes (36-byte ZMBC header, SPEC §3.1).
+  /** Parse header metadata from raw bytes (36-byte ZMBC header, docs/FORMAT.md "Header").
    *  Auto-detects chunked (44-byte ZMBC chunk) vs flat (36-byte) format. */
   parseHeader(buf: Uint8Array): HeaderInfo {
     // Detect and unwrap chunked format.
@@ -759,7 +757,7 @@ export class ZmbcRemoteFile {
 
     const flags = dv.getUint8(31);
     const display_aspect_ratio = dv.getUint8(32);
-    // §E.7: u24 LE GOP count in the header's 3 trailing bytes (0 = unknown).
+    // u24 LE GOP count in the header's 3 trailing bytes (0 = unknown).
     const gop_count = dv.getUint8(33) | (dv.getUint8(34) << 8) | (dv.getUint8(35) << 16);
     if (display_aspect_ratio !== 0x00 && display_aspect_ratio !== 0x01) {
       throw new Error(`unknown display aspect ratio: 0x${display_aspect_ratio.toString(16).toUpperCase()} (expected PAR_SQUARE=0x00 or PAR_4_3=0x01)`);
@@ -785,7 +783,7 @@ export class ZmbcRemoteFile {
     };
   }
 
-  /** Locate and parse the §E.7 at-start ZIDX chunk that sits immediately
+  /** Locate and parse the at-start ZIDX chunk that sits immediately
    *  after the ZMBC header chunk (at FIRST_GOP_OFFSET).
    *
    *  Content: `u32 entry_count` then `entry_count` × 5-byte entries
@@ -833,7 +831,7 @@ export class ZmbcRemoteFile {
     const hdv = new DataView(hdr.buffer, hdr.byteOffset, CHUNK_HEADER_SIZE);
     const chunkLen = hdv.getUint32(4, true);
     const expectedCrc = hdv.getUint32(8, true);
-    // D6: an index longer than the file is bogus — never fetch it.
+    // An index longer than the file is bogus — never fetch it.
     if (contentStart + chunkLen > this.fileSize) return;
     if (!content) {
       content = await fetchRange(
@@ -864,14 +862,14 @@ export class ZmbcRemoteFile {
       const off = ZIDX_AT_START_COUNT_SIZE + e * ZIDX_AT_START_ENTRY_SIZE;
       const blockSize = cdv.getUint32(off, true);
       const frameCount = cdv.getUint8(off + ZIDX_AT_START_COUNT_SIZE);
-      // D13: refuse the file outright — sequential fallback would still
+      // Refuse the file outright — sequential fallback would still
       // fetch the oversized GOP whole.
       if (blockSize > MAX_GOP_BLOCK_BYTES) {
         throw new Error(
           `GOP ${e} declares ${blockSize} bytes (max ${MAX_GOP_BLOCK_BYTES})`,
         );
       }
-      // D6: GOPs past the end of the file mean a bogus index — drop it
+      // GOPs past the end of the file mean a bogus index — drop it
       // like a CRC mismatch and keep sequential decoding.
       if (cumulativeOffset + blockSize > this.fileSize) return;
       entries.push({
@@ -886,7 +884,7 @@ export class ZmbcRemoteFile {
     this._frameRegionEnd = cumulativeOffset;
   }
   /** End of the GOP stream (exclusive) — the META chunk sits beyond it.
-   *  Derived from the §E.7 at-start ZIDX Σ of entry sizes; 0 when unknown.
+   *  Derived from the at-start ZIDX Σ of entry sizes; 0 when unknown.
    *  Lets callers estimate the last GOP's byte size consistently with what
    *  `fetchFrameRange` actually fetches. */
   get frameRegionEnd(): number {
@@ -1014,7 +1012,7 @@ export class Decoder {
   }
 
   private wasm: WasmAPI | null = null;
-  /** Stateful decoder (Phase 3.1). Null if using fallback. */
+  /** Stateful decoder. Null if using fallback. */
   private stateful: ZmbcWasmDecoder | null = null;
   /** Fallback: full buffer for free-function API. */
   private buffer: ArrayBuffer | null = null;
@@ -1139,7 +1137,7 @@ export class Decoder {
   private _gopBufferOrder: number[] = [];
   /** Frame batches pulled from the worker since load (`_pullBatch`
    *  successes). The sliding window's real analogue of the whole-GOP
-   *  decode-ahead's launch/skip counters (Task 7 deleted that pipeline;
+   *  decode-ahead's launch/skip counters (that pipeline was deleted;
    *  this replaces `_bgDecodesLaunched` / `_bgDecodesSkipped`, which never
    *  incremented once the pipeline was gone and always read 0). Increments
    *  roughly once per `BATCH_FRAMES` frames played — a healthy session's
@@ -1149,7 +1147,7 @@ export class Decoder {
   private _batchesPulled: number = 0;
   /** Lease held by the in-flight audio-only pre-decode, or null when idle.
    *  Guards `_maybeStartAudioOnlyPreDecode` against launching a second
-   *  decode for a block already being decoded (OPUS.md F6). */
+   *  decode for a block already being decoded (see `_maybeStartAudioOnlyPreDecode`). */
   private _audioOnlyLease: PreDecodeLease | null = null;
   private _audioOnlyPromise: Promise<void> | null = null;
   /** Block index whose audio-only pre-decode most recently *finished*
@@ -1170,7 +1168,7 @@ export class Decoder {
    *  does not scale with seek distance — the deferred backward-seek
    *  optimization's observable signature. It is not flat in an absolute
    *  sense, though: a backward scrub to an earlier point *within* the
-   *  currently open GOP also reopens the stream, so
+   *  currently open GOP also reopens the stream (streamed seek), so
    *  this increments on that path too, not only on GOP boundaries. Surfaced
    *  in the details overlay. */
   private _totalDecodedBlocks: number = 0;
@@ -1409,8 +1407,7 @@ export class Decoder {
     this.resetStreamingState();
     // Reset the background-decode diagnostics — they count "since load", so
     // reusing a decoder for a second URL must not carry the old counts over
-    // (latent today because each view constructs its own decoder;
-    // OPUS-REVIEW finding 9g).
+    // (latent today because each view constructs its own decoder).
     this._batchesPulled = 0;
     this._audioOnlyDecodes = 0;
     this._totalDecodedBlocks = 0;
@@ -1509,7 +1506,7 @@ export class Decoder {
 
     if (!this.wasm) throw new Error("Wasm not initialized. Call initWasm() first.");
 
-    // Try stateful decoder first (Phase 3.1).
+    // Try stateful decoder first.
     try {
       this.stateful = new this.wasm.ZmbcWasmDecoder(new Uint8Array(buf));
       this._state = this._statefulStateView();
@@ -1626,7 +1623,7 @@ export class Decoder {
   /** Open `blockIndex` in the worker and take its audio. Closes whatever
    *  GOP stream is currently open first — the worker holds at most one.
    *
-   *  The single chokepoint for `_totalDecodedBlocks`: since Task 5's bounded
+   *  The single chokepoint for `_totalDecodedBlocks`: since the bounded
    *  window, opening a GOP stream (not a whole-GOP `decode_frame_block` call)
    *  is what "decoding a block" means on the streaming path, and this runs
    *  exactly once per GOP boundary crossed — never per frame. */
@@ -1634,7 +1631,7 @@ export class Decoder {
     await this._closeStream();
     this._streamGeneration++;
     this._totalDecodedBlocks++;
-    // Did the audio-only prefetch (OPUS.md F6) already deliver THIS block's
+    // Did the audio-only prefetch already deliver THIS block's
     // PCM to the player's timeline? If so the worker can skip its duplicate
     // inline decode: `openGopStream` otherwise waits for a whole-GOP Opus
     // decode before answering `gopStreamOpened`, which gates the first video
@@ -1786,7 +1783,7 @@ export class Decoder {
    * opened as a resumable stream in the worker (`openGopStream`) and its
    * frames are pulled in `BATCH_FRAMES`-sized batches (`nextFrameBatch`)
    * into a `WINDOW_FRAMES`-deep bounded window — residency no longer scales
-   * with GOP length.
+   * with GOP length (was: decode the whole GOP into `_frameQueue`).
    */
   private async decodeFrameStreaming(index: number): Promise<Uint8Array> {
     // 1. Already resident.
@@ -1961,7 +1958,7 @@ export class Decoder {
     this._maybeStartAudioOnlyPreDecode(this._currentBlockIndex + 1);
   }
 
-  /** Pre-decode just the next GOP's audio, ahead of the boundary (OPUS.md F6).
+  /** Pre-decode just the next GOP's audio, ahead of the boundary.
    *  Called from `_ensurePrefetchPipeline` — this used to be reached only
    *  through the pixel-ceiling branch of the now-deleted whole-GOP
    *  decode-ahead, which gated it on skipping the full pre-decode.
@@ -2198,7 +2195,7 @@ export class Decoder {
   }
 
   /** Uniform frames-per-GOP estimate used only as a defensive fallback
-   *  (the §E.7 at-start 5-byte entries always carry per-GOP counts):
+   *  (the at-start ZIDX 5-byte entries always carry per-GOP counts):
    *  `frame_count / entry_count` rounded up, or 0 when unavailable. */
   private _legacyFramesPerGop(): number {
     const entries = this.remote?.indexEntries ?? [];
@@ -2383,7 +2380,7 @@ export class Decoder {
 
   /** Width (px) of the most recently decoded GOP block's frames. Equal to
    *  `header.width` for single-res files; tracks each GOP's own dims for
-   *  multi-res files. ROADMAP / §6.34.
+   *  multi-res files (per-GOP dimensions).
    *
    *  Uses the stashed `_currentGop*` values so that a background decode
    *  of the next GOP doesn't overwrite the getter while the player is
@@ -2395,7 +2392,7 @@ export class Decoder {
   }
 
   /** Height (px) of the most recently decoded GOP block's frames. Symmetric
-   *  with [`lastGopWidth`]. ROADMAP / §6.34.
+   *  with [`lastGopWidth`] (per-GOP dimensions).
    *
    *  Uses the stashed `_currentGop*` values so that a background decode
    *  of the next GOP doesn't overwrite the getter while the player is
@@ -2487,9 +2484,9 @@ export class Decoder {
   }
 
   /** Audio-only pre-decodes that completed and published PCM. Non-zero means
-   *  audio for the next GOP arrived ahead of its boundary — see OPUS.md F6.
-   *  (Historically gated on a pixel decode-ahead ceiling; Task 7 deleted
-   *  that ceiling, so this now runs once per GOP boundary, deduped by
+   *  audio for the next GOP arrived ahead of its boundary.
+   *  (Historically gated on a pixel decode-ahead ceiling; that ceiling
+   *  was later deleted, so this now runs once per GOP boundary, deduped by
    *  `_audioOnlyLease`/`_audioOnlyCompletedBlock` against the once-per-
    *  rendered-frame calls `_ensurePrefetchPipeline` makes.) */
   get audioOnlyPreDecodes(): number {
@@ -2583,7 +2580,7 @@ export class Decoder {
     return max !== undefined ? max : undefined;
   }
 
-  /** GOP video uncompressed bytes (for D8 bound reference: 1 + 768 + w×h×4). */
+  /** GOP video uncompressed bytes (for the decompressed-size bound reference: 1 + 768 + w×h×4). */
   get gopVideoUncompressed(): number | undefined {
     if (!this._header) return undefined;
     const w = this._header.width;
@@ -2633,7 +2630,7 @@ export class Decoder {
    * window and its buffer handed back to the worker for reuse. No
    * caller-side copy is needed to retain it.
    *
-   * ROADMAP returns `{ pixels, width, height, audio, audioStartFrame }`
+   * Returns `{ pixels, width, height, audio, audioStartFrame }`
    * so the player can size the WebGL texture per frame for multi-res
    * playback. `audio` is `null` when the current GOP carries no FLAC
    * payload; `audioStartFrame` is the absolute (0-indexed) frame number
@@ -2642,7 +2639,7 @@ export class Decoder {
    * Decode failure surfaces as a rejected Promise (matches `decodeFrame`).
    */
   async decodeFrameAt(index: number): Promise<DecodedFrameAt> {
-    // return cached Uint8Array on repeated frame requests without
+    // Return cached Uint8Array on repeated frame requests without
     // re-entering WASM or allocating a new JS buffer. The Rust-side
     // `cached_rgba` + `Uint8Array::view` already avoids re-decoding and
     // copying, but this JS cache skips the WASM call entirely.
@@ -2650,9 +2647,9 @@ export class Decoder {
     // Dimensions come from `_cachedFrameWidth`/`_cachedFrameHeight`
     // (stored alongside the pixel buffer when it was produced) rather than
     // `stateful.last_gop_*` or `_header.width` — the header only knows the
-    // file's max dimensions for multi-res files (ROADMAP §6.34), whereas
+    // file's max dimensions for multi-res files (per-GOP dimensions), whereas
     // the cached dims capture the exact GOP dimensions from the original
-    // decode. ROADMAP .
+    // decode.
     if (this._cachedFrameIndex === index && this._cachedFramePixels !== null) {
       const cachedWidth = this._cachedFrameWidth > 0
         ? this._cachedFrameWidth
@@ -2674,10 +2671,10 @@ export class Decoder {
 
     const pixels = await this.decodeFrame(index);
 
-    // update the JS-side cache. Copy into the decoder-owned buffer so
+    // Update the JS-side cache. Copy into the decoder-owned buffer so
     // the cache holds data independent of future WASM memory operations —
     // and, in streaming mode, independent of `_window` eviction/reuse too
-    //. The buffer is reused across frames (see
+    // (the bounded window). The buffer is reused across frames (see
     // `_frameBuf`); this same copy is what gets returned below.
     if (!this._frameBuf || this._frameBuf.length !== pixels.length) {
       this._frameBuf = new Uint8Array(pixels.length);
@@ -2742,7 +2739,7 @@ export class Decoder {
     // decoder-owned buffer that is never mutated in place, valid for the
     // lifetime of the object. In streaming mode `pixels` is a live view into
     // `_window[...]` that can be evicted and handed back to the worker for
-    // reuse — including by this very call's own
+    // reuse (the bounded window) — including by this very call's own
     // proactive refill, which can fire before this function returns — so
     // returning it directly would be unsafe for a caller that retains it.
     // The copy costs nothing extra: it already happens unconditionally on

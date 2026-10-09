@@ -21,7 +21,7 @@ pub(crate) struct GopCacheSnapshot {
 
 /// Decoded frames a [`GopStream`] may queue ahead of the player.
 ///
-/// D7 (OPUS.md): the cache used to hold two whole decoded GOPs (front +
+/// The cache used to hold two whole decoded GOPs (front +
 /// back, up to 2 × 255 × w·h·4 bytes — 4 GiB at 4K 32bpp). A stream holds
 /// at most this many frames, plus the one its worker is decoding.
 pub(crate) const STREAM_AHEAD_FRAMES: usize = 8;
@@ -48,7 +48,7 @@ impl GopStream {
         let buffered = Arc::new(AtomicUsize::new(0));
         let count = Arc::clone(&buffered);
         let (w, h) = (g.gop_width, g.gop_height);
-        // the GOP's own pixel format, not the header's.
+        // The GOP's own pixel format, not the header's.
         let pf = g.pixel_format(pixel_format);
         let n_minus_one = u32::from(g.frame_count).saturating_sub(1);
         let kf = g.video.keyframe_decompressed;

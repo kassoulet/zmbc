@@ -19,7 +19,7 @@ use crate::gop_block::{read_gop_block, GopBlock};
 /// One wire block on disk — a per-GOP [`GopBlock`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ContainerBlock {
-    /// O.9b per-GOP container block.
+    /// Per-GOP container block.
     Gop(GopBlock),
 }
 

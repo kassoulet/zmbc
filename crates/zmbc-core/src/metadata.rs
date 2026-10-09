@@ -87,7 +87,7 @@ impl Metadata {
     }
 
     /// Get the value for a key. FORMAT.md: duplicate names are permitted
-    /// and the last occurrence wins (D16).
+    /// and the last occurrence wins.
     pub fn get(&self, key: &str) -> Option<&str> {
         self.entries
             .iter()

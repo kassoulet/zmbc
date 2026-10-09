@@ -310,7 +310,6 @@ export function levenshtein(s1: string, s2: string): number {
  * identifier. Anything outside [a-z0-9] collapses to "-" so the result
  * can never break out of the attribute; unknown types just lose their
  * badge colour (the `.type-unknown` CSS class is never applied).
- * See OPUS-REVIEW finding 1.
  */
 function typeClass(type: string): string {
   const cleaned = type
@@ -325,7 +324,7 @@ function typeClass(type: string): string {
  * with flat fields suitable for form population.
  */
 export function simplifyProduction(prod: any, id: number): PouetCandidateMeta {
-  // F-I: the API response is untrusted JSON. Every field is coerced to its
+  // The API response is untrusted JSON. Every field is coerced to its
   // declared type here so renderResults / escapeHtml and the studio/upload
   // apply callbacks never see a number, object or array where a string is
   // expected (escapeHtml(non-string) throws).

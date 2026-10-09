@@ -1,5 +1,5 @@
 /**
- * Unit tests for the R.8 media-time helpers and the A/V resync decision.
+ * Unit tests for the rational-framerate media-time helpers and the A/V resync decision.
  *
  * `resyncFrame` is the guard that stops `AudioPlayer`'s epoch shift from
  * becoming permanent audio/video drift. Its contract matters in both
