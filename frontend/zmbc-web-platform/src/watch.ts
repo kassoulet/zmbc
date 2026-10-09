@@ -769,8 +769,9 @@ class WatchApp {
       const fraction = parseFloat(scrubber.value) / (this.decoder.frameCount - 1 || 1);
       const seconds = fraction * (this.decoder.frameCount * this.header.framerate_den / this.header.framerate_num);
       const timeParam = formatTimeParam(seconds);
-      navigator.clipboard.writeText(`#/watch?url=${encodeURIComponent(this.url)}&t=${encodeURIComponent(timeParam)}`).then(() => {
-        this.showToast("📋 Copied URL at time");
+      const fullUrl = `${window.location.origin}/#/watch?url=${encodeURIComponent(this.url)}&t=${encodeURIComponent(timeParam)}`;
+      navigator.clipboard.writeText(fullUrl).then(() => {
+        this.showToast("📋 Copied shareable URL at time");
       });
     });
 
