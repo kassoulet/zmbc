@@ -1759,68 +1759,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "gamut-bitstream"
-version = "0.2.3"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "706ef7c7342d2cf3d2737690a6127b1c91f908add9d18c72e5d17c3931f2fe6a"
-dependencies = [
- "gamut-core",
-]
-
-[[package]]
-name = "gamut-codec-abi"
-version = "0.1.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "38704051ac2980276478f6eb9c55a26fb608151f8e42c355f5a699a2f3afde03"
-
-[[package]]
-name = "gamut-color"
-version = "2.0.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "fde55ae76aee646990fd4f353574fbcfaf9f37a5f3e54ba0907c7d384936e56a"
-dependencies = [
- "gamut-core",
-]
-
-[[package]]
-name = "gamut-core"
-version = "2.0.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "b17c79c8672b675d538dceffda1dd5d00ba279cbcca4f75c7b4fa847741d5d31"
-dependencies = [
- "thiserror 2.0.18",
-]
-
-[[package]]
-name = "gamut-dsp"
-version = "2.0.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ed494150ad7376cd7e5f8775d175c5a22e497604f31ebc0ce47d94554d7861fb"
-
-[[package]]
-name = "gamut-riff"
-version = "0.1.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "dce5eb8bcf247664a2eb9071497e58cacbd2ad1f8172ac020c50acbbe7574a77"
-dependencies = [
- "gamut-bitstream",
- "gamut-core",
-]
-
-[[package]]
-name = "gamut-webp"
-version = "0.3.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "2feafa7af56fe446887f04d13556561cd449c4ee57fd071cad4c34e46ee87d1c"
-dependencies = [
- "gamut-codec-abi",
- "gamut-color",
- "gamut-core",
- "gamut-dsp",
- "gamut-riff",
-]
-
-[[package]]
 name = "generic-array"
 version = "0.14.7"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -5756,18 +5694,6 @@ dependencies = [
  "ravif",
  "rgb",
  "tempfile",
- "zmbc-core",
-]
-
-[[package]]
-name = "zmbc-worker-sheet"
-version = "0.3.0"
-dependencies = [
- "gamut-core",
- "gamut-webp",
- "png",
- "serde",
- "serde_json",
  "zmbc-core",
 ]
 

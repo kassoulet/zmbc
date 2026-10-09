@@ -70,8 +70,8 @@ if [[ "${ZMBC_FARM_FORCE_INTEGER_ZOOM:-auto}" == "1" ]]; then
     extra_args+=("--force-integer-zoom")
     echo "avi-to-zmbc: --force-integer-zoom enabled (legacy)" >&2
 elif [[ "${ZMBC_FARM_FORCE_INTEGER_ZOOM:-auto}" == "auto" ]]; then
-    detector="/home/gautier/target/release/zmbc-integer-zoom"
-    if [[ -x "$detector" ]]; then
+    detector="${ZMBC_INTEGER_ZOOM_BIN:-$(command -v zmbc-integer-zoom || true)}"
+    if [[ -n "$detector" && -x "$detector" ]]; then
         result=$("$detector" --input "$input" --frames 5 --json 2>/dev/null) || result=""
         if [[ -n "$result" ]]; then
             is_zoom=$(echo "$result" | grep -o '"is_integer_zoom": true')

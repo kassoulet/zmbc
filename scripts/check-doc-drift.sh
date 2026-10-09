@@ -2,8 +2,8 @@
 # scripts/check-doc-drift.sh — verify doc ↔ code numeric-literal alignment.
 #
 # For each canonical wire-format constant we (a) extract the source-of-truth
-# value from the Rust source via grep and (b) assert each of the three doc
-# files (ROADMAP / ARCHITECTURE / FORMAT) prose-mentions the value. Drift on
+# value from the Rust source via grep and (b) assert each doc
+# (ARCHITECTURE / FORMAT) prose-mentions the value. Drift on
 # either side is reported and produces a non-zero exit so the pre-commit hook
 # halts the commit.
 #
@@ -124,7 +124,7 @@ assert_lacks() {
     fi
 }
 
-DOCS=(docs/ROADMAP.md docs/ARCHITECTURE.md docs/FORMAT.md)
+DOCS=(docs/ARCHITECTURE.md docs/FORMAT.md)
 
 # ===== Positive assertions (each const must mention its value in each doc) =====
 
@@ -227,8 +227,6 @@ done
 # e2e test `e2e_encode_rename_pack_is_rejected_and_help_lists_encode`). These
 # callers and current-state docs must never reference `zmbc-encoder pack` or
 # a bare `pack --from-video`, or the first command a visitor runs fails.
-# ROADMAP's dated changelog rows are historical records of the pre-rename
-# surface and are exempt.
 
 FORBIDDEN_FILES=(
   README.md
@@ -254,41 +252,6 @@ for file in "${FORBIDDEN_FILES[@]}"; do
         printf "  PASS  %-22s %-22s lacks %q\n" "CLI surface" "$file" "zmbc-encoder pack"
     fi
 done
-
-# ROADMAP exempts dated changelog rows (historical records of the pre-rename
-# surface), but flags any current-state mention of the removed subcommand.
-if grep -nE 'zmbc-encoder pack|pack --from-video' docs/ROADMAP.md | grep -vE '^[0-9]+:\| 2026-' >/dev/null; then
-    while IFS= read -r line; do
-        [[ -z "$line" ]] && continue
-        FAIL_COUNT=$((FAIL_COUNT+1))
-        FAILED+=("forbidden-token,docs/ROADMAP.md:$line")
-        printf "  FAIL  %-22s %-22s FORBIDDEN %q\n" "CLI surface" "docs/ROADMAP.md" "$line" >&2
-    done < <(grep -nE 'zmbc-encoder pack|pack --from-video' docs/ROADMAP.md | grep -vE '^[0-9]+:\| 2026-' || true)
-else
-    PASS_COUNT=$((PASS_COUNT+1))
-    printf "  PASS  %-22s %-22s lacks %q\n" "CLI surface" "docs/ROADMAP.md" "zmbc-encoder pack"
-fi
-
-# knowledge.md mixes current-state guidance (Quickstart + Conventions) with a
-# long historical section. Only the current-state part is checked: a stale
-# `pack --from-video` survived in Conventions precisely because this file was
-# not covered here. The audit trail below "## Recently-landed" records the
-# pre-rename surface and is exempt, like ROADMAP's dated rows.
-KNOWLEDGE_CUTOFF=$(grep -n '^## Recently-landed' knowledge.md | head -1 | cut -d: -f1)
-KNOWLEDGE_CUTOFF=${KNOWLEDGE_CUTOFF:-$(wc -l < knowledge.md)}
-if head -n "$KNOWLEDGE_CUTOFF" knowledge.md \
-   | grep -nE 'zmbc-encoder pack|pack --from-video' >/dev/null; then
-    while IFS= read -r line; do
-        [[ -z "$line" ]] && continue
-        FAIL_COUNT=$((FAIL_COUNT+1))
-        FAILED+=("forbidden-token,knowledge.md:$line")
-        printf "  FAIL  %-22s %-22s FORBIDDEN %q\n" "CLI surface" "knowledge.md" "$line" >&2
-    done < <(head -n "$KNOWLEDGE_CUTOFF" knowledge.md \
-             | grep -nE 'zmbc-encoder pack|pack --from-video' || true)
-else
-    PASS_COUNT=$((PASS_COUNT+1))
-    printf "  PASS  %-22s %-22s lacks %q\n" "CLI surface" "knowledge.md" "zmbc-encoder pack"
-fi
 
 echo ""
 echo "==== SUMMARY ===="

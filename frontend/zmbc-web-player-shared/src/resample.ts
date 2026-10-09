@@ -2,8 +2,8 @@
  * Gamma-correct bilinear RGBA resampling — browser mirror of
  * `zmbc-core/src/resample.rs`.
  *
- * The native thumbgrid generators (`zmbc-encoder`, `zmbc-inspect`,
- * `zmbc-worker-sheet`) downscale each GOP keyframe into the fixed 4:3
+ * The native thumbgrid generators (`zmbc-encoder`, `zmbc-inspect`)
+ * downscale each GOP keyframe into the fixed 4:3
  * thumbgrid cell with the shared bilinear filter in `zmbc-core`. This
  * module is the exact TS port of that filter, so the in-browser grid
  * generator (local files / fallback consumers) pixel-matches the

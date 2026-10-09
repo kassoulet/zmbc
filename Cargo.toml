@@ -7,7 +7,6 @@ members = [
     "crates/zmbc-player",
     "crates/zmbc-decoder-wasm",
     "crates/zmbc-inspect",
-    "crates/zmbc-worker-sheet",
     "crates/zmbc-integer-zoom",
 ]
 exclude = [

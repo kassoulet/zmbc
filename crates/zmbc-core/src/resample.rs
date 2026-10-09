@@ -2,8 +2,8 @@
 //! downscaler.
 //!
 //! Replaces the duplicated nearest-neighbour `downscale_nn` /
-//! `stretch_to_cell` copies that used to live in `zmbc-encoder`,
-//! `zmbc-inspect` and `zmbc-worker-sheet` with a single resampler, so
+//! `stretch_to_cell` copies that used to live in `zmbc-encoder`
+//! and `zmbc-inspect` with a single resampler, so
 //! small thumbnails of detailed / high-motion content stop aliasing
 //! (moire, dropped scanline rows, shimmering) and look representative of
 //! the frame they sample.

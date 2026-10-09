@@ -66,7 +66,7 @@ fn video(h: &ZmbcHeader, g: &GopBlock) {
     let v = &g.video;
     let new_decoder = || ZmbzDecoder::new_with_pixel_format(g.gop_width, g.gop_height, pf);
 
-    // Keyframe early-stop (thumbgrid, worker-sheet).
+    // Keyframe early-stop (thumbgrid).
     if let Ok(prefix) = decompress_prefix(
         &v.gop_video_payload,
         h.compression,

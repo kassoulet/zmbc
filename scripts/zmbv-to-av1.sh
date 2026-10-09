@@ -274,9 +274,9 @@ read -r keyint fps_decimal < <(awk -v rate="$fps" -v secs="$keyint_seconds" '
 # If AV1_FORCE_INTEGER_ZOOM=0 or unset, no integer zoom
 detect_zoom_filter() {
     local input="$1"
-    local detector="/home/gautier/target/release/zmbc-integer-zoom"
-    
-    if [[ ! -x "$detector" ]]; then
+    local detector="${ZMBC_INTEGER_ZOOM_BIN:-$(command -v zmbc-integer-zoom || true)}"
+
+    if [[ -z "$detector" || ! -x "$detector" ]]; then
         echo "zmbv-to-av1: warning — zmbc-integer-zoom not found at $detector, skipping integer zoom detection" >&2
         echo ""
         return

@@ -1,8 +1,7 @@
 /**
  * Lint-style convention test: every routed view in `zmbc-web-platform/src`
  * must register a `__<view>Cleanup` on its root container, and `main.ts`
- * must invoke it on route change (see `docs/KANBAN.md` → "Frontend
- * conventions — view teardown").
+ * must invoke it on route change (see CONTRIBUTING.md → "View teardown").
  *
  * This is a static source scan (no DOM / WASM): it reads the view sources
  * and asserts the teardown convention, so a new routed view that skips
