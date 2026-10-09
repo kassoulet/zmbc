@@ -56,6 +56,37 @@ function extractYear(value: unknown): string | null {
   return match ? match[1] : null;
 }
 
+/** Parse a time parameter like "1:30", "90s", "90", "1m30s" into seconds. */
+function parseTimeParam(param: string): number {
+  const s = param.trim().toLowerCase();
+  if (!s) return 0;
+  // MM:SS or H:MM:SS
+  if (s.includes(":")) {
+    const parts = s.split(":").map(Number);
+    if (parts.length === 2) return parts[0] * 60 + parts[1];
+    if (parts.length === 3) return parts[0] * 3600 + parts[1] * 60 + parts[2];
+    return 0;
+  }
+  // 90s or 90
+  if (s.endsWith("s")) return parseFloat(s.slice(0, -1)) || 0;
+  // 1m30s
+  if (s.includes("m")) {
+    const [m, rest] = s.split("m");
+    const mins = parseFloat(m) || 0;
+    const secs = rest ? parseFloat(rest.replace("s", "")) || 0 : 0;
+    return mins * 60 + secs;
+  }
+  // plain number = seconds
+  return parseFloat(s) || 0;
+}
+
+/** Format seconds as a time parameter for URL (M:SS). */
+function formatTimeParam(seconds: number): string {
+  const m = Math.floor(seconds / 60);
+  const s = Math.floor(seconds % 60);
+  return `${m}:${String(s).padStart(2, "0")}`;
+}
+
 /** A single metadata chip for the watch header's metadata line. When the
  *  field maps to a browse filter, `href` links the tag to the filtered
  *  browse view (e.g. a group name → `#/browse?group=Fairlight`) so a click
@@ -195,6 +226,12 @@ function toggleWatchFullscreen(): void {
 }
 
 export function renderWatch(container: HTMLElement, url: string, query?: URLSearchParams): void {
+  // Parse time offset from URL (t=1:30 or t=90s or t=90)
+  let timeOffsetSec = 0;
+  if (query) {
+    const tParam = query.get("t");
+    if (tParam) timeOffsetSec = parseTimeParam(tParam);
+  }
   const rawName = url.split("/").pop() || url;
   let name: string;
   try {
@@ -290,7 +327,7 @@ export function renderWatch(container: HTMLElement, url: string, query?: URLSear
   // (`?gops=4&floor=256k&cap=4m`) — lets power users trade bandwidth for
   // latency per-link.
   const decoder = new Decoder(decodeWorker, resolveFetchPolicy(query));
-  const app = new WatchApp(decoder, renderer, url, container, true, query);
+  const app = new WatchApp(decoder, renderer, url, container, true, query, timeOffsetSec);
   (container as any).__watchCleanup = () => app.destroy();
   app.init().catch((e) => showError(`Error: ${e.message}`));
 }
@@ -493,6 +530,7 @@ class WatchApp {
     container: HTMLElement,
     hasWorker?: boolean,
     query?: URLSearchParams | null,
+    private timeOffsetSec: number = 0,
   ) {
     const app = this;
     this.hasWorker = hasWorker ?? false;
@@ -576,6 +614,24 @@ class WatchApp {
 
     // Mark this video as watched in user preferences.
     markWatched(this.url);
+
+    // Apply time offset from URL (t=...)
+    if (this.timeOffsetSec > 0 && this.header) {
+      const targetFrame = Math.floor(this.timeOffsetSec * this.header.framerate_num / this.header.framerate_den);
+      const maxFrame = this.decoder.frameCount - 1;
+      const clampedFrame = Math.max(0, Math.min(maxFrame, targetFrame));
+      if (clampedFrame > 0) {
+        this.currentFrame = clampedFrame;
+        this.seekTo(clampedFrame);
+        // Update scrubber and time display
+        this._scrubberEl().value = String(clampedFrame);
+        const infoEl = this._infoEl();
+        infoEl.dataset.frame = String(clampedFrame);
+        const timecode = `${formatTimecode(clampedFrame, this.header)} / ${formatTimecode(this.decoder.frameCount - 1, this.header)}`;
+        this._lastTimecode = timecode;
+        infoEl.textContent = timecode;
+      }
+    }
 
     // Re-entry fallback for the thumbgrid only: if the early call (above)
     // ran before the header existed AND the manifest entry had no gopCount
@@ -704,6 +760,20 @@ class WatchApp {
       // opens the audio gate when playing, so the play loop holds the frame
       // until the target GOP's audio lands and then resumes advancing.
       this.seekTo(parseInt(scrubber.value, 10));
+    });
+
+    // Context menu on scrubber: "Copy URL at time"
+    scrubber.addEventListener("contextmenu", (e) => {
+      e.preventDefault();
+      if (!this.header) return;
+      const fraction = parseFloat(scrubber.value) / (this.decoder.frameCount - 1 || 1);
+      const seconds = fraction * (this.decoder.frameCount * this.header.framerate_den / this.header.framerate_num);
+      const timeParam = formatTimeParam(seconds);
+      const currentUrl = new URL(this.url, window.location.href);
+      currentUrl.searchParams.set("t", timeParam);
+      navigator.clipboard.writeText(`#/watch?url=${encodeURIComponent(currentUrl.toString())}`).then(() => {
+        this.showToast("📋 Copied URL at time");
+      });
     });
 
     // Scale / aspect / CRT controls (shared with the simple player):
@@ -1424,6 +1494,20 @@ class WatchApp {
     // aren't GC'd by JS, so without this every watch visit leaks the
     // decoder's full-file buffer clone and decode state.
     this.decoder.free();
+  }
+
+  /** Show a temporary toast notification. */
+  private showToast(message: string): void {
+    const toast = document.createElement("div");
+    toast.className = "toast";
+    toast.textContent = message;
+    toast.style.cssText = "position:fixed;bottom:24px;left:50%;transform:translateX(-50%);background:rgba(0,0,0,0.85);color:#fff;padding:8px 16px;border-radius:6px;font-size:13px;z-index:10000;opacity:0;transition:opacity .15s";
+    document.body.appendChild(toast);
+    requestAnimationFrame(() => { toast.style.opacity = "1"; });
+    setTimeout(() => {
+      toast.style.opacity = "0";
+      setTimeout(() => toast.remove(), 200);
+    }, 2000);
   }
 
   /** The scrubber input, looked up once. `getElementById` per frame is small
