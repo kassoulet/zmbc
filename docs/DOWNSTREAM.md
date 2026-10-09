@@ -182,7 +182,7 @@ Still hardcoded — edit by hand:
 | `frontend/zmbc-web-platform/public/manifest.schema.json` | Schema `$id` URI and title |
 | `backend/zmbc-encode-farm/templates/index.html` | Farm dashboard studio link |
 | `scripts/dev/up.sh` | Default bucket names |
-| `README.md`, `CHANGELOG.md`, `VERSIONING.md` | Project description and titles |
+| `README.md`, `CHANGELOG.md` | Project description and titles |
 | `frontend/zmbc-web-player-shared/src/theme.ts`, `shaders.ts` | Doc comments only (cosmetic) |
 
 Plus the deployment identifiers in §2.1.

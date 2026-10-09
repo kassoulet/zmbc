@@ -3,7 +3,7 @@
 All notable changes to this project are documented in this file. The format
 follows [Keep a Changelog 1.1](https://keepachangelog.com/en/1.1.0/) and the
 project uses [Semantic Versioning](https://semver.org/) as described in
-[`VERSIONING.md`](./VERSIONING.md): all workspace crates are released in
+[Versioning and releases](./CONTRIBUTING.md#versioning-and-releases): all workspace crates are released in
 lockstep, and while the version is `0.x` a minor release may break
 compatibility. The `.zmbc` wire format is **Version 1, work in progress, and
 redefined in place** — breaking format changes are called out below, and files
@@ -251,7 +251,7 @@ written by an older release may need to be re-encoded.
 - **Scripts:** `scripts/zmbc-concat.sh` for batch concatenation;
   `scripts/zmbc-encode.sh` runs jobs in parallel.
 - **Project:** MIT / Apache-2.0 licensing, `CONTRIBUTING.md`,
-  `CODE_OF_CONDUCT.md`, `SECURITY.md`, `VERSIONING.md`, this changelog,
+  `CODE_OF_CONDUCT.md`, `SECURITY.md`, this changelog,
   `docs/ARCHITECTURE.md` with Mermaid diagrams, a pinned Rust 1.97.0 toolchain,
   and `cargo-audit` / `cargo-deny` in CI.
 

@@ -193,6 +193,27 @@ New views must follow this convention; it is enforced by
 - `worker-ts` requires wrangler ≥ 4.36 — older versions silently drop the
   `[[ratelimits]]` binding that implements edge rate limiting.
 
+## Versioning and releases
+
+- [SemVer 2.0](https://semver.org/). Pre-1.0 (`0.x.y`), a MINOR bump may break
+  compatibility. `1.0.0` starts the back-compat guarantee.
+- The crate version and the wire-format version (`ZmbcHeader::VERSION`, currently `1`,
+  WIP and redefined in place, see [`docs/FORMAT.md`](./docs/FORMAT.md)) are independent.
+  A future format `Version 2` would need a MAJOR crate bump.
+- All workspace crates share one version and are released together
+  (`zmbc-core`, `-encoder`, `-player`, `-inspect`, `-decoder-wasm`, `-encoder-wasm`,
+  `-avi`, `zmbv-decoder`, `zmbc-integer-zoom`). `zmbc-encoder-wasm` is outside the
+  Cargo workspace but versioned in lockstep. `worker-ts/` has its own `package.json`;
+  the fuzz crate is not released.
+- MSRV is `rust-toolchain.toml`; a change is noted under `Changed` in the changelog.
+
+Release: bump `version` in the nine crate `Cargo.toml` files, move `[Unreleased]` in
+`CHANGELOG.md` to a dated section, merge to `main` by reviewed PR (this fires the
+deploy workflows, which need Cloudflare credentials, so forks never deploy by
+accident), then `git tag vX.Y.Z && git push origin main --tags`. Publishing to
+crates.io is optional, in dependency order. There is a single `main` branch and no LTS
+branches; hotfixes branch from the tag as `vX.Y.x`.
+
 ## Pull request workflow
 
 There is a single long-lived branch, `main`; every pull request targets it.
