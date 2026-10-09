@@ -291,3 +291,26 @@ export async function regenerateThumbgrid(req: Request, env: Env): Promise<Respo
     message: 'Thumbgrid regeneration queued — will be generated on next catalog sync',
   });
 }
+
+/// Resolve a short ID to the full video URL (public endpoint)
+export async function resolveShortId(req: Request, env: Env): Promise<Response> {
+  const url = new URL(req.url);
+  const v = url.searchParams.get('v');
+  if (!v || v.length < 4 || v.length > 16) {
+    return jsonResponse(400, { error: 'invalid short id' });
+  }
+
+  const db = env.ZMBC_D1;
+  const row = await db
+    .prepare('SELECT object_key FROM catalog WHERE short_id = ?1 AND status IN (?, ?, ?, ?)')
+    .bind(v, 'done', 'validated', 'thumbnailed', 'processing')
+    .first<{ object_key: string }>();
+
+  if (!row) {
+    return jsonResponse(404, { error: 'video not found' });
+  }
+
+  const prefix = env.R2_PREFIX || 'lowres-stream/';
+  const fullUrl = `${prefix}${row.object_key}`;
+  return jsonResponse(200, { key: row.object_key, url: fullUrl });
+}

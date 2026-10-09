@@ -281,3 +281,36 @@ export const PRESIGN_TTL_SECS = 300;
  *  grant. The presigned URL only bounds the start (PRESIGN_TTL_SECS); a
  *  1 GiB PUT on a slow link runs far past it. */
 export const COMPLETE_WINDOW_SECS = 6 * 3600;
+
+const BASE62 = '0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz';
+
+/** Generate a collision-resistant short ID (base62, 8 chars ~ 218 trillion combos).
+ *  Uses crypto.randomBytes for entropy, loops on theoretical collision. */
+export async function generateShortId(env: Env): Promise<string> {
+  const db = env.ZMBC_D1;
+  for (let attempt = 0; attempt < 5; attempt++) {
+    const bytes = new Uint8Array(6); // 6 bytes = 48 bits
+    crypto.getRandomValues(bytes);
+    let n = 0n;
+    for (const b of bytes) n = (n << 8n) | BigInt(b);
+    let id = '';
+    for (let i = 0; i < 8; i++) {
+      id = BASE62[Number(n % 62n)] + id;
+      n /= 62n;
+    }
+    // Check uniqueness
+    const exists = await db.prepare('SELECT 1 FROM catalog WHERE short_id = ?1').bind(id).first();
+    if (!exists) return id;
+  }
+  // Fallback: longer ID
+  const bytes = new Uint8Array(8);
+  crypto.getRandomValues(bytes);
+  let n = 0n;
+  for (const b of bytes) n = (n << 8n) | BigInt(b);
+  let id = '';
+  while (n > 0n) {
+    id = BASE62[Number(n % 62n)] + id;
+    n /= 62n;
+  }
+  return id;
+}

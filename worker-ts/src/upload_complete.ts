@@ -17,7 +17,7 @@
 //   `rank_status` / `uploader` / arbitrary `thumbnail`; visibility is an
 //   enum; catalog + meta are written in one `db.batch`.
 
-import { Env, jsonResponse, nowSecs, durationMS, MAX_UPLOAD_BYTES, MAX_THUMBGRID_BYTES, MAX_POSTER_BYTES, posterKey, stagingKey } from './utils';
+import { Env, jsonResponse, nowSecs, durationMS, MAX_UPLOAD_BYTES, MAX_THUMBGRID_BYTES, MAX_POSTER_BYTES, posterKey, stagingKey, generateShortId } from './utils';
 import { authenticate, verifyCSRF } from './auth';
 import { metadataError, readJsonObject } from './metadata';
 
@@ -396,13 +396,16 @@ export async function uploadComplete(req: Request, env: Env): Promise<Response> 
   const frameCount = parsed.frame_count;
   const duration = durationMS(parsed.framerate_num, parsed.framerate_den, frameCount);
 
+  // Generate short ID for shareable URLs
+  const shortId = await generateShortId(env);
+
   // Catalog row: moderated = 0 until an admin (or the sheet pipeline)
   // approves; owner_id is set only on fresh INSERT, never on UPDATE.
   const catalogSql = `
     INSERT INTO catalog
         (object_key, status, size, etag, last_modified, first_seen,
-         frame_count, gop_count, moderated, created_at, updated_at, catalog_version, owner_id)
-     VALUES (?1, 'done', ?2, ?3, ?4, ?4, ?5, ?6, 0, ?7, ?7, 1, ?8)
+         frame_count, gop_count, moderated, created_at, updated_at, catalog_version, owner_id, short_id)
+     VALUES (?1, 'done', ?2, ?3, ?4, ?4, ?5, ?6, 0, ?7, ?7, 1, ?8, ?9)
      ON CONFLICT(object_key) DO UPDATE SET
          status = 'done', size = excluded.size, etag = excluded.etag,
          last_modified = excluded.last_modified,
@@ -418,6 +421,7 @@ export async function uploadComplete(req: Request, env: Env): Promise<Response> 
     parsed.gop_count,
     now,
     userId,
+    shortId,
   ];
 
   const metaSql = `

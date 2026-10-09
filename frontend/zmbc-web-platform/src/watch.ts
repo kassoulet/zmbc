@@ -31,6 +31,7 @@ import { loadManifest } from "./manifest";
 import { getGridCell, loadServerThumbgrid, type ThumbnailGrid } from "zmbc-web-player-shared/thumbnail-grid";
 import { markWatched } from "zmbc-web-player-shared/user-preferences";
 import { TIMEOUT_META_SIDECAR } from "zmbc-web-player-shared/timeouts";
+import { apiBase } from "./media-base";
 import { isCrtEnabled, isStudioEnabled } from "./features";
 import { renderAuthButton } from "./auth";
 
@@ -85,6 +86,119 @@ function formatTimeParam(seconds: number): string {
   const m = Math.floor(seconds / 60);
   const s = Math.floor(seconds % 60);
   return `${m}:${String(s).padStart(2, "0")}`;
+}
+
+/** Resolve a short ID via the Worker API and render the watch page. */
+async function resolveShortIdAndRender(container: HTMLElement, shortId: string, query?: URLSearchParams | null): Promise<void> {
+  try {
+    const api = apiBase();
+    if (!api) throw new Error('Worker API not configured (ZMBC_API_BASE_URL)');
+
+    const resp = await fetch(`${api}/api/resolve?v=${encodeURIComponent(shortId)}`, {
+      signal: AbortSignal.timeout(5000),
+    });
+    if (!resp.ok) throw new Error(`Resolve failed (HTTP ${resp.status})`);
+    const data = await resp.json();
+    if (!data.url) throw new Error('No video URL returned');
+
+    // Now render with the resolved URL, preserving the t= param if present
+    const timeOffsetSec = query?.get("t") ? parseTimeParam(query.get("t")!) : 0;
+    // Pass the resolved URL and the original query (minus v=) to renderWatch logic
+    // We'll call a modified render that takes the resolved URL directly
+    const rawName = data.url.split("/").pop() || data.url;
+    let name: string;
+    try {
+      name = decodeURIComponent(rawName);
+    } catch {
+      name = rawName;
+    }
+
+    container.innerHTML = `
+      <div class="watch" id="watch-app">
+        <header class="watch-header">
+          <button id="back" class="back-btn" aria-label="Back">←</button>
+          <span class="logo-3d">lowres</span>
+          <div class="watch-headline">
+            <span class="watch-title" id="watch-title" title="title: ${escapeHtml(name)}">${escapeHtml(name)}</span>
+          </div>
+          <span class="watch-header-spacer" aria-hidden="true"></span>
+          <span id="watch-subtitle" class="watch-subtitle" style="display:none"></span>
+          <a id="watch-pouet" class="pouet-link-header" target="_blank" rel="noopener noreferrer" hidden title="Comment on this production on Pouët" aria-label="Comment on Pouët">💬</a>
+          ${isStudioEnabled() ? `<a href="#/studio?url=${encodeURIComponent(data.url)}" class="studio-btn-header" title="Edit video metadata" aria-label="Edit video metadata">✏️</a>` : ""}
+          <div id="watch-auth-btn"></div>
+          <div id="settings-slot"></div>
+        </header>
+        <div class="viewport" id="viewport">
+          <canvas id="canvas" tabindex="0" role="button" aria-label="Play video"></canvas>
+          <div class="kbd-hints" id="kbd-hints">
+            <span>Space: Play/Pause</span>
+            <span>← →: GOP</span>
+            <span>F: Fullscreen</span>
+            <span>F1: Details</span>
+          </div>
+          <div id="error-popup" class="error-popup" hidden></div>
+        </div>
+        <div class="controls">
+          <button id="play" class="control-btn" title="Play/Pause (Space)" aria-label="Play video">▶ Play</button>
+          <div class="scrubber-wrapper" id="scrubber-wrapper">
+            <input type="range" id="scrubber" min="0" max="0" value="0" class="scrubber">
+            <div class="scrubber-preview" id="scrubber-preview" style="display:none">
+              <div class="scrubber-preview-cell" id="scrubber-preview-cell">
+                <div id="scrubber-preview-grid" class="scrubber-preview-grid"></div>
+              </div>
+              <span id="scrubber-preview-label" class="scrubber-preview-label">0:00</span>
+            </div>
+          </div>
+          <span id="info" class="frame-info">0:00 / 0:00</span>
+          <label for="volume" class="volume-label" id="volume-label" title="Volume">🔊</label>
+          <input type="range" id="volume" class="volume-slider" min="0" max="1" step="0.05" value="1" title="Volume">
+          <select id="scale" class="control-select" title="How the low-res frame is upscaled to the viewport (S)">
+            ${scaleOptionsHtml()}
+          </select>
+          <button id="aspect" class="control-btn aspect-btn" hidden></button>
+          ${isCrtEnabled() ? `<select id="crt" class="control-select" title="CRT emulation (C)">
+            ${crtOptionsHtml()}
+          </select>
+          <button id="crt-settings" class="control-btn" title="CRT Deluxe settings" aria-label="CRT Deluxe settings" hidden>⚙</button>
+          <div id="crt-panel" class="crt-panel" hidden></div>` : ""}
+          <button id="fullscreen" class="control-btn" title="Toggle Fullscreen (F)" aria-label="Toggle Fullscreen">⛶</button>
+        </div>
+        <div class="watch-thumb-grid" id="watch-thumb-grid" style="display:none"
+             title="Click a GOP cell to seek"></div>
+        <div id="details-overlay" class="details-overlay" style="display:none"></div>
+      </div>
+    `;
+
+    // Render auth button in header
+    const authBtnContainer = document.getElementById("watch-auth-btn");
+    if (authBtnContainer) {
+      renderAuthButton(authBtnContainer);
+    }
+
+    document.getElementById("back")!.addEventListener("click", () => navigate("/"));
+
+    // Clean up any previous WatchApp instance
+    if ((container as any).__watchCleanup) {
+      (container as any).__watchCleanup();
+    }
+
+    const canvas = document.getElementById("canvas") as HTMLCanvasElement;
+    const renderer = new Renderer(canvas);
+    const decodeWorker = new Worker(
+      new URL("./decode-worker.ts", import.meta.url),
+      { type: "module" },
+    );
+    // Session fetch policy: saved preference overlaid with URL params
+    // (`?gops=4&floor=256k&cap=4m`) — lets power users trade bandwidth for
+    // latency per-link.
+    const decoder = new Decoder(decodeWorker, resolveFetchPolicy(query));
+    const app = new WatchApp(decoder, renderer, data.url, container, true, query, timeOffsetSec);
+    (container as any).__watchCleanup = () => app.destroy();
+    app.init().catch((e) => showError(`Error: ${e.message}`));
+
+  } catch (e: any) {
+    container.innerHTML = `<div class="watch"><div class="studio-status error">Failed to resolve video: ${escapeHtml(e.message)}</div></div>`;
+  }
 }
 
 /** A single metadata chip for the watch header's metadata line. When the
@@ -226,6 +340,14 @@ function toggleWatchFullscreen(): void {
 }
 
 export function renderWatch(container: HTMLElement, url: string, query?: URLSearchParams): void {
+  // Handle short ID (v=XXXX) — resolve to full URL first
+  const shortId = query?.get("v");
+  if (shortId) {
+    // Resolve short ID asynchronously, then render
+    resolveShortIdAndRender(container, shortId, query);
+    return;
+  }
+
   // Parse time offset from URL (t=1:30 or t=90s or t=90)
   let timeOffsetSec = 0;
   if (query) {
@@ -572,7 +694,7 @@ class WatchApp {
   /** Metadata resolved from the .meta.json sidecar / catalog: the full
    *  platform list is shown as chips in the details overlay (the subtitle
    *  only joins them inline). Null until the sidecar loads. */
-  private _sidecarMeta: { platforms: string[] } | null = null;
+  private _sidecarMeta: { platforms: string[]; shortId?: string } | null = null;
 
   async init(): Promise<void> {
     // Kick off the metadata reads (sidecar + catalog manifest) IMMEDIATELY,
@@ -714,7 +836,7 @@ class WatchApp {
         : meta.platform && typeof meta.platform === "string"
           ? [meta.platform]
           : [];
-      this._sidecarMeta = { platforms };
+      this._sidecarMeta = { platforms, shortId: meta.short_id as string | undefined };
       this.overlay.render();
 
       if (tags.length > 0) {
@@ -769,7 +891,10 @@ class WatchApp {
       const fraction = parseFloat(scrubber.value) / (this.decoder.frameCount - 1 || 1);
       const seconds = fraction * (this.decoder.frameCount * this.header.framerate_den / this.header.framerate_num);
       const timeParam = formatTimeParam(seconds);
-      const fullUrl = `${window.location.origin}/#/watch?url=${encodeURIComponent(this.url)}&t=${encodeURIComponent(timeParam)}`;
+      const shortId = this._sidecarMeta?.shortId;
+      const fullUrl = shortId
+        ? `${window.location.origin}/#/watch?v=${shortId}&t=${encodeURIComponent(timeParam)}`
+        : `${window.location.origin}/#/watch?url=${encodeURIComponent(this.url)}&t=${encodeURIComponent(timeParam)}`;
       navigator.clipboard.writeText(fullUrl).then(() => {
         this.showToast("📋 Copied shareable URL at time");
       });
