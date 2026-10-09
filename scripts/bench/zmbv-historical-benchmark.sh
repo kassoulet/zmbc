@@ -6,7 +6,7 @@
 # and decode speed over the project's history.
 #
 # Usage:
-#   scripts/local/zmbv-historical-benchmark.sh
+#   scripts/bench/zmbv-historical-benchmark.sh
 #
 # Output:
 #   benchmark/fixtures/         — 256-frame clips extracted from avi-repack

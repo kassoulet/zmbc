@@ -1,0 +1,58 @@
+# lowres.stream deployment — podman-compose
+#
+# The encode farm stays local (not containerized). It uploads output files
+# (videos, thumbnails, metadata JSON) directly to an S3-compatible object
+# store (e.g. MinIO, AWS S3) using the object_store
+# crate (Rust subprocess).
+#
+# Usage:
+#   podman-compose up -d
+#
+# Services:
+#   web      — nginx serving the built Vite app + proxying /lowres-stream/, /data/,
+#              and /manifest.json to an S3-compatible object store.
+#
+# Prerequisites:
+#   1. An S3-compatible bucket with public-read access and CORS configured
+#   2. Copy .env.example → .env and fill in S3 credentials
+#   3. podman-compose up -d
+
+services:
+  web:
+    build:
+      context: ../../..
+      dockerfile: examples/self-host/staging/Containerfile.web
+      args:
+        NODE_VERSION: "${NODE_VERSION:-22}"
+    container_name: zmbc-web
+    ports:
+      - "${WEB_PORT:-80}:80"
+    environment:
+      # S3-compatible object store endpoint — serves .zmbc, thumbnails,
+      # metadata. Example: https://s3.REGION.example.com
+      MEDIA_BASE_URL: "${MEDIA_BASE_URL:?MEDIA_BASE_URL is required}"
+      # S3 bucket for serving media (default: media.lowres.stream).
+      MEDIA_BUCKET: "${MEDIA_BUCKET:-media.lowres.stream}"
+      # S3 key prefix within the bucket (default: lowres-stream/).
+      OBJECT_KEY_PREFIX: "${OBJECT_KEY_PREFIX:-lowres-stream/}"
+      # Optional JSON blobs of default / forced transcode settings for the
+      # web player, read by src/transcode-config.ts (see docs/DOWNSTREAM.md
+      # §2.2). Unset = built-in defaults; forcing any field hides the
+      # transcode settings UI. Example value:
+      #   {"compression":"zstd","zstdLevel":19,"gopSize":256}
+      ZMBC_TRANSCODE_DEFAULTS: "${ZMBC_TRANSCODE_DEFAULTS:-}"
+      ZMBC_TRANSCODE_FORCED: "${ZMBC_TRANSCODE_FORCED:-}"
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:80/"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 10s
+    restart: unless-stopped
+    networks:
+      - zmbc-net
+
+networks:
+  zmbc-net:
+    name: zmbc-net
+    driver: bridge

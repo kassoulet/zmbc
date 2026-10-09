@@ -139,7 +139,7 @@ Multiformat analyzer for `.zmbc` files — frame-size charts, decoded snapshots,
 
 | Deployment | Description | Source |
 |---|---|---|
-| **`lowres.stream`** | Online demoscene capture gallery | This repo (example config in `backend/deploy/`) |
+| **`lowres.stream`** | Online demoscene capture gallery | This repo (example config in `examples/self-host/`) |
 | **Your site** | Fork this repo, configure env vars, drop in your `.zmbc` files | [`docs/DOWNSTREAM.md`](docs/DOWNSTREAM.md) |
 
 This repo is the **platform** — `lowres.stream` is one deployment of it. You can fork this repo, set your own S3 buckets, brand name, and auth provider, and run your own `.zmbc` site. See the [downstream onboarding guide](docs/DOWNSTREAM.md) for details.
@@ -175,7 +175,7 @@ All files are lossless — bit-identical to source. Full breakdown: [`docs/COMPR
 | `zmbc-web-platform` | `frontend/zmbc-web-platform` | Browse-and-watch web app (Vite + TypeScript) |
 | `zmbc-web-player-shared` | `frontend/zmbc-web-player-shared` | Shared TS decoder/renderer/shaders |
 | `zmbc-encode-farm` | `backend/zmbc-encode-farm` | Python FastAPI batch encode pipeline |
-| `backend/deploy` | `backend/deploy` | Docker Compose + nginx + Containerfile |
+| `examples/self-host` | `examples/self-host` | Docker Compose + nginx + Containerfile |
 
 ---
 
@@ -187,7 +187,7 @@ All files are lossless — bit-identical to source. Full breakdown: [`docs/COMPR
 | `scripts/zmbc-concat.sh` | Concatenate multi-file captures into one `.zmbc` |
 | [`scripts/dev/up.sh`](scripts/dev/up.sh) | Launch the local stack for testing (RustFS S3 + farm + presign relay + web player) |
 
-[`scripts/local/`](scripts/local/) contains development scripts: compression benchmarks, historical benchmark tracking, and GOP data generation.
+[`scripts/bench/`](scripts/bench/) contains development scripts: compression benchmarks, historical benchmark tracking, and GOP data generation.
 
 ---
 

@@ -6,7 +6,7 @@
 # Output: zmbc-core/benches/data/{pal8,rgb565,xrgb8888}_*.bin
 #
 # Usage:
-#   scripts/local/gen_bench_gops.sh
+#   scripts/bench/gen_bench_gops.sh
 
 set -euo pipefail
 

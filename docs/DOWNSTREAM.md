@@ -67,10 +67,10 @@ Press `Ctrl+C` to stop everything; see the `scripts/dev/up.sh` header for env op
 ### 2.1 Core Variables
 
 These are the minimum needed to run the platform. Copy
-[`backend/deploy/staging/.env.example`](../backend/deploy/staging/.env.example) to `.env`:
+[`examples/self-host/staging/.env.example`](../examples/self-host/staging/.env.example) to `.env`:
 
 ```bash
-cp backend/deploy/staging/.env.example .env
+cp examples/self-host/staging/.env.example .env
 ```
 
 | Variable | Required | Default | What it does |
@@ -141,7 +141,7 @@ environments:
 > back to the baked-in value.
 
 For the Docker/nginx path, pass them through the `environment` block in
-`backend/deploy/staging/compose.yaml` so they are present for the build stage:
+`examples/self-host/staging/compose.yaml` so they are present for the build stage:
 
 ```yaml
 # compose.yaml
@@ -244,7 +244,7 @@ These internal doc comments mention the domain but don't affect functionality:
 ### 3.4 Repo-level Branding (optional)
 
 These don't affect functionality but are worth updating for a clean fork.
-See the table in [`backend/deploy/staging/.env.example`](../backend/deploy/staging/.env.example) for the
+See the table in [`examples/self-host/staging/.env.example`](../examples/self-host/staging/.env.example) for the
 list of repo-level branding files.
 
 ---
@@ -393,12 +393,12 @@ The SPA itself is identical in both cases — the only difference is whether
 cd frontend/zmbc-web-platform && npm run build && cd ..
 
 # 2. Copy and fill in your .env
-cp backend/deploy/staging/.env.example .env
+cp examples/self-host/staging/.env.example .env
 # edit .env with your MEDIA_BASE_URL, S3 credentials, etc.
 
 # 3. Deploy
-podman-compose -f backend/deploy/staging/compose.yaml up -d
-# or: docker compose -f backend/deploy/staging/compose.yaml up -d
+podman-compose -f examples/self-host/staging/compose.yaml up -d
+# or: docker compose -f examples/self-host/staging/compose.yaml up -d
 ```
 
 The compose file builds a multi-stage Docker image:
@@ -407,7 +407,7 @@ The compose file builds a multi-stage Docker image:
 
 ### 5.2 nginx Configuration
 
-The nginx config (`backend/deploy/staging/nginx.conf`) serves:
+The nginx config (`examples/self-host/staging/nginx.conf`) serves:
 
 - **`/`** — the Vite SPA (browse grid, watch page, studio, upload portal)
 - **`/{media-bucket}/`** — proxied to S3 for `.zmbc`, thumbnails, `catalog.json`
@@ -488,7 +488,7 @@ npx serve dist/ -l 8080
 
 You then need something to answer `/manifest.json` and `/lowres-stream/*` with
 Range support — a reverse proxy configured per
-`backend/deploy/staging/nginx.conf`, or a CDN that forwards Range requests
+`examples/self-host/staging/nginx.conf`, or a CDN that forwards Range requests
 (CloudFront, bunny.net, etc.).
 
 ### 5.5 Local Operator Service — catalog-sync

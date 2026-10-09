@@ -77,10 +77,10 @@ so the web player's browse grid reflects the new video without a manual
 catalog rebuild.
 
 **The manifest lives at `{OBJECT_KEY_PREFIX}manifest.json`** — the **same key
-nginx proxies `/manifest.json` to** in `backend/deploy/prod/nginx.conf` and
-`backend/deploy/staging/nginx.conf` (i.e. `lowres-stream/manifest.json` by
+nginx proxies `/manifest.json` to** in `examples/self-host/prod/nginx.conf` and
+`examples/self-host/staging/nginx.conf` (i.e. `lowres-stream/manifest.json` by
 default). This is also the key documented as the global catalog in
-`backend/deploy/staging/README.md`'s bucket layout.
+`examples/self-host/staging/README.md`'s bucket layout.
 
 > ⚠️ **Why this matters:** if the manifest is written anywhere else — e.g. at
 > the bucket root as plain `manifest.json` — the web player fetches a key

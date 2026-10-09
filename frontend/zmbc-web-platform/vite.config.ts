@@ -207,7 +207,7 @@ function generateHeadersFile(): Plugin {
       const headers = `# Response headers for static hosts that read a \`_headers\` file
 # (Cloudflare Pages, Netlify). Other hosts ignore this file — configure the
 # equivalent there, or serve the SPA behind the reverse proxy in
-# \`backend/deploy/prod/nginx.conf\`, which already sets these.
+# \`examples/self-host/prod/nginx.conf\`, which already sets these.
 #
 # Keep this in sync with the \`add_header\` block in that nginx config.
 
@@ -248,7 +248,7 @@ function generateHeadersFile(): Plugin {
 # this host, so this rule does not reach it. Set the equivalent there — as S3
 # object metadata (\`--cache-control\` at upload) or a CDN cache rule. The nginx
 # deploy path sets it in the \`map \$uri \$media_cache_control\` block in
-# backend/deploy/{prod,staging}/nginx.conf; keep the three in sync.
+# examples/self-host/{prod,staging}/nginx.conf; keep the three in sync.
 /*.zmbc
   Cache-Control: public, max-age=31536000, immutable
 

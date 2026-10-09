@@ -355,7 +355,7 @@ either way, and the choice is expressed entirely by whether
 1. **Reverse proxy** — nginx or Caddy serves the SPA and proxies
    `/manifest.json` and `/lowres-stream/*` to the store. Media is same-origin,
    so no CORS is involved and media paths stay relative. This is what
-   `backend/deploy/prod/` builds, and what the Vite dev server emulates.
+   `examples/self-host/prod/` builds, and what the Vite dev server emulates.
 
 2. **Static host, direct read** — the SPA is published to a static host
    (Cloudflare Pages, Vercel, Netlify, S3 website hosting) with no server in the

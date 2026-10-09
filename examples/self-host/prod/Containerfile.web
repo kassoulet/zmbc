@@ -1,0 +1,104 @@
+# ============================================================================
+# ZMBC Video Platform — Production Containerfile
+# Stage 1: Build the Vite web player (Node + Rust + wasm-pack)
+# ============================================================================
+# Node major version can be overridden via compose `build.args.NODE_VERSION`
+# (default 22) — matches the version used by the frontend CI.
+ARG NODE_VERSION=22
+FROM node:${NODE_VERSION}-bookworm-slim AS builder
+
+# Install Rust toolchain + build tools for wasm-pack and native deps.
+# clang is needed by cc-rs for compiling C/C++ dependencies in Rust crates
+# (e.g. zstd-sys, which is used by the zmbc-core codec).
+RUN apt-get update && apt-get install -y curl build-essential clang pkg-config libssl-dev && \
+    curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y && \
+    rm -rf /var/lib/apt/lists/*
+ENV PATH="/root/.cargo/bin:${PATH}"
+
+# Copy ONLY the essential source directories (not the full repo), so the
+# build context stays small. The crates/ copy keeps the whole Cargo workspace
+# intact for the wasm-pack builds of the decoder/encoder crates (the repo
+# .dockerignore trims target/, data/ and video fixtures from the context).
+COPY frontend/zmbc-web-platform/ /app/frontend/zmbc-web-platform/
+COPY frontend/zmbc-web-player-shared/ /app/frontend/zmbc-web-player-shared/
+COPY crates/ /app/crates/
+COPY Cargo.toml Cargo.lock /app/
+COPY package.json package-lock.json /app/
+
+# Create dummy package.json for `file:./pkg` and `file:./pkg-encoder` deps.
+# These are overridden by vite aliases at build time but must exist for npm's
+# resolution to succeed.
+RUN mkdir -p /app/frontend/zmbc-web-platform/pkg /app/frontend/zmbc-web-platform/pkg-encoder && \
+    echo '{"name":"zmbc-decoder-wasm","version":"0.1.0"}' \
+        > /app/frontend/zmbc-web-platform/pkg/package.json && \
+    echo '{"name":"zmbc-web-encoder","version":"0.1.0"}' \
+        > /app/frontend/zmbc-web-platform/pkg-encoder/package.json
+
+# Install dependencies (vite, typescript, wasm-pack, etc.).
+# CI=true avoids the "Aborted removal of modules directory due to no TTY" error.
+WORKDIR /app/frontend/zmbc-web-platform
+RUN CI=true npm ci
+
+# Build the WASM decoder (release, wasm-opt).
+# The npm scripts `cd ../..` to the repo root, so the crates/ workspace and
+# the frontend dir must live at /app/crates and /app/frontend/... exactly as
+# copied above.
+RUN npm run build:wasm
+
+# Build the WASM encoder (release, wasm-opt).
+RUN npm run build:wasm-encoder
+
+# ── Build-time configuration ────────────────────────────────────────────
+# Passed from compose `build.args` (or `docker build --build-arg`). Vite's
+# `define` (vite.config.ts) reads these as process.env during `npm run build`;
+# the runtime `environment:` block in compose does NOT reach the build stage.
+# All default to empty = built-in defaults / features enabled (opt-out).
+ARG VITE_SITE_TITLE
+ARG ZMBC_MEDIA_BASE_URL
+ARG ZMBC_CDN_BASE_URL
+ARG ZMBC_S3_UPLOAD_URL
+ARG ZMBC_S3_UPLOAD_BUCKET
+ARG ZMBC_TRANSCODE_DEFAULTS
+ARG ZMBC_TRANSCODE_FORCED
+ARG ZMBC_DISABLE_CRT
+ARG ZMBC_DISABLE_UPLOAD
+ARG ZMBC_DISABLE_STUDIO
+ENV VITE_SITE_TITLE=${VITE_SITE_TITLE} \
+    ZMBC_MEDIA_BASE_URL=${ZMBC_MEDIA_BASE_URL} \
+    ZMBC_CDN_BASE_URL=${ZMBC_CDN_BASE_URL} \
+    ZMBC_S3_UPLOAD_URL=${ZMBC_S3_UPLOAD_URL} \
+    ZMBC_S3_UPLOAD_BUCKET=${ZMBC_S3_UPLOAD_BUCKET} \
+    ZMBC_TRANSCODE_DEFAULTS=${ZMBC_TRANSCODE_DEFAULTS} \
+    ZMBC_TRANSCODE_FORCED=${ZMBC_TRANSCODE_FORCED} \
+    ZMBC_DISABLE_CRT=${ZMBC_DISABLE_CRT} \
+    ZMBC_DISABLE_UPLOAD=${ZMBC_DISABLE_UPLOAD} \
+    ZMBC_DISABLE_STUDIO=${ZMBC_DISABLE_STUDIO}
+
+# Build the Vite app.
+RUN npm run build
+
+# ============================================================================
+# Stage 2: Serve with nginx
+# ============================================================================
+FROM nginx:alpine
+
+# Install envsubst for runtime template substitution + curl for healthcheck.
+RUN apk add --no-cache gettext curl
+
+# Copy built static files.
+COPY --from=builder /app/frontend/zmbc-web-platform/dist /usr/share/nginx/html
+
+# Copy nginx config template.
+COPY examples/self-host/prod/nginx.conf /etc/nginx/templates/default.conf.template
+
+# Healthcheck endpoint.
+RUN echo 'ok' > /usr/share/nginx/html/health
+
+# Runtime: substitute env vars into nginx config, then start nginx.
+# The list MUST name every ${VAR} the template uses — envsubst with an explicit
+# list leaves anything unlisted as a literal `${VAR}` in the generated config.
+# nginx also has its own `$var` syntax (e.g. $media_cache_control, $uri), which
+# is why the list is explicit rather than a bare `envsubst`.
+CMD ["/bin/sh", "-c", \
+  "envsubst '${MEDIA_BASE_URL} ${MEDIA_BUCKET} ${OBJECT_KEY_PREFIX}' < /etc/nginx/templates/default.conf.template > /etc/nginx/conf.d/default.conf && \
+   nginx -g 'daemon off;'"]

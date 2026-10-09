@@ -514,9 +514,9 @@ def stamp_meta_in_file(path: str, fields: list[tuple[str, str]]) -> bool | None:
 #
 # The manifest lives at `{OBJECT_KEY_PREFIX}manifest.json` (default
 # `lowres-stream/manifest.json`) — the SAME key nginx proxies for
-# `/manifest.json` (backend/deploy/prod/nginx.conf and
-# backend/deploy/staging/nginx.conf) and the key documented as the global
-# catalog in backend/deploy/staging/README.md. Writing it at the bucket
+# `/manifest.json` (examples/self-host/prod/nginx.conf and
+# examples/self-host/staging/nginx.conf) and the key documented as the global
+# catalog in examples/self-host/staging/README.md. Writing it at the bucket
 # root instead would make the catalog invisible to the web player.
 
 MANIFEST_KEY = os.environ.get(
@@ -526,7 +526,7 @@ UPLOAD_MANIFEST = os.environ.get("UPLOAD_MANIFEST", "1") == "1"
 
 # ── Startup self-check: MANIFEST_KEY vs nginx proxy target ──────────────
 # nginx proxies `/manifest.json` to `{OBJECT_KEY_PREFIX}manifest.json`
-# (backend/deploy/prod/nginx.conf and backend/deploy/staging/nginx.conf).
+# (examples/self-host/prod/nginx.conf and examples/self-host/staging/nginx.conf).
 # An explicitly overridden MANIFEST_KEY that points anywhere else would make
 # the web player fetch a key the relay never writes — an empty catalog that
 # only shows up at runtime. Warn loudly at startup so a misconfiguration is

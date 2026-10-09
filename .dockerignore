@@ -1,3 +1,4 @@
+# Used by the examples/self-host Containerfiles (build context = repo root).
 **/node_modules
 /target
 /data
@@ -27,9 +28,6 @@ frontend/zmbc-web-platform/pkg-encoder-dev
 /scripts
 /docs
 /.github
-/.agents
-/.jules
-/.claude
 /.pre-commit-config.yaml
 /deny.toml
 /rustfmt.toml
@@ -40,6 +38,3 @@ frontend/zmbc-web-platform/pkg-encoder-dev
 /SECURITY.md
 /VERSIONING.md
 /CODE_OF_CONDUCT.md
-/KIMI-REVIEW.md
-/GEMINI-REVIEW.md
-/knowledge.md

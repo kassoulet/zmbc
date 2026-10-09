@@ -6,7 +6,7 @@
  *     http-equiv="Content-Security-Policy">` into index.html (works on
  *     hosts that cannot set response headers);
  *  2. `public/_headers` — the literal policy for Cloudflare Pages / Netlify;
- *  3. `backend/deploy/prod/nginx.conf` — the `add_header` for the nginx
+ *  3. `examples/self-host/prod/nginx.conf` — the `add_header` for the nginx
  *     deploy path.
  *
  * The policy is deliberately **origin-agnostic**: the SPA talks to whatever

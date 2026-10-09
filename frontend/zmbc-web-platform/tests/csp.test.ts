@@ -101,7 +101,7 @@ describe("CSP construction (F3)", () => {
 
   it("matches the literal policy in the prod nginx config", () => {
     const nginx = readFileSync(
-      join(pkgRoot, "..", "..", "backend/deploy/prod/nginx.conf"),
+      join(pkgRoot, "..", "..", "examples/self-host/prod/nginx.conf"),
       "utf8",
     );
     const shipped = nginx.match(/add_header Content-Security-Policy "([^"]+)"/)?.[1];
