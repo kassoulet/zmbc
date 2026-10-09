@@ -21,7 +21,6 @@ node_modules/
 pouet/dump/
 *.pyc
 __pycache__/
-reports/
 /scratch_pal8/
 target/
 # TypeScript lock files — the repo uses npm (see commit 78c6cec);
@@ -72,7 +71,6 @@ backend/zmbc-encode-farm/data/incoming/
 backend/zmbc-encode-farm/data/working/
 backend/zmbc-encode-farm/data/failed/
 # Stray root-level copy created by running the farm from the wrong cwd
-/zmbc-encode-farm/
 # Local-only farm config (README: cp config.yaml)
 backend/zmbc-encode-farm/config.local.yaml
 
