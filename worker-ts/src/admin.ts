@@ -252,3 +252,42 @@ export async function adminStats(req: Request, env: Env): Promise<Response> {
     moderatedVideos: moderated?.count || 0,
   });
 }
+
+/// Regenerate thumbgrid for a video (admin only)
+/// The catalog-sync service generates thumbgrids during its periodic poll.
+/// This endpoint marks the video for regeneration by clearing its thumbgrid
+/// path in the catalog; the next catalog-sync run will regenerate it.
+export async function regenerateThumbgrid(req: Request, env: Env): Promise<Response> {
+  const admin = await requireAdmin(env, req);
+  if (!admin) return deny();
+
+  try {
+    verifyCSRF(env, req);
+  } catch {
+    return jsonResponse(403, { error: 'origin verification failed' });
+  }
+
+  const body = await readJsonObject<{ key?: unknown }>(req);
+  if (body instanceof Response) return body;
+  if (typeof body.key !== 'string' || !body.key) {
+    return jsonResponse(400, { error: 'missing video key' });
+  }
+
+  const key = body.key;
+  const db = env.ZMBC_D1;
+
+  // Clear the thumbgrid path so catalog-sync regenerates it on next poll
+  const result = await db
+    .prepare('UPDATE catalog SET thumbgrid = NULL WHERE object_key = ?1')
+    .bind(key)
+    .run();
+
+  if (!(result.meta?.changes)) {
+    return jsonResponse(404, { error: 'video not found' });
+  }
+
+  return jsonResponse(200, {
+    ok: true,
+    message: 'Thumbgrid regeneration queued — will be generated on next catalog sync',
+  });
+}

@@ -579,6 +579,11 @@ const TEMPLATE = `
               📷 Select Current GOP as Thumbnail
             </button>
 
+            <!-- Regenerate thumbgrid (only when missing) -->
+            <button id="studio-thumb-regen-btn" class="studio-btn studio-btn-outline studio-btn-full" style="display:none">
+              🔄 Regenerate thumbgrid
+            </button>
+
             <!-- Current selected thumbnail preview -->
             <div id="thumbnail-current" class="thumbnail-current" style="display:none">
               <div class="thumbnail-placeholder">No thumbnail selected</div>
@@ -977,6 +982,9 @@ async function setupThumbgridStrip(): Promise<void> {
     // Absent grid: re-render so the preview swaps "Loading…" → "No
     // thumbgrid available".
     showPreviewGop(state.previewGop);
+    // Show regenerate button
+    const regenBtn = document.getElementById("studio-thumb-regen-btn");
+    if (regenBtn) regenBtn.style.display = "inline-flex";
     return;
   }
   _thumbGrid = grid;
@@ -1038,6 +1046,10 @@ async function setupThumbgridStrip(): Promise<void> {
   // inside the scroll container.
   positionCellOverlay(sel, grid, state.selectedThumbnailGop ?? state.previewGop, true);
   revealStripSelection(host);
+  
+  // Hide regen button since we have a grid
+  const regenBtn = document.getElementById("studio-thumb-regen-btn");
+  if (regenBtn) regenBtn.style.display = "none";
 }
 
 /** Scroll the compact strip's scroll container so the selection outline is
@@ -1238,6 +1250,53 @@ async function saveMeta(): Promise<void> {
   }
 }
 
+/** Trigger server-side thumbgrid regeneration for the current video. */
+async function regenerateThumbgrid(): Promise<void> {
+  const btn = document.getElementById("studio-thumb-regen-btn") as HTMLButtonElement;
+  const statusEl = document.getElementById("studio-save-status");
+  if (statusEl) {
+    statusEl.textContent = "Requesting thumbgrid regeneration…";
+    statusEl.className = "studio-save-status";
+  }
+  if (btn) btn.disabled = true;
+
+  try {
+    const api = apiBase();
+    if (!api) throw new Error("Worker API not configured (ZMBC_API_BASE_URL)");
+
+    // Extract object key from the .zmbc URL
+    const fullKey = objectKeyFromUrl(state.url);
+
+    const resp = await fetch(`${api}/api/admin/thumbgrid/regenerate`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ key: fullKey }),
+      signal: AbortSignal.timeout(30000),
+    });
+
+    if (!resp.ok) {
+      const text = await resp.text().catch(() => "");
+      throw new Error(`Regeneration failed (HTTP ${resp.status}): ${text}`);
+    }
+
+    const data = await resp.json().catch(() => ({}));
+    if (statusEl) {
+      statusEl.textContent = data.message || "✅ Thumbgrid regeneration requested";
+      statusEl.className = "studio-save-status success";
+    }
+    // Hide the button since regeneration was requested
+    if (btn) btn.style.display = "none";
+    // Reload the thumbgrid strip after a short delay
+    setTimeout(() => setupThumbgridStrip(), 2000);
+  } catch (e: any) {
+    if (statusEl) {
+      statusEl.textContent = `❌ Regeneration failed: ${e.message}`;
+      statusEl.className = "studio-save-status error";
+    }
+    if (btn) btn.disabled = false;
+  }
+}
+
 // ── Event binding ──────────────────────────────────────────────────────
 
 /** Show the "Watch now" button once a media URL is available to watch. */
@@ -1278,6 +1337,12 @@ function bindEvents(): void {
         statusEl.className = "studio-save-status success";
       }
     });
+  }
+
+  // Regenerate thumbgrid button (only visible when missing)
+  const regenBtn = document.getElementById("studio-thumb-regen-btn");
+  if (regenBtn) {
+    regenBtn.addEventListener("click", regenerateThumbgrid);
   }
 
   // Save button

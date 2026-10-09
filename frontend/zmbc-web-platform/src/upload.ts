@@ -417,6 +417,9 @@ export async function renderUpload(container: HTMLElement): Promise<void> {
     if (gopPanel) gopPanel.hidden = true;
     const metaSection = document.getElementById("upload-meta-section");
     if (metaSection) metaSection.style.display = "none";
+
+    // Reset production fields (metadata form)
+    clearMetaForm();
   };
 
   document.getElementById("upload-change-btn")!.addEventListener("click", resetToIdle);
@@ -2201,6 +2204,34 @@ function applyUploadPouet(candidate: PouetCandidate): void {
 }
 
 // ── Metadata Helpers ─────────────────────────────────────────────────
+
+/** Clear all metadata form fields (production fields). */
+function clearMetaForm(): void {
+  const fields = [
+    "meta-title",
+    "meta-type",
+    "meta-group",
+    "meta-platform",
+    "meta-visibility",
+    "meta-release-date",
+    "meta-release-party",
+    "meta-compo",
+    "meta-ranked",
+    "meta-popularity",
+    "pouet-search-input",
+    "pouet-id-input",
+  ] as const;
+  for (const id of fields) {
+    const el = document.getElementById(id) as HTMLInputElement | HTMLSelectElement | null;
+    if (el) el.value = "";
+  }
+  const pouetStatus = document.getElementById("pouet-status");
+  if (pouetStatus) pouetStatus.textContent = "";
+  const pouetResults = document.getElementById("pouet-results");
+  if (pouetResults) pouetResults.innerHTML = "";
+  state.appliedPouetId = null;
+  state.appliedRankStatus = null;
+}
 
 /** Show the metadata form and pre-fill title from filename. */
 function showMetaSection(): void {

@@ -24,7 +24,8 @@ import {
   listVideos,
   updateVideoVisibility,
   deleteVideo,
-  adminStats
+  adminStats,
+  regenerateThumbgrid
 } from './admin';
 import { requireAdmin } from './admin_auth';
 import { isAllowedOrigin } from './auth';
@@ -98,6 +99,7 @@ app.delete('/api/admin/videos/:key', async (c) => deleteVideo(c.req.raw, c.env, 
 app.get('/api/admin/stats', async (c) => adminStats(c.req.raw, c.env));
 app.get('/api/admin/report', async (c) => adminReport(c.req.raw, c.env));
 app.post('/api/admin/report', async (c) => adminReport(c.req.raw, c.env));
+app.post('/api/admin/thumbgrid/regenerate', async (c) => regenerateThumbgrid(c.req.raw, c.env));
 
 export default {
   fetch: app.fetch,
