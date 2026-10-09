@@ -4,7 +4,7 @@
 //! `PaintCallback` system. Three platform presets (MS-DOS, Amiga,
 //! C64) each with independent details and destruction levels.
 //!
-//! Design spec: `docs/spec/CRT_SHADERS.md`
+//! Design spec: `docs/CRT_SHADERS.md`
 
 use std::collections::HashMap;
 

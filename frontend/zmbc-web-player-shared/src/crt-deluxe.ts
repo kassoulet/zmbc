@@ -1,6 +1,6 @@
 /**
  * "CRT Deluxe" tier — the web port of the desktop player's CRT pipeline
- * (`crates/zmbc-player/src/crt.rs`, spec `docs/spec/CRT_SHADERS.md`).
+ * (`crates/zmbc-player/src/crt.rs`, spec `docs/CRT_SHADERS.md`).
  *
  * The desktop shader draws scanlines and the phosphor mask on OUTPUT pixels;
  * here those two layers come from the source-space CRT-tier shader
