@@ -16,7 +16,7 @@
 
 import { describe, it, expect, beforeEach, vi } from 'vitest';
 import { presignUpload } from '../presign';
-import { MAX_UPLOAD_BYTES, PRESIGN_TTL_SECS, COMPLETE_WINDOW_SECS, stagingKey } from '../utils';
+import { MAX_UPLOAD_BYTES, PRESIGN_TTL_SECS, COMPLETE_WINDOW_SECS, stagingKey, sanitizeStem } from '../utils';
 import { generateJWT } from '../auth';
 import {
   D1Route,
@@ -489,5 +489,12 @@ describe('test harness sanity', () => {
     const row = pendingRow();
     expect(row.consumed).toBe(0);
     expect(Number(row.expires_at)).toBeGreaterThan(Math.floor(Date.now() / 1000));
+  });
+});
+
+describe('R8 filename length', () => {
+  it('caps the stem at 200 characters, without a trailing dot', () => {
+    expect(sanitizeStem('a'.repeat(5000) + '.zmbc')).toBe('a'.repeat(200));
+    expect(sanitizeStem('a'.repeat(199) + '.b.zmbc')).toBe('a'.repeat(199));
   });
 });

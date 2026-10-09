@@ -4,9 +4,12 @@
 // GET  /api/auth/me — the caller's identity, for the SPA (F-D).
 
 import { Env, jsonResponse, checkLoginRateLimit, checkRegisterRateLimit, recordLoginFailure, getClientIP, randomHex } from './utils';
+import { readJsonObject } from './metadata';
 import { hashPassword, verifyPassword, needsRehash, generateJWT, authenticate, verifyCSRF, sessionCookie, PBKDF2_ITERATIONS } from './auth';
 
 const MIN_PASSWORD_LENGTH = 8;
+/** RFC 5321 path limit. */
+const MAX_EMAIL_LENGTH = 254;
 
 interface RegisterRequest {
   email: string;
@@ -94,18 +97,8 @@ export async function register(req: Request, env: Env): Promise<Response> {
   const foreign = foreignOrigin(env, req);
   if (foreign) return foreign;
 
-  // S4: throttle per network before any work (each account multiplies the
-  // upload quotas, and each attempt costs a PBKDF2).
-  if (!await checkRegisterRateLimit(getClientIP(req), env)) {
-    return jsonResponse(429, { error: 'Too many registrations. Try again later.' });
-  }
-
-  let body: RegisterRequest;
-  try {
-    body = await req.json();
-  } catch {
-    return jsonResponse(400, { error: 'Invalid request body' });
-  }
+  const body = await readJsonObject<RegisterRequest>(req);
+  if (body instanceof Response) return body;
   if (typeof body?.email !== 'string' || typeof body.password !== 'string' || typeof body.name !== 'string') {
     return jsonResponse(400, { error: 'Email, password, and name required' });
   }
@@ -116,6 +109,9 @@ export async function register(req: Request, env: Env): Promise<Response> {
 
   if (!email || !password || !name) {
     return jsonResponse(400, { error: 'Email, password, and name required' });
+  }
+  if (email.length > MAX_EMAIL_LENGTH) {
+    return jsonResponse(400, { error: 'Registration failed' });
   }
 
   if (!USERNAME_RE.test(name)) {
@@ -140,6 +136,13 @@ export async function register(req: Request, env: Env): Promise<Response> {
   // S4: captcha before any DB lookup or PBKDF2.
   if (!await turnstileOk(body.turnstile_token, req, env)) {
     return jsonResponse(403, { error: 'captcha check failed, please try again' });
+  }
+
+  // S4: throttle per network (each account multiplies the upload quotas, and
+  // each attempt costs a PBKDF2) — after the captcha, so bots that fail it
+  // never write to D1 (R2).
+  if (!await checkRegisterRateLimit(getClientIP(req), env)) {
+    return jsonResponse(429, { error: 'Too many registrations. Try again later.' });
   }
 
   const db = env.ZMBC_D1;
@@ -192,12 +195,8 @@ export async function login(req: Request, env: Env): Promise<Response> {
   const foreign = foreignOrigin(env, req);
   if (foreign) return foreign;
 
-  let body: LoginRequest;
-  try {
-    body = await req.json();
-  } catch {
-    return jsonResponse(400, { error: 'Invalid request body' });
-  }
+  const body = await readJsonObject<LoginRequest>(req);
+  if (body instanceof Response) return body;
 
   if (typeof body?.email !== 'string' || typeof body.password !== 'string') {
     return jsonResponse(400, { error: 'Email and password required' });
@@ -207,6 +206,11 @@ export async function login(req: Request, env: Env): Promise<Response> {
 
   if (!email || !password) {
     return jsonResponse(400, { error: 'Email and password required' });
+  }
+  // R2: every failure writes D1 rows keyed by the email, so bound it (and
+  // the password, which no account can exceed: register caps it at 256).
+  if (email.length > MAX_EMAIL_LENGTH || password.length > 256) {
+    return jsonResponse(400, { error: 'Invalid credentials' });
   }
 
   if (password.length < MIN_PASSWORD_LENGTH) {
@@ -297,14 +301,11 @@ export async function logout(req: Request, env: Env): Promise<Response> {
 }
 
 /** The caller's identity (F-D): the SPA asks the server instead of decoding
- *  a token. Admin comes from D1 (W7), name/email from the signed JWT. A dead
- *  session also clears its cookie. */
+ *  a token. Admin comes from D1 (W7), name/email from the signed JWT. A 401
+ *  never clears the cookie: a cross-site link here arrives without the
+ *  SameSite=Strict cookie, and clearing it would log the victim out (R5). */
 export async function me(req: Request, env: Env): Promise<Response> {
   const user = await authenticate(env, req);
-  if (!user) {
-    const resp = jsonResponse(401, { error: 'not signed in' });
-    resp.headers.append('Set-Cookie', sessionCookie(null));
-    return resp;
-  }
+  if (!user) return jsonResponse(401, { error: 'not signed in' });
   return jsonResponse(200, { id: user.sub, name: user.name, email: user.email, admin: user.isAdmin });
 }

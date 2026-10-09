@@ -62,6 +62,8 @@ describe('P3 catalog reads', () => {
     const w = world(ROWS);
     const ids = async (q: string) => ((await (await w.get(q)).json()) as any).entries.map((e: any) => e.id);
     expect(await ids('?id=a-0001&limit=1')).toEqual(['a-0001']);
+    // R1: a repeated param answers its FIRST value, the one the cache key holds.
+    expect(await ids('?id=a-0001&id=b-0002&limit=1')).toEqual(['a-0001']);
     expect(await ids('?id=c-0003&limit=1')).toEqual([]); // unlisted: exact key only (S10)
     const plan = w.db
       .prepare("EXPLAIN QUERY PLAN SELECT * FROM catalog_public WHERE id = ? AND (visibility IS NULL OR visibility = 'public')")

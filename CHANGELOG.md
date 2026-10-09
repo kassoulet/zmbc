@@ -18,6 +18,17 @@ version. (`zmbc-worker` — the retired Rust Cloudflare Worker — was removed
 
 ### Fixed
 
+- **Security rescan fixes (R1, R2, R5–R8, 2026-10-09).** `GET /api/catalog`
+  answers the first value of a repeated query parameter — the one its edge
+  cache key holds — so `?id=A&id=B` can no longer cache B under A. Login and
+  register read a size-capped body and refuse emails over 254 characters
+  before writing any rate-limit row; register's D1 limiter runs after the
+  captcha. An unauthenticated `/api/auth/me` no longer clears the session
+  cookie (a cross-site link could log users out). CI pins third-party actions
+  to commit SHAs, installs wasm-pack from a checksummed release, and runs
+  `ci.yml` with `contents: read`. `.env` / `.dev.vars` are git-ignored, and
+  upload filename stems are capped at 200 characters.
+
 - **Session cookie instead of localStorage.**
   The Worker sets `__Host-zmbc_session` (HttpOnly, Secure, SameSite=Strict);
   no token is readable by page JS any more. A cookie only authenticates an

@@ -111,7 +111,7 @@ describe('S4 Turnstile on register', () => {
     const env = { ...makeEnv({ d1: db }), ...(secret ? { TURNSTILE_SECRET: secret } : {}) };
     const resp = await register(req, env);
     const usersQueried = db.executed.some((s) => /users/.test(s.sql));
-    return { status: resp.status, fetch, usersQueried };
+    return { status: resp.status, fetch, usersQueried, d1Statements: db.executed.length };
   }
   const ok = (success: boolean) => async () => Response.json({ success });
 
@@ -120,6 +120,7 @@ describe('S4 Turnstile on register', () => {
     expect(r.status).toBe(403);
     expect(r.fetch).not.toHaveBeenCalled();
     expect(r.usersQueried).toBe(false);
+    expect(r.d1Statements).toBe(0); // R2: not even the rate-limit row
   });
 
   it('rejects a token siteverify refuses, before any users lookup', async () => {
@@ -192,5 +193,17 @@ describe('P6 login re-hashes an older-cost hash', () => {
     const { status, updates } = await loginWith(await hashPassword(BODY.password));
     expect(status).toBe(200);
     expect(updates).toHaveLength(0);
+  });
+});
+
+describe('R2 anonymous login failures stay small', () => {
+  it('refuses an oversized email before any D1 row is written', async () => {
+    const db = new FakeD1({ lenient: true, routes: [] });
+    const resp = await login(
+      jsonRequest('/api/auth/login', { token: null, body: { email: 'a'.repeat(250) + '@x.test', password: 'password123' } }),
+      makeEnv({ d1: db })
+    );
+    expect(resp.status).toBe(400);
+    expect(db.executed).toEqual([]);
   });
 });

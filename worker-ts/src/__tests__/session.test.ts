@@ -119,12 +119,12 @@ describe('F-D /api/auth/me', () => {
     expect(await resp.json()).toEqual({ id: USER_A, name: 'Alice', email: 'a@x.test', admin: true });
   });
 
-  it('answers 401 and clears the cookie for a revoked session', async () => {
+  it('answers 401 for a revoked session without clearing the cookie (R5: cross-site logout)', async () => {
     const d1 = new FakeD1({ routes: [{ match: /SELECT admin, token_version/, rows: [{ admin: 0, token_version: 3 }] }] });
     const env = makeEnv({ d1 });
     const resp = await me(cookieReq(await generateJWT(env, USER_A, 'a', 'b'), { method: 'GET' }), env);
     expect(resp.status).toBe(401);
-    expect(resp.headers.get('Set-Cookie')).toContain('Max-Age=0');
+    expect(resp.headers.get('Set-Cookie')).toBeNull();
   });
 });
 

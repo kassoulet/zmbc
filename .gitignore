@@ -94,3 +94,9 @@ RELEASE-REVIEW.md
 
 # Stray copy of the test fixture (tests use tests/fixtures/); kept local only
 /frontend/zmbc-web-platform/public/test-fixtures/
+
+# Secrets (R7): compose `env_file: .env`, wrangler's local `.dev.vars`.
+.env
+.env.*
+!*.example
+.dev.vars*

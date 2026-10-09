@@ -26,6 +26,10 @@ concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
 
+# R6: no write access for code from PRs, npm or cargo.
+permissions:
+  contents: read
+
 env:
   CARGO_TERM_COLOR: always
 
@@ -93,12 +97,12 @@ jobs:
         # dtolnay/rust-toolchain requires the `toolchain` input — it does
         # not read rust-toolchain.toml. Keep it in sync with
         # rust-toolchain.toml.
-        uses: dtolnay/rust-toolchain@master
+        uses: dtolnay/rust-toolchain@e2a55d2ffb04f378e9626c28d38b36d230d1e12f # master
         with:
           toolchain: 1.97.0
 
       - name: Cache cargo registry and build artifacts
-        uses: Swatinem/rust-cache@v2
+        uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2
 
       - name: Run clippy with warnings as errors
         # Enforces zero clippy warnings on every workspace target
@@ -191,11 +195,12 @@ jobs:
         # no-buffer sequential-decode panic guards) guarded by
         # #[cfg(target_arch = "wasm32")], but these were never
         # exercised in CI — only the native tests (cargo test) ran.
-        # wasm-pack installs via the community curl-based bootstrap
-        # script; we pin to a known-good version for reproducibility.
         run: |
-          curl -sSfL https://rustwasm.github.io/wasm-pack/installer/init.sh \
-            | sh -s -- -f -v 0.13.1
+          # Pinned release + checksum, not the mutable curl|sh installer (R6).
+          WP=wasm-pack-v0.13.1-x86_64-unknown-linux-musl
+          curl -sSfL -o /tmp/wp.tgz https://github.com/rustwasm/wasm-pack/releases/download/v0.13.1/$WP.tar.gz
+          echo "c539d91ccab2591a7e975bcf82c82e1911b03335c80aa83d67ad25ed2ad06539  /tmp/wp.tgz" | sha256sum -c -
+          tar xzf /tmp/wp.tgz -C /tmp && install /tmp/$WP/wasm-pack ~/.cargo/bin/
           rustup target add wasm32-unknown-unknown
 
       - name: Run wasm-bindgen-test (zmbc-decoder-wasm)
@@ -269,15 +274,18 @@ jobs:
         # dtolnay/rust-toolchain requires the `toolchain` input — it does
         # NOT read rust-toolchain.toml. Keep in sync with that file. The
         # wasm32 target is needed by the wasm-pack builds below.
-        uses: dtolnay/rust-toolchain@master
+        uses: dtolnay/rust-toolchain@e2a55d2ffb04f378e9626c28d38b36d230d1e12f # master
         with:
           toolchain: 1.97.0
           targets: wasm32-unknown-unknown
 
       - name: Install wasm-pack for WASM builds
         run: |
-          curl -sSfL https://rustwasm.github.io/wasm-pack/installer/init.sh \
-            | sh -s -- -f -v 0.13.1
+          # Pinned release + checksum, not the mutable curl|sh installer (R6).
+          WP=wasm-pack-v0.13.1-x86_64-unknown-linux-musl
+          curl -sSfL -o /tmp/wp.tgz https://github.com/rustwasm/wasm-pack/releases/download/v0.13.1/$WP.tar.gz
+          echo "c539d91ccab2591a7e975bcf82c82e1911b03335c80aa83d67ad25ed2ad06539  /tmp/wp.tgz" | sha256sum -c -
+          tar xzf /tmp/wp.tgz -C /tmp && install /tmp/$WP/wasm-pack ~/.cargo/bin/
           rustup target add wasm32-unknown-unknown
 
       - name: Build the WASM decoder and encoder
@@ -410,12 +418,12 @@ jobs:
         uses: actions/checkout@v7
 
       - name: Install the pinned nightly toolchain
-        uses: dtolnay/rust-toolchain@master
+        uses: dtolnay/rust-toolchain@e2a55d2ffb04f378e9626c28d38b36d230d1e12f # master
         with:
           toolchain: nightly-2026-08-19
 
       - name: Cache cargo registry, fuzz build and cargo-fuzz binary
-        uses: Swatinem/rust-cache@v2
+        uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2
         with:
           key: fuzz
           workspaces: crates/zmbc-core/fuzz

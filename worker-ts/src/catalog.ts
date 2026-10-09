@@ -147,7 +147,11 @@ export async function getCatalog(req: Request, env: Env): Promise<Response> {
     return jsonResponse(429, { error: 'rate limit exceeded', retry_after: 60 });
   }
 
-  const params: CatalogQuery = Object.fromEntries(url.searchParams) as CatalogQuery;
+  // Same values the cache key holds (first of a repeated param): reading the
+  // last one would store `?id=A&id=B`'s answer under `?id=A` (cache poisoning).
+  const params: CatalogQuery = Object.fromEntries(
+    CACHE_PARAMS.flatMap((p) => { const v = url.searchParams.get(p); return v === null ? [] : [[p, v]]; }),
+  );
 
   // S20: validate numeric query params — parseInt returns NaN for 'abc',
   // which would bind as NaN and break the query.

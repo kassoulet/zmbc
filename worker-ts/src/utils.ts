@@ -258,7 +258,9 @@ export function posterKey(videoKey: string): string {
 
 export function sanitizeStem(name: string): string {
   const sanitized = sanitizeFilename(name);
-  return sanitized.replace(/\.zmbc$/, '');
+  // 200 keeps `<prefix>u/<user>/<6hex>-<stem>.thumbgrid.avif` far under R2's
+  // 1024-byte key limit (R8).
+  return sanitized.replace(/\.zmbc$/, '').slice(0, 200).replace(/\.+$/, '');
 }
 
 export function nowSecs(): number {
