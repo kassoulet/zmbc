@@ -322,6 +322,11 @@ setup_buckets() {
     "Principal": "*",
     "Action": "s3:GetObject",
     "Resource": "arn:aws:s3:::${bucket_name}/*"
+  }, {
+    "Effect": "Deny",
+    "Principal": "*",
+    "Action": "s3:GetObject",
+    "Resource": "arn:aws:s3:::${bucket_name}/lowres-stream/incoming/*"
   }]
 }
 POLICY_EOF
@@ -330,7 +335,7 @@ POLICY_EOF
             -H "Content-Type: application/json" \
             -d "$policy" \
             "${api_base}/${bucket_name}?policy" > /dev/null 2>&1; then
-            ok "  Bucket policy set to public-read"
+            ok "  Bucket policy set to public-read (incoming/ denied)"
         else
             warn "  Could not set bucket policy (RustFS may use a different mechanism)."
         fi
