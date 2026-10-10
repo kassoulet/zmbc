@@ -247,33 +247,14 @@ router.onRoute(async (path, query) => {
   if (path === "/watch") {
     const url = query.get("url");
     const id = query.get("id");
-    if (!url && !id) {
+    const shortId = query.get("v");
+    if (!url && !id && !shortId) {
       renderBrowse(root);
       return;
     }
     root.classList.add("watch");
-    if (url) {
-      renderWatch(root, url, query);
-    } else {
-      // Route by stable video id: resolve through the catalog manifest.
-      loadEntryById(id!)
-        .then((entry) => {
-          if (!isCurrent()) return; // route changed meanwhile
-          if (entry) {
-            renderWatch(root, entry.url, query);
-          } else {
-            root.innerHTML = "";
-            root.className = "";
-            renderBrowse(root);
-          }
-        })
-        .catch(() => {
-          if (!isCurrent()) return;
-          root.innerHTML = "";
-          root.className = "";
-          renderBrowse(root);
-        });
-    }
+    // renderWatch handles all three cases (url, id, v) internally
+    renderWatch(root, url || "", query);
   } else if (path === "/encode") {
     root.classList.add("encode-page");
     const m = await lazy(loadEncode);
