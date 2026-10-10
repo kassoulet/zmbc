@@ -315,18 +315,51 @@ export async function resolveShortId(req: Request, env: Env): Promise<Response> 
     }
   }
 
-  // Fallback: look up by id (catalog_meta.id = entryId slug like "deus-ex-machina-7ae6")
-  // This handles the video slug/name used in browse page links
-  const row = await db
+  // Fallback 1: look up by catalog_meta.id (video slug like "deus-ex-machina-7ae6")
+  let row = await db
     .prepare('SELECT c.object_key FROM catalog c JOIN catalog_meta m ON m.object_key = c.object_key WHERE m.id = ?1 AND c.status IN (?, ?, ?, ?)')
     .bind(v, 'done', 'validated', 'thumbnailed', 'processing')
     .first<{ object_key: string }>();
-
-  if (!row) {
-    return jsonResponse(404, { error: 'video not found' });
+  if (row) {
+    const prefix = env.R2_PREFIX || 'lowres-stream/';
+    const fullUrl = `${prefix}${row.object_key}`;
+    return jsonResponse(200, { key: row.object_key, url: fullUrl });
   }
 
-  const prefix = env.R2_PREFIX || 'lowres-stream/';
-  const fullUrl = `${prefix}${row.object_key}`;
-  return jsonResponse(200, { key: row.object_key, url: fullUrl });
+  // Fallback 2: try without status filter (in case status differs)
+  row = await db
+    .prepare('SELECT c.object_key FROM catalog c JOIN catalog_meta m ON m.object_key = c.object_key WHERE m.id = ?1')
+    .bind(v)
+    .first<{ object_key: string }>();
+  if (row) {
+    const prefix = env.R2_PREFIX || 'lowres-stream/';
+    const fullUrl = `${prefix}${row.object_key}`;
+    return jsonResponse(200, { key: row.object_key, url: fullUrl });
+  }
+
+  // Fallback 3: if v looks like an object_key, try direct lookup
+  if (v.includes('/') || v.endsWith('.zmbc')) {
+    row = await db
+      .prepare('SELECT object_key FROM catalog WHERE object_key = ?1 AND status IN (?, ?, ?, ?)')
+      .bind(v, 'done', 'validated', 'thumbnailed', 'processing')
+      .first<{ object_key: string }>();
+    if (row) {
+      const prefix = env.R2_PREFIX || 'lowres-stream/';
+      const fullUrl = `${prefix}${row.object_key}`;
+      return jsonResponse(200, { key: row.object_key, url: fullUrl });
+    }
+  }
+
+  // Fallback 4: fuzzy title match (in case slug differs slightly)
+  row = await db
+    .prepare('SELECT c.object_key FROM catalog c JOIN catalog_meta m ON m.object_key = c.object_key WHERE m.title = ?1 AND c.status IN (?, ?, ?, ?)')
+    .bind(v, 'done', 'validated', 'thumbnailed', 'processing')
+    .first<{ object_key: string }>();
+  if (row) {
+    const prefix = env.R2_PREFIX || 'lowres-stream/';
+    const fullUrl = `${prefix}${row.object_key}`;
+    return jsonResponse(200, { key: row.object_key, url: fullUrl });
+  }
+
+  return jsonResponse(404, { error: 'video not found' });
 }
