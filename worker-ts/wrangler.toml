@@ -75,7 +75,7 @@ crons = ["0 6 * * *"]
 
 # Digest mail via Cloudflare Email Routing (enabled on lowres.stream). No
 # destination_address: Cloudflare only delivers to addresses verified in
-# Email Routing anyway, and keeping it out of this file keeps the operator's
+# Email Routing anyway, and keeping it out of the repo keeps the operator's
 # address out of the repo — it is the DIGEST_TO secret
 # (`wrangler secret put DIGEST_TO`).
 [[send_email]]
@@ -109,3 +109,6 @@ R2_ENDPOINT = "https://ACCOUNT_ID.r2.cloudflarestorage.com"
 R2_BUCKET_NAME = "zmbc-media"
 R2_PUBLIC_URL = "https://media.lowres.stream"
 DEV_ORIGIN = "http://localhost:5173"
+
+[env.production]
+vars = { R2_PREFIX = "lowres-stream/", R2_REGION = "auto", R2_ENDPOINT = "https://ACCOUNT_ID.r2.cloudflarestorage.com", R2_BUCKET_NAME = "zmbc-media", R2_PUBLIC_URL = "https://media.lowres.stream", DEV_ORIGIN = "http://localhost:5173" }
