@@ -406,3 +406,49 @@ export async function resolveShortId(req: Request, env: Env): Promise<Response> 
 
   return jsonResponse(404, { error: 'video not found' });
 }
+
+/// Backfill short_id and catalog_meta.id for existing entries (admin only)
+export async function backfillShortIds(req: Request, env: Env): Promise<Response> {
+  const admin = await requireAdmin(env, req);
+  if (!admin) return deny();
+
+  try {
+    verifyCSRF(env, req);
+  } catch {
+    return jsonResponse(403, { error: 'origin verification failed' });
+  }
+
+  const db = env.ZMBC_D1;
+  const batchSize = 50;
+  let offset = 0;
+  let updated = 0;
+
+  while (true) {
+    const rows = await db.prepare(
+      "SELECT c.object_key, m.title FROM catalog c JOIN catalog_meta m ON m.object_key = c.object_key WHERE c.status IN ('done', 'validated', 'thumbnailed', 'processing') AND (c.short_id IS NULL OR m.id IS NULL) LIMIT ? OFFSET ?"
+    ).bind(50, offset).all();
+
+    if (!rows.results?.length) break;
+
+    const updates = [];
+
+    for (const row of rows.results) {
+      const slug = row.title.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '').slice(0, 48).replace(/-+$/, '') || 'video';
+      const metaId = `${slug}-${fnv1a16(row.object_key)}`;
+      const shortId = crypto.randomUUID().replace(/-/g, '').slice(0, 8);
+
+      updates.push(
+        db.prepare("UPDATE catalog_meta SET id = ? WHERE object_key = ?").bind(`${slug}-${fnv1a16(row.object_key)}`, row.object_key),
+        db.prepare("UPDATE catalog SET short_id = ? WHERE object_key = ?").bind(crypto.randomUUID().replace(/-/g, '').slice(0, 8), row.object_key)
+      );
+    }
+
+    await db.batch(updates);
+    updated += rows.results.length;
+    offset += 50;
+
+    if (rows.results.length < 50) break;
+  }
+
+  return jsonResponse(200, { updated });
+}

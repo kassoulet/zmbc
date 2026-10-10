@@ -110,5 +110,52 @@ R2_BUCKET_NAME = "zmbc-media"
 R2_PUBLIC_URL = "https://media.lowres.stream"
 DEV_ORIGIN = "http://localhost:5173"
 
+# Production environment - must redefine all bindings
 [env.production]
 vars = { R2_PREFIX = "lowres-stream/", R2_REGION = "auto", R2_ENDPOINT = "https://ACCOUNT_ID.r2.cloudflarestorage.com", R2_BUCKET_NAME = "zmbc-media", R2_PUBLIC_URL = "https://media.lowres.stream", DEV_ORIGIN = "http://localhost:5173" }
+
+[[env.production.ratelimits]]
+name = "RATE_LIMITER"
+namespace_id = "1001"
+[env.production.ratelimits.simple]
+limit = 60
+period = 60
+
+[[env.production.ratelimits]]
+name = "LOGIN_LIMITER"
+namespace_id = "1002"
+[env.production.ratelimits.simple]
+limit = 10
+period = 60
+
+[[env.production.ratelimits]]
+name = "UPLOAD_LIMITER"
+namespace_id = "1003"
+[env.production.ratelimits.simple]
+limit = 6
+period = 60
+
+[[env.production.ratelimits]]
+name = "REGISTER_LIMITER"
+namespace_id = "1004"
+[env.production.ratelimits.simple]
+limit = 3
+period = 60
+
+[[env.production.r2_buckets]]
+binding = "ZMBC_BUCKET"
+bucket_name = "zmbc-media"
+
+[[env.production.d1_databases]]
+binding = "ZMBC_D1"
+database_name = "lowres-stream-metadata"
+database_id = "00000000-0000-0000-0000-000000000000"
+
+[env.production.triggers]
+crons = ["0 6 * * *"]
+
+[[env.production.send_email]]
+name = "DIGEST_EMAIL"
+
+[env.production.observability]
+enabled = true

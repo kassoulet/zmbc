@@ -1,0 +1,16 @@
+name = "lowres-stream-backfill"
+main = "index.ts"
+compatibility_date = "2024-11-01"
+workers_dev = false
+
+[[d1_databases]]
+binding = "ZMBC_D1"
+database_name = "lowres-stream-metadata"
+database_id = "00000000-0000-0000-0000-000000000000"
+
+[vars]
+R2_PREFIX = "lowres-stream/"
+R2_REGION = "auto"
+R2_ENDPOINT = "https://ACCOUNT_ID.r2.cloudflarestorage.com"
+R2_BUCKET_NAME = "zmbc-media"
+DEV_ORIGIN = "http://localhost:5173"
