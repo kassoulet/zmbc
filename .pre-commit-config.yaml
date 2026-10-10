@@ -81,6 +81,18 @@ repos:
         pass_filenames: false
         stages: [pre-push]
 
+      # Run vitest unit tests at pre-push. Fast (~5s) and catches
+      # regressions before push. Mirrors the CI vitest step.
+      # Skip with SKIP=web-vitest.
+      - id: web-vitest
+        name: vitest run (zmbc-web-platform)
+        entry: bash -c 'cd frontend/zmbc-web-platform && npx --yes vitest run'
+        language: system
+        types: [file]
+        files: ^frontend/zmbc-web-platform/
+        pass_filenames: false
+        stages: [pre-push]
+
       # Pre-push guard against accidental pushes of oversize fixture files.
       # Threshold 50 MiB matches GitHub's "use Git LFS" recommendation
       # boundary. Inspects only files added or modified in the push range
