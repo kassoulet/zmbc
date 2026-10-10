@@ -26,7 +26,8 @@ import {
   deleteVideo,
   adminStats,
   regenerateThumbgrid,
-  resolveShortId
+  resolveShortId,
+  backfillShortIds
 } from './admin';
 import { requireAdmin } from './admin_auth';
 import { isAllowedOrigin } from './auth';

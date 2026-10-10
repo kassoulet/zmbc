@@ -5,34 +5,41 @@ export default {
   async fetch(req: Request, env: Env): Promise<Response> {
     const db = env.ZMBC_D1;
     const batchSize = 50;
-    let offset = 0;
+    const seen = new Set<string>();
     let updated = 0;
     
     while (true) {
       const rows = await db.prepare(
-        "SELECT c.object_key, m.title FROM catalog c JOIN catalog_meta m ON m.object_key = c.object_key WHERE c.status IN ('done', 'validated', 'thumbnailed', 'processing') AND (c.short_id IS NULL OR m.id IS NULL) LIMIT ? OFFSET ?"
-      ).bind(50, offset).all();
+        "SELECT c.object_key, m.title FROM catalog c JOIN catalog_meta m ON m.object_key = c.object_key WHERE c.status IN ('done', 'validated', 'thumbnailed', 'processing') AND (c.short_id IS NULL OR m.id IS NULL) LIMIT ?"
+      ).bind(batchSize).all();
       
       if (!rows.results?.length) break;
       
+      const newRows = (rows.results as Array<{ object_key: unknown; title: unknown }>).filter(
+        (r) => !seen.has(String(r.object_key))
+      );
+      if (!newRows.length) break;
+
       const updates = [];
       
-      for (const row of rows.results) {
-        const slug = row.title.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '').slice(0, 48).replace(/-+$/, '') || 'video';
-        const metaId = `${slug}-${fnv1a16(row.object_key)}`;
+      for (const row of newRows) {
+        const title = String(row.title);
+        const objectKey = String(row.object_key);
+        seen.add(objectKey);
+        const slug = title.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '').slice(0, 48).replace(/-+$/, '') || 'video';
+        const metaId = `${slug}-${fnv1a16(objectKey)}`;
         const shortId = crypto.randomUUID().replace(/-/g, '').slice(0, 8);
         
         updates.push(
-          env.ZMBC_D1.prepare("UPDATE catalog_meta SET id = ? WHERE object_key = ?").bind(`${slug}-${fnv1a16(row.object_key)}`, row.object_key),
-          db.prepare("UPDATE catalog SET short_id = ? WHERE object_key = ?").bind(crypto.randomUUID().replace(/-/g, '').slice(0, 8), row.object_key)
+          db.prepare("UPDATE catalog_meta SET id = ? WHERE object_key = ?").bind(metaId, objectKey),
+          db.prepare("UPDATE catalog SET short_id = ? WHERE object_key = ?").bind(shortId, objectKey)
         );
       }
       
       await env.ZMBC_D1.batch(updates);
-      updated += rows.results.length;
-      offset += 50;
+      updated += newRows.length;
       
-      if (rows.results.length < 50) break;
+      if (rows.results.length < batchSize) break;
     }
     
     return Response.json({ updated });

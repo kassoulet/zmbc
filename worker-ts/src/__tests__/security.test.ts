@@ -10,7 +10,7 @@ import { generateJWT, authenticate, getJWTSecret } from '../auth';
 import { register, login, logout } from '../login';
 import { uploadComplete } from '../upload_complete';
 import { getCatalog } from '../catalog';
-import { updateVideoVisibility, deleteVideo, toggleAdmin } from '../admin';
+import { updateVideoVisibility, deleteVideo, toggleAdmin, backfillShortIds } from '../admin';
 import { updateMetadata } from '../update_metadata';
 import { metadataError } from '../metadata';
 import { rateLimit } from '../ratelimit';
@@ -414,3 +414,68 @@ describe('admin toggles', () => {
     expect(w.adminCount()).toBe(2);
   });
 });
+
+describe('backfill short IDs', () => {
+  async function setup() {
+    const db = new DatabaseSync(':memory:');
+    db.exec(sql('../../../docs/schema.sql'));
+    db.exec(`
+      INSERT INTO users (user_id, email, name, password_hash, admin, created_at, updated_at)
+      VALUES ('u-adm', 'adm@x.test', 'Adm', 'x', 1, 0, 0),
+             ('u-usr', 'usr@x.test', 'Usr', 'x', 0, 0, 0);
+      INSERT INTO catalog (object_key, status, last_modified)
+      VALUES ('v1.zmbc', 'done', '2026-01-01'),
+             ('v2.zmbc', 'done', '2026-01-02');
+      INSERT INTO catalog_meta (object_key, title, visibility)
+      VALUES ('v1.zmbc', 'First Video', 'public'),
+             ('v2.zmbc', 'Second Video', 'public');
+    `);
+    const env = makeEnv({ d1: sqliteD1(db) as unknown as FakeD1 });
+    const adminToken = await generateJWT(env, 'u-adm', 'adm@x.test', 'Adm', true);
+    const userToken = await generateJWT(env, 'u-usr', 'usr@x.test', 'Usr', false);
+    return { db, env, adminToken, userToken };
+  }
+
+  it('rejects unauthenticated and non-admin requests', async () => {
+    const { env, userToken } = await setup();
+    const noAuth = new Request('https://api.lowres.stream/api/admin/backfill', { method: 'POST' });
+    expect((await backfillShortIds(noAuth, env)).status).toBe(403);
+
+    const nonAdmin = bearer(userToken, { method: 'POST', url: 'https://api.lowres.stream/api/admin/backfill' });
+    expect((await backfillShortIds(nonAdmin, env)).status).toBe(403);
+  });
+
+  it('rejects requests with invalid origin (CSRF)', async () => {
+    const { env, adminToken } = await setup();
+    const badOrigin = new Request('https://api.lowres.stream/api/admin/backfill', {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${adminToken}`,
+        Origin: 'https://malicious.test',
+      },
+    });
+    expect((await backfillShortIds(badOrigin, env)).status).toBe(403);
+  });
+
+  it('populates missing short_id and catalog_meta.id for matching entries', async () => {
+    const { db, env, adminToken } = await setup();
+    const req = bearer(adminToken, { method: 'POST', url: 'https://api.lowres.stream/api/admin/backfill' });
+    const res = await backfillShortIds(req, env);
+    expect(res.status).toBe(200);
+    const body = (await res.json()) as { updated: number };
+    expect(body.updated).toBe(2);
+
+    // Verify rows in db now have short_id and meta.id set
+    const rows = db.prepare('SELECT c.object_key, c.short_id, m.id FROM catalog c JOIN catalog_meta m ON m.object_key = c.object_key').all() as any[];
+    expect(rows).toHaveLength(2);
+    for (const r of rows) {
+      expect(r.short_id).toMatch(/^[0-9a-f]{8}$/);
+      expect(r.id).toMatch(/^[a-z0-9-]+-[0-9a-f]{4}$/);
+    }
+
+    // A second run updates 0 rows
+    const res2 = await backfillShortIds(req, env);
+    expect(((await res2.json()) as any).updated).toBe(0);
+  });
+});
+
