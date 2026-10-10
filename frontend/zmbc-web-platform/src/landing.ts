@@ -76,12 +76,12 @@ export function renderLanding(container: HTMLElement): void {
           right in the browser.
         </p>
         <div class="landing-cta">
-          <a href="#/player?url=data/demo.zmbc" class="landing-btn landing-btn-primary">▶ Try the web player</a>
-          <a href="#/encode" class="landing-btn">🎬 Try the encoder</a>
+          <a href="/player?url=data/demo.zmbc" class="landing-btn landing-btn-primary">▶ Try the web player</a>
+          <a href="/encode" class="landing-btn">🎬 Try the encoder</a>
         </div>
         <div class="landing-hero-links">
           <a href="https://github.com/kassoulet/zmbc" rel="noopener">GitHub</a>
-          <a href="#/player?url=data/demo.zmbc">Demo capture</a>
+          <a href="/player?url=data/demo.zmbc">Demo capture</a>
           <a href="https://github.com/kassoulet/zmbc/blob/main/docs/FORMAT.md" rel="noopener">Format</a>
           <a href="https://github.com/kassoulet/zmbc/blob/main/docs/CLI.md" rel="noopener">CLI reference</a>
         </div>
@@ -101,7 +101,7 @@ export function renderLanding(container: HTMLElement): void {
               </div>
             </div>
             <iframe class="landing-frame landing-frame-player"
-                    src="index.html#/player?url=data/demo.zmbc"
+                    src="/player?url=data/demo.zmbc"
                     title="ZMBC web player demo"
                     allow="autoplay"></iframe>
           </div>
@@ -115,7 +115,7 @@ export function renderLanding(container: HTMLElement): void {
               </div>
             </div>
             <iframe class="landing-frame landing-frame-encode"
-                    src="index.html#/encode"
+                    src="/encode"
                     title="ZMBC in-browser encoder demo"></iframe>
           </div>
         </div>

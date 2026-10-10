@@ -754,7 +754,7 @@ function renderFeaturedSection(
     const ratingHtml = popularityText
       ? `<span class="featured-rating">★ ${popularityText}</span>`
       : "";
-    const watchUrl = `#/watch?id=${encodeURIComponent(entryId(entry))}`;
+const watchUrl = `/watch?v=${encodeURIComponent(entryId(entry))}`;
     return `<a class="featured-slide" href="${watchUrl}" data-id="${escapeHtml(entryId(entry))}" data-index="${idx}" tabindex="0">
       <div class="featured-slide-bg${entry.thumbnail ? " featured-slide-bg-img" : ""}"></div>
       <div class="featured-slide-overlay">
@@ -1380,7 +1380,7 @@ function renderChips(): void {
 // ── Card building ──────────────────────────────────────────────────────
 
 function makeManifestCard(entry: ManifestEntry): HTMLElement {
-  const watchUrl = `#/watch?id=${encodeURIComponent(entryId(entry))}`;
+  const watchUrl = `/watch?v=${encodeURIComponent(entryId(entry))}`;
   const card = document.createElement("a");
   card.className = "card";
   card.href = watchUrl;

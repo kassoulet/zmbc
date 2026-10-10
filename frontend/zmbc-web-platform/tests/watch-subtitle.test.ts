@@ -177,21 +177,21 @@ describe("buildWatchSubtitleTags (link tags per prod info)", () => {
       releaseDate: "1997-03-15",
     });
     expect(tags).toEqual([
-      { text: "Fairlight", href: "#/browse?group=Fairlight", tooltip: "group: Fairlight" },
-      { text: "TRSI", href: "#/browse?group=TRSI", tooltip: "group: TRSI" },
-      { text: "MS-DOS", href: "#/browse?platform=MS-DOS", tooltip: "platform: MS-DOS" },
-      { text: "demo", href: "#/browse?type=demo", tooltip: "type: demo" },
-      { text: "The Gathering", href: "#/browse?party=The+Gathering", tooltip: "party: The Gathering" },
-      { text: "1997", href: "#/browse?year=1997", tooltip: "year: 1997" },
-      { text: "uploaded by Admin User", href: "#/browse?uploader=Admin+User", tooltip: "uploader: Admin User" },
+      { text: "Fairlight", href: "/?group=Fairlight", tooltip: "group: Fairlight" },
+      { text: "TRSI", href: "/?group=TRSI", tooltip: "group: TRSI" },
+      { text: "MS-DOS", href: "/?platform=MS-DOS", tooltip: "platform: MS-DOS" },
+      { text: "demo", href: "/?type=demo", tooltip: "type: demo" },
+      { text: "The Gathering", href: "/?party=The+Gathering", tooltip: "party: The Gathering" },
+      { text: "1997", href: "/?year=1997", tooltip: "year: 1997" },
+      { text: "uploaded by Admin User", href: "/?uploader=Admin+User", tooltip: "uploader: Admin User" },
     ]);
   });
 
   it("URL-encodes special characters in the filter value", () => {
     const tags = buildWatchSubtitleTags({ group: "Razor 1911 & Friends" });
-    expect(tags[0].href).toBe("#/browse?group=Razor+1911+%26+Friends");
+    expect(tags[0].href).toBe("/?group=Razor+1911+%26+Friends");
     const partyTags = buildWatchSubtitleTags({ releaseParty: "C & D" });
-    expect(partyTags[0].href).toBe("#/browse?party=C+%26+D");
+    expect(partyTags[0].href).toBe("/?party=C+%26+D");
   });
 
   it("keeps only competition-result parts (rank/status) as plain text tags", () => {
@@ -201,8 +201,8 @@ describe("buildWatchSubtitleTags (link tags per prod info)", () => {
       rankStatus: "disqualified",
     });
     expect(tags).toEqual([
-      { text: "The Gathering", href: "#/browse?party=The+Gathering", tooltip: "party: The Gathering" },
-      { text: "1997", href: "#/browse?year=1997", tooltip: "year: 1997" },
+      { text: "The Gathering", href: "/?party=The+Gathering", tooltip: "party: The Gathering" },
+      { text: "1997", href: "/?year=1997", tooltip: "year: 1997" },
       { text: "disqualified", tooltip: "status: disqualified" },
     ]);
   });
@@ -210,8 +210,8 @@ describe("buildWatchSubtitleTags (link tags per prod info)", () => {
   it("legacy single group/platform fallbacks become link tags", () => {
     const tags = buildWatchSubtitleTags({ group: "Solo", platform: "C64" });
     expect(tags).toEqual([
-      { text: "Solo", href: "#/browse?group=Solo", tooltip: "group: Solo" },
-      { text: "C64", href: "#/browse?platform=C64", tooltip: "platform: C64" },
+      { text: "Solo", href: "/?group=Solo", tooltip: "group: Solo" },
+      { text: "C64", href: "/?platform=C64", tooltip: "platform: C64" },
     ]);
   });
 
@@ -221,7 +221,7 @@ describe("buildWatchSubtitleTags (link tags per prod info)", () => {
       uploadedAt: "2026-08-05T12:34:56.000Z",
     });
     expect(tags).toEqual([
-      { text: "G", href: "#/browse?group=G", tooltip: "group: G" },
+      { text: "G", href: "/?group=G", tooltip: "group: G" },
       { text: "uploaded 2026-08-05", tooltip: "uploaded: 2026-08-05T12:34:56.000Z" },
     ]);
   });

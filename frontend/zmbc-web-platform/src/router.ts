@@ -1,12 +1,12 @@
 /**
- * Minimal hash-based router for the static browse/watch site.
+ * Minimal history-based router for the static browse/watch site.
  *
- * Routes are expressed as URL hashes, e.g.:
- *   #/                 -> browse view
- *   #/watch?url=...    -> watch view
+ * Routes are clean URLs, e.g.:
+ *   /                 -> browse view
+ *   /watch?v=...      -> watch view
  *
- * Because the app is served as static files, hash routing avoids any
- * server-side rewrite requirements.
+ * Requires server-side rewrite (Cloudflare Pages _redirects) to serve index.html
+ * for all routes.
  */
 
 export type RouteHandler = (path: string, query: URLSearchParams) => void | Promise<void>;
@@ -15,8 +15,8 @@ class Router {
   private handlers: RouteHandler[] = [];
 
   constructor() {
-    window.addEventListener("hashchange", () => this.emit());
-    // Emit the initial route on the next tick so callers can register first.
+    window.addEventListener("popstate", () => this.emit());
+    // Handle initial load
     queueMicrotask(() => this.emit());
   }
 
@@ -25,14 +25,21 @@ class Router {
     this.handlers.push(handler);
   }
 
-  /** Navigate to a hash path. */
-  navigate(hash: string): void {
-    window.location.hash = hash;
+  /** Navigate to a clean path (uses pushState). */
+  navigate(path: string): void {
+    window.history.pushState({}, "", path);
+    this.emit();
+  }
+
+  /** Replace current history entry (no back-entry). */
+  replace(path: string): void {
+    window.history.replaceState({}, "", path);
+    this.emit();
   }
 
   private async emit(): Promise<void> {
-    const raw = window.location.hash.slice(1) || "/";
-    const [path, search] = raw.split("?");
+    const path = window.location.pathname || "/";
+    const search = window.location.search;
     const query = new URLSearchParams(search);
     // Support both sync and async handlers by awaiting each.
     for (const h of this.handlers) {
@@ -58,8 +65,13 @@ export function beginNavigation(): () => boolean {
 }
 
 /** Convenience helper exported for one-off navigation. */
-export function navigate(hash: string): void {
-  router.navigate(hash);
+export function navigate(path: string): void {
+  router.navigate(path);
+}
+
+/** Replace current history entry without adding to back stack. */
+export function replaceRoute(path: string): void {
+  router.replace(path);
 }
 
 

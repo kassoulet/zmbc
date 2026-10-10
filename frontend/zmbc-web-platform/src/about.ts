@@ -232,7 +232,7 @@ export function renderAbout(container: HTMLElement): void {
   container.innerHTML = `
     <div class="about-page">
       <div class="about-topbar">
-        <a href="#/" class="back-btn" aria-label="Back to Browse">←</a>
+        <a href="/" class="back-btn" aria-label="Back to Browse">←</a>
         <span class="watch-header-spacer" aria-hidden="true"></span>
         <div id="about-auth-btn"></div>
         <div id="settings-slot"></div>
@@ -335,7 +335,7 @@ export function renderAbout(container: HTMLElement): void {
         <div class="about-card about-versions" id="about-versions"></div>
 
         <div class="about-links">
-          <a href="#/" class="about-btn-primary">← Back to Browse</a>
+          <a href="/" class="about-btn-primary">← Back to Browse</a>
           <a href="https://github.com/kassoulet/zmbc" class="about-btn-secondary" target="_blank" rel="noopener">GitHub ↗</a>
         </div>
 

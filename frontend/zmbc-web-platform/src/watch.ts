@@ -124,7 +124,7 @@ async function resolveShortIdAndRender(container: HTMLElement, shortId: string, 
           <span class="watch-header-spacer" aria-hidden="true"></span>
           <span id="watch-subtitle" class="watch-subtitle" style="display:none"></span>
           <a id="watch-pouet" class="pouet-link-header" target="_blank" rel="noopener noreferrer" hidden title="Comment on this production on Pouët" aria-label="Comment on Pouët">💬</a>
-          ${isStudioEnabled() ? `<a href="#/studio?url=${encodeURIComponent(data.url)}" class="studio-btn-header" title="Edit video metadata" aria-label="Edit video metadata">✏️</a>` : ""}
+          ${isStudioEnabled() ? `<a href="/studio?url=${encodeURIComponent(data.url)}" class="studio-btn-header" title="Edit video metadata" aria-label="Edit video metadata">✏️</a>` : ""}
           <div id="watch-auth-btn"></div>
           <div id="settings-slot"></div>
         </header>
@@ -217,11 +217,11 @@ export interface SubtitleTag {
   tooltip?: string;
 }
 
-/** Browse URL for one filter param — #/browse?key=value. The filter keys
+/** Browse URL for one filter param — /?key=value. The filter keys
  *  match the browse URL scheme (q / platform / type / group / uploader /
  *  party / year). */
 function browseFilterUrl(key: string, value: string): string {
-  return `#/browse?${new URLSearchParams({ [key]: value }).toString()}`;
+  return `/?${new URLSearchParams({ [key]: value }).toString()}`;
 }
 
 /** Build the watch-page header metadata tags (groups · platforms · type ·
@@ -375,7 +375,7 @@ export function renderWatch(container: HTMLElement, url: string, query?: URLSear
         <!-- hidden until a real pouet.net href is assigned (no href="#" placeholder:
              an anchor without href is not clickable, so a bug can never scroll-to-top) -->
         <a id="watch-pouet" class="pouet-link-header" target="_blank" rel="noopener noreferrer" hidden title="Comment on this production on Pouët" aria-label="Comment on Pouët">💬</a>
-        ${isStudioEnabled() ? `<a href="#/studio?url=${encodeURIComponent(url)}" class="studio-btn-header" title="Edit video metadata" aria-label="Edit video metadata">✏️</a>` : ""}
+        ${isStudioEnabled() ? `<a href="/studio?url=${encodeURIComponent(url)}" class="studio-btn-header" title="Edit video metadata" aria-label="Edit video metadata">✏️</a>` : ""}
         <div id="watch-auth-btn"></div>
         <div id="settings-slot"></div>
       </header>
@@ -893,8 +893,8 @@ class WatchApp {
       const timeParam = formatTimeParam(seconds);
       const shortId = this._sidecarMeta?.shortId;
       const fullUrl = shortId
-        ? `${window.location.origin}/#/watch?v=${shortId}&t=${encodeURIComponent(timeParam)}`
-        : `${window.location.origin}/#/watch?url=${encodeURIComponent(this.url)}&t=${encodeURIComponent(timeParam)}`;
+        ? `${window.location.origin}/watch?v=${shortId}&t=${encodeURIComponent(timeParam)}`
+        : `${window.location.origin}/watch?url=${encodeURIComponent(this.url)}&t=${encodeURIComponent(timeParam)}`;
       navigator.clipboard.writeText(fullUrl).then(() => {
         this.showToast("📋 Copied shareable URL at time");
       });

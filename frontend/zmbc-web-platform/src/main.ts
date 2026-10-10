@@ -139,7 +139,7 @@ function renderFeatureDisabled(
     <div class="browse">
       <div class="empty">
         <p>${message}</p>
-        <p><a href="#/">← Back to the catalog</a></p>
+        <p><a href="/">← Back to the catalog</a></p>
       </div>
     </div>
   `;
@@ -521,12 +521,12 @@ async function openSettingsPopup(): Promise<void> {
 
   // ── Navigate section (moved out of the per-view headers) ────────────
   const NAV_LINKS: Array<{ href: string; label: string }> = [
-    { href: "#/player", label: "▶ Player" },
-    { href: "#/encode", label: "⚡ Encode" },
-    ...(isStudioEnabled() ? [{ href: "#/studio", label: "✏️ Studio" }] : []),
-    ...(isUploadEnabled() ? [{ href: "#/upload", label: "⬆ Upload" }] : []),
-    ...(isAdmin ? [{ href: "#/admin", label: "🛡 Admin" }] : []),
-    { href: "#/about", label: "ℹ️ About" },
+    { href: "/player", label: "▶ Player" },
+    { href: "/encode", label: "⚡ Encode" },
+    ...(isStudioEnabled() ? [{ href: "/studio", label: "✏️ Studio" }] : []),
+    ...(isUploadEnabled() ? [{ href: "/upload", label: "⬆ Upload" }] : []),
+    ...(isAdmin ? [{ href: "/admin", label: "🛡 Admin" }] : []),
+    { href: "/about", label: "ℹ️ About" },
   ];
 
   const navSection = document.createElement("div");
@@ -652,7 +652,7 @@ async function openSettingsPopup(): Promise<void> {
 
   const adminLink = document.createElement("a");
   adminLink.className = "settings-popup-admin";
-  adminLink.href = "#/admin";
+  adminLink.href = "/admin";
   adminLink.textContent = "⚙️ Admin";
   adminLink.addEventListener("click", closeSettingsPopup);
 

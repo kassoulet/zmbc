@@ -1352,7 +1352,7 @@ function bindEvents(): void {
   // "Watch now" button — jump to the watch page for the current media URL.
   const watchBtn = document.getElementById("studio-watch-btn") as HTMLButtonElement | null;
   watchBtn?.addEventListener("click", () => {
-    if (state.url) navigate(`#/watch?url=${encodeURIComponent(state.url)}`);
+    if (state.url) navigate(`/watch?url=${encodeURIComponent(state.url)}`);
   });
 
   // Reset button

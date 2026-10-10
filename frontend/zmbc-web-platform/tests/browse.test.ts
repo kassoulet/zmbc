@@ -250,7 +250,7 @@ describe("card rendering — manifest entries", () => {
     await flush();
     const card = c.querySelector(".card") as HTMLAnchorElement;
     expect(card.tagName).toBe("A");
-    expect(card.href).toContain(`/watch?id=${encodeURIComponent(entryId({ url, title: "X" }))}`);
+    expect(card.href).toContain(`/watch?v=${encodeURIComponent(entryId({ url, title: "X" }))}`);
   });
 
   it("thumbnail is a thumbgrid div when provided, placeholder div otherwise", async () => {
