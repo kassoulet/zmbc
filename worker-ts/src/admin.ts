@@ -292,17 +292,33 @@ export async function regenerateThumbgrid(req: Request, env: Env): Promise<Respo
   });
 }
 
-/// Resolve a short ID to the full video URL (public endpoint)
+/// Resolve a short ID or video slug to the full video URL (public endpoint)
 export async function resolveShortId(req: Request, env: Env): Promise<Response> {
   const url = new URL(req.url);
   const v = url.searchParams.get('v');
-  if (!v || v.length < 4 || v.length > 16) {
-    return jsonResponse(400, { error: 'invalid short id' });
+  if (!v || v.length < 4 || v.length > 200) {
+    return jsonResponse(400, { error: 'invalid video id' });
   }
 
   const db = env.ZMBC_D1;
+
+  // First try: exact short_id match (8-char base62)
+  if (v.length <= 16) {
+    const row = await db
+      .prepare('SELECT object_key FROM catalog WHERE short_id = ?1 AND status IN (?, ?, ?, ?)')
+      .bind(v, 'done', 'validated', 'thumbnailed', 'processing')
+      .first<{ object_key: string }>();
+    if (row) {
+      const prefix = env.R2_PREFIX || 'lowres-stream/';
+      const fullUrl = `${prefix}${row.object_key}`;
+      return jsonResponse(200, { key: row.object_key, url: fullUrl });
+    }
+  }
+
+  // Fallback: look up by id (catalog_meta.id = entryId slug like "deus-ex-machina-7ae6")
+  // This handles the video slug/name used in browse page links
   const row = await db
-    .prepare('SELECT object_key FROM catalog WHERE short_id = ?1 AND status IN (?, ?, ?, ?)')
+    .prepare('SELECT c.object_key FROM catalog c JOIN catalog_meta m ON m.object_key = c.object_key WHERE m.id = ?1 AND c.status IN (?, ?, ?, ?)')
     .bind(v, 'done', 'validated', 'thumbnailed', 'processing')
     .first<{ object_key: string }>();
 
