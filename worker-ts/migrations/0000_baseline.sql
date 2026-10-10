@@ -36,7 +36,7 @@ CREATE TABLE IF NOT EXISTS catalog (
     created_at       INTEGER,  -- unix secs; written by upload-complete, sorted by admin list
     moderated        INTEGER NOT NULL DEFAULT 0,  -- 1 = server-verified (Worker validated)
     catalog_version  INTEGER NOT NULL DEFAULT 1,
-    owner_id         TEXT REFERENCES users(user_id)  -- User who uploaded/owns this video
+    owner_id         TEXT REFERENCES users(user_id)
 );
 
 -- Manifest-facing metadata: one row per video, CASCADE-deleted with catalog row

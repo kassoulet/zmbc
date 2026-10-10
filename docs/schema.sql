@@ -45,7 +45,8 @@ CREATE TABLE IF NOT EXISTS catalog (
     moderated        INTEGER NOT NULL DEFAULT 0,  -- 1 = server-verified (Worker validated)
     catalog_version  INTEGER NOT NULL DEFAULT 1,
     owner_id         TEXT REFERENCES users(user_id),  -- User who uploaded/owns this video
-    hidden           INTEGER NOT NULL DEFAULT 0  -- admin visibility ceiling: 1 = max unlisted, 2 = private; owners cannot change it
+    hidden           INTEGER NOT NULL DEFAULT 0,  -- admin visibility ceiling: 1 = max unlisted, 2 = private; owners cannot change it
+    short_id         TEXT  -- base62 random ID for /watch?v=SHORT_ID URLs (migration 0006); unique via idx_catalog_short_id
 );
 
 -- Manifest-facing metadata: one row per video, CASCADE-deleted with catalog row
@@ -86,6 +87,7 @@ CREATE INDEX IF NOT EXISTS idx_catalog_meta_visibility ON catalog_meta(visibilit
 CREATE INDEX IF NOT EXISTS idx_catalog_meta_featured ON catalog_meta(featured);
 CREATE INDEX IF NOT EXISTS idx_catalog_meta_version ON catalog_meta(catalog_version);
 CREATE INDEX IF NOT EXISTS idx_catalog_meta_id ON catalog_meta(id);  -- `?id=` lookup (migration 0005)
+CREATE UNIQUE INDEX IF NOT EXISTS idx_catalog_short_id ON catalog(short_id);  -- `/watch?v=SHORT_ID` lookup (migration 0006)
 
 -- Trigger to maintain catalog_version on catalog_meta changes
 CREATE TRIGGER IF NOT EXISTS trg_catalog_meta_version
@@ -157,6 +159,7 @@ SELECT
     c.moderated,
     c.catalog_version as catalog_version,
     m.id,
+    c.short_id as short_id,
     m.title,
     m.description,
     m.tags,

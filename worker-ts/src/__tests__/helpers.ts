@@ -420,6 +420,7 @@ export const SQL = {
   catalogDuplicate: /SELECT object_key FROM catalog WHERE owner_id = \?1 AND etag = \?2/,
   catalogInsert: /INSERT INTO catalog /,
   catalogMetaInsert: /INSERT INTO catalog_meta/,
+  shortIdCheck: /SELECT 1 FROM catalog WHERE short_id = \?1/,
   hourlyQuota: /INSERT INTO rate_limits .*'upload',/,
   dailyQuota: /INSERT INTO rate_limits .*'upload_daily',/,
 } as const;

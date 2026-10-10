@@ -71,6 +71,7 @@ function happyRoutes(over: Partial<Record<'pending' | 'owner' | 'duplicate', Row
     { match: SQL.catalogInsert, rows: [] },
     { match: SQL.catalogMetaInsert, rows: [] },
     { match: SQL.pendingConsume, rows: [] },
+    { match: SQL.shortIdCheck, rows: [] },
   ];
 }
 

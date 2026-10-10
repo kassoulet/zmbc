@@ -45,6 +45,7 @@ const completeRoutes = () => [
   { match: SQL.catalogInsert, rows: [] },
   { match: SQL.catalogMetaInsert, rows: [] },
   { match: SQL.pendingConsume, rows: [] },
+  { match: SQL.shortIdCheck, rows: [] },
 ];
 
 async function completeWith(bucket: FakeR2, d1 = new FakeD1({ routes: completeRoutes() })) {
