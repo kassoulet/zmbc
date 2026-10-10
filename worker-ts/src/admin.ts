@@ -303,7 +303,7 @@ export async function resolveShortId(req: Request, env: Env): Promise<Response> 
   const db = env.ZMBC_D1;
 
   // First try: exact short_id match (8-char base62)
-  if (v.length <= 16) {
+  if (v.length <= 8) {
     const row = await db
       .prepare('SELECT object_key FROM catalog WHERE short_id = ?1 AND status IN (?, ?, ?, ?)')
       .bind(v, 'done', 'validated', 'thumbnailed', 'processing')
@@ -352,9 +352,8 @@ export async function resolveShortId(req: Request, env: Env): Promise<Response> 
 
   // Fallback 4: compute expected slug from title + media URL (for legacy entries)
   // Frontend uses media URL for FNV-1a hash; we replicate that here
-  // Construct media base URL from R2 endpoint and bucket
-  const r2Endpoint = env.R2_ENDPOINT || `https://${env.R2_BUCKET_NAME || 'zmbc-media'}.r2.cloudflarestorage.com`;
-  const mediaBase = r2Endpoint.replace(/\/$/, '');
+  const mediaBase = (env.R2_PUBLIC_URL || env.R2_ENDPOINT || `https://${env.R2_BUCKET_NAME || 'zmbc-media'}.r2.cloudflarestorage.com`).replace(/\/$/, '');
+  const prefix = env.R2_PREFIX || 'lowres-stream/';
   const rows = await db
     .prepare('SELECT c.object_key, m.title FROM catalog c JOIN catalog_meta m ON m.object_key = c.object_key WHERE c.status IN (?, ?, ?, ?)')
     .bind('done', 'validated', 'thumbnailed', 'processing')
@@ -362,13 +361,14 @@ export async function resolveShortId(req: Request, env: Env): Promise<Response> 
 
   for (const r of rows.results || []) {
     const expectedSlug = r.title.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '').slice(0, 48).replace(/-+$/g, '') || 'video';
-    // Frontend uses media URL for FNV-1a hash (mediaBase + object_key)
-    const mediaUrl = `${mediaBase}/${r.object_key}`;
+    // Frontend uses media URL for FNV-1a hash (mediaBase + object_key WITHOUT prefix)
+    // object_key includes R2_PREFIX (e.g. "lowres-stream/..."), strip it for media URL
+    const objectKeyForMedia = r.object_key.startsWith(prefix) ? r.object_key.slice(prefix.length) : r.object_key;
+    const mediaUrl = `${mediaBase}/${objectKeyForMedia}`;
     let h = 0x811c9dc5;
     for (const b of new TextEncoder().encode(mediaUrl)) h = Math.imul(h ^ b, 0x01000193) >>> 0;
     const expectedId = `${expectedSlug}-${(h & 0xffff).toString(16).padStart(4, '0')}`;
     if (expectedId === v) {
-      const prefix = env.R2_PREFIX || 'lowres-stream/';
       const fullUrl = `${prefix}${r.object_key}`;
       return jsonResponse(200, { key: r.object_key, url: fullUrl });
     }

@@ -11,6 +11,9 @@ export interface Env {
   R2_PREFIX: string;
   /** R2 bucket name, used for the presigned-PUT host/path. */
   R2_BUCKET_NAME?: string;
+  /** Public CDN URL for media (e.g. https://media.lowres.stream).
+   *  Must match the frontend's ZMBC_MEDIA_BASE_URL for consistent slug hashing. */
+  R2_PUBLIC_URL?: string;
   /** Workers Rate Limiting binding — optional; dev falls back to
    *  in-isolate windows. See ratelimit.ts. */
   RATE_LIMITER?: EdgeLimiter;
