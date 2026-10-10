@@ -1147,7 +1147,7 @@ function renderPage(grid: HTMLElement): void {
 }
 
 /** Serialize the effective filter state + page into browse URL parameters
- *  (#/browse?page=N&q=…&platform=…&type=…&group=…&uploader=…). */
+ *  (/?page=N&q=…&platform=…&type=…&group=…&uploader=…). */
 function browseParams(): URLSearchParams {
   const p = new URLSearchParams();
   p.set("page", String(_page));
@@ -1161,15 +1161,18 @@ function browseParams(): URLSearchParams {
   return p;
 }
 
-/** Keep the hash URL in sync with the effective filter state + page. Filter
+/** Keep the clean URL in sync with the effective filter state + page. Filter
  *  changes use replaceState (no history entry per keystroke); page
  *  navigation uses pushState so each page is a back/forward entry. */
 function syncBrowseUrl(push: boolean): void {
-  const hash = `#/browse?${browseParams().toString()}`;
-  if (window.location.hash === hash) return;
+  const params = browseParams();
+  // Only include page if > 1 (page 1 is implicit)
+  if (_page <= 1) params.delete("page");
+  const url = `/?${params.toString()}`;
+  if (window.location.pathname + window.location.search === url) return;
   try {
-    if (push) window.history.pushState(null, "", hash);
-    else window.history.replaceState(null, "", hash);
+    if (push) window.history.pushState(null, "", url);
+    else window.history.replaceState(null, "", url);
   } catch {
     // Restricted contexts (jsdom quirks): URL sync is best-effort.
   }

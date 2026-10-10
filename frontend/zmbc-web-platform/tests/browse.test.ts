@@ -1148,7 +1148,7 @@ describe("browse pagination", () => {
     await flush(4);
     (c.querySelector('.page-num[data-page="2"]') as HTMLElement).click();
     await flush(4);
-    expect(window.location.hash).toBe("#/browse?page=2");
+    expect(window.location.search).toBe("?page=2");
   });
 
   it("applies a URL-provided search filter and writes changes back", async () => {
@@ -1166,13 +1166,11 @@ describe("browse pagination", () => {
     input.value = "Title 5";
     input.dispatchEvent(new Event("input"));
     await flush(4);
-    const params = new URLSearchParams(
-      window.location.hash.slice(window.location.hash.indexOf("?") + 1),
-    );
+    const params = new URLSearchParams(window.location.search.slice(1));
     // The search state is normalized to lowercase (onSearch), so the URL
-    // carries the normalized query.
+    // carries the normalized query. Page 1 is implicit (not in URL).
     expect(params.get("q")).toBe("title 5");
-    expect(params.get("page")).toBe("1");
+    expect(params.has("page")).toBe(false);
     // "Title 5" matches Title 5, 50..59 → 11 cards.
     expect(c.querySelectorAll(".card")).toHaveLength(11);
   });
@@ -1209,9 +1207,7 @@ describe("browse pagination", () => {
     );
     (amiga!.querySelector(".filter-check") as HTMLInputElement).click();
     await flush(4);
-    const params = new URLSearchParams(
-      window.location.hash.slice(window.location.hash.indexOf("?") + 1),
-    );
+    const params = new URLSearchParams(window.location.search.slice(1));
     expect(params.getAll("platform")).toEqual(["Amiga"]);
   });
 
