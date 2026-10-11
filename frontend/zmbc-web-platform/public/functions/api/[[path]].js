@@ -1,7 +1,16 @@
 export async function onRequest(context: { request: Request; env: { API_BASE_URL: string } }) {
   const { request, env } = context;
+  const apiBase = env.API_BASE_URL;
+  
+  if (!apiBase) {
+    return new Response(JSON.stringify({ error: "API_BASE_URL not configured" }), {
+      status: 500,
+      headers: { "Content-Type": "application/json" },
+    });
+  }
+  
   const url = new URL(request.url);
-  const targetUrl = new URL(url.pathname + url.search, env.API_BASE_URL);
+  const targetUrl = new URL(url.pathname + url.search, apiBase);
   
   const response = await fetch(targetUrl, {
     method: request.method,
