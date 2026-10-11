@@ -1,0 +1,469 @@
+// Admin endpoints — user management and video moderation.
+//
+// Security properties:
+// - The admin role is read from the `users` table on EVERY request,
+//   not trusted from the 30-day JWT claim. A demoted admin loses access at
+//   once; a stolen token cannot be upgraded by editing its payload.
+// - Moderation delete removes the `catalog` row (meta cascades), the
+//   R2 object + its sidecars, and writes a tombstone so a re-upload of the
+//   same key cannot resurrect the entry.
+// - Route params are percent-decoded; the users route is
+//   `/api/admin/users/:id/admin` to match the frontend.
+
+import { Env, jsonResponse } from './utils';
+import { verifyCSRF } from './auth';
+import { requireAdmin } from './admin_auth';
+import { SIDECARS } from './report';
+import { readJsonObject } from './metadata';
+
+/** FNV-1a 32-bit hash, returns low 16 bits as 4 hex chars. */
+function fnv1a16(input: string): string {
+  let h = 0x811c9dc5;
+  for (const b of new TextEncoder().encode(input)) {
+    h = Math.imul(h ^ b, 0x01000193) >>> 0;
+  }
+  return (h & 0xffff).toString(16).padStart(4, '0');
+}
+
+interface AdminPayload {
+  sub: string;
+}
+
+/** Route params arrive already decoded by Hono — decoding again turned
+ *  `a%2541.zmbc` into `aA.zmbc` and acted on the wrong object. */
+function routeParam(raw: string | undefined): string {
+  return raw ?? '';
+}
+
+function deny(): Response {
+  return jsonResponse(403, { error: 'admin required' });
+}
+
+/// Admin check endpoint — returns 200 if admin, 403 if not
+export async function adminCheck(req: Request, env: Env): Promise<Response> {
+  const admin = await requireAdmin(env, req);
+  if (!admin) return deny();
+  return jsonResponse(200, { admin: true });
+}
+
+/// List all users (admin only)
+export async function listUsers(req: Request, env: Env): Promise<Response> {
+  const admin = await requireAdmin(env, req);
+  if (!admin) return deny();
+
+  try {
+    verifyCSRF(env, req);
+  } catch {
+    return jsonResponse(403, { error: 'origin verification failed' });
+  }
+
+  const rows = await env.ZMBC_D1
+    .prepare('SELECT user_id, email, name, admin, created_at FROM users ORDER BY created_at DESC LIMIT 500')
+    .all<{ user_id: string; email: string; name: string; admin: number; created_at: number }>();
+
+  const users = (rows.results || []).map(row => ({
+    user_id: row.user_id,
+    email: row.email,
+    name: row.name,
+    admin: Number(row.admin) === 1,
+    created_at: row.created_at,
+  }));
+
+  return jsonResponse(200, users);
+}
+
+/// Toggle admin status for a user (route: /api/admin/users/:id/admin)
+export async function toggleAdmin(req: Request, env: Env, params: Record<string, string>): Promise<Response> {
+  const admin = await requireAdmin(env, req);
+  if (!admin) return deny();
+
+  try {
+    verifyCSRF(env, req);
+  } catch {
+    return jsonResponse(403, { error: 'origin verification failed' });
+  }
+
+  const userId = routeParam(params.id);
+  if (!userId) {
+    return jsonResponse(400, { error: 'missing user id' });
+  }
+
+  const body = await readJsonObject<{ admin?: unknown }>(req);
+  if (body instanceof Response) return body;
+  if (typeof body.admin !== 'boolean') {
+    return jsonResponse(400, { error: 'admin must be a boolean' });
+  }
+
+  // Safety rail: an admin may demote anyone, themselves included, but never
+  // the last admin. The guard is in the UPDATE itself — a separate
+  // count-then-update let two concurrent demotions both pass.
+  const db = env.ZMBC_D1;
+  const result = await db
+    .prepare(
+      `UPDATE users SET admin = ?1, updated_at = ?2
+        WHERE user_id = ?3 AND (?1 = 1 OR admin = 0 OR (SELECT COUNT(*) FROM users WHERE admin = 1) > 1)`
+    )
+    .bind(body.admin ? 1 : 0, Math.floor(Date.now() / 1000), userId)
+    .run();
+  if (result.meta?.changes) return jsonResponse(200, { ok: true });
+
+  // Nothing changed: no such user, or the last admin.
+  const exists = await db.prepare('SELECT 1 FROM users WHERE user_id = ?1').bind(userId).first();
+  return exists
+    ? jsonResponse(409, { error: 'cannot demote the last admin' })
+    : jsonResponse(404, { error: 'user not found' });
+}
+
+/// List all videos (admin only)
+export async function listVideos(req: Request, env: Env): Promise<Response> {
+  const admin = await requireAdmin(env, req);
+  if (!admin) return deny();
+
+  try {
+    verifyCSRF(env, req);
+  } catch {
+    return jsonResponse(403, { error: 'origin verification failed' });
+  }
+
+  const rows = await env.ZMBC_D1
+    .prepare(
+      `SELECT c.object_key, c.status, c.size, c.frame_count, c.gop_count, c.owner_id,
+              c.moderated, c.created_at, m.title, m.visibility
+       FROM catalog c
+       LEFT JOIN catalog_meta m ON m.object_key = c.object_key
+       ORDER BY c.created_at DESC LIMIT 500`
+    )
+    .all<Record<string, unknown>>();
+
+  const videos = (rows.results || []).map(row => ({
+    object_key: String(row.object_key || ''),
+    title: String(row.title || ''),
+    status: String(row.status || 'unknown'),
+    size: Number(row.size || 0),
+    frame_count: row.frame_count != null ? Number(row.frame_count) : undefined,
+    gop_count: row.gop_count != null ? Number(row.gop_count) : undefined,
+    owner_id: String(row.owner_id || ''),
+    moderated: Number(row.moderated) === 1,
+    created_at: Number(row.created_at || 0),
+    visibility: String(row.visibility || 'public'),
+  }));
+
+  return jsonResponse(200, videos);
+}
+
+/** Admin visibility → `catalog.hidden` ceiling (see catalog_public). */
+const ADMIN_HIDDEN: Record<string, number> = { public: 0, unlisted: 1, private: 2 };
+
+/// Update video visibility
+export async function updateVideoVisibility(req: Request, env: Env, params: Record<string, string>): Promise<Response> {
+  const admin = await requireAdmin(env, req);
+  if (!admin) return deny();
+
+  try {
+    verifyCSRF(env, req);
+  } catch {
+    return jsonResponse(403, { error: 'origin verification failed' });
+  }
+
+  const key = routeParam(params.key);
+  if (!key) {
+    return jsonResponse(400, { error: 'missing video key' });
+  }
+
+  const body = await readJsonObject<{ visibility?: unknown }>(req);
+  if (body instanceof Response) return body;
+  if (typeof body.visibility !== 'string' || !['public', 'unlisted', 'private'].includes(body.visibility)) {
+    return jsonResponse(400, { error: 'invalid visibility' });
+  }
+
+  // An admin's choice is a moderation decision. `catalog.hidden` (which
+  // the public view honours and owners cannot touch) carries it as a
+  // ceiling — 1 = at most unlisted, 2 = private — so an owner re-publishing
+  // via PATCH cannot undo it; only another admin call clears it (public → 0).
+  // `visibility` mirrors it.
+  const db = env.ZMBC_D1;
+  const [hide] = await db.batch([
+    db.prepare('UPDATE catalog SET hidden = ?1 WHERE object_key = ?2')
+      .bind(ADMIN_HIDDEN[body.visibility], key),
+    db.prepare('UPDATE catalog_meta SET visibility = ?1, catalog_version = catalog_version + 1 WHERE object_key = ?2')
+      .bind(body.visibility, key),
+  ]);
+  if (!(hide as D1Result).meta?.changes) {
+    return jsonResponse(404, { error: 'video not found' });
+  }
+  return jsonResponse(200, { ok: true });
+}
+
+/// Delete a video (admin moderation): catalog row (meta cascades), R2
+/// objects, and a tombstone.
+export async function deleteVideo(req: Request, env: Env, params: Record<string, string>): Promise<Response> {
+  const admin = await requireAdmin(env, req);
+  if (!admin) return deny();
+
+  try {
+    verifyCSRF(env, req);
+  } catch {
+    return jsonResponse(403, { error: 'origin verification failed' });
+  }
+
+  const key = routeParam(params.key);
+  if (!key) {
+    return jsonResponse(400, { error: 'missing video key' });
+  }
+
+  const db = env.ZMBC_D1;
+  const bucket = env.ZMBC_BUCKET;
+
+  // Delete the CATALOG row — meta cascades via FK. Deleting meta only
+  // (the old behaviour) left the catalog row alive and publicly listed.
+  try {
+    await db.batch([
+      db.prepare('INSERT OR REPLACE INTO moderation_tombstones (object_key, created_at) VALUES (?1, ?2)')
+        .bind(key, Math.floor(Date.now() / 1000)),
+      db.prepare('DELETE FROM catalog WHERE object_key = ?1').bind(key),
+    ]);
+  } catch {
+    return jsonResponse(500, { error: 'delete failed' });
+  }
+
+  // Remove the objects so a re-upload cannot resurrect the
+  // content under an existing grant; failures are non-fatal (logged shape).
+  const stem = key.endsWith('.zmbc') ? key.slice(0, -'.zmbc'.length) : key;
+  await Promise.allSettled([key, ...SIDECARS.map((s) => stem + s)].map((k) => bucket.delete(k)));
+
+  return jsonResponse(200, { ok: true });
+}
+
+/// Platform statistics
+export async function adminStats(req: Request, env: Env): Promise<Response> {
+  const admin = await requireAdmin(env, req);
+  if (!admin) return deny();
+
+  try {
+    verifyCSRF(env, req);
+  } catch {
+    return jsonResponse(403, { error: 'origin verification failed' });
+  }
+
+  // The four aggregates run concurrently, not one round trip each.
+  const db = env.ZMBC_D1;
+  const [users, videos, storage, moderated] = await Promise.all([
+    db.prepare('SELECT COUNT(*) as count FROM users').first<{ count: number }>(),
+    db.prepare("SELECT COUNT(*) as count FROM catalog WHERE status = 'done'").first<{ count: number }>(),
+    db.prepare("SELECT SUM(size) as total FROM catalog WHERE status = 'done'").first<{ total: number }>(),
+    db.prepare('SELECT COUNT(*) as count FROM catalog WHERE moderated = 1').first<{ count: number }>(),
+  ]);
+
+  return jsonResponse(200, {
+    totalUsers: users?.count || 0,
+    totalVideos: videos?.count || 0,
+    totalStorageBytes: storage?.total || 0,
+    moderatedVideos: moderated?.count || 0,
+  });
+}
+
+/// Regenerate thumbgrid for a video (admin only)
+/// The catalog-sync service generates thumbgrids during its periodic poll.
+/// This endpoint marks the video for regeneration by clearing its thumbgrid
+/// path in the catalog; the next catalog-sync run will regenerate it.
+export async function regenerateThumbgrid(req: Request, env: Env): Promise<Response> {
+  const admin = await requireAdmin(env, req);
+  if (!admin) return deny();
+
+  try {
+    verifyCSRF(env, req);
+  } catch {
+    return jsonResponse(403, { error: 'origin verification failed' });
+  }
+
+  const body = await readJsonObject<{ key?: unknown }>(req);
+  if (body instanceof Response) return body;
+  if (typeof body.key !== 'string' || !body.key) {
+    return jsonResponse(400, { error: 'missing video key' });
+  }
+
+  const key = body.key;
+  const db = env.ZMBC_D1;
+
+  // Clear the thumbgrid path so catalog-sync regenerates it on next poll
+  const result = await db
+    .prepare('UPDATE catalog SET thumbgrid = NULL WHERE object_key = ?1')
+    .bind(key)
+    .run();
+
+  if (!(result.meta?.changes)) {
+    return jsonResponse(404, { error: 'video not found' });
+  }
+
+  return jsonResponse(200, {
+    ok: true,
+    message: 'Thumbgrid regeneration queued — will be generated on next catalog sync',
+  });
+}
+
+function formatVideoUrl(env: Env, objectKey: string): string {
+  const prefix = env.R2_PREFIX || 'lowres-stream/';
+  // objectKey already contains the full path (e.g. "lowres-stream/u/...")
+  // Don't prepend prefix again - objectKey already has the full path
+  if (env.R2_PUBLIC_URL) {
+    const base = env.R2_PUBLIC_URL.replace(/\/+$/, '');
+    return `${base}/${objectKey.replace(/^\/+/, '')}`;
+  }
+  // For same-origin, use the object key as-is (it already has the prefix)
+  return `/${objectKey.replace(/^\/+/, '')}`;
+}
+
+/// Resolve a short ID or video slug to the full video URL (public endpoint)
+export async function resolveShortId(req: Request, env: Env): Promise<Response> {
+  const url = new URL(req.url);
+  const v = url.searchParams.get('v');
+  if (!v || v.length < 4 || v.length > 200) {
+    return jsonResponse(400, { error: 'invalid video id' });
+  }
+
+  const db = env.ZMBC_D1;
+
+  // First try: exact short_id match (8-char base62)
+  if (v.length <= 8) {
+    const row = await db
+      .prepare('SELECT object_key FROM catalog WHERE short_id = ?1 AND status IN (?, ?, ?, ?)')
+      .bind(v, 'done', 'validated', 'thumbnailed', 'processing')
+      .first<{ object_key: string }>();
+    if (row) {
+      return jsonResponse(200, { key: row.object_key, url: formatVideoUrl(env, row.object_key) });
+    }
+  }
+
+  // Fallback 1: exact catalog_meta.id match (video slug like "deus-ex-machina-7ae6")
+  let row = await db
+    .prepare('SELECT c.object_key FROM catalog c JOIN catalog_meta m ON m.object_key = c.object_key WHERE m.id = ?1 AND c.status IN (?, ?, ?, ?)')
+    .bind(v, 'done', 'validated', 'thumbnailed', 'processing')
+    .first<{ object_key: string }>();
+  if (row) {
+    return jsonResponse(200, { key: row.object_key, url: formatVideoUrl(env, row.object_key) });
+  }
+
+  // Fallback 2: try without status filter (in case status differs)
+  row = await db
+    .prepare('SELECT c.object_key FROM catalog c JOIN catalog_meta m ON m.object_key = c.object_key WHERE m.id = ?1')
+    .bind(v)
+    .first<{ object_key: string }>();
+  if (row) {
+    return jsonResponse(200, { key: row.object_key, url: formatVideoUrl(env, row.object_key) });
+  }
+
+  // Fallback 3: if v looks like an object_key, try direct lookup
+  if (v.includes('/') || v.endsWith('.zmbc')) {
+    row = await db
+      .prepare('SELECT object_key FROM catalog WHERE object_key = ?1 AND status IN (?, ?, ?, ?)')
+      .bind(v, 'done', 'validated', 'thumbnailed', 'processing')
+      .first<{ object_key: string }>();
+    if (row) {
+      return jsonResponse(200, { key: row.object_key, url: formatVideoUrl(env, row.object_key) });
+    }
+  }
+
+  // Fallback 4: compute expected slug from title + media URL (for legacy entries)
+  // Frontend uses media URL for FNV-1a hash; we replicate that here
+  const mediaBase = (env.R2_PUBLIC_URL || env.R2_ENDPOINT || `https://${env.R2_BUCKET_NAME || 'zmbc-media'}.r2.cloudflarestorage.com`).replace(/\/$/, '');
+  const prefix = env.R2_PREFIX || 'lowres-stream/';
+  const rows = await db
+    .prepare('SELECT c.object_key, m.title FROM catalog c JOIN catalog_meta m ON m.object_key = c.object_key WHERE c.status IN (?, ?, ?, ?)')
+    .bind('done', 'validated', 'thumbnailed', 'processing')
+    .all<{ object_key: string; title: string }>();
+
+  for (const r of rows.results || []) {
+    const expectedSlug = r.title.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '').slice(0, 48).replace(/-+$/g, '') || 'video';
+    // Frontend uses media URL for FNV-1a hash (mediaBase + object_key WITHOUT prefix)
+    // object_key includes R2_PREFIX (e.g. "lowres-stream/..."), strip it for media URL
+    const objectKeyForMedia = r.object_key.startsWith(prefix) ? r.object_key.slice(prefix.length) : r.object_key;
+    const mediaUrl = `${mediaBase}/${objectKeyForMedia}`;
+    let h = 0x811c9dc5;
+    for (const b of new TextEncoder().encode(mediaUrl)) h = Math.imul(h ^ b, 0x01000193) >>> 0;
+    const expectedId = `${expectedSlug}-${(h & 0xffff).toString(16).padStart(4, '0')}`;
+    if (expectedId === v) {
+      return jsonResponse(200, { key: r.object_key, url: formatVideoUrl(env, r.object_key) });
+    }
+  }
+
+  // Fallback 5: also try with object_key (legacy Worker makeMediaId)
+  const rows2 = await db
+    .prepare('SELECT c.object_key, m.title FROM catalog c JOIN catalog_meta m ON m.object_key = c.object_key WHERE c.status IN (?, ?, ?, ?)')
+    .bind('done', 'validated', 'thumbnailed', 'processing')
+    .all<{ object_key: string; title: string }>();
+
+  for (const r of rows2.results || []) {
+    const expectedSlug = r.title.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '').slice(0, 48).replace(/-+$/g, '') || 'video';
+    // Legacy Worker makeMediaId uses object_key
+    let h = 0x811c9dc5;
+    for (const b of new TextEncoder().encode(r.object_key)) h = Math.imul(h ^ b, 0x01000193) >>> 0;
+    const expectedId = `${expectedSlug}-${(h & 0xffff).toString(16).padStart(4, '0')}`;
+    if (expectedId === v) {
+      return jsonResponse(200, { key: r.object_key, url: formatVideoUrl(env, r.object_key) });
+    }
+  }
+
+  // Fallback 6: fuzzy title match
+  row = await db
+    .prepare('SELECT c.object_key FROM catalog c JOIN catalog_meta m ON m.object_key = c.object_key WHERE m.title = ?1 AND c.status IN (?, ?, ?, ?)')
+    .bind(v, 'done', 'validated', 'thumbnailed', 'processing')
+    .first<{ object_key: string }>();
+  if (row) {
+    return jsonResponse(200, { key: row.object_key, url: formatVideoUrl(env, row.object_key) });
+  }
+
+  return jsonResponse(404, { error: 'video not found' });
+}
+
+/// Backfill short_id and catalog_meta.id for existing entries (admin only)
+export async function backfillShortIds(req: Request, env: Env): Promise<Response> {
+  const admin = await requireAdmin(env, req);
+  if (!admin) return deny();
+
+  try {
+    verifyCSRF(env, req);
+  } catch {
+    return jsonResponse(403, { error: 'origin verification failed' });
+  }
+
+  const db = env.ZMBC_D1;
+  const batchSize = 50;
+  const seen = new Set<string>();
+  let updated = 0;
+
+  while (true) {
+    const rows = await db.prepare(
+      "SELECT c.object_key, m.title FROM catalog c JOIN catalog_meta m ON m.object_key = c.object_key WHERE c.status IN ('done', 'validated', 'thumbnailed', 'processing') AND (c.short_id IS NULL OR m.id IS NULL) LIMIT ?"
+    ).bind(batchSize).all();
+
+    if (!rows.results?.length) break;
+
+    const newRows = (rows.results as Array<{ object_key: unknown; title: unknown }>).filter(
+      (r) => !seen.has(String(r.object_key))
+    );
+    if (!newRows.length) break;
+
+    const updates = [];
+
+    for (const row of newRows) {
+      const title = String(row.title);
+      const objectKey = String(row.object_key);
+      seen.add(objectKey);
+      const slug = title.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '').slice(0, 48).replace(/-+$/, '') || 'video';
+      const metaId = `${slug}-${fnv1a16(objectKey)}`;
+      const shortId = crypto.randomUUID().replace(/-/g, '').slice(0, 8);
+
+      updates.push(
+        db.prepare("UPDATE catalog_meta SET id = ? WHERE object_key = ?").bind(metaId, objectKey),
+        db.prepare("UPDATE catalog SET short_id = ? WHERE object_key = ?").bind(shortId, objectKey)
+      );
+    }
+
+    await db.batch(updates);
+    updated += newRows.length;
+
+    if (rows.results.length < batchSize) break;
+  }
+
+  return jsonResponse(200, { updated });
+}

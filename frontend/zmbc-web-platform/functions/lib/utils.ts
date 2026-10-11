@@ -1,0 +1,319 @@
+// Shared utilities for the worker
+
+export interface Env {
+  ZMBC_BUCKET: R2Bucket;
+  ZMBC_D1: D1Database;
+  JWT_SECRET: string;
+  R2_ACCESS_KEY_ID: string;
+  R2_SECRET_ACCESS_KEY: string;
+  R2_REGION: string;
+  R2_ENDPOINT: string;
+  R2_PREFIX: string;
+  /** R2 bucket name, used for the presigned-PUT host/path. */
+  R2_BUCKET_NAME?: string;
+  /** Public CDN URL for media (e.g. https://media.lowres.stream).
+   *  Must match the frontend's ZMBC_MEDIA_BASE_URL for consistent slug hashing. */
+  R2_PUBLIC_URL?: string;
+  /** Workers Rate Limiting binding — optional; dev falls back to
+   *  in-isolate windows. See ratelimit.ts. */
+  RATE_LIMITER?: EdgeLimiter;
+  /** Per-policy limiters: a binding's limit is fixed in wrangler.toml,
+   *  so login (10/min), upload (6/min) and register (3/min) each need one. */
+  LOGIN_LIMITER?: EdgeLimiter;
+  UPLOAD_LIMITER?: EdgeLimiter;
+  REGISTER_LIMITER?: EdgeLimiter;
+  DEV_ORIGIN: string;
+  /** Set to "development" to allow localhost origins. */
+  ENVIRONMENT?: string;
+  /** Daily operator digest mail (report.ts): send_email binding + its
+   *  verified destination. Unset = report stored in D1 only. */
+  DIGEST_EMAIL?: SendEmail;
+  DIGEST_FROM?: string;
+  DIGEST_TO?: string;
+  /** Cloudflare Turnstile secret (`wrangler secret put
+   *  TURNSTILE_SECRET`). Set = register requires a valid token; unset =
+   *  no captcha (local dev). */
+  TURNSTILE_SECRET?: string;
+}
+
+interface EdgeLimiter {
+  limit(cfg: { key: string }): Promise<{ success: boolean }>;
+}
+
+/** Rate-limit identity of a client: the address for IPv4, the /64 for IPv6
+ *  (one subscriber owns a whole /64, so per-/128 keys are free to rotate). */
+export function ipKey(ip: string): string {
+  return ip.includes(':') ? ip.split(':').slice(0, 4).join(':') + '::/64' : ip;
+}
+
+export function jsonResponse(status: number, value: unknown): Response {
+  return new Response(JSON.stringify(value), {
+    status,
+    headers: { 'Content-Type': 'application/json' },
+  });
+}
+
+export function getClientIP(req: Request): string {
+  // Try to get real IP from headers (Cloudflare sets CF-Connecting-IP)
+  const cfIP = req.headers.get('CF-Connecting-IP');
+  if (cfIP) return cfIP;
+  
+  const forwarded = req.headers.get('X-Forwarded-For');
+  if (forwarded) {
+    return forwarded.split(',')[0].trim();
+  }
+  return 'unknown';
+}
+
+/**
+ * Public catalog limiter: moved OFF D1 onto the Workers Rate Limiting
+ * binding — the D1 upsert was a WRITE on every public GET (Free plan:
+ * 100k rows/day; one viral link exhausted it and a D1 error 429'd the whole
+ * site). Edge counters add no D1 cost and no latency.
+ *
+ * Key = `cat:<ip>`. The docs advise against IP keys (shared NAT), but the
+ * binding's counters are per-location and permissive; an abusive NAT shares
+ * a 60/min window with neighbours only within one colo. Registration is
+ * open, so a stable per-user key does not exist for anonymous GETs.
+ */
+export async function checkCatalogRateLimit(identifier: string, env: Env): Promise<boolean> {
+  const { rateLimit } = await import('./ratelimit');
+  return rateLimit(env, `cat:${ipKey(identifier)}`, 60, 60);
+}
+
+/**
+ * Upload limiter: the burst dimension moved to the edge binding
+ * (6/min — abuse brake), while the hourly (10/h) and daily (50/day) quotas
+ * stay in D1: they are auth-gated (a JWT'd userId, never an anonymous IP),
+ * low-volume, and need >60s windows the binding does not offer. D1 writes
+ * here are bounded by the edge limiter itself.
+ */
+export async function checkUploadRateLimit(userId: string, env: Env): Promise<boolean> {
+  const { rateLimit } = await import('./ratelimit');
+  if (!await rateLimit(env, `up:${userId}`, 6, 60, 'UPLOAD_LIMITER')) {
+    return false;
+  }
+
+  const db = env.ZMBC_D1;
+  const now = Math.floor(Date.now() / 1000);
+  const hourStart = now - (now % 3600);
+  const dayStart = now - (now % 86400);
+
+  // Check hourly limit
+  try {
+    const hourly = await db
+      .prepare(
+        `INSERT INTO rate_limits (user_id, action, window_start, count)
+         VALUES (?1, 'upload', ?2, 1)
+         ON CONFLICT(user_id, action, window_start) DO UPDATE SET count = count + 1
+         RETURNING count`
+      )
+      .bind(userId, hourStart)
+      .first<{ count: number }>();
+
+    if (hourly?.count !== undefined && hourly.count > 10) {
+      return false;
+    }
+  } catch (e) {
+    console.error('[checkUploadRateLimit] D1 hourly query failed:', e);
+    return false;
+  }
+  // Auth-gated: on D1 error this fails closed (fall through to return true
+  // only on the success path).
+
+  // Check daily limit
+  try {
+    const daily = await db
+      .prepare(
+        `INSERT INTO rate_limits (user_id, action, window_start, count)
+         VALUES (?1, 'upload_daily', ?2, 1)
+         ON CONFLICT(user_id, action, window_start) DO UPDATE SET count = count + 1
+         RETURNING count`
+      )
+      .bind(userId, dayStart)
+      .first<{ count: number }>();
+
+    if (daily?.count !== undefined && daily.count > 50) {
+      return false;
+    }
+  } catch (e) {
+    console.error('[checkUploadRateLimit] D1 daily query failed:', e);
+    return false;
+  }
+
+  return true;
+}
+
+/**
+ * Login limiter. Burst: 10/min per network and per email
+ * at the edge (LOGIN_LIMITER). Failure locks in D1, hourly:
+ * - 10 failures for one (network, email) pair locks that pair only — an
+ *   attacker elsewhere can no longer lock a victim out;
+ * - 200 failures for one email from anywhere locks it (distributed spray).
+ * Failures are recorded for unknown emails too, so a lock reveals nothing.
+ */
+export async function checkLoginRateLimit(ip: string, email: string, env: Env): Promise<boolean> {
+  const { rateLimit } = await import('./ratelimit');
+  const net = ipKey(ip);
+  if (
+    !await rateLimit(env, `login:ip:${net}`, 10, 60, 'LOGIN_LIMITER') ||
+    !await rateLimit(env, `login:${email}`, 10, 60, 'LOGIN_LIMITER')
+  ) {
+    return false;
+  }
+  const now = Math.floor(Date.now() / 1000);
+  const { results } = await env.ZMBC_D1
+    .prepare(
+      `SELECT action, count FROM rate_limits
+        WHERE user_id = ?1 AND window_start = ?2 AND action IN (?3, 'login_fail:*')`
+    )
+    .bind(email, now - (now % 3600), `login_fail:${net}`)
+    .all<{ action: string; count: number }>();
+  for (const r of results ?? []) {
+    if (r.action === 'login_fail:*' ? r.count >= 200 : r.count >= 10) return false;
+  }
+  return true;
+}
+
+/** Count one failed login against its (network, email) pair and the email. */
+export async function recordLoginFailure(ip: string, email: string, env: Env): Promise<void> {
+  const now = Math.floor(Date.now() / 1000);
+  const db = env.ZMBC_D1;
+  const upsert = `INSERT INTO rate_limits (user_id, action, window_start, count)
+                  VALUES (?1, ?2, ?3, 1)
+                  ON CONFLICT(user_id, action, window_start) DO UPDATE SET count = count + 1`;
+  const hour = now - (now % 3600);
+  await db.batch([
+    db.prepare(upsert).bind(email, `login_fail:${ipKey(ip)}`, hour),
+    db.prepare(upsert).bind(email, 'login_fail:*', hour),
+  ]);
+}
+
+/**
+ * Registration limiter: 3/min per network at the edge, 5/hour per
+ * network in D1. Bounds account farming (each account multiplies the
+ * upload quotas) and the 409-vs-201 email probe rate.
+ */
+export async function checkRegisterRateLimit(ip: string, env: Env): Promise<boolean> {
+  const { rateLimit } = await import('./ratelimit');
+  const net = ipKey(ip);
+  if (!await rateLimit(env, `reg:${net}`, 3, 60, 'REGISTER_LIMITER')) return false;
+  const now = Math.floor(Date.now() / 1000);
+  const row = await env.ZMBC_D1
+    .prepare(
+      `INSERT INTO rate_limits (user_id, action, window_start, count)
+       VALUES (?1, 'register', ?2, 1)
+       ON CONFLICT(user_id, action, window_start) DO UPDATE SET count = count + 1
+       RETURNING count`
+    )
+    .bind(`ip:${net}`, now - (now % 3600))
+    .first<{ count: number }>();
+  return !(row && row.count > 5);
+}
+
+export function sanitizeFilename(name: string): string {
+  return (
+    name
+      .split('')
+      .filter(c => /[a-zA-Z0-9_\-.]/.test(c))
+      .join('')
+      // Collapse dot runs. `upload_complete` refuses any key containing `..`
+      // or `//`, so a filename like `a..b.avi` used to mint a key that presign
+      // happily signed and upload-complete then rejected — the upload could
+      // never complete. Slashes are already stripped above, so `..` in the
+      // stem could only ever come from interior dots in the name.
+      .replace(/\.{2,}/g, '.')
+      .replace(/\.+$/, '')
+  );
+}
+
+/** `bytes` random bytes as lowercase hex — short ids that read cleanly in
+ *  keys and URLs. Callers that need uniqueness check and retry. */
+export function randomHex(bytes: number): string {
+  return Array.from(crypto.getRandomValues(new Uint8Array(bytes)), (x) =>
+    x.toString(16).padStart(2, '0')
+  ).join('');
+}
+
+/**
+ * Where a presigned PUT really lands: the client's handle is the final
+ * key `<prefix>u/<user>/<file>`, but its URL writes `<prefix>incoming/
+ * <user>/<file>`. upload-complete validates the staged object and copies
+ * exactly that version to the final key, for which no URL ever existed — so
+ * a re-PUT through a still-valid URL can only touch staging.
+ */
+export function stagingKey(finalKey: string, prefix: string): string {
+  const userSpace = `${prefix}u/`;
+  return finalKey.startsWith(userSpace) ? `${prefix}incoming/${finalKey.slice(userSpace.length)}` : finalKey;
+}
+
+/** Thumbgrid AVIFs are a few hundred KB; this bounds the companion PUT. */
+export const MAX_THUMBGRID_BYTES = 16 * 1024 * 1024;
+
+/** Card posters (`<stem>.thumb.avif`, 320×240) measure 15–55 KB;
+ *  a poster near this cap is not a poster. */
+export const MAX_POSTER_BYTES = 256 * 1024;
+
+/** Bucket key of a video's browse-card poster. */
+export function posterKey(videoKey: string): string {
+  return `${videoKey.slice(0, -'.zmbc'.length)}.thumb.avif`;
+}
+
+export function sanitizeStem(name: string): string {
+  const sanitized = sanitizeFilename(name);
+  // 200 keeps `<prefix>u/<user>/<6hex>-<stem>.thumbgrid.avif` far under R2's
+  // 1024-byte key limit.
+  return sanitized.replace(/\.zmbc$/, '').slice(0, 200).replace(/\.+$/, '');
+}
+
+export function nowSecs(): number {
+  return Math.floor(Date.now() / 1000);
+}
+
+export function durationMS(framerateNum: number, framerateDen: number, frameCount: number): number {
+  if (framerateNum === 0) return 0;
+  return Math.floor((frameCount * 1000 * framerateDen) / framerateNum);
+}
+
+// upload-complete only range-reads the head (header + ZIDX), so this caps
+// storage per upload, not Worker memory.
+export const MAX_UPLOAD_BYTES = 1024 * 1024 * 1024;
+export const MIN_FILE_SIZE = 1;
+export const PRESIGN_TTL_SECS = 300;
+/** How long after the PUT may START that upload-complete still accepts the
+ *  grant. The presigned URL only bounds the start (PRESIGN_TTL_SECS); a
+ *  1 GiB PUT on a slow link runs far past it. */
+export const COMPLETE_WINDOW_SECS = 6 * 3600;
+
+const BASE62 = '0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz';
+
+/** Generate a collision-resistant short ID (base62, 8 chars ~ 218 trillion combos).
+ *  Uses crypto.randomBytes for entropy, loops on theoretical collision. */
+export async function generateShortId(env: Env): Promise<string> {
+  const db = env.ZMBC_D1;
+  for (let attempt = 0; attempt < 5; attempt++) {
+    const bytes = new Uint8Array(6); // 6 bytes = 48 bits
+    crypto.getRandomValues(bytes);
+    let n = 0n;
+    for (const b of bytes) n = (n << 8n) | BigInt(b);
+    let id = '';
+    for (let i = 0; i < 8; i++) {
+      id = BASE62[Number(n % 62n)] + id;
+      n /= 62n;
+    }
+    // Check uniqueness
+    const exists = await db.prepare('SELECT 1 FROM catalog WHERE short_id = ?1').bind(id).first();
+    if (!exists) return id;
+  }
+  // Fallback: longer ID
+  const bytes = new Uint8Array(8);
+  crypto.getRandomValues(bytes);
+  let n = 0n;
+  for (const b of bytes) n = (n << 8n) | BigInt(b);
+  let id = '';
+  while (n > 0n) {
+    id = BASE62[Number(n % 62n)] + id;
+    n /= 62n;
+  }
+  return id;
+}
