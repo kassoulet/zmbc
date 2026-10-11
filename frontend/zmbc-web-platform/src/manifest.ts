@@ -278,14 +278,16 @@ interface WorkerCatalogEntry {
 
 /**
  * Resolve the Worker API base URL.
+ * Returns "" for same-origin API (Pages Function proxy).
  */
 function resolveApiBase(): string {
   const base = apiBase();
-  if (base) {
-    return base;
-  }
-  // Same-origin fallback
-  return "";
+  return base || "";
+}
+
+/** Whether a Worker API is available (explicit or same-origin). */
+function hasApi(): boolean {
+  return apiBase() !== undefined || true; // Same-origin API is always available
 }
 
 /** A Worker catalog row as a manifest entry; object keys are bucket-relative,
@@ -436,11 +438,11 @@ export async function loadManifest(url?: string): Promise<Manifest> {
   const cached = _manifestCache.get(resolved);
   if (cached) return cached;
 
-  // Try Worker API first (production), fall back to static manifest.json (dev/local)
+  // Try Worker API first (production or same-origin via Pages Function), fall back to static manifest.json (dev/local)
   const pending = (async () => {
-    // Check if we have an API base configured (production deployment)
-    const apiBaseUrl = apiBase();
-    if (apiBaseUrl) {
+    // Check if we have an API (explicit base or same-origin)
+    const apiBaseUrl = resolveApiBase();
+    if (apiBaseUrl !== null) { // "" means same-origin, non-null means API available
       try {
         return await fetchWorkerCatalog();
       } catch (err) {
