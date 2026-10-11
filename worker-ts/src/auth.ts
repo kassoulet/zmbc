@@ -101,6 +101,7 @@ function getAllowedOrigins(env: Env): string[] {
   const origins = [
     'https://lowres.stream',
     'https://www.lowres.stream',
+    'https://lowres-web.pages.dev',
     'https://lowres-web-staging.pages.dev',
   ];
 

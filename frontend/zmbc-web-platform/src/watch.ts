@@ -104,7 +104,7 @@ async function resolveShortIdAndRender(container: HTMLElement, shortId: string, 
     // The resolve endpoint should hand back a URL that points straight at the
     // video object, not an SPA path that the static host will rewrite into
     // index.html. Treat a doubled or wrong prefix as a backend problem.
-    const normalizedUrl = data.url.replace(/\/+/g, "/").replace(/\/$/, "");
+    const normalizedUrl = data.url.replace(/([^:])\/+/g, "$1/").replace(/\/$/, "");
     if (!/^https?:\/\//i.test(normalizedUrl) && !/^\/?lowres-stream\//.test(normalizedUrl)) {
       throw new Error(`Resolve returned an unexpected URL shape: ${data.url}`);
     }
