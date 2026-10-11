@@ -373,6 +373,8 @@ export function renderWatch(container: HTMLElement, url: string, query?: URLSear
     name = rawName;
   }
 
+  const rawResolveUrl = null;
+
   container.innerHTML = `
     <div class="watch" id="watch-app">
       <header class="watch-header">
@@ -387,7 +389,7 @@ export function renderWatch(container: HTMLElement, url: string, query?: URLSear
              an anchor without href is not clickable, so a bug can never scroll-to-top) -->
         <a id="watch-pouet" class="pouet-link-header" target="_blank" rel="noopener noreferrer" hidden title="Comment on this production on Pouët" aria-label="Comment on Pouët">💬</a>
         ${isStudioEnabled() ? `<a href="/studio?url=${encodeURIComponent(url)}" class="studio-btn-header" title="Edit video metadata" aria-label="Edit video metadata">✏️</a>` : ""}
-        ${app.rawResolveUrl ? `<button id="debug-resolve" class="debug-resolve" title="Raw resolve URL (dev)" aria-label="Raw resolve URL (dev)">⚙</button>` : ""}
+        ${rawResolveUrl ? `<button id="debug-resolve" class="debug-resolve" title="Raw resolve URL (dev)" aria-label="Raw resolve URL (dev)">⚙</button>` : ""}
         <div id="watch-auth-btn"></div>
         <div id="settings-slot"></div>
       </header>

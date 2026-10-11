@@ -684,7 +684,7 @@ export class ZmbcRemoteFile {
     if (!buf || buf.length < HEADER_SIZE) return null;
     if (buf[0] !== 0x5A || buf[1] !== 0x4D || buf[2] !== 0x42 || buf[3] !== 0x43) return null;
     try {
-      return new ZmbcRemoteFile([]).parseHeader(buf);
+      return new ZmbcRemoteFile("").parseHeader(buf);
     } catch {
       return null;
     }
