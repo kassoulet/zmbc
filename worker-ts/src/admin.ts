@@ -301,6 +301,18 @@ export async function regenerateThumbgrid(req: Request, env: Env): Promise<Respo
   });
 }
 
+function formatVideoUrl(env: Env, objectKey: string): string {
+  const prefix = env.R2_PREFIX || 'lowres-stream/';
+  // objectKey already contains the full path (e.g. "lowres-stream/u/...")
+  // Don't prepend prefix again - objectKey already has the full path
+  if (env.R2_PUBLIC_URL) {
+    const base = env.R2_PUBLIC_URL.replace(/\/+$/, '');
+    return `${base}/${objectKey.replace(/^\/+/, '')}`;
+  }
+  // For same-origin, use the object key as-is (it already has the prefix)
+  return `/${objectKey.replace(/^\/+/, '')}`;
+}
+
 /// Resolve a short ID or video slug to the full video URL (public endpoint)
 export async function resolveShortId(req: Request, env: Env): Promise<Response> {
   const url = new URL(req.url);
@@ -318,9 +330,7 @@ export async function resolveShortId(req: Request, env: Env): Promise<Response> 
       .bind(v, 'done', 'validated', 'thumbnailed', 'processing')
       .first<{ object_key: string }>();
     if (row) {
-      const prefix = env.R2_PREFIX || 'lowres-stream/';
-      const fullUrl = `${prefix}${row.object_key}`;
-      return jsonResponse(200, { key: row.object_key, url: fullUrl });
+      return jsonResponse(200, { key: row.object_key, url: formatVideoUrl(env, row.object_key) });
     }
   }
 
@@ -330,9 +340,7 @@ export async function resolveShortId(req: Request, env: Env): Promise<Response> 
     .bind(v, 'done', 'validated', 'thumbnailed', 'processing')
     .first<{ object_key: string }>();
   if (row) {
-    const prefix = env.R2_PREFIX || 'lowres-stream/';
-    const fullUrl = `${prefix}${row.object_key}`;
-    return jsonResponse(200, { key: row.object_key, url: fullUrl });
+    return jsonResponse(200, { key: row.object_key, url: formatVideoUrl(env, row.object_key) });
   }
 
   // Fallback 2: try without status filter (in case status differs)
@@ -341,9 +349,7 @@ export async function resolveShortId(req: Request, env: Env): Promise<Response> 
     .bind(v)
     .first<{ object_key: string }>();
   if (row) {
-    const prefix = env.R2_PREFIX || 'lowres-stream/';
-    const fullUrl = `${prefix}${row.object_key}`;
-    return jsonResponse(200, { key: row.object_key, url: fullUrl });
+    return jsonResponse(200, { key: row.object_key, url: formatVideoUrl(env, row.object_key) });
   }
 
   // Fallback 3: if v looks like an object_key, try direct lookup
@@ -353,9 +359,7 @@ export async function resolveShortId(req: Request, env: Env): Promise<Response> 
       .bind(v, 'done', 'validated', 'thumbnailed', 'processing')
       .first<{ object_key: string }>();
     if (row) {
-      const prefix = env.R2_PREFIX || 'lowres-stream/';
-      const fullUrl = `${prefix}${row.object_key}`;
-      return jsonResponse(200, { key: row.object_key, url: fullUrl });
+      return jsonResponse(200, { key: row.object_key, url: formatVideoUrl(env, row.object_key) });
     }
   }
 
@@ -378,8 +382,7 @@ export async function resolveShortId(req: Request, env: Env): Promise<Response> 
     for (const b of new TextEncoder().encode(mediaUrl)) h = Math.imul(h ^ b, 0x01000193) >>> 0;
     const expectedId = `${expectedSlug}-${(h & 0xffff).toString(16).padStart(4, '0')}`;
     if (expectedId === v) {
-      const fullUrl = `${prefix}${r.object_key}`;
-      return jsonResponse(200, { key: r.object_key, url: fullUrl });
+      return jsonResponse(200, { key: r.object_key, url: formatVideoUrl(env, r.object_key) });
     }
   }
 
@@ -396,9 +399,7 @@ export async function resolveShortId(req: Request, env: Env): Promise<Response> 
     for (const b of new TextEncoder().encode(r.object_key)) h = Math.imul(h ^ b, 0x01000193) >>> 0;
     const expectedId = `${expectedSlug}-${(h & 0xffff).toString(16).padStart(4, '0')}`;
     if (expectedId === v) {
-      const prefix = env.R2_PREFIX || 'lowres-stream/';
-      const fullUrl = `${prefix}${r.object_key}`;
-      return jsonResponse(200, { key: r.object_key, url: fullUrl });
+      return jsonResponse(200, { key: r.object_key, url: formatVideoUrl(env, r.object_key) });
     }
   }
 
@@ -408,9 +409,7 @@ export async function resolveShortId(req: Request, env: Env): Promise<Response> 
     .bind(v, 'done', 'validated', 'thumbnailed', 'processing')
     .first<{ object_key: string }>();
   if (row) {
-    const prefix = env.R2_PREFIX || 'lowres-stream/';
-    const fullUrl = `${prefix}${row.object_key}`;
-    return jsonResponse(200, { key: row.object_key, url: fullUrl });
+    return jsonResponse(200, { key: row.object_key, url: formatVideoUrl(env, row.object_key) });
   }
 
   return jsonResponse(404, { error: 'video not found' });

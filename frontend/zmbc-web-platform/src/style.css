@@ -961,31 +961,14 @@ html.colour-rainbow {
   border-color: var(--error);
 }
 
-/* ── Card seen badge (watched videos) ──────────────────────────────── */
+/* ── Card seen state ─────────────────────────────────────────── */
 
 .card.seen {
   opacity: 0.75;
 }
 
-.card.seen::after {
-  content: "👁️";
-  position: absolute;
-  top: 6px;
-  right: 36px;
-  font-size: 12px;
-  opacity: 0.6;
-  pointer-events: none;
-  z-index: 2;
-  filter: grayscale(0.3);
-}
-
 .card.seen:hover {
   opacity: 1;
-}
-
-.card.seen:hover::after {
-  opacity: 1;
-  filter: none;
 }
 
 /* ── Card edit button (studio entry) ────────────────────────────────── */

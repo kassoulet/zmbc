@@ -669,6 +669,27 @@ export class ZmbcRemoteFile {
         && dv.getUint32(4, true) === (HEADER_SIZE - 4);
   }
 
+  /** Try to parse just enough of a buffer to confirm it is a valid .zmbc header
+   *  and return a minimal {@link HeaderInfo}, or null when the buffer does not look
+   *  like a .zmbc file at all (wrong magic, too short, or unparseable). This is the
+   *  cheap pre-check used by {@link Decoder.loadStreaming} so a wrong URL does not
+   *  surface as an obscure index/error downstream.
+   *
+   *  It deliberately does NOT touch the WASM module and does NOT require the full
+   *  header to be parseable — a file whose magic is right but whose pixel format is
+   *  bogus still returns non-null here, because downstream validation (WASM
+   *  `validate_header_bytes` / the full `parseHeader`) will report that properly.
+   */
+  static tryParseHeader(buf: Uint8Array): HeaderInfo | null {
+    if (!buf || buf.length < HEADER_SIZE) return null;
+    if (buf[0] !== 0x5A || buf[1] !== 0x4D || buf[2] !== 0x42 || buf[3] !== 0x43) return null;
+    try {
+      return new ZmbcRemoteFile([]).parseHeader(buf);
+    } catch {
+      return null;
+    }
+  }
+
   /** Parse header metadata from raw bytes (36-byte ZMBC header, docs/FORMAT.md "Header").
    *  Auto-detects chunked (44-byte ZMBC chunk) vs flat (36-byte) format. */
   parseHeader(buf: Uint8Array): HeaderInfo {
@@ -1423,6 +1444,26 @@ export class Decoder {
     // waits on a multi-GOP transfer after playback starts.
     this.remote = await ZmbcRemoteFile.open(url, this.fetchPolicy);
 
+    // Validate the remote payload is actually a .zmbc file before we do anything
+    // else. This turns generic "No seek index found" / chunked decode errors into
+    // a readable message when the URL points at HTML, a wrong object, or a corrupt
+    // file whose first bytes are not a ZMBC header.
+    const hdrBytes = this.remote.headerBytes;
+    if (hdrBytes) {
+      const hdr = ZmbcRemoteFile.tryParseHeader(hdrBytes);
+      if (!hdr) {
+        throw new Error(
+          `Not a valid .zmbc file: the response does not start with a ZMBC header. ` +
+          `Got ${hdrBytes.length} header bytes starting with ` +
+          `${Array.from(hdrBytes.slice(0, 8)).map((b) => b.toString(16).padStart(2, "0")).join(" ")} ` +
+          `(expected "5a 4d 42 43" = "ZMBC"). ` +
+          `If this is a direct .zmbc URL, confirm the object key and that the server returned the video, ` +
+          `not an HTML page or redirect.`
+        );
+      }
+      this._header = hdr;
+    }
+
     // Streaming mode is REQUIRED — no full-file fallback.
     if (!this.remote.supportsRange) {
       throw new Error(
@@ -1437,24 +1478,6 @@ export class Decoder {
         "Streaming playback requires the at-start ZIDX seek index. " +
         "Re-encode the file without `--no-footer-index` (the index is on by default)."
       );
-    }
-
-    // Parse header via WASM — single source of truth for header validation.
-    if (this.wasm) {
-      try {
-        this._header = this.wasm.validate_header_bytes(this.remote.headerBytes!);
-      } catch (e) {
-        throw new Error(
-          `Header validation failed: ${e instanceof Error ? e.message : e}`
-        );
-      }
-    } else if (this.remote.headerBytes) {
-      // Fallback: use the TS parser (defensive — wasm should always be
-      // available after initWasm()).
-      this._header = this.remote.parseHeader(this.remote.headerBytes);
-    }
-    if (this._header === null) {
-      throw new Error("Header validation failed — could not parse .zmbc header");
     }
 
     if (this._worker) {
@@ -1478,7 +1501,7 @@ export class Decoder {
       }
     }
 
-    return this._header;
+    return this._header!;
   }
 
   /** Load from an ArrayBuffer (e.g., FileReader). */

@@ -101,11 +101,20 @@ async function resolveShortIdAndRender(container: HTMLElement, shortId: string, 
     const data = await resp.json();
     if (!data.url) throw new Error('No video URL returned');
 
+    // The resolve endpoint should hand back a URL that points straight at the
+    // video object, not an SPA path that the static host will rewrite into
+    // index.html. Treat a doubled or wrong prefix as a backend problem.
+    const normalizedUrl = data.url.replace(/\/+/g, "/").replace(/\/$/, "");
+    if (!/^https?:\/\//i.test(normalizedUrl) && !/^\/?lowres-stream\//.test(normalizedUrl)) {
+      throw new Error(`Resolve returned an unexpected URL shape: ${data.url}`);
+    }
+
     // Now render with the resolved URL, preserving the t= param if present
     const timeOffsetSec = query?.get("t") ? parseTimeParam(query.get("t")!) : 0;
     // Pass the resolved URL and the original query (minus v=) to renderWatch logic
     // We'll call a modified render that takes the resolved URL directly
-    const rawName = data.url.split("/").pop() || data.url;
+    const rawName = normalizedUrl.split("/").pop() || normalizedUrl;
+    const resolvedUrl = normalizedUrl;
     let name: string;
     try {
       name = decodeURIComponent(rawName);
@@ -124,7 +133,7 @@ async function resolveShortIdAndRender(container: HTMLElement, shortId: string, 
           <span class="watch-header-spacer" aria-hidden="true"></span>
           <span id="watch-subtitle" class="watch-subtitle" style="display:none"></span>
           <a id="watch-pouet" class="pouet-link-header" target="_blank" rel="noopener noreferrer" hidden title="Comment on this production on Pouët" aria-label="Comment on Pouët">💬</a>
-          ${isStudioEnabled() ? `<a href="/studio?url=${encodeURIComponent(data.url)}" class="studio-btn-header" title="Edit video metadata" aria-label="Edit video metadata">✏️</a>` : ""}
+          ${isStudioEnabled() ? `<a href="/studio?url=${encodeURIComponent(normalizedUrl)}" class="studio-btn-header" title="Edit video metadata" aria-label="Edit video metadata">✏️</a>` : ""}
           <div id="watch-auth-btn"></div>
           <div id="settings-slot"></div>
         </header>
@@ -192,7 +201,9 @@ async function resolveShortIdAndRender(container: HTMLElement, shortId: string, 
     // (`?gops=4&floor=256k&cap=4m`) — lets power users trade bandwidth for
     // latency per-link.
     const decoder = new Decoder(decodeWorker, resolveFetchPolicy(query));
-    const app = new WatchApp(decoder, renderer, data.url, container, true, query, timeOffsetSec);
+    const app = new WatchApp(decoder, renderer, normalizedUrl, container, true, query, timeOffsetSec);
+    // Keep `data.url` around only as the raw backend response for any debug UI.
+    app.rawResolveUrl = data.url;
     (container as any).__watchCleanup = () => app.destroy();
     app.init().catch((e) => showError(`Error: ${e.message}`));
 
@@ -376,6 +387,7 @@ export function renderWatch(container: HTMLElement, url: string, query?: URLSear
              an anchor without href is not clickable, so a bug can never scroll-to-top) -->
         <a id="watch-pouet" class="pouet-link-header" target="_blank" rel="noopener noreferrer" hidden title="Comment on this production on Pouët" aria-label="Comment on Pouët">💬</a>
         ${isStudioEnabled() ? `<a href="/studio?url=${encodeURIComponent(url)}" class="studio-btn-header" title="Edit video metadata" aria-label="Edit video metadata">✏️</a>` : ""}
+        ${app.rawResolveUrl ? `<button id="debug-resolve" class="debug-resolve" title="Raw resolve URL (dev)" aria-label="Raw resolve URL (dev)">⚙</button>` : ""}
         <div id="watch-auth-btn"></div>
         <div id="settings-slot"></div>
       </header>
@@ -455,6 +467,7 @@ export function renderWatch(container: HTMLElement, url: string, query?: URLSear
 }
 
 class WatchApp {
+  rawResolveUrl: string | null = null;
   private playing = false;
   private currentFrame = 0;
   private lastFrameTime = 0;
