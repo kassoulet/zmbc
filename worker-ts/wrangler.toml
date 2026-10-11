@@ -160,8 +160,9 @@ name = "DIGEST_EMAIL"
 [env.production.observability]
 enabled = true
 
-# Staging environment - inherits all bindings, overrides vars
+# Staging environment - must redefine all bindings (not inherited)
 [env.staging]
+workers_dev = true
 vars = { 
   R2_PREFIX = "lowres-stream/", 
   R2_REGION = "auto", 
@@ -170,13 +171,56 @@ vars = {
   R2_PUBLIC_URL = "https://media.lowres.stream", 
   DEV_ORIGIN = "http://localhost:5173",
   ZMBC_API_BASE_URL = "https://api.lowres.stream",
-  ZMBC_MEDIA_BASE_URL = "https://media.lowres.stream",  # same media origin
+  ZMBC_MEDIA_BASE_URL = "https://media.lowres.stream",
   ZMBC_CDN_BASE_URL = "https://media.lowres.stream",
   ZMBC_S3_UPLOAD_URL = "https://api.lowres.stream",
   ZMBC_S3_UPLOAD_BUCKET = "zmbc-media",
   VITE_SITE_TITLE = "lowres.stream (staging)",
-  ZMBC_TURNSTILE_SITE_KEY = ""  # staging: no captcha
+  ZMBC_TURNSTILE_SITE_KEY = ""
 }
 
-# Inherit all bindings (D1, R2, ratelimits, etc.) from top-level
-# No need to redefine bindings - Cloudflare inherits automatically
+[[env.staging.ratelimits]]
+name = "RATE_LIMITER"
+namespace_id = "1001"
+[env.staging.ratelimits.simple]
+limit = 60
+period = 60
+
+[[env.staging.ratelimits]]
+name = "LOGIN_LIMITER"
+namespace_id = "1002"
+[env.staging.ratelimits.simple]
+limit = 10
+period = 60
+
+[[env.staging.ratelimits]]
+name = "UPLOAD_LIMITER"
+namespace_id = "1003"
+[env.staging.ratelimits.simple]
+limit = 6
+period = 60
+
+[[env.staging.ratelimits]]
+name = "REGISTER_LIMITER"
+namespace_id = "1004"
+[env.staging.ratelimits.simple]
+limit = 3
+period = 60
+
+[[env.staging.r2_buckets]]
+binding = "ZMBC_BUCKET"
+bucket_name = "zmbc-media"
+
+[[env.staging.d1_databases]]
+binding = "ZMBC_D1"
+database_name = "lowres-stream-metadata"
+database_id = "00000000-0000-0000-0000-000000000000"
+
+[env.staging.triggers]
+crons = ["0 6 * * *"]
+
+[[env.staging.send_email]]
+name = "DIGEST_EMAIL"
+
+[env.staging.observability]
+enabled = true
