@@ -23,6 +23,7 @@ written by an older release may need to be re-encoded.
 
 ### Fixed
 
+- The Studio thumbgrid picker now loads the grid from the media host instead of the site origin.
 - A failed catalog load no longer draws the "Catalog offline" page over a view you already navigated to.
 
 ### Removed

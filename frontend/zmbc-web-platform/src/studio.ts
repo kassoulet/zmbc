@@ -22,7 +22,7 @@ import { Decoder, HeaderInfo } from "zmbc-web-player-shared/decoder";
 import { pixelFormatLabel, audioLabel, compressionLabel } from "zmbc-web-player-shared/format-helpers";
 import { navigate } from "./router";
 import { apiFetch, autoLoginStudioEditor, configuredStudioEditor, requireAuth, renderAuthButton } from "./auth";
-import { linkBase, mediaBase, uploadEndpoint, apiBase, objectKeyFromUrl } from "./media-base";
+import { join, linkBase, mediaBase, uploadEndpoint, apiBase, objectKeyFromUrl } from "./media-base";
 import { PouetSearch, type PouetCandidate } from "zmbc-web-player-shared/pouet";
 import {
   loadServerThumbgrid,
@@ -917,11 +917,14 @@ function updateSelectedThumbnailDisplay(): void {
 /** The thumbgrid URL: the sidecar `thumbnail`, else the conventional
  *  `<stem>-thumbgrid.avif` next to the video. Null when unknown. */
 function deriveThumbgridUrl(): string | null {
+  // Catalog `thumbnail` is a bucket-relative key and `state.url` may be
+  // root-relative: resolve against the media base, or the SPA origin (which
+  // answers with the browse page) would be fetched instead of the object store.
   if (typeof state.meta?.thumbnail === "string" && state.meta.thumbnail) {
-    return state.meta.thumbnail;
+    return join(mediaBase(), state.meta.thumbnail);
   }
   const derived = state.url.replace(/\.zmbc(?:[?#].*)?$/, "-thumbgrid.avif");
-  return derived !== state.url ? derived : null;
+  return derived !== state.url ? join(mediaBase(), derived) : null;
 }
 
 /** Cell index whose sampled keyframe represents `gop` (GOP → cell: the
