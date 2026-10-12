@@ -1,5 +1,5 @@
 // CORS middleware for API routes
-import type { Env } from '../../src/media-base';
+import type { Env } from '../lib/media-base';
 
 export async function onRequest(context: { request: Request; env: Env; next: () => Promise<Response> }) {
   const { request, env, next } = context;

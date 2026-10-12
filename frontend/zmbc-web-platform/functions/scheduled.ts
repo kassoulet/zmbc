@@ -1,5 +1,5 @@
-import { sweepStaging, pruneD1, runReport } from '../lib/report';
-import type { Env } from '../lib/media-base';
+import { sweepStaging, pruneD1, runReport } from './lib/report';
+import type { Env } from './lib/media-base';
 
 export async function scheduled(event: ScheduledEvent, env: Env, ctx: ExecutionContext): Promise<void> {
   const now = Math.floor(Date.now() / 1000);
