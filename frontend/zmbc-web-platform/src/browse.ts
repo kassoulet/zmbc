@@ -711,6 +711,9 @@ export function renderBrowse(
       applyFilters(grid);
     })
     .catch(() => {
+      // The user already navigated away (router cleared the container, so
+      // the grid is detached): don't clobber the view that replaced us.
+      if (!grid.isConnected) return;
       // The catalog manifest (and thus every card) is unreachable — take
       // over the whole view with a friendly offline page instead of a
       // cryptic inline error. Retry re-runs renderBrowse.
@@ -1408,7 +1411,7 @@ function makeManifestCard(entry: ManifestEntry): HTMLElement {
   // Edit button overlay — only when the studio editor is enabled.
   if (isStudioEnabled()) {
     const editBtn = document.createElement("button");
-    editBtn.className = "card-edit";
+    editBtn.className = "card-edit requires-auth";
     editBtn.title = "Edit metadata";
     // setAttribute takes a raw string — HTML-escaping here would double-encode
     // (a title with & would be announced as "amp semicolon" by screen

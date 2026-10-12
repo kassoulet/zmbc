@@ -515,6 +515,7 @@ async function openSettingsPopup(): Promise<void> {
   for (const link of NAV_LINKS) {
     const a = document.createElement("a");
     a.className = "settings-popup-link";
+    if (link.href === "/studio" || link.href === "/upload") a.classList.add("requires-auth");
     a.href = link.href;
     a.textContent = link.label;
     a.addEventListener("click", closeSettingsPopup);

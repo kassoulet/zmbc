@@ -67,6 +67,9 @@ export default defineConfig({
     reuseExistingServer: !process.env.CI,
     timeout: 30_000,
     cwd: __dirname,
+    // Mock auth is dev-only and opt-in (see auth.ts MOCK_MACHINERY_ACTIVE);
+    // the studio specs sign in through the mock session identity.
+    env: { VITE_MOCK_AUTH: "true" },
   },
   // Chromium runs the whole suite, as it always has. Firefox and WebKit run
   // ONLY `browser-matrix.spec.ts` (`@matrix` / `@throttled`): the other specs

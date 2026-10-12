@@ -71,7 +71,7 @@ const FAKE_MANIFEST = {
 async function setupRoutes(page: import("@playwright/test").Page): Promise<void> {
   // Serve the fixture for any .zmbc request, honouring HTTP Range so the
   // streaming decoder's Range verification passes.
-  await page.route("**/*.zmbc", async (route: Route) => {
+  await page.route((u) => !u.pathname.startsWith("/api/") && u.pathname.endsWith(".zmbc"), async (route: Route) => {
     const range = route.request().headers()["range"];
     if (range) {
       const m = range.match(/bytes=(\d+)-(\d*)/);
@@ -135,7 +135,7 @@ async function setupRoutesWithGrid(
   page: import("@playwright/test").Page,
 ): Promise<void> {
   // Serve the 8-GOP fixture for any .zmbc request, honouring HTTP Range.
-  await page.route("**/*.zmbc", async (route: Route) => {
+  await page.route((u) => !u.pathname.startsWith("/api/") && u.pathname.endsWith(".zmbc"), async (route: Route) => {
     const range = route.request().headers()["range"];
     if (range) {
       const m = range.match(/bytes=(\d+)-(\d*)/);
@@ -187,52 +187,22 @@ async function setupRoutesWithGrid(
   });
 }
 
-/** Set the upload URL on the CURRENT document (must run after the page's
- *  first real navigation — a hash-only navigation keeps window properties). */
-async function setUploadUrl(page: import("@playwright/test").Page): Promise<void> {
-  await page.evaluate(() => {
-    (window as any).ZMBC_S3_UPLOAD_URL = "/__test_upload";
-  });
-}
-
-/** Capture the .meta.json multipart upload so tests can assert its JSON.
- *  The XHR body is captured via a request listener (postData() on the route
- *  handler comes back empty for multipart/form-data). */
-async function setupS3UploadMock(
+/** Point the SPA at a same-origin Worker API and capture the catalog PATCH
+ *  the studio sends on save (runs before every navigation, so it survives
+ *  the full page loads that `page.goto` triggers). */
+async function setupCatalogPatchMock(
   page: import("@playwright/test").Page,
-  onRelayBody: (body: string) => void,
+  onPatch: (body: Record<string, unknown>) => void,
 ): Promise<void> {
-  await page.route("**/__test_upload", async (route, request) => {
-    if (request.method() === "POST") {
-      const body = request.postDataJSON();
-      const filename = body?.filename || "test.zmbc";
-      await route.fulfill({
-        status: 200,
-        contentType: "application/json",
-        body: JSON.stringify({
-          url: "/__test_upload_relay",
-          fields: { key: `lowres-stream/${filename}` },
-        }),
-      });
+  await page.addInitScript(() => {
+    (window as any).ZMBC_API_BASE_URL = location.origin;
+  });
+  await page.route((u) => u.pathname.startsWith("/api/catalog/"), async (route, request) => {
+    if (request.method() === "PATCH") {
+      onPatch(request.postDataJSON());
+      await route.fulfill({ status: 200, contentType: "application/json", body: "{}" });
     } else {
-      await route.fulfill({ status: 405 });
-    }
-  });
-
-  await page.route("**/__test_upload_relay", async (route) => {
-    await route.fulfill({ status: 200, body: "OK" });
-  });
-
-  // Capture the uploaded body from the request event (fires for routed
-  // requests too, and exposes the multipart body that the route handler's
-  // postData() reports as empty).
-  page.on("request", (req) => {
-    if (req.method() === "POST" && req.url().includes("__test_upload_relay")) {
-      try {
-        onRelayBody(req.postData() ?? "");
-      } catch {
-        onRelayBody("");
-      }
+      await route.fallback();
     }
   });
 }
@@ -272,10 +242,10 @@ async function signInMockUserAndNavigate(
   page: import("@playwright/test").Page,
   studioUrl: string,
 ): Promise<void> {
-  await page.goto("/#/");
+  await page.goto("/");
   await page.waitForLoadState("domcontentloaded");
   await page.evaluate(
-    (t) => sessionStorage.setItem("zmbc-auth-token", t),
+    () => sessionStorage.setItem("zmbc-mock-user", JSON.stringify({ id: "user_editor_1", name: "Editor User", username: "editor", email: "editor@zmbc.test", avatar: "✏️" })),
     generateMockToken(),
   );
   await page.goto(studioUrl);
@@ -288,7 +258,7 @@ test.describe("studio thumbnail selector — GOP-based", () => {
     page,
   }) => {
     await setupRoutes(page);
-    await signInMockUserAndNavigate(page, "/#/studio?url=gop_3frames.zmbc");
+    await signInMockUserAndNavigate(page, "/studio?url=gop_3frames.zmbc");
 
     await expect(page.locator("#studio-status")).toContainText("Ready", {
       timeout: 30_000,
@@ -319,23 +289,14 @@ test.describe("studio thumbnail selector — GOP-based", () => {
   test("saved .meta.json carries thumbnail_gop (+ thumbnail_keyframe in sync)", async ({
     page,
   }) => {
-    let relayBody = "";
-    await setupS3UploadMock(page, (b) => {
-      relayBody = b;
+    let patch: Record<string, unknown> = {};
+    await setupCatalogPatchMock(page, (b) => {
+      patch = b;
     });
     await setupRoutes(page);
 
-    // Sign in manually: the upload URL is a window property, so it must be
-    // set AFTER the first real navigation (the studio hop is a hash-only
-    // same-document navigation and preserves it).
-    await page.goto("/#/");
-    await page.waitForLoadState("domcontentloaded");
-    await page.evaluate(
-      (t) => sessionStorage.setItem("zmbc-auth-token", t),
-      generateMockToken(),
-    );
-    await setUploadUrl(page);
-    await page.goto("/#/studio?url=gop_3frames.zmbc");
+    await signInMockUserAndNavigate(page, "/studio?url=gop_3frames.zmbc");
+
 
     await expect(page.locator("#studio-status")).toContainText("Ready", {
       timeout: 30_000,
@@ -343,14 +304,13 @@ test.describe("studio thumbnail selector — GOP-based", () => {
 
     // Save (GOP 0 is the default selection).
     await page.locator("#studio-save-btn").click();
-    await expect(page.locator("#studio-save-status")).toContainText("uploaded", {
+    await expect(page.locator("#studio-save-status")).toContainText("saved", {
       timeout: 10_000,
     });
 
-    // The uploaded multipart body is the .meta.json — assert both fields.
-    // (The payload is pretty-printed, so tolerate whitespace around the colon.)
-    expect(relayBody).toMatch(/"thumbnail_gop"\s*:\s*0/);
-    expect(relayBody).toMatch(/"thumbnail_keyframe"\s*:\s*0/);
+    // The catalog PATCH carries both fields.
+    expect(patch.thumbnail_gop).toBe(0);
+    expect(patch.thumbnail_keyframe).toBe(0);
   });
 });
 
@@ -359,7 +319,7 @@ test.describe("studio thumbnail preview — with a thumbgrid", () => {
     page,
   }) => {
     await setupRoutesWithGrid(page);
-    await signInMockUserAndNavigate(page, "/#/studio?url=far_seek_8gops.zmbc");
+    await signInMockUserAndNavigate(page, "/studio?url=far_seek_8gops.zmbc");
 
     await expect(page.locator("#studio-status")).toContainText("Ready", {
       timeout: 30_000,

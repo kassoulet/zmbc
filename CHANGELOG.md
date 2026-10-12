@@ -13,12 +13,17 @@ written by an older release may need to be re-encoded.
 
 ### Changed
 
+- Edit-metadata, Studio and Upload controls are hidden until you sign in.
 - The nginx-based deployment moved to `examples/self-host/` as a community
   self-hosting example; the supported deployment is the Cloudflare Worker
   (`worker-ts/`) plus Cloudflare Pages.
 - Local benchmark scripts moved to `scripts/bench/`.
 - The integer-zoom detector binary is found through `ZMBC_INTEGER_ZOOM_BIN` or
   `PATH` instead of a hard-coded home-directory path.
+
+### Fixed
+
+- A failed catalog load no longer draws the "Catalog offline" page over a view you already navigated to.
 
 ### Removed
 

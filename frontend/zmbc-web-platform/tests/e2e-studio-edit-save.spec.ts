@@ -67,7 +67,7 @@ async function setupRoutes(page: import("@playwright/test").Page): Promise<void>
   // HTTP Range requests, so the mock must answer them with 206 + Content-Range
   // slices — a full-body 200 for a bounded range makes the decoder's Range
   // verification throw ("server ignored the Range header").
-  await page.route("**/*.zmbc", async (route: Route) => {
+  await page.route((u) => !u.pathname.startsWith("/api/") && u.pathname.endsWith(".zmbc"), async (route: Route) => {
     const range = route.request().headers()["range"];
     if (range) {
       const m = range.match(/bytes=(\d+)-(\d*)/);
@@ -168,13 +168,13 @@ async function signInMockUserAndNavigate(
   studioUrl: string,
 ): Promise<void> {
   // Establish a localhost origin so sessionStorage is accessible.
-  await page.goto("/#/");
+  await page.goto("/");
   await page.waitForLoadState("domcontentloaded");
 
   // Inject the mock JWT token.
   const token = generateMockToken();
   await page.evaluate(
-    (t) => sessionStorage.setItem("zmbc-auth-token", t),
+    () => sessionStorage.setItem("zmbc-mock-user", JSON.stringify({ id: "user_editor_1", name: "Editor User", username: "editor", email: "editor@zmbc.test", avatar: "✏️" })),
     token,
   );
 
@@ -186,54 +186,38 @@ async function signInMockUserAndNavigate(
 
 test.describe("studio → edit → save E2E", () => {
   /**
-   * Set up a mock S3 upload endpoint so the studio's saveMeta() can
-   * complete its presigned-POST → upload flow without a real server.
+   * Point the SPA at a same-origin Worker API and mock the catalog PATCH
+   * the studio's saveMeta() sends. Runs before every navigation, so it
+   * survives the full page loads `page.goto` triggers.
    */
-  async function setupS3UploadMock(page: import("@playwright/test").Page): Promise<void> {
-    // Set the upload URL before the page loads — route handlers need it.
-    await page.evaluate(() => {
-      (window as any).ZMBC_S3_UPLOAD_URL = "/__test_upload";
+  async function setupCatalogPatchMock(
+    page: import("@playwright/test").Page,
+    onPatch: (body: Record<string, unknown>) => void,
+  ): Promise<void> {
+    await page.addInitScript(() => {
+      (window as any).ZMBC_API_BASE_URL = location.origin;
     });
-
-    // Mock the presigned POST request: return a relay URL + fields.
-    await page.route("**/__test_upload", async (route, request) => {
-      if (request.method() === "POST") {
-        const body = request.postDataJSON();
-        const filename = body?.filename || "test.zmbc";
-        await route.fulfill({
-          status: 200,
-          contentType: "application/json",
-          body: JSON.stringify({
-            url: "/__test_upload_relay",
-            fields: { key: `lowres-stream/${filename}` },
-            bucket: "test-bucket",
-            objectKey: `lowres-stream/${filename}`,
-          }),
-        });
+    await page.route((u) => u.pathname.startsWith("/api/catalog/"), async (route, request) => {
+      if (request.method() === "PATCH") {
+        onPatch(request.postDataJSON());
+        await route.fulfill({ status: 200, contentType: "application/json", body: "{}" });
       } else {
-        await route.fulfill({ status: 405 });
+        await route.fallback();
       }
-    });
-
-    // Mock the relay upload endpoint (XHR POST with FormData).
-    await page.route("**/__test_upload_relay", async (route) => {
-      await route.fulfill({ status: 200, body: "OK" });
     });
   }
 
   test("loads studio, edits metadata, and saves .meta.json", async ({
     page,
   }) => {
+    let patch: Record<string, unknown> = {};
+    await setupCatalogPatchMock(page, (b) => {
+      patch = b;
+    });
     await setupRoutes(page);
-    await setupS3UploadMock(page);
 
     // 1 — Sign in mock user and navigate to the studio page.
-    await signInMockUserAndNavigate(page, "/#/studio?url=/gop_3frames.zmbc");
-
-    // Set upload URL again after navigation (page reload clears window.*).
-    await page.evaluate(() => {
-      (window as any).ZMBC_S3_UPLOAD_URL = "/__test_upload";
-    });
+    await signInMockUserAndNavigate(page, "/studio?url=/gop_3frames.zmbc");
 
     // 2 — Wait for the studio to load (WASM decoder init + .zmbc decode).
     // The status element shows "Ready" when all initialization is done.
@@ -275,20 +259,22 @@ test.describe("studio → edit → save E2E", () => {
     // Popularity
     await page.locator("#meta-popularity").fill("7.5");
 
-    // 4 — Click "Update" to save the .meta.json to S3.
+    // 4 — Click "Update" to save the metadata to the catalog.
     await page.locator("#studio-save-btn").click();
 
-    // 5 — Verify save status shows success message (uploaded to S3).
-    await expect(page.locator("#studio-save-status")).toContainText("uploaded", {
+    // 5 — Verify save status shows success and the PATCH carried the edits.
+    await expect(page.locator("#studio-save-status")).toContainText("saved", {
       timeout: 10_000,
     });
+    expect(patch.title).toBe("My Edited Production");
+    expect(patch.group).toBe("TestGroup");
   });
 
   test("header and back button navigation work", async ({ page }) => {
     await setupRoutes(page);
 
     // Sign in mock user and navigate to studio
-    await signInMockUserAndNavigate(page, "/#/studio?url=/gop_3frames.zmbc");
+    await signInMockUserAndNavigate(page, "/studio?url=/gop_3frames.zmbc");
     await expect(page.locator("#studio-status")).toContainText("Ready", {
       timeout: 30_000,
     });
@@ -306,7 +292,7 @@ test.describe("studio → edit → save E2E", () => {
     page,
   }) => {
     // Set up routes but make .zmbc requests fail
-    await page.route("**/*.zmbc", async (route: Route) => {
+    await page.route((u) => !u.pathname.startsWith("/api/") && u.pathname.endsWith(".zmbc"), async (route: Route) => {
       await route.fulfill({
         status: 404,
         contentType: "application/octet-stream",
@@ -320,7 +306,7 @@ test.describe("studio → edit → save E2E", () => {
       await route.fulfill({ status: 200, contentType: "application/json", body: "{}" });
     });
 
-    await signInMockUserAndNavigate(page, "/#/studio?url=/missing.zmbc");
+    await signInMockUserAndNavigate(page, "/studio?url=/missing.zmbc");
 
     // Should show an error message
     await expect(page.locator("#studio-status")).toContainText("Error", {
@@ -334,7 +320,7 @@ test.describe("studio → edit → save E2E", () => {
   }) => {
     await setupRoutes(page);
 
-    await signInMockUserAndNavigate(page, "/#/studio?url=/gop_3frames.zmbc");
+    await signInMockUserAndNavigate(page, "/studio?url=/gop_3frames.zmbc");
     await expect(page.locator("#studio-status")).toContainText("Ready", {
       timeout: 30_000,
     });

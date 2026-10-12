@@ -224,12 +224,21 @@ function toUser(u: { id?: unknown; name?: unknown; email?: unknown }): ZmbcUser 
   return { id: String(u.id ?? ""), name, username: email || name, email, avatar: "👤" };
 }
 
+/** Mirror the sign-in state onto <html data-signed-in> so CSS can hide
+ *  sign-in-only controls (`.requires-auth`) without each view tracking auth. */
+function reflectAuth<T extends ZmbcUser | null>(user: T): T {
+  if (typeof document !== "undefined") document.documentElement.toggleAttribute("data-signed-in", !!user);
+  return user;
+}
+
 function setMockSession(user: ZmbcUser): void {
+  reflectAuth(user);
   try { sessionStorage.setItem(MOCK_SESSION_KEY, JSON.stringify(user)); } catch {}
 }
 
 export function clearSession(): void {
   currentUser = null;
+  reflectAuth(null);
   try { sessionStorage.removeItem(MOCK_SESSION_KEY); } catch {}
 }
 
@@ -240,6 +249,7 @@ export async function apiFetch(url: string, init: RequestInit = {}): Promise<Res
   if (resp.status === 401) {
     const wasSignedIn = !!currentUser;
     currentUser = null;
+    reflectAuth(null);
     if (wasSignedIn) window.dispatchEvent(new CustomEvent("zmbc-auth-changed", { detail: { action: "logout" } }));
   }
   return resp;
@@ -259,6 +269,10 @@ async function fetchMe(): Promise<ZmbcUser | null> {
 }
 
 export async function getCurrentUser(): Promise<ZmbcUser | null> {
+  return reflectAuth(await resolveCurrentUser());
+}
+
+async function resolveCurrentUser(): Promise<ZmbcUser | null> {
   if (MOCK_MACHINERY_ACTIVE && !useWorkerAuth()) {
     try {
       const raw = sessionStorage.getItem(MOCK_SESSION_KEY);
@@ -271,6 +285,9 @@ export async function getCurrentUser(): Promise<ZmbcUser | null> {
 }
 
 // ── Auth Actions ──────────────────────────────────────────────────────
+
+// Resolve once at load so sign-in-only controls are right from first paint.
+void getCurrentUser();
 
 export async function registerUser(email: string, password: string, name: string): Promise<ZmbcUser | null> {
   const db = getUserDb();
@@ -329,7 +346,7 @@ export async function loginWithWorker(email: string, password: string): Promise<
   }
   
   const data = await response.json();
-  return (currentUser = toUser(data.user ?? {}));
+  return reflectAuth(currentUser = toUser(data.user ?? {}));
 }
 
 /** Register via Worker API — used in production. The Worker enforces the
@@ -352,7 +369,7 @@ export async function registerWithWorker(email: string, password: string, name: 
   }
 
   const data = await response.json();
-  return (currentUser = toUser(data.user ?? {}));
+  return reflectAuth(currentUser = toUser(data.user ?? {}));
 }
 
 export async function logoutUser(): Promise<void> {

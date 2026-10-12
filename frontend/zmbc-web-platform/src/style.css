@@ -7376,3 +7376,9 @@ html.colour-rainbow {
   background: #dc2626;
   color: white;
 }
+
+/* Sign-in-only controls (edit metadata, …): hidden until auth.ts sets
+   <html data-signed-in>. */
+html:not([data-signed-in]) .requires-auth {
+  display: none !important;
+}
