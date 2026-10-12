@@ -2413,6 +2413,17 @@ async def concat_worker_loop(
 
 # ── MKV Concat Worker ────────────────────────────────────────────────────
 
+def _escape_concat_path(path: str) -> str:
+    """Escape file path for ffmpeg concat demuxer text file (-f concat).
+
+    Escapes backslashes as '\\', single quotes as '\'', and strips newlines
+    to prevent syntax errors and script/directive injection.
+    """
+    clean = path.replace("\r", "").replace("\n", "")
+    escaped = clean.replace("\\", "\\\\").replace("'", "\\'")
+    return f"file '{escaped}'"
+
+
 async def mkv_concat_worker_loop(
     state: AppState, config: dict, worker_id: str
 ) -> None:
@@ -2496,7 +2507,7 @@ async def mkv_concat_worker_loop(
         concat_file = outputs_dir / f"{safe_name}.concat.txt"
         with open(concat_file, "w") as f:
             for inp in input_paths:
-                f.write(f"file '{inp}'\n")
+                f.write(f"{_escape_concat_path(inp)}\n")
 
         # Build ffmpeg concat command
         cmd = [
@@ -2724,7 +2735,7 @@ async def av1_concat_worker_loop(
         concat_file = outputs_dir / f"{safe_name}.concat.txt"
         with open(concat_file, "w") as f:
             for inp in input_paths:
-                f.write(f"file '{inp}'\n")
+                f.write(f"{_escape_concat_path(inp)}\n")
 
         # Build AV1 concat + transcode command
         # Use ffmpeg to concat + transcode to AV1+Opus in one pass

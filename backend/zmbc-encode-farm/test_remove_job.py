@@ -137,5 +137,31 @@ class TestXSSPrevention(unittest.TestCase):
         self.assertNotIn(xss_payload, response.text)
 
 
+class TestFFmpegConcatEscaping(unittest.TestCase):
+    def test_escape_concat_path(self):
+        from app import _escape_concat_path
+
+        # Standard path
+        self.assertEqual(_escape_concat_path("/tmp/video.avi"), "file '/tmp/video.avi'")
+
+        # Path with single quote
+        self.assertEqual(
+            _escape_concat_path("/tmp/video's_test.avi"),
+            "file '/tmp/video\\'s_test.avi'",
+        )
+
+        # Path with backslash
+        self.assertEqual(
+            _escape_concat_path(r"/tmp/video\test.avi"),
+            r"file '/tmp/video\\test.avi'",
+        )
+
+        # Path with newlines
+        self.assertEqual(
+            _escape_concat_path("/tmp/video\n_test\r.avi"),
+            "file '/tmp/video_test.avi'",
+        )
+
+
 if __name__ == "__main__":
     unittest.main()
