@@ -135,6 +135,12 @@ function conditional(req: Request, etag: string | null, res: Response): Response
 }
 
 export async function getCatalog(req: Request, env: Env): Promise<Response> {
+  // TEMPORARY diagnostic: names only, never values. Remove once staging bindings work.
+  const expected = ['ZMBC_D1', 'ZMBC_BUCKET', 'JWT_SECRET', 'R2_PREFIX', 'R2_REGION', 'R2_ENDPOINT', 'R2_BUCKET_NAME', 'R2_PUBLIC_URL', 'RATE_LIMITER', 'LOGIN_LIMITER', 'UPLOAD_LIMITER', 'REGISTER_LIMITER'];
+  const present = Object.keys(env as unknown as Record<string, unknown>);
+  const missing = expected.filter((k) => !present.includes(k));
+  console.log('env keys', present.join(','), 'missing', missing.join(','));
+  if (!env.ZMBC_D1) return jsonResponse(500, { error: 'ZMBC_D1 binding missing', present, missing });
   const url = new URL(req.url);
   const cache = typeof caches !== 'undefined' ? (caches as unknown as { default: Cache }).default : undefined;
   const cacheKey = new Request(cacheKeyUrl(url), { method: 'GET' });
