@@ -32,7 +32,7 @@ test.describe("upload thumbgrid preview (real AVIF from the encode worker)", () 
   }) => {
     test.setTimeout(120_000);
 
-    await page.goto("/#/upload");
+    await page.goto("/upload");
     await page.waitForLoadState("networkidle");
 
     // Wait for the encoder WASM to be ready.

@@ -33,6 +33,15 @@ test("uploads through the Worker presign + upload-complete API", async ({ page }
     });
   });
 
+  // The dev server runs with VITE_MOCK_AUTH=true (playwright.config.ts), so
+  // the signed-in identity comes from the mock session, not /api/auth/me.
+  await page.addInitScript(() => {
+    sessionStorage.setItem(
+      "zmbc-mock-user",
+      JSON.stringify({ id: "user_x", name: "Tester", username: "t@x.test", email: "t@x.test", avatar: "👤" }),
+    );
+  });
+
   const calls: string[] = [];
   await page.route("https://api.example/**", async (route) => {
     const req = route.request();
@@ -74,7 +83,7 @@ test("uploads through the Worker presign + upload-complete API", async ({ page }
     await route.fulfill({ status: 200, body: "" });
   });
 
-  await page.goto("/#/upload");
+  await page.goto("/upload");
   await page.waitForLoadState("networkidle");
   await page.locator("#upload-file-input").setInputFiles({
     name: "tiny_opus_8gops.zmbc",

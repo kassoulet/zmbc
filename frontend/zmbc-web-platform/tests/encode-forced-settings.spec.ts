@@ -47,7 +47,7 @@ test.describe("encode page — forced transcode settings", () => {
       };
     });
 
-    await page.goto("/#/encode");
+    await page.goto("/encode");
     await page.waitForLoadState("networkidle");
 
     // Wait for the encoder WASM to be ready (status set after init()).
@@ -83,7 +83,7 @@ test.describe("encode page — forced transcode settings", () => {
     test.setTimeout(120_000);
 
     // No forced config — the control case must keep the options visible.
-    await page.goto("/#/encode");
+    await page.goto("/encode");
     await page.waitForLoadState("networkidle");
 
     await expect(page.locator("#encode-status")).toContainText(

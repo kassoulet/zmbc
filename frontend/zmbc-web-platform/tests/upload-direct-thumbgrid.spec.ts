@@ -94,7 +94,7 @@ test.describe("direct .zmbc upload thumbgrid", () => {
       await route.fulfill({ status: 200, body: "" });
     });
 
-    await page.goto("/#/upload");
+    await page.goto("/upload");
     await page.waitForLoadState("networkidle");
     await expect(page.locator("#upload-status")).toContainText(
       "Drop a .zmbc or .avi file to begin",

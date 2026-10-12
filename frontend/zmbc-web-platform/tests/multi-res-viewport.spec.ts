@@ -55,7 +55,7 @@ async function serveZmbcWithRangeSupport(
   page: import("@playwright/test").Page,
   body: Buffer,
 ): Promise<void> {
-  await page.route("**/*.zmbc", async (route) => {
+  await page.route((u) => !u.pathname.startsWith("/api/") && u.pathname.endsWith(".zmbc"), async (route) => {
     const req = route.request();
     const rangeHeader = req.headers()["range"];
     if (rangeHeader) {
@@ -149,7 +149,7 @@ test.describe("multi-resolution viewport", () => {
     // ── 1. Set up route interception and load the player page ──────
     await serveZmbcWithRangeSupport(page, ZMBC_BODY);
 
-    await page.goto("/#/player");
+    await page.goto("/player");
     await page.waitForLoadState("networkidle");
     await page.waitForTimeout(1000);
 
@@ -211,7 +211,7 @@ test.describe("multi-resolution viewport", () => {
 
     await serveZmbcWithRangeSupport(page, ZMBC_BODY);
 
-    await page.goto("/#/watch?url=/fixtures/multi_res_2gops.zmbc");
+    await page.goto("/watch?url=/fixtures/multi_res_2gops.zmbc");
     await page.waitForLoadState("networkidle");
 
     // Wait for the video to finish loading. The status bar is gone

@@ -224,7 +224,7 @@ for (const fx of FIXTURES) {
       });
 
       await serveZmbcWithRangeSupport(page, fx.body);
-      await page.goto(`/#/watch?url=${fx.url}`);
+      await page.goto(`/watch?url=${fx.url}`);
 
       await page.waitForLoadState("networkidle");
       // The status bar is gone (replaced by an on-error popup); the watch

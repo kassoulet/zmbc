@@ -126,7 +126,7 @@ async function serveZmbcWithRangeSupport(
   page: import("@playwright/test").Page,
   body: Buffer,
 ): Promise<void> {
-  await page.route("**/*.zmbc", async (route) => {
+  await page.route((u) => !u.pathname.startsWith("/api/") && u.pathname.endsWith(".zmbc"), async (route) => {
     const req = route.request();
     const rangeHeader = req.headers()["range"];
     if (rangeHeader) {
@@ -171,7 +171,7 @@ test.describe("browse page memory", () => {
       });
     });
 
-    await page.goto("/#/");
+    await page.goto("/");
     await page.waitForLoadState("networkidle");
     // Allow a moment for initial rendering to settle.
     await page.waitForTimeout(2000);
@@ -195,7 +195,7 @@ test.describe("player page memory", () => {
     // streaming decoder works end-to-end (same as the watch page tests).
     await serveZmbcWithRangeSupport(page, body);
 
-    await page.goto("/#/player");
+    await page.goto("/player");
     await page.waitForLoadState("networkidle");
     await page.waitForTimeout(1000);
 
@@ -282,7 +282,7 @@ test.describe("decoder memory stress", () => {
     // Load the audio-enabled fixture on the player page.
     await serveZmbcWithRangeSupport(page, ZMBC_AUDIO_BODY);
 
-    await page.goto("/#/player");
+    await page.goto("/player");
     await page.waitForLoadState("networkidle");
     await page.waitForTimeout(1000);
 
@@ -373,7 +373,7 @@ test.describe("watch page memory", () => {
   ): Promise<void> {
     await serveZmbcWithRangeSupport(page, body);
 
-    await page.goto(`/#/watch?url=/fixtures/${fixtureName}`);
+    await page.goto(`/watch?url=/fixtures/${fixtureName}`);
     await page.waitForLoadState("networkidle");
 
     // Wait for video to finish loading — the status bar is gone (replaced
@@ -432,7 +432,7 @@ test.describe("concurrent page memory", () => {
     const playerPage = page;
     await serveZmbcWithRangeSupport(playerPage, ZMBC_AUDIO_BODY);
 
-    await playerPage.goto("/#/player");
+    await playerPage.goto("/player");
     await playerPage.waitForLoadState("networkidle");
     await playerPage.waitForTimeout(1000);
 
@@ -449,7 +449,7 @@ test.describe("concurrent page memory", () => {
     const watchPage = await context.newPage();
     await serveZmbcWithRangeSupport(watchPage, ZMBC_AUDIO_BODY);
 
-    await watchPage.goto("/#/watch?url=/fixtures/tiny_audio.zmbc");
+    await watchPage.goto("/watch?url=/fixtures/tiny_audio.zmbc");
     await watchPage.waitForLoadState("networkidle");
 
     await expect(watchPage.locator("#app.watch")).toHaveAttribute("data-state", "streaming", { timeout: 20_000 });
@@ -547,11 +547,11 @@ test.describe("concurrent studio + watch page memory", () => {
     page: import("@playwright/test").Page,
     studioUrl: string,
   ): Promise<void> {
-    await page.goto("/#/");
+    await page.goto("/");
     await page.waitForLoadState("domcontentloaded");
     const token = generateMockToken();
     await page.evaluate(
-      (t) => sessionStorage.setItem("zmbc-auth-token", t),
+      () => sessionStorage.setItem("zmbc-mock-user", JSON.stringify({ id: "user_editor_1", name: "Editor User", username: "editor", email: "editor@zmbc.test", avatar: "✏️" })),
       token,
     );
     await page.goto(studioUrl);
@@ -567,7 +567,7 @@ test.describe("concurrent studio + watch page memory", () => {
     const studioPage = page;
     await serveZmbcWithRangeSupport(studioPage, ZMBC_AUDIO_BODY);
 
-    await signInMockUserAndNavigate(studioPage, "/#/studio?url=/fixtures/tiny_audio.zmbc");
+    await signInMockUserAndNavigate(studioPage, "/studio?url=/fixtures/tiny_audio.zmbc");
     await studioPage.waitForLoadState("networkidle");
 
     // Wait for studio to be fully ready (WASM decoder + metadata loaded).
@@ -583,7 +583,7 @@ test.describe("concurrent studio + watch page memory", () => {
     const watchPage = await context.newPage();
     await serveZmbcWithRangeSupport(watchPage, ZMBC_AUDIO_BODY);
 
-    await watchPage.goto("/#/watch?url=/fixtures/tiny_audio.zmbc");
+    await watchPage.goto("/watch?url=/fixtures/tiny_audio.zmbc");
     await watchPage.waitForLoadState("networkidle");
 
     await expect(watchPage.locator("#app.watch")).toHaveAttribute("data-state", "streaming", { timeout: 20_000 });
@@ -619,7 +619,7 @@ test.describe("concurrent studio + watch page memory", () => {
 
 test.describe("encode page memory", () => {
   test("idle encode page stays under memory threshold", async ({ page }) => {
-    await page.goto("/#/encode");
+    await page.goto("/encode");
     await page.waitForLoadState("networkidle");
 
     // Wait for the WASM encoder to be ready.
@@ -633,7 +633,7 @@ test.describe("encode page memory", () => {
   });
 
   test("encode page with AVI loaded stays under memory threshold", async ({ page }) => {
-    await page.goto("/#/encode");
+    await page.goto("/encode");
     await page.waitForLoadState("networkidle");
 
     // Wait for encoder ready.
@@ -653,7 +653,7 @@ test.describe("encode page memory", () => {
   test("memory during active encoding stays under threshold", async ({ page }) => {
     test.setTimeout(90_000); // encoding can take ~60s for the small AVI
 
-    await page.goto("/#/encode");
+    await page.goto("/encode");
     await page.waitForLoadState("networkidle");
 
     // Wait for encoder ready.

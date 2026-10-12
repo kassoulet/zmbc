@@ -54,7 +54,7 @@ test.describe("audio boundary glitch", () => {
     });
 
     await serveZmbcWithRangeSupport(page, ZMBC_BODY);
-    await page.goto("/#/watch?url=/media/andropolis.zmbc");
+    await page.goto("/watch?url=/media/andropolis.zmbc");
 
     await page.waitForLoadState("networkidle");
     // The status bar is gone (replaced by an on-error popup); the watch

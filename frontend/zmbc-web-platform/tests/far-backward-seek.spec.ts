@@ -51,7 +51,7 @@ async function serveZmbcWithRangeSupport(
   page: import("@playwright/test").Page,
   body: Buffer,
 ): Promise<void> {
-  await page.route("**/*.zmbc", async (route) => {
+  await page.route((u) => !u.pathname.startsWith("/api/") && u.pathname.endsWith(".zmbc"), async (route) => {
     const req = route.request();
     const rangeHeader = req.headers()["range"];
     if (rangeHeader) {
@@ -153,7 +153,7 @@ test.describe("far backward seek", () => {
     test.setTimeout(120_000);
 
     await serveZmbcWithRangeSupport(page, ZMBC_BODY);
-    await page.goto("/#/watch?url=/fixtures/far_seek_8gops.zmbc");
+    await page.goto("/watch?url=/fixtures/far_seek_8gops.zmbc");
     await waitForWatchLoaded(page);
 
     // Open the details overlay and switch to the Cache tab, where the live

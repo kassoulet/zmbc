@@ -49,7 +49,7 @@ test.describe("upload AVI transcode progress", () => {
   }) => {
     test.setTimeout(120_000);
 
-    await page.goto("/#/upload");
+    await page.goto("/upload");
     await page.waitForLoadState("networkidle");
 
     // Wait for the encoder WASM to be ready (status text is set after

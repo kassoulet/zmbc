@@ -79,7 +79,7 @@ const TEST_MANIFEST = {
 
 /** Serve the fixture with real 206 Range responses, as the player requires. */
 async function serveFixture(page: Page): Promise<void> {
-  await page.route("**/*.zmbc", async (route) => {
+  await page.route((u) => !u.pathname.startsWith("/api/") && u.pathname.endsWith(".zmbc"), async (route) => {
     const range = route.request().headers()["range"];
     const m = range?.match(/bytes=(\d+)-(\d*)/);
     if (m) {
@@ -162,7 +162,7 @@ async function playAndSummarise(
   await installAudioTap(page);
 
   await serveFixture(page);
-  await page.goto("/#/watch?url=/fixtures/tiny_opus_8gops.zmbc");
+  await page.goto("/watch?url=/fixtures/tiny_opus_8gops.zmbc");
   await expect(page.locator("#app.watch")).toHaveAttribute("data-state", "streaming", {
     timeout: 60_000,
   });
