@@ -444,7 +444,7 @@ jobs:
       - name: Upload crash reproducers
         # Replay locally: cargo +nightly fuzz run <target> <file>
         if: failure()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: fuzz-artifacts
           path: crates/zmbc-core/fuzz/artifacts/
