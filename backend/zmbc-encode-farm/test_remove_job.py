@@ -51,6 +51,19 @@ class TestRemoveJobSecurity(unittest.TestCase):
 
 
 class TestLogPathSecurity(unittest.TestCase):
+    def test_log_viewer_handles_path_traversal_with_http_exception(self):
+        from app import create_app, AppState
+        from fastapi.testclient import TestClient
+
+        state = AppState()
+        config = {"data_dir": "/tmp", "incoming_dir": "/tmp/incoming"}
+        app = create_app(state, config)
+        client = TestClient(app)
+
+        response = client.get("/logs/..%2F..%2Fetc%2Fpasswd")
+        self.assertEqual(response.status_code, 400)
+        self.assertIn("invalid log filename", response.json().get("detail", ""))
+
     def test_log_path_prevents_path_traversal(self):
         from app import log_path
 
