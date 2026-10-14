@@ -10,7 +10,7 @@ import { generateJWT, authenticate, getJWTSecret } from '../auth';
 import { register, login, logout } from '../login';
 import { uploadComplete } from '../upload_complete';
 import { getCatalog } from '../catalog';
-import { updateVideoVisibility, deleteVideo, toggleAdmin, backfillShortIds } from '../admin';
+import { updateVideoVisibility, deleteVideo, toggleAdmin, backfillShortIds, resolveShortId } from '../admin';
 import { updateMetadata } from '../update_metadata';
 import { metadataError } from '../metadata';
 import { rateLimit } from '../ratelimit';
@@ -412,6 +412,50 @@ describe('admin toggles', () => {
     expect(await w.set('u-a', USER_A, null)).toBe(400);
     expect(await w.set('u-a', USER_A, { admin: true })).toBe(200);
     expect(w.adminCount()).toBe(2);
+  });
+});
+
+describe('resolve short IDs security', () => {
+  async function setupResolveWorld() {
+    const db = new DatabaseSync(':memory:');
+    db.exec(sql('../../../docs/schema.sql'));
+    db.exec(`
+      INSERT INTO catalog (object_key, status, short_id, hidden)
+      VALUES ('public.zmbc', 'done', 'pub12345', 0),
+             ('unlisted.zmbc', 'done', 'unl12345', 0),
+             ('private.zmbc', 'done', 'prv12345', 0),
+             ('moderated.zmbc', 'done', 'mod12345', 2);
+      INSERT INTO catalog_meta (object_key, id, title, visibility)
+      VALUES ('public.zmbc', 'public-video-1111', 'Public Video', 'public'),
+             ('unlisted.zmbc', 'unlisted-video-2222', 'Unlisted Video', 'unlisted'),
+             ('private.zmbc', 'private-video-3333', 'Private Video', 'private'),
+             ('moderated.zmbc', 'moderated-video-4444', 'Moderated Video', 'public');
+    `);
+    const env = makeEnv({ d1: sqliteD1(db) as unknown as FakeD1 });
+    const resolve = (v: string) => resolveShortId(new Request(`https://api.lowres.stream/api/resolve?v=${encodeURIComponent(v)}`), env);
+    return { resolve };
+  }
+
+  it('resolves public and unlisted videos by short ID, slug, or object_key', async () => {
+    const { resolve } = await setupResolveWorld();
+    expect((await resolve('pub12345')).status).toBe(200);
+    expect((await resolve('unl12345')).status).toBe(200);
+    expect((await resolve('public-video-1111')).status).toBe(200);
+    expect((await resolve('unlisted-video-2222')).status).toBe(200);
+    expect((await resolve('public.zmbc')).status).toBe(200);
+    expect((await resolve('unlisted.zmbc')).status).toBe(200);
+  });
+
+  it('refuses to resolve private or moderated videos even by exact object_key, short ID, or slug', async () => {
+    const { resolve } = await setupResolveWorld();
+    expect((await resolve('prv12345')).status).toBe(404);
+    expect((await resolve('mod12345')).status).toBe(404);
+    expect((await resolve('private-video-3333')).status).toBe(404);
+    expect((await resolve('moderated-video-4444')).status).toBe(404);
+    expect((await resolve('private.zmbc')).status).toBe(404);
+    expect((await resolve('moderated.zmbc')).status).toBe(404);
+    expect((await resolve('Private Video')).status).toBe(404);
+    expect((await resolve('Moderated Video')).status).toBe(404);
   });
 });
 
