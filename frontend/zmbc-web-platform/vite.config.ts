@@ -292,6 +292,54 @@ function devWindowInjection(): Plugin {
   };
 }
 
+function buildWindowInjection(): Plugin {
+  const assigns: string[] = [];
+  for (const key of [
+    "ZMBC_S3_UPLOAD_URL",
+    "ZMBC_MEDIA_BASE_URL",
+    "ZMBC_CDN_BASE_URL",
+    "ZMBC_TURNSTILE_SITE_KEY",
+  ] as const) {
+    const value = process.env[key];
+    if (value) assigns.push(`window.${key} = ${JSON.stringify(value)};`);
+  }
+  if (assigns.length === 0) return { name: "zmbc-build-config" };
+  return {
+    name: "zmbc-build-config",
+    apply: "build",
+    transformIndexHtml: {
+      order: "pre",
+      handler() {
+        return [
+          {
+            tag: "script",
+            children: assigns.join("\n"),
+            injectTo: "head-prepend",
+          },
+        ];
+      },
+    },
+  };
+}
+
+function guardMediaBaseUrl(): Plugin {
+  return {
+    name: "zmbc-guard-media-base",
+    apply: "build",
+    configResolved() {
+      const isCI = process.env.CI === "true" || process.env.GITHUB_ACTIONS === "true";
+      if (!process.env.ZMBC_MEDIA_BASE_URL && isCI) {
+        throw new Error(
+          "ZMBC_MEDIA_BASE_URL is not set. A static-host deploy has no reverse proxy, " +
+          "so the SPA cannot reach the media bucket and would fall back to the placeholder " +
+          "manifest bundled in public/. Set the environment variable to the public base URL " +
+          "of your media bucket (see docs/DOWNSTREAM.md §5)."
+        );
+      }
+    },
+  };
+}
+
 export default defineConfig({
   define: {
     "import.meta.env.VITE_SITE_TITLE":
@@ -358,7 +406,7 @@ export default defineConfig({
     __ZMBC_LANDING__:
       JSON.stringify(process.env.ZMBC_LANDING || ""),
   },
-  plugins: [versionsPlugin(), cspMetaTag(), generateHeadersFile(), devWindowInjection()],
+  plugins: [versionsPlugin(), cspMetaTag(), generateHeadersFile(), devWindowInjection(), buildWindowInjection(), guardMediaBaseUrl()],
   base: "./",
   build: {
     target: "es2022",
