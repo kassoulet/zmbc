@@ -298,6 +298,7 @@ function buildWindowInjection(): Plugin {
     "ZMBC_S3_UPLOAD_URL",
     "ZMBC_MEDIA_BASE_URL",
     "ZMBC_CDN_BASE_URL",
+    "ZMBC_API_BASE_URL",
     "ZMBC_TURNSTILE_SITE_KEY",
   ] as const) {
     const value = process.env[key];
