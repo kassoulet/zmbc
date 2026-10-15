@@ -16,9 +16,19 @@ object store via `put_object` with SigV4.
 > they require `Authorization: Bearer <token>` where the token is
 > `PRESIGN_API_TOKEN`. Fail-closed: when `PRESIGN_API_TOKEN` is unset the
 > write routes return `503 PRESIGN_API_TOKEN is not configured` — the relay
-> never silently accepts unauthenticated writes. The upload portal sends
-> this token from its `ZMBC_S3_UPLOAD_TOKEN` config (`window.ZMBC_S3_UPLOAD_TOKEN`
-> or the build-time env var — see `frontend/zmbc-web-platform/src/media-base.ts`).
+> never silently accepts unauthenticated writes.
+>
+> The upload portal sends it as `Authorization: Bearer <window.ZMBC_S3_UPLOAD_TOKEN>`,
+> and **only to the relay's own origin** (`src/upload.ts` → `relayAuthHeaders`),
+> so a deployment whose relay hands out a real presigned S3 POST leaves that
+> request's signature untouched. The value is **runtime-only**: there is no
+> build-time counterpart, because a token baked into a published bundle is a
+> public secret (see `s3UploadToken` in `frontend/zmbc-web-platform/src/media-base.ts`).
+> The local dev stack injects it from the dev server's environment
+> (`up.sh` exports `ZMBC_S3_UPLOAD_TOKEN=$PRESIGN_API_TOKEN`, Vite's
+> `devWindowInjection` puts it on `window`); a self-hosted studio deployment
+> adds the same line to its own `zmbc-config.js`. Without it every upload is
+> `401 missing bearer token`.
 
 ## Environment variables
 
@@ -48,8 +58,10 @@ object store via `put_object` with SigV4.
 
 ## Object policy
 
-The upload token ships in the public frontend bundle (the upload page is
-anonymous), so the relay itself limits what a token holder can write:
+Whoever holds the upload token can write, and the token is handed to an
+anonymous upload page — so the relay itself limits what a token holder can
+write (a *published* bundle carries no token at all; deployments that use
+the relay inject it at serve time, per the Auth note above):
 
 | Object | Content-Type (set by the relay) | Size cap | Overwrite |
 |---|---|---|---|
@@ -67,8 +79,10 @@ anonymous), so the relay itself limits what a token holder can write:
   chars, lists ≤ 64 strings, numeric `pouet_id` / `ranked` / `popularity`,
   `visibility` ∈ public / unlisted / private).
 
-Residual risk, pending per-user auth: anyone with the public token can
-upload new videos and edit any video's `.meta.json`.
+Residual risk, pending per-user auth: anyone who obtains the token can
+upload new videos and edit any video's `.meta.json`. On the Cloudflare
+deployment the upload path is the Worker's presign + upload-complete API
+(session-authenticated), so no token exists in the browser at all.
 
 ## Catalog manifest location
 

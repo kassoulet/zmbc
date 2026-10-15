@@ -428,9 +428,19 @@ export function resetManifestCache(): void {
  * Memoized per resolved URL for the page lifetime: concurrent and sequential
  * callers on the same page all share the first fetch (or its result).
  *
+ * Two catalog sources, picked by configuration (docs/DOWNSTREAM.md §2.2):
+ *
+ *   - `ZMBC_API_BASE_URL` set → the Worker catalog API (D1-backed).
+ *   - unset → the static `manifest.json` object on the media base — the
+ *     read-only site, and how local dev reads the RustFS catalog through the
+ *     vite dev proxy. Not a fallback for an API error: a failure to read
+ *     EITHER source surfaces as an error (browse's offline page), never as a
+ *     silent switch to the other.
+ *
  * @param url Manifest URL. Defaults to the media base (see `./media-base`) —
  *            i.e. `./lowres-stream/manifest.json` for same-origin
- *            deployments.
+ *            deployments. Ignored when the API is configured (the catalog
+ *            then comes from the API, which owns the entries).
  * @throws If the manifest cannot be fetched or its version is unsupported.
  */
 export async function loadManifest(url?: string): Promise<Manifest> {
@@ -438,7 +448,83 @@ export async function loadManifest(url?: string): Promise<Manifest> {
   const cached = _manifestCache.get(resolved);
   if (cached) return cached;
 
-  const pending = fetchWorkerCatalog();
-  _manifestCache.set("worker-catalog", pending);
+  const pending = (apiBase()
+    ? fetchWorkerCatalog()
+    : fetchManifest(resolved)
+  ).catch((err) => {
+    // Failures must not stick — the next call retries. The browse offline
+    // page's Retry button depends on this.
+    _manifestCache.delete(resolved);
+    throw err;
+  });
+
+  // Store the promise BEFORE awaiting so a second concurrent call shares
+  // this in-flight fetch instead of starting its own.
+  _manifestCache.set(resolved, pending);
   return pending;
+}
+
+/**
+ * Fetch + parse + validate the static catalog object (`{prefix}manifest.json`
+ * on the media base). Entries are resolved against the manifest's own URL, so
+ * a manifest written by catalog-sync (relative `lowres-stream/*.zmbc` keys)
+ * works whatever origin it is read from.
+ */
+async function fetchManifest(resolved: string): Promise<Manifest> {
+  const resp = await fetch(resolved, { signal: AbortSignal.timeout(TIMEOUT_CATALOG) });
+  traceFetch({ kind: "manifest", url: resolved, status: resp.status });
+  if (!resp.ok) {
+    throw new Error(`Failed to load manifest: HTTP ${resp.status}`);
+  }
+
+  const data = (await resp.json()) as Partial<Manifest>;
+
+  if (data.version !== MANIFEST_VERSION) {
+    throw new Error(
+      `Unsupported manifest version: ${data.version}. Expected ${MANIFEST_VERSION}.`
+    );
+  }
+
+  if (!Array.isArray(data.entries)) {
+    throw new Error("Manifest is missing the 'entries' array.");
+  }
+
+  const manifestUrl = new URL(resolved, window.location.href).href;
+  const base = data.baseUrl
+    ? new URL(data.baseUrl, manifestUrl).href
+    : manifestUrl;
+
+  /** Strip the origin for same-origin URLs so hash parameters stay clean. */
+  function toRelative(url: string): string {
+    try {
+      const parsed = new URL(url);
+      if (parsed.origin === window.location.origin) {
+        return parsed.pathname + parsed.search + parsed.hash;
+      }
+    } catch { /* keep as-is */ }
+    return url;
+  }
+
+  const entries = data.entries.map((entry, idx) => {
+    if (!entry || typeof entry.url !== "string" || typeof entry.title !== "string") {
+      throw new Error(`Manifest entry ${idx} is missing required fields (url, title).`);
+    }
+    return {
+      ...entry,
+      url: toRelative(new URL(entry.url, base).href),
+      thumbnail: entry.thumbnail ? toRelative(new URL(entry.thumbnail, base).href) : undefined,
+    };
+  });
+
+  // Propagate title/description so browse.ts applyHeader() can override the
+  // styled h1 logo / tagline when a fork supplies them (manifest.schema.json
+  // documents them as "Optional title/description shown on the browse landing
+  // page").
+  return {
+    version: MANIFEST_VERSION,
+    baseUrl: base,
+    entries,
+    title: data.title,
+    description: data.description,
+  };
 }

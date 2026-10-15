@@ -61,11 +61,26 @@ test.describe("direct .zmbc upload thumbgrid", () => {
         writable: false,
         configurable: false,
       });
+      // Same non-writable trick for the relay's bearer token: the write
+      // routes are gated (`PRESIGN_API_TOKEN`), and the value a deployment
+      // supplies reaches the page as this runtime global.
+      Object.defineProperty(window as any, "ZMBC_S3_UPLOAD_TOKEN", {
+        value: "test-relay-token",
+        writable: false,
+        configurable: false,
+      });
     });
+
+    // Every request that reached each host, with its Authorization header —
+    // the relay must be given the token, S3 must NOT be (an unexpected header
+    // there breaks the presigned POST policy).
+    const relayAuth: (string | null)[] = [];
+    const s3Auth: (string | null)[] = [];
 
     // Presign relay: hand out a (fake) presigned S3 POST for any filename.
     await page.route("https://relay.example/**", async (route) => {
       const req = route.request();
+      relayAuth.push(req.headers()["authorization"] ?? null);
       if (req.method() !== "POST") {
         return route.fulfill({ status: 404, body: "not found" });
       }
@@ -89,6 +104,7 @@ test.describe("direct .zmbc upload thumbgrid", () => {
     const uploadedParts: string[] = [];
     await page.route("https://s3.example/**", async (route) => {
       const raw = route.request().postData();
+      s3Auth.push(route.request().headers()["authorization"] ?? null);
       const parts = uploadedFileParts(raw);
       if (parts.length > 0) uploadedParts.push(...parts);
       await route.fulfill({ status: 200, body: "" });
@@ -125,5 +141,12 @@ test.describe("direct .zmbc upload thumbgrid", () => {
     expect(uploadedParts).toContain("tiny_opus_8gops.zmbc");
     expect(uploadedParts).toContain("tiny_opus_8gops-thumbgrid.avif");
     expect(uploadedParts).toContain("tiny_opus_8gops.meta.json");
+
+    // The relay's write routes are bearer-gated: every request that hit it
+    // (the .zmbc presign, then one per sidecar) carries the configured
+    // token, and nothing sent to the object store does.
+    expect(relayAuth.length).toBeGreaterThan(0);
+    expect([...new Set(relayAuth)]).toEqual(["Bearer test-relay-token"]);
+    expect([...new Set(s3Auth)]).toEqual([null]);
   });
 });

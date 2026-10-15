@@ -38,6 +38,7 @@ declare global {
   interface Window {
     ZMBC_S3_UPLOAD_URL?: string;
     ZMBC_S3_UPLOAD_BUCKET?: string;
+    ZMBC_S3_UPLOAD_TOKEN?: string;
     ZMBC_CDN_BASE_URL?: string;
     ZMBC_MEDIA_BASE_URL?: string;
     ZMBC_API_BASE_URL?: string;
@@ -142,6 +143,25 @@ export function uploadBucket(): string {
   const buildTime =
     typeof __ZMBC_S3_UPLOAD_BUCKET__ === "string" ? __ZMBC_S3_UPLOAD_BUCKET__ : "";
   return setting(window.ZMBC_S3_UPLOAD_BUCKET, buildTime);
+}
+
+/**
+ * Bearer token of the presigned-POST relay (`backend/zmbc-s3-presign`),
+ * whose write routes require `Authorization: Bearer <PRESIGN_API_TOKEN>`.
+ *
+ * **Runtime-only, deliberately.** There is no build-time counterpart: a
+ * built bundle is served to the public, and a shared secret in it is the
+ * one thing the relay's token cannot survive (the token used to be baked in
+ * and was removed). A deployment that talks to the relay directly injects
+ * `window.ZMBC_S3_UPLOAD_TOKEN` at serve time instead — the local dev stack
+ * does it from the dev server's environment (see `devWindowInjection` in
+ * `vite.config.ts`), and a self-hosted studio deployment can put the same
+ * line in its own `zmbc-config.js`.
+ *
+ * @returns The token, or `""` when the deployment does not use the relay.
+ */
+export function s3UploadToken(): string {
+  return (window.ZMBC_S3_UPLOAD_TOKEN || "").trim();
 }
 
 /**

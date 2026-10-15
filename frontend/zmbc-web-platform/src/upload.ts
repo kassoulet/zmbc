@@ -18,7 +18,7 @@ import { escapeHtml } from "zmbc-web-player-shared/dom";
 import { formatSize, setupDropZone } from "zmbc-web-player-shared/dom-helpers";
 import { navigate } from "./router";
 import { apiFetch, getCurrentUser, renderAuthButton, requireAuth } from "./auth";
-import { resolveLinkUrl, resolveMediaUrl, uploadEndpoint, uploadBucket, mediaBase, linkBase, apiBase } from "./media-base";
+import { resolveLinkUrl, resolveMediaUrl, uploadEndpoint, uploadBucket, mediaBase, linkBase, apiBase, s3UploadToken } from "./media-base";
 import {
   audioCodecMode,
   compressionMode,
@@ -28,6 +28,7 @@ import {
   type TranscodeSettings,
 } from "./transcode-config";
 import { webCodecsOpusEncodeSupported } from "./opus-encode";
+import { isWorkerUploadEnabled } from "./features";
 import { pixelFormatLabel, audioLabel } from "zmbc-web-player-shared/format-helpers";
 import encoderInit, { probe_avi_details, type AviMetadata } from "zmbc-encoder-wasm";
 import { PouetSearch, type PouetCandidate, type RankStatus } from "zmbc-web-player-shared/pouet";
@@ -1596,9 +1597,12 @@ async function startUpload(): Promise<void> {
 
   try {
     // Prod: the Worker is the only API — presign, direct R2 PUT,
-    // upload-complete. The presigned-POST relay is the local dev stack.
+    // upload-complete. The presigned-POST relay is the local dev stack; a
+    // deployment that has both can pin the relay with
+    // ZMBC_DISABLE_WORKER_UPLOAD (the local dev platform does, because the
+    // Worker's R2 binding and credentials do not exist there).
     const api = apiBase();
-    if (api) await uploadViaWorker(api);
+    if (api && isWorkerUploadEnabled()) await uploadViaWorker(api);
     else await uploadToS3();
 
     state.result = "done";
@@ -1743,6 +1747,33 @@ async function uploadViaWorker(api: string): Promise<void> {
   showNotification(`✅ Uploaded — ${state.file!.name} sent to media server`);
 }
 
+/**
+ * Authorization header for a presigned-POST request, when the target is the
+ * relay and the deployment configured a token.
+ *
+ * The relay (`backend/zmbc-s3-presign`) authenticates its write routes with
+ * `Authorization: Bearer <PRESIGN_API_TOKEN>`, so without this the browser's
+ * POST came back `401 missing bearer token`. The token is read from the
+ * runtime config and only ever sent to the relay's own origin: a request
+ * that goes straight to S3 (a deployment whose relay hands out a real
+ * presigned POST) must stay signature-clean — an extra Authorization header
+ * breaks the policy — and the token is not S3's business either.
+ */
+function relayAuthHeaders(target: string): Record<string, string> {
+  const token = s3UploadToken();
+  if (!token) return {};
+  const relay = uploadEndpoint();
+  if (!relay) return {};
+  try {
+    if (new URL(target, location.href).origin !== new URL(relay, location.href).origin) {
+      return {};
+    }
+  } catch {
+    return {};
+  }
+  return { Authorization: `Bearer ${token}` };
+}
+
 async function uploadToS3(): Promise<void> {
   const uploadUrl = uploadEndpoint();
   if (!uploadUrl) {
@@ -1786,11 +1817,13 @@ async function uploadToS3(): Promise<void> {
 
   try {
     // The dev relay authenticates with its own PRESIGN_API_TOKEN, never the
-    // user's session: no credentials go to it.
+    // user's session: no credentials go to it, and no user session leaks into
+    // the relay. The token itself is a deployment value (runtime config),
+    // attached only when this endpoint IS the relay — see relayAuthHeaders.
     dbg("[upload] Requesting presigned POST token…");
     const resp = await fetch(uploadUrl, {
       method: "POST",
-      headers: { "Content-Type": "application/json" },
+      headers: { "Content-Type": "application/json", ...relayAuthHeaders(uploadUrl) },
       body: JSON.stringify({
         filename: sanitizeFilename(fileName),
         fileSize,
@@ -1856,6 +1889,11 @@ async function uploadToS3(): Promise<void> {
   await new Promise<void>((resolve, reject) => {
     const xhr = new XMLHttpRequest();
     xhr.open("POST", presignedUrl, true);
+    // The relay's `/upload` route is bearer-gated too; a real S3 presigned POST
+    // keeps its own signature (no header added — see relayAuthHeaders).
+    for (const [name, value] of Object.entries(relayAuthHeaders(presignedUrl))) {
+      xhr.setRequestHeader(name, value);
+    }
 
     let lastLoggedPct = -1;
     let avifRampTimer: ReturnType<typeof setInterval> | null = null;
@@ -2343,7 +2381,7 @@ async function uploadSidecarPresigned(
   // 1. Fetch presigned POST details
   const resp = await fetch(uploadUrl, {
     method: "POST",
-    headers: { "Content-Type": "application/json" },
+    headers: { "Content-Type": "application/json", ...relayAuthHeaders(uploadUrl) },
     body: JSON.stringify({
       filename,
       fileSize: blob.size,
@@ -2375,6 +2413,9 @@ async function uploadSidecarPresigned(
   await new Promise<void>((resolve, reject) => {
     const xhr = new XMLHttpRequest();
     xhr.open("POST", presignedUrl, true);
+    for (const [name, value] of Object.entries(relayAuthHeaders(presignedUrl))) {
+      xhr.setRequestHeader(name, value);
+    }
     xhr.onload = () => {
       if (xhr.status >= 200 && xhr.status < 300) resolve();
       else reject(new Error(`${filename} upload failed (HTTP ${xhr.status})`));

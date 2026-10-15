@@ -18,6 +18,7 @@ import {
   mediaBase,
   resolveLinkUrl,
   resolveMediaUrl,
+  s3UploadToken,
   uploadBucket,
   uploadEndpoint,
   objectKeyFromUrl,
@@ -29,6 +30,7 @@ afterEach(() => {
   delete window.ZMBC_CDN_BASE_URL;
   delete window.ZMBC_S3_UPLOAD_URL;
   delete window.ZMBC_S3_UPLOAD_BUCKET;
+  delete window.ZMBC_S3_UPLOAD_TOKEN;
 });
 
 // ═══════════════════════════════════════════════════════════════════
@@ -139,6 +141,14 @@ describe("upload configuration", () => {
     window.ZMBC_S3_UPLOAD_BUCKET = "upload.example.org";
     expect(uploadEndpoint()).toBe("/__test_upload");
     expect(uploadBucket()).toBe("upload.example.org");
+  });
+
+  it("exposes the relay token only as a runtime value", () => {
+    // No build-time counterpart exists on purpose: the public bundle must
+    // never carry the relay's shared secret (see s3UploadToken).
+    expect(s3UploadToken()).toBe("");
+    window.ZMBC_S3_UPLOAD_TOKEN = "  dev-presign-token  ";
+    expect(s3UploadToken()).toBe("dev-presign-token");
   });
 });
 

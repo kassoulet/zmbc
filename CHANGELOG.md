@@ -21,10 +21,35 @@ written by an older release may need to be re-encoded.
 - The integer-zoom detector binary is found through `ZMBC_INTEGER_ZOOM_BIN` or
   `PATH` instead of a hard-coded home-directory path.
 
+### Added
+
+- `worker-ts/scripts/dev-seed-admin.mjs` prepares the local database for a
+  local API run: migrations plus one admin account, replacing a hand-run
+  `wrangler d1 execute --remote` against production.
+- `worker-ts/scripts/dev-seed-catalog.mjs` mirrors a `manifest.json` into that
+  local database, so a local API run (which serves the catalog from D1) shows
+  the contents of the local media store.
+- `ZMBC_DISABLE_WORKER_UPLOAD` pins the upload portal to the presigned-POST
+  relay when a deployment configures both it and the Worker API — which is
+  what local dev needs, since the Worker's presign-upload needs R2 credentials
+  and `upload-complete` reads a bucket binding rather than the media store.
+
 ### Fixed
 
+- Uploads through the presigned-POST relay (`backend/zmbc-s3-presign`,
+  local dev and self-hosted studio deployments) authenticate again: the
+  upload portal sends the relay's `Authorization: Bearer` token, read from
+  the runtime config (`window.ZMBC_S3_UPLOAD_TOKEN`, which the local stack's
+  dev server injects) and sent only to the relay's own origin. Since the
+  token was dropped from the built bundle every relay upload answered
+  `401 missing bearer token`.
 - The Studio thumbgrid picker now loads the grid from the media host instead of the site origin.
 - A failed catalog load no longer draws the "Catalog offline" page over a view you already navigated to.
+- A site with no `ZMBC_API_BASE_URL` (local dev, read-only deployments) reads
+  the static `{OBJECT_KEY_PREFIX}manifest.json` again instead of showing
+  "Catalog offline" — the documented behaviour of that mode.
+- `ZMBC_API_BASE_URL` reaches the dev server's runtime config, so `vite dev`
+  can be pointed at a local API the same way a build is.
 
 ### Removed
 
