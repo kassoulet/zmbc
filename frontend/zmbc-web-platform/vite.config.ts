@@ -305,19 +305,18 @@ function buildWindowInjection(): Plugin {
     if (value) assigns.push(`window.${key} = ${JSON.stringify(value)};`);
   }
   if (assigns.length === 0) return { name: "zmbc-build-config" };
+  // External file, not an inline <script>: the CSP pins inline scripts by
+  // SHA-256 of index.html's source, so a build-injected inline script is blocked.
   return {
     name: "zmbc-build-config",
     apply: "build",
+    generateBundle() {
+      this.emitFile({ type: "asset", fileName: "zmbc-config.js", source: assigns.join("\n") + "\n" });
+    },
     transformIndexHtml: {
       order: "pre",
       handler() {
-        return [
-          {
-            tag: "script",
-            children: assigns.join("\n"),
-            injectTo: "head-prepend",
-          },
-        ];
+        return [{ tag: "script", attrs: { src: "./zmbc-config.js" }, injectTo: "head-prepend" }];
       },
     },
   };
