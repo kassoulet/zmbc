@@ -788,10 +788,15 @@ def _sidecar_field_value(field: str, value):
             return int(value.strip())
         return None
     if field in _SIDECAR_FLOAT_FIELDS:
-        if isinstance(value, (int, float)) and not isinstance(value, bool):
-            val = float(value)
-            if math.isfinite(val):
-                return val
+        if isinstance(value, bool):
+            return None
+        if isinstance(value, (int, float, str)):
+            try:
+                val = float(value)
+                if math.isfinite(val):
+                    return val
+            except (ValueError, TypeError):
+                return None
         return None
     if field == "visibility":
         return value if value in _SIDECAR_VISIBILITY else None

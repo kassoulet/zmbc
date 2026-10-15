@@ -991,7 +991,9 @@ def extract_avi_metadata(filepath: str) -> dict:
         duration_str = format_info.get("duration")
         if duration_str:
             try:
-                meta["duration_seconds"] = float(duration_str)
+                dur = float(duration_str)
+                if math.isfinite(dur):
+                    meta["duration_seconds"] = dur
             except (ValueError, TypeError):
                 pass
         # Stream-level metadata — prefer the first video stream
