@@ -128,7 +128,10 @@ function requestToken(env: Env, req: Request): string | null {
   const cookie = req.headers.get('Cookie') ?? '';
   const m = cookie.match(new RegExp(`(?:^|;\\s*)${SESSION_COOKIE}=([^;]+)`));
   const safe = req.method === 'GET' || req.method === 'HEAD';
-  if (m && (safe || isAllowedOrigin(env, req.headers.get('Origin')))) return m[1];
+  // Pages Functions serve the SPA and the API from one origin, so the request's
+  // own origin is trusted too (a cross-site page cannot forge its Origin header).
+  const origin = req.headers.get('Origin');
+  if (m && (safe || isAllowedOrigin(env, origin) || (!!origin && origin === new URL(req.url).origin))) return m[1];
   const header = req.headers.get('Authorization');
   return header?.startsWith('Bearer ') ? header.slice(7) : null;
 }
