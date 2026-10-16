@@ -457,6 +457,18 @@ describe('resolve short IDs security', () => {
     expect((await resolve('Private Video')).status).toBe(404);
     expect((await resolve('Moderated Video')).status).toBe(404);
   });
+
+  it('handles catalog entries with null title without throwing 500 error', async () => {
+    const db = new DatabaseSync(':memory:');
+    db.exec(sql('../../../docs/schema.sql'));
+    db.exec(`
+      INSERT INTO catalog (object_key, status, short_id, hidden)
+      VALUES ('notitle.zmbc', 'done', 'not12345', 0);
+    `);
+    const env = makeEnv({ d1: sqliteD1(db) as unknown as FakeD1 });
+    const resolve = (v: string) => resolveShortId(new Request(`https://api.lowres.stream/api/resolve?v=${encodeURIComponent(v)}`), env);
+    expect((await resolve('unknown-slug-9999')).status).toBe(404);
+  });
 });
 
 describe('backfill short IDs', () => {

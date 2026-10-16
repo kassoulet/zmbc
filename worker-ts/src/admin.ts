@@ -361,10 +361,11 @@ export async function resolveShortId(req: Request, env: Env): Promise<Response> 
   const prefix = env.R2_PREFIX || 'lowres-stream/';
   const rows = await db
     .prepare('SELECT object_key, title FROM catalog_public')
-    .all<{ object_key: string; title: string }>();
+    .all<{ object_key: string; title: string | null }>();
 
   for (const r of rows.results || []) {
-    const expectedSlug = r.title.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '').slice(0, 48).replace(/-+$/g, '') || 'video';
+    const title = r.title || '';
+    const expectedSlug = title.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '').slice(0, 48).replace(/-+$/g, '') || 'video';
     // Frontend uses media URL for FNV-1a hash (mediaBase + object_key WITHOUT prefix)
     // object_key includes R2_PREFIX (e.g. "lowres-stream/..."), strip it for media URL
     const objectKeyForMedia = r.object_key.startsWith(prefix) ? r.object_key.slice(prefix.length) : r.object_key;
@@ -379,7 +380,8 @@ export async function resolveShortId(req: Request, env: Env): Promise<Response> 
 
   // Fallback 4: also try with object_key (legacy Worker makeMediaId)
   for (const r of rows.results || []) {
-    const expectedSlug = r.title.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '').slice(0, 48).replace(/-+$/g, '') || 'video';
+    const title = r.title || '';
+    const expectedSlug = title.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '').slice(0, 48).replace(/-+$/g, '') || 'video';
     // Legacy Worker makeMediaId uses object_key
     let h = 0x811c9dc5;
     for (const b of new TextEncoder().encode(r.object_key)) h = Math.imul(h ^ b, 0x01000193) >>> 0;
