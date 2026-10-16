@@ -30,7 +30,12 @@ av1_pix_fmt: yuv444p
 av1_keyint_seconds: 10
 av1_opus_bitrate: 128k
 av1_half_res: false
-data_dir: ./backend/zmbc-encode-farm/data
-incoming_dir: ./backend/zmbc-encode-farm/incoming
+# Relative to THIS directory, which is the farm's working directory (up.sh
+# `cd`s here before starting it, and `data_dir: ./data` is the app's own
+# default) — so the farm runs wherever the checkout lives. These were absolute
+# paths under one machine's mount point (/mnt/data/...), which made the farm
+# fail to start with `mkdir: Permission denied` anywhere else.
+data_dir: ./data
+incoming_dir: ./incoming
 skip_existing: true
 av1_force_integer_zoom: auto
