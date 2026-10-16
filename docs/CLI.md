@@ -139,9 +139,9 @@ zmbc-encoder encode --from-video capture.avi -o outdir/ --report   # → outdir/
 zmbc-encoder encode --from-video capture.avi -o out.zmbc --report  # → out.html
 # In no-concat mode, bare --report writes one <dir>/<input-stem>.html per input.
 zmbc-encoder encode --from-video a.avi b.avi -o outdir/ --no-concat --report  # → outdir/a.html + outdir/b.html
-# the report's Per-GOP detail table has a Zoom column — the
-# encode-time integer-zoom decision per GOP ("2× (640×400 → 320×200)" =
-# downscaled to the DOS base; "—" = kept source resolution).
+# The report's Per-GOP detail table has a Zoom column — the encode-time
+# integer-zoom decision per GOP ("2× (640×400 → 320×200)" = downscaled to
+# the DOS base; "—" = kept source resolution).
 
 # Thumbnails next to the output — bare --thumbgrid derives <output-stem>-thumbgrid.avif
 zmbc-encoder encode --from-video capture.avi -o out.zmbc --thumbgrid
@@ -164,7 +164,14 @@ zmbc-encoder encode --from-video capture.avi -o out.zmbc --thumbgrid
 # likewise stretched to the fixed 4:3 poster (320×240) — cells and poster
 # always fill the browse-card box.
 # zmbc-inspect thumbgrid in.zmbc -o in-thumbgrid.avif --poster in.thumb.avif --poster-gop 3
-# writes the same 320×240 card poster for GOP 3 (clamped to the last GOP)
+# writes the same 320×240 card poster for GOP 3 (clamped to the last GOP).
+# The container is sniffed, never taken from the extension: the same command
+# renders the grid + card for a Matroska AV1 + Opus rendition, one cell per
+# AV1 keyframe (whose count is the `gopCount` the manifest records), by
+# shelling out to ffprobe (keyframe timestamps + geometry) and ffmpeg (one
+# frame per sampled keyframe) — the frames then go through the same 4:3 cell
+# resampler, so an AV1 grid and a `.zmbc` grid match cell for cell.
+# zmbc-inspect thumbgrid rendition.mkv -o rendition-thumbgrid.avif --poster rendition.thumb.avif
 # in the grid's pass — catalog-sync's poster backfill.
 #
 # In no-concat mode, bare --thumbgrid writes one grid + card per input.
@@ -233,7 +240,7 @@ These flags work with all three input modes (`--from-video`,
 | `--force-pal8` | _(off)_ | Force 8-bit palettised encode (`--from-video`) |
 | `--force-rgb888` | _(off)_ | Force 24-bit RGB888 for the whole encode — every frame is converted on the ffmpeg pipe (native ZMBV sources fall back to ffmpeg for the conversion), the header declares RGB888, and per-GOP PAL8 auto-detection is disabled. Measured size impact vs source format: rgb565→rgb888 ~+4–7 %, pal8→rgb888 ~+4–55 % depending on content (`--from-video`) |
 | `--force-integer-zoom` | _(off)_ | Force integer-zoom PAR detection (`--from-video`) |
-| `--no-per-gop-zoom` | _(off)_ | disable per-GOP integer-zoom detection. Ambiguous DOS resolutions (e.g. 640×400 = 2×320×200) are normally examined frame-by-frame per GOP and downscaled when a GOP's frames confirm an integer zoom; pass this flag to keep every GOP at the source resolution (`--from-video`) |
+| `--no-per-gop-zoom` | _(off)_ | Disable per-GOP integer-zoom detection. Ambiguous DOS resolutions (e.g. 640×400 = 2×320×200) are normally examined frame-by-frame per GOP and downscaled when a GOP's frames confirm an integer zoom; pass this flag to keep every GOP at the source resolution (`--from-video`) |
 | `--loose-concat` | _(off)_ | Allow mismatched concat inputs (`--from-video`) |
 | `--multi-res` | _(off)_ | Preserve per-input resolution in concat (`--from-video`) |
 | `-w, --width <N>` | _(auto)_ | Width in pixels (`--input` only) |

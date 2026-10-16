@@ -1,11 +1,24 @@
 //! `thumbgrid` subcommand — per-GOP keyframe thumbnails as one AVIF grid.
 //!
-//! For each GOP in the file, extract **only the keyframe** via the
-//! keyframe early-stop (`decompress_prefix` of
-//! `[0..keyframe_decompressed]` — no delta decoding), stretch it to the
-//! fixed 4:3 cell (160×120) so every cell fills the browse-card box
-//! regardless of source aspect, compose all cells into a contact-sheet
-//! grid, and encode the grid as a single AVIF file.
+//! Two containers, one artifact: the input is sniffed by magic bytes and each
+//! container has its own keyframe source, but the output is identical — fixed
+//! 8-column geometry of 160×120 cells, at most 64 cells, a `.thumb.avif`
+//! poster, no sidecar.
+//!
+//! - **`.zmbc`** — one cell per GOP keyframe, extracted with the keyframe
+//!   early-stop (`decompress_prefix` of `[0..keyframe_decompressed]` — no
+//!   delta decoding), in-process.
+//! - **Matroska (`.mkv`)** — an AV1 + Opus rendition (the "AV1 fallback"
+//!   upload path), one cell per **AV1 keyframe** (the AV1 GOP boundary).
+//!   There is no in-process AV1 decoder, so this path shells out to
+//!   `ffprobe` (keyframe timestamps + geometry, a demux walk) and `ffmpeg`
+//!   (one frame per sampled keyframe). The frames are stretched to the cell by
+//!   the *same* shared bilinear resampler as the `.zmbc` path, so the two
+//!   grids match pixel for pixel.
+//!
+//! Either way a keyframe is stretched to the fixed 4:3 cell (160×120) so every
+//! cell fills the browse-card box regardless of source aspect, and the cells
+//! are composed into one contact-sheet AVIF.
 //!
 //! Outputs:
 //! - `<output>.avif` — the grid image (contact sheet). The grid shape is
@@ -23,7 +36,9 @@
 //! transient (grid only) and never stores raw frames.
 
 use std::fs::File;
+use std::io::Read;
 use std::path::Path;
+use std::process::{Command, Stdio};
 
 use zmbc_core::{
     decompress_prefix, ContainerBlock, GopStreamDecoder, PixelFormat, SeekableZmbcReader,
@@ -70,15 +85,118 @@ fn grid_cell_count(gop_count: u32) -> u32 {
     gop_count.div_ceil(grid_stride(gop_count))
 }
 
-/// Render `<input>.zmbc` → `<output>.avif`: one 160×120 cell per sampled
-/// GOP keyframe, 8 columns, **at most 64 cells** (every GOP up to 64,
-/// every Nth beyond — see [`grid_stride`]).
+/// Which source GOPs (`.zmbc`) or keyframes (AV1) the grid samples, in cell
+/// order: cell `k` shows GOP `k·stride`, except the **last** cell, which
+/// always shows the final GOP. The web player derives the same mapping from
+/// the manifest `gopCount` (`thumbnail-grid.ts`), which is why the geometry
+/// needs no sidecar. Empty for a source with no GOPs.
+fn sampled_gops(gop_count: u32) -> Vec<usize> {
+    let stride = grid_stride(gop_count);
+    let cell_count = grid_cell_count(gop_count) as usize;
+    (0..cell_count)
+        .map(|k| {
+            if k + 1 == cell_count {
+                gop_count as usize - 1
+            } else {
+                k * stride as usize
+            }
+        })
+        .collect()
+}
+
+/// Compose the cells into the fixed contact sheet: `GRID_COLS` columns ×
+/// `ceil(n/GRID_COLS)` rows of [`CELL_W`]×[`CELL_H`] cells, row-major, on an
+/// opaque black background.
+fn compose_grid(cells: &[Vec<u8>]) -> (Vec<u8>, u32, u32) {
+    let rows = (cells.len() as u32).div_ceil(GRID_COLS);
+    let grid_w = GRID_COLS * CELL_W;
+    let grid_h = rows * CELL_H;
+    let mut grid = vec![0u8; (grid_w * grid_h * 4) as usize];
+
+    for (i, cell) in cells.iter().enumerate() {
+        let col = (i as u32) % GRID_COLS;
+        let row = (i as u32) / GRID_COLS;
+        for y in 0..CELL_H {
+            let src_row = &cell[(y * CELL_W * 4) as usize..((y + 1) * CELL_W * 4) as usize];
+            let dst_off = ((row * CELL_H + y) * grid_w + col * CELL_W) as usize * 4;
+            grid[dst_off..dst_off + src_row.len()].copy_from_slice(src_row);
+        }
+    }
+    (grid, grid_w, grid_h)
+}
+
+/// Encode + write the 320×240 browse-card poster from a stretched RGBA
+/// buffer. MUST match `zmbc-encoder` `CARD_POSTER_W/H` and the wasm
+/// `render_zmbc_poster`.
+fn write_poster(path: &str, px: &[u8]) -> Result<(), String> {
+    let avif = crate::render::encode_avif(px, POSTER_W, POSTER_H)
+        .map_err(|e| format!("AVIF poster encode: {e}"))?;
+    std::fs::write(path, &avif).map_err(|e| format!("write {path}: {e}"))
+}
+
+/// The container a `thumbgrid` input actually is — sniffed from the magic
+/// bytes, because an extension is not evidence (the same reason the upload
+/// paths validate magic instead of trusting a key).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Container {
+    /// `ZMBC` — the platform's own container; keyframe cells come from the
+    /// ZIDX-indexed GOPs, decoded in-process.
+    Zmbc,
+    /// EBML (`1A 45 DF A3`) — a Matroska/WebM AV1 + Opus rendition; keyframe
+    /// cells come from `ffprobe`/`ffmpeg`.
+    Matroska,
+}
+
+/// Identify the input by its first four bytes.
+fn sniff_container(input: &str) -> Result<Container, String> {
+    let mut f = File::open(input).map_err(|e| format!("cannot open '{input}': {e}"))?;
+    let mut magic = [0u8; 4];
+    let n = f
+        .read(&mut magic)
+        .map_err(|e| format!("read '{input}': {e}"))?;
+    if n < 4 {
+        return Err(format!(
+            "'{input}': too short to identify (read {n} bytes, need 4)"
+        ));
+    }
+    match magic {
+        [b'Z', b'M', b'B', b'C'] => Ok(Container::Zmbc),
+        [0x1A, 0x45, 0xDF, 0xA3] => Ok(Container::Matroska),
+        other => Err(format!(
+            "'{input}' is neither a .zmbc nor a Matroska file (magic {})",
+            other
+                .iter()
+                .map(|b| format!("{b:02x}"))
+                .collect::<Vec<_>>()
+                .join(" ")
+        )),
+    }
+}
+
+/// Render `<input>` → `<output>.avif`, whatever container it is: one 160×120
+/// cell per sampled keyframe (`.zmbc` GOP, or AV1 keyframe), 8 columns, **at
+/// most 64 cells** (every GOP up to 64, every Nth beyond — see
+/// [`grid_stride`]).
 ///
 /// `poster` = `(path, gop)`: also write the browse-card poster
-/// (`<stem>.thumb.avif`) — GOP `gop`'s keyframe (clamped to the
-/// last GOP) stretched to the fixed 4:3 [`POSTER_W`]×[`POSTER_H`]. The
-/// keyframe is already decoded for the grid, so it costs one small encode.
+/// (`<stem>.thumb.avif`) — keyframe `gop` (clamped to the last one)
+/// stretched to the fixed 4:3 [`POSTER_W`]×[`POSTER_H`].
+///
+/// The container is sniffed, not taken from the extension, so the `.zmbc`
+/// write paths and the AV1 rendition path share one command and one artifact.
 pub(crate) fn run_thumbgrid(
+    input: &str,
+    output: Option<&str>,
+    poster: Option<(&str, u32)>,
+) -> Result<(), String> {
+    match sniff_container(input)? {
+        Container::Zmbc => run_thumbgrid_zmbc(input, output, poster),
+        Container::Matroska => run_thumbgrid_av1(input, output, poster),
+    }
+}
+
+/// `.zmbc` path: one cell per GOP keyframe from the ZIDX-indexed GOPs.
+fn run_thumbgrid_zmbc(
     input: &str,
     output: Option<&str>,
     poster: Option<(&str, u32)>,
@@ -162,9 +280,7 @@ pub(crate) fn run_thumbgrid(
             Some(px) => px,
             None => poster_pixels(last_frame.as_ref().expect("cells is non-empty")),
         };
-        let avif = crate::render::encode_avif(&px, POSTER_W, POSTER_H)
-            .map_err(|e| format!("AVIF poster encode: {e}"))?;
-        std::fs::write(poster_path, &avif).map_err(|e| format!("write {poster_path}: {e}"))?;
+        write_poster(poster_path, &px)?;
     }
 
     // ── Cap: keep at most 64 cells ───────────────────────────────────
@@ -182,46 +298,14 @@ pub(crate) fn run_thumbgrid(
     // need the stride before the walk).
     let gop_count = gop_index as u32;
     let stride = grid_stride(gop_count);
-    let cell_count = grid_cell_count(gop_count) as usize;
-    let sampled: Vec<Vec<u8>> = if stride > 1 {
-        let mut out = Vec::with_capacity(cell_count);
-        for k in 0..cell_count {
-            let idx = if k + 1 == cell_count {
-                gop_count as usize - 1
-            } else {
-                k * stride as usize
-            };
-            out.push(std::mem::take(&mut cells[idx]));
-        }
-        out
-    } else {
-        cells
-    };
+    let sampled: Vec<Vec<u8>> = sampled_gops(gop_count)
+        .into_iter()
+        .map(|idx| std::mem::take(&mut cells[idx]))
+        .collect();
 
     // ── Pass 2: compose grid + encode AVIF ───────────────────────────
-    let rows = (sampled.len() as u32).div_ceil(GRID_COLS);
-    let grid_w = GRID_COLS * CELL_W;
-    let grid_h = rows * CELL_H;
-    let mut grid = vec![0u8; (grid_w * grid_h * 4) as usize];
-
-    for (i, cell) in sampled.iter().enumerate() {
-        let col = (i as u32) % GRID_COLS;
-        let row = (i as u32) / GRID_COLS;
-        for y in 0..CELL_H {
-            let src_row = &cell[(y * CELL_W * 4) as usize..((y + 1) * CELL_W * 4) as usize];
-            let dst_off = ((row * CELL_H + y) * grid_w + col * CELL_W) as usize * 4;
-            grid[dst_off..dst_off + src_row.len()].copy_from_slice(src_row);
-        }
-    }
-
-    let avif = crate::render::encode_avif(&grid, grid_w, grid_h)
-        .map_err(|e| format!("AVIF grid encode: {e}"))?;
-
-    let out_avif = output
-        .map(str::to_owned)
-        .unwrap_or_else(|| default_output_path(input));
-
-    std::fs::write(&out_avif, &avif).map_err(|e| format!("write {out_avif}: {e}"))?;
+    let (grid, grid_w, grid_h) = compose_grid(&sampled);
+    let out_avif = write_grid(input, output, &grid, grid_w, grid_h)?;
 
     println!(
         "thumbgrid: {} GOP keyframes (stride {}) → {out_avif} ({}x{}, {} cols, {} rows, {}x{} cells)",
@@ -230,11 +314,266 @@ pub(crate) fn run_thumbgrid(
         grid_w,
         grid_h,
         GRID_COLS,
-        rows,
+        grid_h / CELL_H,
         CELL_W,
         CELL_H
     );
     Ok(())
+}
+
+// ── AV1 (Matroska) path ──────────────────────────────────────────────────────
+
+/// Everything the AV1 grid needs from the source.
+struct Av1Source {
+    width: u32,
+    height: u32,
+    /// Video packets in the file — one frame each for the AV1 renditions this
+    /// path targets (the `.zmbc` manifest's `frameCount`, so the web player can
+    /// distribute frames across cells).
+    frame_count: u32,
+    /// Presentation timestamp (seconds) of every keyframe, in order — the AV1
+    /// equivalent of the `.zmbc` GOP list, one grid GOP each.
+    keyframes: Vec<f64>,
+}
+
+/// Render an AV1 + Opus Matroska rendition → the same AVIF grid + poster the
+/// `.zmbc` path writes.
+///
+/// AV1 keyframes are the GOP boundaries (the same relationship the `.zmbc`
+/// format has with its GOPs), so `--poster-gop` and the 64-cell stride rule
+/// keep exactly the meaning they have for a `.zmbc`. The grid's cell count is
+/// the file's keyframe count, which the caller records as `gopCount` (printed
+/// below) — that is what lets the web player map the sheet with no sidecar.
+fn run_thumbgrid_av1(
+    input: &str,
+    output: Option<&str>,
+    poster: Option<(&str, u32)>,
+) -> Result<(), String> {
+    let src = probe_av1(input)?;
+    if src.keyframes.is_empty() {
+        return Err(format!(
+            "'{input}': the AV1 stream has no keyframes — nothing to thumbnail"
+        ));
+    }
+    let keyframe_count = src.keyframes.len() as u32;
+    let stride = grid_stride(keyframe_count);
+
+    // Only the sampled keyframes are extracted: the `.zmbc` path has to decode
+    // every keyframe to find them, but ffprobe already told us where they are.
+    let picks = sampled_gops(keyframe_count);
+    let mut cells = Vec::with_capacity(picks.len());
+    for &k in &picks {
+        let rgba = grab_frame_rgba(input, src.keyframes[k], src.width, src.height)?;
+        let cell = crate::render::stretch_to_cell(&rgba, src.width, src.height, CELL_W, CELL_H);
+        if cell.len() != (CELL_W * CELL_H * 4) as usize {
+            return Err(format!(
+                "keyframe #{k} ({:.3}s): downscale produced {} bytes, expected {}",
+                src.keyframes[k],
+                cell.len(),
+                CELL_W * CELL_H * 4
+            ));
+        }
+        cells.push(cell);
+    }
+
+    if let Some((poster_path, gop)) = poster {
+        let k = (gop as usize).min(src.keyframes.len() - 1);
+        let rgba = grab_frame_rgba(input, src.keyframes[k], src.width, src.height)?;
+        let px = crate::render::stretch_to_cell(&rgba, src.width, src.height, POSTER_W, POSTER_H);
+        write_poster(poster_path, &px)?;
+    }
+
+    let (grid, grid_w, grid_h) = compose_grid(&cells);
+    let out_avif = write_grid(input, output, &grid, grid_w, grid_h)?;
+
+    println!(
+        "thumbgrid: {} of {} AV1 keyframes (stride {}, {} frames) → {out_avif} ({}x{}, {} cols, {} rows, {}x{} cells)",
+        cells.len(),
+        keyframe_count,
+        stride,
+        src.frame_count,
+        grid_w,
+        grid_h,
+        GRID_COLS,
+        grid_h / CELL_H,
+        CELL_W,
+        CELL_H
+    );
+    Ok(())
+}
+
+/// `ffprobe` the video stream and its packet list. Packets, not frames: the
+/// `K` flag marks a keyframe without decoding anything, so this is a demux
+/// walk (the whole file — an index cannot be read out of a Matroska that may
+/// have no `Cues`, which is exactly §4.4 of the AV1 plan).
+fn probe_av1(input: &str) -> Result<Av1Source, String> {
+    let probe = ffprobe_json(
+        input,
+        &[
+            "-select_streams",
+            "v:0",
+            "-show_entries",
+            "stream=codec_name,width,height",
+        ],
+    )?;
+    let stream = probe
+        .get("streams")
+        .and_then(|v| v.as_array())
+        .and_then(|a| a.first())
+        .ok_or_else(|| format!("'{input}': no video stream found"))?;
+    let codec = stream
+        .get("codec_name")
+        .and_then(|v| v.as_str())
+        .unwrap_or("");
+    if codec != "av1" {
+        return Err(format!(
+            "'{input}': video track codec is '{codec}', expected 'av1'"
+        ));
+    }
+    let width = stream
+        .get("width")
+        .and_then(|v| v.as_u64())
+        .ok_or_else(|| format!("'{input}': video stream has no width"))? as u32;
+    let height = stream
+        .get("height")
+        .and_then(|v| v.as_u64())
+        .ok_or_else(|| format!("'{input}': video stream has no height"))? as u32;
+
+    let packets = ffprobe_json(
+        input,
+        &[
+            "-select_streams",
+            "v:0",
+            "-show_entries",
+            "packet=pts_time,flags",
+        ],
+    )?;
+    let list = packets
+        .get("packets")
+        .and_then(|v| v.as_array())
+        .cloned()
+        .unwrap_or_default();
+    let mut keyframes = Vec::new();
+    for p in &list {
+        let is_key = p
+            .get("flags")
+            .and_then(|v| v.as_str())
+            .is_some_and(|f| f.contains('K'));
+        if !is_key {
+            continue;
+        }
+        // A packet list without timestamps would place every cell at 0 s; keep
+        // the packet rather than dropping it, and let the frame grab fail loudly
+        // if the file really is unreadable.
+        let t = p
+            .get("pts_time")
+            .and_then(|v| v.as_str())
+            .and_then(|s| s.parse::<f64>().ok())
+            .unwrap_or(0.0);
+        keyframes.push(t);
+    }
+
+    Ok(Av1Source {
+        width,
+        height,
+        frame_count: list.len() as u32,
+        keyframes,
+    })
+}
+
+/// Run `ffprobe … -of json` and hand back the parsed object.
+fn ffprobe_json(input: &str, filters: &[&str]) -> Result<serde_json::Value, String> {
+    let out = Command::new("ffprobe")
+        .args(["-v", "error"])
+        .args(filters)
+        .args(["-of", "json"])
+        .arg(input)
+        .stdin(Stdio::null())
+        .output()
+        .map_err(|e| match e.kind() {
+            std::io::ErrorKind::NotFound => {
+                "ffprobe not found on PATH — the AV1 thumbnail path needs ffmpeg/ffprobe"
+                    .to_string()
+            }
+            _ => format!("spawn ffprobe: {e}"),
+        })?;
+    if !out.status.success() {
+        return Err(format!(
+            "ffprobe failed on '{input}': {}",
+            String::from_utf8_lossy(&out.stderr).trim()
+        ));
+    }
+    serde_json::from_slice(&out.stdout)
+        .map_err(|e| format!("ffprobe's output on '{input}' is not JSON: {e}"))
+}
+
+/// Extract the frame at `t` seconds as flat RGBA at the stream's native size.
+///
+/// Native size (not the cell size) on purpose: the cell is then produced by
+/// [`crate::render::stretch_to_cell`], the same shared bilinear resampler the
+/// `.zmbc` path uses, so an AV1 grid and a `.zmbc` grid of the same content
+/// match cell for cell.
+fn grab_frame_rgba(input: &str, t: f64, width: u32, height: u32) -> Result<Vec<u8>, String> {
+    let out = Command::new("ffmpeg")
+        .args(["-v", "error", "-nostdin"])
+        // `-ss` before `-i` is a fast seek to the preceding keyframe; `t` IS a
+        // keyframe timestamp here, so it lands on exactly that frame.
+        .args(["-ss", &format!("{t:.6}")])
+        .arg("-i")
+        .arg(input)
+        .args([
+            "-map",
+            "0:v:0",
+            "-frames:v",
+            "1",
+            "-f",
+            "rawvideo",
+            "-pix_fmt",
+            "rgba",
+            "-",
+        ])
+        .stdin(Stdio::null())
+        .output()
+        .map_err(|e| match e.kind() {
+            std::io::ErrorKind::NotFound => {
+                "ffmpeg not found on PATH — the AV1 thumbnail path needs ffmpeg/ffprobe".to_string()
+            }
+            _ => format!("spawn ffmpeg: {e}"),
+        })?;
+    if !out.status.success() {
+        return Err(format!(
+            "ffmpeg could not extract the frame at {t:.3}s from '{input}': {}",
+            String::from_utf8_lossy(&out.stderr).trim()
+        ));
+    }
+    let expected = (width as usize) * (height as usize) * 4;
+    if out.stdout.len() < expected {
+        return Err(format!(
+            "ffmpeg returned {} bytes for a {width}×{height} frame at {t:.3}s, expected {expected}",
+            out.stdout.len()
+        ));
+    }
+    let mut rgba = out.stdout;
+    rgba.truncate(expected);
+    Ok(rgba)
+}
+
+/// Encode + write the contact sheet. Returns the path written (the caller
+/// prints it).
+fn write_grid(
+    input: &str,
+    output: Option<&str>,
+    grid: &[u8],
+    grid_w: u32,
+    grid_h: u32,
+) -> Result<String, String> {
+    let avif = crate::render::encode_avif(grid, grid_w, grid_h)
+        .map_err(|e| format!("AVIF grid encode: {e}"))?;
+    let out_avif = output
+        .map(str::to_owned)
+        .unwrap_or_else(|| default_output_path(input));
+    std::fs::write(&out_avif, &avif).map_err(|e| format!("write {out_avif}: {e}"))?;
+    Ok(out_avif)
 }
 
 /// Card poster: the keyframe stretched to the fixed 4:3 poster size.
@@ -524,5 +863,174 @@ mod tests {
 
         std::fs::remove_file(&src).ok();
         std::fs::remove_file(&out).ok();
+    }
+
+    #[test]
+    fn sniff_container_identifies_zmbc_and_matroska_by_magic() {
+        let dir = std::env::temp_dir();
+        let zmbc = dir.join("zmbc-sniff.zmbc");
+        std::fs::write(&zmbc, build_gop_fixture(1)).unwrap();
+        assert_eq!(
+            sniff_container(zmbc.to_str().unwrap()).unwrap(),
+            Container::Zmbc
+        );
+
+        // EBML magic is enough: the AV1 path re-validates the codec itself.
+        let mkv = dir.join("zmbc-sniff.mkv");
+        std::fs::write(&mkv, [0x1A, 0x45, 0xDF, 0xA3, 0x00]).unwrap();
+        assert_eq!(
+            sniff_container(mkv.to_str().unwrap()).unwrap(),
+            Container::Matroska
+        );
+
+        let junk = dir.join("zmbc-sniff.bin");
+        std::fs::write(&junk, b"not a container at all").unwrap();
+        let err = sniff_container(junk.to_str().unwrap()).unwrap_err();
+        assert!(err.contains("neither a .zmbc nor a Matroska"), "{err}");
+
+        let stub = dir.join("zmbc-sniff-short.bin");
+        std::fs::write(&stub, b"ZM").unwrap();
+        assert!(sniff_container(stub.to_str().unwrap())
+            .unwrap_err()
+            .contains("too short"));
+
+        for p in [&zmbc, &mkv, &junk, &stub] {
+            std::fs::remove_file(p).ok();
+        }
+    }
+
+    /// The sampled-GOP list IS the contract with the web player's
+    /// `thumbnail-grid.ts` (which derives the cell for a time from the manifest
+    /// `gopCount` with the same stride formula): cell k covers GOP k·stride and
+    /// the last cell always shows the final GOP.
+    #[test]
+    fn sampled_gops_mirror_the_player_stride_mapping() {
+        assert_eq!(sampled_gops(1), vec![0]);
+        assert_eq!(sampled_gops(3), vec![0, 1, 2]);
+        assert_eq!(sampled_gops(64), (0..64).collect::<Vec<_>>());
+
+        // 66 GOPs → stride 2 → 33 cells, ending on the last GOP (65).
+        let picks = sampled_gops(66);
+        assert_eq!(picks.len(), 33);
+        assert_eq!(picks[1], 2);
+        assert_eq!(*picks.last().unwrap(), 65);
+
+        // 1000 GOPs → stride 16 → 63 cells, still ending on the last GOP.
+        let picks = sampled_gops(1000);
+        assert_eq!(picks.len(), 63);
+        assert_eq!(picks[0], 0);
+        assert_eq!(*picks.last().unwrap(), 999);
+
+        // No GOPs → no cells (the callers reject that before composing).
+        assert!(sampled_gops(0).is_empty());
+    }
+
+    fn ffmpeg_tools_available() -> bool {
+        let ok = |bin: &str| {
+            Command::new(bin)
+                .arg("-version")
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status()
+                .is_ok_and(|s| s.success())
+        };
+        ok("ffmpeg") && ok("ffprobe")
+    }
+
+    /// The AV1 path's artifact contract, against the committed rendition
+    /// fixture: one cell per AV1 keyframe in the same fixed geometry as the
+    /// `.zmbc` path, plus the 320×240 card poster.
+    #[test]
+    #[ignore = "e2e thumbgrid-av1: requires ffmpeg/ffprobe on PATH"]
+    fn thumbgrid_av1_renders_grid_and_poster_from_the_fixture() {
+        if !ffmpeg_tools_available() {
+            eprintln!("SKIP: ffmpeg/ffprobe not on PATH");
+            return;
+        }
+        let dir = std::env::temp_dir();
+        let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../testdata/av1/av1-opus.mkv");
+        let grid = dir.join("zmbc-thumbgrid-av1.avif");
+        let poster = dir.join("zmbc-thumbgrid-av1.thumb.avif");
+
+        run_thumbgrid(
+            src.to_str().unwrap(),
+            Some(grid.to_str().unwrap()),
+            Some((poster.to_str().unwrap(), 0)),
+        )
+        .expect("the AV1 fixture must render a grid");
+
+        let g = std::fs::read(&grid).unwrap();
+        assert!(g.windows(4).any(|w| w == b"avif"), "grid must be AVIF");
+        // 1 s fixture, one keyframe → one cell → 8 cols × 1 row.
+        assert_eq!(avif_grid_dims(&g), Some((1280, 120)), "1 keyframe = 1 cell");
+        let p = std::fs::read(&poster).unwrap();
+        assert_eq!(avif_grid_dims(&p), Some((320, 240)), "poster is 320×240");
+        assert_ne!(g, p, "poster and grid are different artifacts");
+
+        std::fs::remove_file(&grid).ok();
+        std::fs::remove_file(&poster).ok();
+    }
+
+    /// A multi-keyframe rendition: several AV1 keyframes must become several
+    /// cells (the per-GOP slider grid), with the frame count reported so the
+    /// caller can fill in the manifest `gopCount`/`frameCount`. The source is
+    /// generated here rather than committed (`-g 15` at 30 fps = a keyframe
+    /// every half second).
+    #[test]
+    #[ignore = "e2e thumbgrid-av1: requires ffmpeg/ffprobe on PATH"]
+    fn thumbgrid_av1_samples_one_cell_per_keyframe() {
+        if !ffmpeg_tools_available() {
+            eprintln!("SKIP: ffmpeg/ffprobe not on PATH");
+            return;
+        }
+        let dir = std::env::temp_dir();
+        let src = dir.join("zmbc-thumbgrid-av1-gen.mkv");
+        let generated = Command::new("ffmpeg")
+            .args([
+                "-v",
+                "error",
+                "-y",
+                "-f",
+                "lavfi",
+                "-i",
+                "testsrc=size=160x120:rate=30",
+                "-t",
+                "2",
+                "-c:v",
+                "libsvtav1",
+                "-g",
+                "15",
+            ])
+            .arg(&src)
+            .stdin(Stdio::null())
+            .status()
+            .is_ok_and(|s| s.success());
+        assert!(generated, "ffmpeg could not generate the AV1 fixture");
+
+        let probe = probe_av1(src.to_str().unwrap()).expect("the generated file must probe");
+        assert_eq!(probe.width, 160);
+        assert_eq!(probe.height, 120);
+        assert_eq!(probe.frame_count, 60, "2 s at 30 fps");
+        assert!(
+            probe.keyframes.len() >= 3,
+            "-g 15 over 60 frames must leave several keyframes, got {}",
+            probe.keyframes.len()
+        );
+
+        let grid = dir.join("zmbc-thumbgrid-av1-gen.avif");
+        run_thumbgrid(src.to_str().unwrap(), Some(grid.to_str().unwrap()), None)
+            .expect("the generated AV1 file must render a grid");
+        let g = std::fs::read(&grid).unwrap();
+        let cells = sampled_gops(probe.keyframes.len() as u32).len() as u32;
+        let rows = cells.div_ceil(GRID_COLS);
+        assert_eq!(
+            avif_grid_dims(&g),
+            Some((GRID_COLS * CELL_W, rows * CELL_H)),
+            "{cells} keyframes must fill {rows} row(s) of cells"
+        );
+
+        std::fs::remove_file(&src).ok();
+        std::fs::remove_file(&grid).ok();
     }
 }

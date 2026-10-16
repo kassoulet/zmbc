@@ -26,6 +26,15 @@ written by an older release may need to be re-encoded.
 
 ### Added
 
+- `zmbc-inspect thumbgrid` renders the same grid + card poster for an **AV1 +
+  Opus Matroska** rendition as for a `.zmbc` (one 160×120 cell per AV1
+  keyframe, fixed 8 columns, ≤ 64 cells, `--poster` for the 320×240 card). The
+  container is sniffed from its magic bytes, never taken from the extension, so
+  one command covers both formats; the AV1 path uses `ffprobe` for the
+  keyframe timestamps and `ffmpeg` for one frame per sampled keyframe, then the
+  same cell resampler as the `.zmbc` path — so the two grids match cell for
+  cell. The keyframe count printed is what a caller records as `gopCount` for
+  the fixed-geometry mapping.
 - Upload an **AV1 + Opus MKV** (`zmbc-inspect container` checks the
   container, the video codec, the Opus audio track, the geometry and the
   duration; the Worker re-checks the same things from the object's head with

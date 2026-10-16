@@ -79,8 +79,13 @@ enum Commands {
     /// 8-column geometry of 160×120 cells, every GOP, no layout.json
     /// sidecar. Uses the keyframe early-stop (decompress only
     /// `[0..keyframe_decompressed]` per GOP).
+    ///
+    /// The container is sniffed, not taken from the extension: a `.zmbc`
+    /// uses its GOP keyframes, a Matroska AV1 + Opus rendition uses its
+    /// AV1 keyframes (via ffprobe/ffmpeg), and both produce the same
+    /// grid + poster.
     Thumbgrid {
-        /// Input `.zmbc` file.
+        /// Input `.zmbc` or Matroska (`.mkv`) AV1 + Opus rendition.
         input: String,
         /// Output AVIF grid path. Defaults to `<input-stem>-thumbgrid.avif`.
         #[arg(short, long)]
