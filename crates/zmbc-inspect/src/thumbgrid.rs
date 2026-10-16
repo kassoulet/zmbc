@@ -362,20 +362,7 @@ fn run_thumbgrid_av1(
     // Only the sampled keyframes are extracted: the `.zmbc` path has to decode
     // every keyframe to find them, but ffprobe already told us where they are.
     let picks = sampled_gops(keyframe_count);
-    let mut cells = Vec::with_capacity(picks.len());
-    for &k in &picks {
-        let rgba = grab_frame_rgba(input, src.keyframes[k], src.width, src.height)?;
-        let cell = crate::render::stretch_to_cell(&rgba, src.width, src.height, CELL_W, CELL_H);
-        if cell.len() != (CELL_W * CELL_H * 4) as usize {
-            return Err(format!(
-                "keyframe #{k} ({:.3}s): downscale produced {} bytes, expected {}",
-                src.keyframes[k],
-                cell.len(),
-                CELL_W * CELL_H * 4
-            ));
-        }
-        cells.push(cell);
-    }
+    let cells = av1_keyframe_cells(input, &src, &picks)?;
 
     if let Some((poster_path, gop)) = poster {
         let k = (gop as usize).min(src.keyframes.len() - 1);
@@ -401,6 +388,35 @@ fn run_thumbgrid_av1(
         CELL_H
     );
     Ok(())
+}
+
+/// One [`CELL_W`]×[`CELL_H`] cell per sampled keyframe, in cell order — the
+/// rows [`compose_grid`] builds the sheet from.
+///
+/// Split out of [`run_thumbgrid_av1`] so the keyframe → cell mapping can be
+/// asserted on the pixels that actually land in the sheet: the encoded AVIF is
+/// not decodable here (there is no AV1 decoder in the tree), so a test has to
+/// read the cells, not the file.
+fn av1_keyframe_cells(
+    input: &str,
+    src: &Av1Source,
+    picks: &[usize],
+) -> Result<Vec<Vec<u8>>, String> {
+    let mut cells = Vec::with_capacity(picks.len());
+    for &k in picks {
+        let rgba = grab_frame_rgba(input, src.keyframes[k], src.width, src.height)?;
+        let cell = crate::render::stretch_to_cell(&rgba, src.width, src.height, CELL_W, CELL_H);
+        if cell.len() != (CELL_W * CELL_H * 4) as usize {
+            return Err(format!(
+                "keyframe #{k} ({:.3}s): downscale produced {} bytes, expected {}",
+                src.keyframes[k],
+                cell.len(),
+                CELL_W * CELL_H * 4
+            ));
+        }
+        cells.push(cell);
+    }
+    Ok(cells)
 }
 
 /// `ffprobe` the video stream and its packet list. Packets, not frames: the
@@ -927,6 +943,70 @@ mod tests {
         assert!(sampled_gops(0).is_empty());
     }
 
+    /// A colour-coded AV1 rendition: `n` one-second segments of a distinct
+    /// solid colour, each starting on a keyframe, concatenated without
+    /// re-encoding — so keyframe `k` is at `k` seconds and is the only frame in
+    /// segment `k`. That makes the grid readable without decoding AV1: cell `k`
+    /// is segment `k`'s colour, or the mapping/seeking is wrong (a mis-placed
+    /// `ffmpeg -ss` shows the neighbouring segment's colour, a dropped or
+    /// shifted cell shows the black background).
+    ///
+    /// The segment colour is built from the expected RGB, as `0xRRGGBB` — NOT
+    /// by name: ffmpeg's `green` is X11 `#008000`, not `#00FF00` (this test's
+    /// first run failed on exactly that).
+    fn build_colour_segments(dir: &Path, colours: &[[u8; 3]]) -> std::path::PathBuf {
+        let mut list = String::new();
+        for (k, rgb) in colours.iter().enumerate() {
+            let seg = dir.join(format!("seg-{k}.mkv"));
+            let [r, g, b] = *rgb;
+            let encoded = Command::new("ffmpeg")
+                .args(["-v", "error", "-y", "-f", "lavfi", "-i"])
+                .arg(format!("color=c=0x{r:02X}{g:02X}{b:02X}:s=160x120:r=30"))
+                .args([
+                    "-t",
+                    "1",
+                    "-c:v",
+                    "libsvtav1",
+                    "-g",
+                    "100",
+                    "-pix_fmt",
+                    "yuv420p",
+                ])
+                .arg(&seg)
+                .stdin(Stdio::null())
+                .status()
+                .is_ok_and(|s| s.success());
+            assert!(encoded, "ffmpeg could not encode segment {k} ({rgb:?})");
+            list.push_str(&format!("file '{}'\n", seg.display()));
+        }
+        let list_path = dir.join("segments.txt");
+        std::fs::write(&list_path, list).unwrap();
+
+        let out = dir.join("colours.mkv");
+        let joined = Command::new("ffmpeg")
+            .args(["-v", "error", "-y", "-f", "concat", "-safe", "0", "-i"])
+            .arg(&list_path)
+            .args(["-c", "copy"])
+            .arg(&out)
+            .stdin(Stdio::null())
+            .status()
+            .is_ok_and(|s| s.success());
+        assert!(joined, "ffmpeg could not concatenate the colour segments");
+        out
+    }
+
+    /// RGBA pixel at `(x, y)` of an image `w` pixels wide.
+    fn rgba_at(px: &[u8], w: u32, x: u32, y: u32) -> [u8; 3] {
+        let o = ((y * w + x) * 4) as usize;
+        [px[o], px[o + 1], px[o + 2]]
+    }
+
+    /// RGB within `tol` on every channel (AV1 is lossy, and a solid colour
+    /// through 4:2:0 has small per-channel error, not a hue change).
+    fn rgb_near(got: [u8; 3], want: [u8; 3], tol: i32) -> bool {
+        (0..3).all(|i| (got[i] as i32 - want[i] as i32).abs() <= tol)
+    }
+
     fn ffmpeg_tools_available() -> bool {
         let ok = |bin: &str| {
             Command::new(bin)
@@ -972,6 +1052,89 @@ mod tests {
 
         std::fs::remove_file(&grid).ok();
         std::fs::remove_file(&poster).ok();
+    }
+
+    /// What the grid must actually SHOW: cell `k` is keyframe `k`'s frame, not
+    /// merely a cell of the right size. The fixture is colour-coded (see
+    /// [`build_colour_segments`]), so the assertion reads the composed sheet's
+    /// pixels — this is the test that fails on a wrong keyframe timestamp, a
+    /// mis-placed seek, or a shifted keyframe → cell mapping, none of which the
+    /// dimension checks can see.
+    #[test]
+    #[ignore = "e2e thumbgrid-av1: requires ffmpeg/ffprobe on PATH"]
+    fn thumbgrid_av1_cells_show_the_keyframe_of_each_segment() {
+        if !ffmpeg_tools_available() {
+            eprintln!("SKIP: ffmpeg/ffprobe not on PATH");
+            return;
+        }
+        // Five colours that differ in a channel by 255, so a wrong cell cannot
+        // pass by being "close enough" to the neighbouring one.
+        let colours: [[u8; 3]; 5] = [
+            [255, 0, 0],
+            [0, 255, 0],
+            [0, 0, 255],
+            [255, 255, 0],
+            [255, 0, 255],
+        ];
+        let dir = std::env::temp_dir().join("zmbc-thumbgrid-av1-colour");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let src = build_colour_segments(&dir, &colours);
+
+        let probe = probe_av1(src.to_str().unwrap()).expect("the colour rendition must probe");
+        assert_eq!(
+            probe.keyframes.len(),
+            colours.len(),
+            "one keyframe per segment, got {:?}",
+            probe.keyframes
+        );
+        for (k, t) in probe.keyframes.iter().enumerate() {
+            assert!(
+                (t - k as f64).abs() < 0.05,
+                "keyframe {k} must sit at {k}s, ffprobe said {t}s"
+            );
+        }
+
+        // Cell k ← keyframe k (stride 1 for 5 keyframes), asserted ON THE
+        // PIXELS: the same extraction and composition the CLI runs.
+        let picks = sampled_gops(colours.len() as u32);
+        assert_eq!(picks, vec![0, 1, 2, 3, 4]);
+        let cells = av1_keyframe_cells(src.to_str().unwrap(), &probe, &picks).expect("cells");
+        let (grid, grid_w, grid_h) = compose_grid(&cells);
+        assert_eq!((grid_w, grid_h), (GRID_COLS * CELL_W, CELL_H));
+        for (k, rgb) in colours.iter().enumerate() {
+            let col = k as u32;
+            let got = rgba_at(&grid, grid_w, col * CELL_W + CELL_W / 2, CELL_H / 2);
+            assert!(
+                rgb_near(got, *rgb, 70),
+                "cell {k} must show segment {k} (#{:02X}{:02X}{:02X}), got {got:?}",
+                rgb[0],
+                rgb[1],
+                rgb[2]
+            );
+        }
+        // Cells past the last keyframe keep the grid's black background — a
+        // dropped or shifted cell would paint one of these.
+        for col in colours.len() as u32..GRID_COLS {
+            let got = rgba_at(&grid, grid_w, col * CELL_W + CELL_W / 2, CELL_H / 2);
+            assert!(
+                rgb_near(got, [0, 0, 0], 12),
+                "cell {col} is past the keyframes and must stay background, got {got:?}"
+            );
+        }
+
+        // The CLI path still writes the sheet for the same source (the pixels
+        // above are the ones it composes; the AVIF itself is not decodable
+        // here, so its geometry is what gets checked).
+        let out = dir.join("colours-grid.avif");
+        run_thumbgrid(src.to_str().unwrap(), Some(out.to_str().unwrap()), None)
+            .expect("the colour rendition must render a grid");
+        assert_eq!(
+            avif_grid_dims(&std::fs::read(&out).unwrap()),
+            Some((GRID_COLS * CELL_W, CELL_H))
+        );
+
+        std::fs::remove_dir_all(&dir).ok();
     }
 
     /// A multi-keyframe rendition: several AV1 keyframes must become several
