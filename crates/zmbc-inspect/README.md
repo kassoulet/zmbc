@@ -26,7 +26,8 @@ geometry of 160×120 cells (≤ 64 cells, no `layout.json` sidecar) plus the
 decoded in-process by the keyframe early-stop; a Matroska AV1 + Opus rendition
 uses its AV1 keyframes, via `ffprobe` (timestamps, geometry) and `ffmpeg` (one
 frame per sampled keyframe) — that path needs both binaries on `PATH`. The cell
-resampler is shared, so the two grids match pixel for pixel.
+resampler is shared, so both containers frame a keyframe in its cell the same
+way; AV1 is lossy, so the pixels themselves differ.
 
 ## Output
 

@@ -170,7 +170,8 @@ zmbc-encoder encode --from-video capture.avi -o out.zmbc --thumbgrid
 # AV1 keyframe (whose count is the `gopCount` the manifest records), by
 # shelling out to ffprobe (keyframe timestamps + geometry) and ffmpeg (one
 # frame per sampled keyframe) — the frames then go through the same 4:3 cell
-# resampler, so an AV1 grid and a `.zmbc` grid match cell for cell.
+# resampler, so both paths frame a keyframe in its cell identically (the
+# pixels differ only in what the codec did to them, AV1 being lossy).
 # zmbc-inspect thumbgrid rendition.mkv -o rendition-thumbgrid.avif --poster rendition.thumb.avif
 # in the grid's pass — catalog-sync's poster backfill.
 #

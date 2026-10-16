@@ -13,8 +13,9 @@
 //!   There is no in-process AV1 decoder, so this path shells out to
 //!   `ffprobe` (keyframe timestamps + geometry, a demux walk) and `ffmpeg`
 //!   (one frame per sampled keyframe). The frames are stretched to the cell by
-//!   the *same* shared bilinear resampler as the `.zmbc` path, so the two
-//!   grids match pixel for pixel.
+//!   the *same* shared bilinear resampler as the `.zmbc` path, so both paths
+//!   frame a keyframe in its cell identically — only the pixels themselves
+//!   differ, by whatever the codec did to them.
 //!
 //! Either way a keyframe is stretched to the fixed 4:3 cell (160×120) so every
 //! cell fills the browse-card box regardless of source aspect, and the cells
@@ -511,8 +512,9 @@ fn ffprobe_json(input: &str, filters: &[&str]) -> Result<serde_json::Value, Stri
 ///
 /// Native size (not the cell size) on purpose: the cell is then produced by
 /// [`crate::render::stretch_to_cell`], the same shared bilinear resampler the
-/// `.zmbc` path uses, so an AV1 grid and a `.zmbc` grid of the same content
-/// match cell for cell.
+/// `.zmbc` path uses, so an AV1 cell and a `.zmbc` cell of the same content
+/// carry the same pixels of the same frame placed the same way (the content
+/// itself is lossy, so the pixels are not identical — the placement is).
 fn grab_frame_rgba(input: &str, t: f64, width: u32, height: u32) -> Result<Vec<u8>, String> {
     let out = Command::new("ffmpeg")
         .args(["-v", "error", "-nostdin"])
