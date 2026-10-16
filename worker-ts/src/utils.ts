@@ -261,9 +261,24 @@ export function posterKey(videoKey: string): string {
 
 export function sanitizeStem(name: string): string {
   const sanitized = sanitizeFilename(name);
+  // The video extension is added back by the caller (`<stem>.zmbc` or
+  // `<stem>.mkv`), so drop whichever one the upload carried.
   // 200 keeps `<prefix>u/<user>/<6hex>-<stem>.thumbgrid.avif` far under R2's
   // 1024-byte key limit.
-  return sanitized.replace(/\.zmbc$/, '').slice(0, 200).replace(/\.+$/, '');
+  return sanitized.replace(/\.(zmbc|mkv)$/, '').slice(0, 200).replace(/\.+$/, '');
+}
+
+/** The video formats the upload path accepts, and the exact content type
+ *  each one is signed with (the presigned PUT covers it, so a client cannot
+ *  send one format's bytes under the other's name). */
+export const VIDEO_KINDS = {
+  '.zmbc': 'application/octet-stream',
+  '.mkv': 'video/x-matroska',
+} as const;
+
+/** The video extension of an uploaded filename, defaulting to `.zmbc`. */
+export function videoExtension(filename: string): keyof typeof VIDEO_KINDS {
+  return filename.toLowerCase().endsWith('.mkv') ? '.mkv' : '.zmbc';
 }
 
 export function nowSecs(): number {

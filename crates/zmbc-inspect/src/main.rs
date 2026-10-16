@@ -1,3 +1,4 @@
+mod container;
 mod render;
 mod report;
 mod stats;
@@ -22,7 +23,7 @@ const SNAPSHOT_SCALE: u32 = 4;
 #[command(
     name = "zmbc-inspect",
     version,
-    about = "Inspection tool for .zmbc container files. Emits HTML reports with frame-size stats and decoded snapshots."
+    about = "Inspection tool for .zmbc container files. Emits HTML reports with frame-size stats and decoded snapshots, and validates uploads (`.zmbc`, and Matroska `.mkv` AV1 + Opus renditions)."
 )]
 struct Cli {
     #[command(subcommand)]
@@ -56,6 +57,18 @@ enum Commands {
     /// (magic/version/enums), ZIDX walk, first-GOP CRC spot-check.
     Validate {
         /// Input `.zmbc` file.
+        input: String,
+        /// Print the per-check detail lines.
+        #[arg(long)]
+        verbose: bool,
+    },
+
+    /// Validate an uploaded Matroska (`.mkv`) AV1 + Opus rendition: EBML
+    /// magic + DocType, Segment size, Info (Duration/TimestampScale) and
+    /// Tracks (every video track `V_AV1`, an `A_OPUS` audio track,
+    /// positive geometry). Fast accept/reject of the AV1 upload path.
+    Container {
+        /// Input Matroska/WebM file.
         input: String,
         /// Print the per-check detail lines.
         #[arg(long)]
@@ -107,6 +120,7 @@ fn run(cli: &Cli) -> Result<(), String> {
             }
         }
         Commands::Validate { input, verbose } => validate::run_validate(input, *verbose),
+        Commands::Container { input, verbose } => container::run_container(input, *verbose),
         Commands::Thumbgrid {
             input,
             output,

@@ -187,7 +187,7 @@ Per-crate one-liner:
 | `zmbc-player` | native `egui` / `eframe` binary | Desktop viewer. 1:1 nearest-neighbor texture blitter, hot-keys M / O / B / T / P, ±10 page-step, `ZMBC_PLAYER_SCREENSHOT=1` headless backdoor. Drives `SeekableZmbcReader` for fast seek; cpal for PCM output; claxon for FLAC decode; `opus` crate for Opus decode. |
 | `zmbc-decoder-wasm` | `.wasm` (via `wasm-pack`) | `wasm-bindgen` bindings exposing a stateful `ZmbcWasmDecoder` (keeps `ZmbzDecoder` warm across calls). Consumers (the Vite + TypeScript web shell in `frontend/zmbc-web-platform/`) range-request the header + at-start index + GOP blocks and feed them to the decoder. |
 | `zmbc-encoder-wasm` | `.wasm` (via `wasm-pack`, wasm32 only) | AVI (ZMBV)→`.zmbc` conversion in the browser. Exposes `probe_avi()`, `probe_avi_details()`, `encode_avi()`, `encode_avi_with_progress()` and the thumbnail renderers `render_zmbc_thumbgrid()` / `render_zmbc_poster()`. Lives outside the workspace (`Cargo.toml` has it in `exclude`); build via `wasm-pack build crates/zmbc-encoder-wasm`. |
-| `zmbc-inspect` | native CLI binary | Analyzer for `.zmbc` files: `zmbc` (HTML report via `SeekableZmbcReader` + `ZmbzDecoder`), `validate`, and `thumbgrid`. |
+| `zmbc-inspect` | native CLI binary | Analyzer for `.zmbc` files: `zmbc` (HTML report via `SeekableZmbcReader` + `ZmbzDecoder`), `validate`, `thumbgrid`, and `container` (the AV1 + Opus Matroska upload check). |
 
 ---
 

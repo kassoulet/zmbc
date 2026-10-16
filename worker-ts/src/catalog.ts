@@ -51,6 +51,7 @@ interface CatalogEntry {
   gop_count?: number;
   moderated: boolean;
   catalog_version: number;
+  media_type?: string;
   id?: string;
   title: string;
   description?: string;
@@ -259,6 +260,7 @@ export async function getCatalog(req: Request, env: Env): Promise<Response> {
     gop_count: row.gop_count ? Number(row.gop_count) : undefined,
     moderated: Boolean(row.moderated),
     catalog_version: Number(row.catalog_version || 1),
+    media_type: row.media_type ? String(row.media_type) : undefined,
     id: row.id ? String(row.id) : undefined,
     title: String(row.title || ''),
     description: row.description ? String(row.description) : undefined,

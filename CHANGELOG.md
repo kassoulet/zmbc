@@ -13,6 +13,9 @@ written by an older release may need to be re-encoded.
 
 ### Changed
 
+- The upload portal accepts `.mkv`: an AV1 + Opus MKV uploads as it is
+  (nothing is read or transcoded in the browser), and the result card says
+  it was checked and stored rather than that it is playable.
 - Edit-metadata, Studio and Upload controls are hidden until you sign in.
 - The nginx-based deployment moved to `examples/self-host/` as a community
   self-hosting example; the supported deployment is the Cloudflare Worker
@@ -23,6 +26,27 @@ written by an older release may need to be re-encoded.
 
 ### Added
 
+- Upload an **AV1 + Opus MKV** (`zmbc-inspect container` checks the
+  container, the video codec, the Opus audio track, the geometry and the
+  duration; the Worker re-checks the same things from the object's head with
+  a bounded EBML walk, and the relay does the same before storing it). This
+  is the rendition for a capture too large to store losslessly: the file is
+  validated and stored, but deliberately **not** catalogued yet — no
+  thumbnail, no metadata sidecar and no manifest entry — so nothing appears
+  in the library before browser playback for AV1 ships.
+- `zmbc-inspect container <FILE>` — validate a Matroska upload (EBML magic
+  and `DocType`, the declared Segment size, `Info` duration, and `Tracks`:
+  AV1 video with real geometry plus an Opus audio track). Same accept/reject
+  wording as the `.zmbc` `validate` path, and no `ffprobe`/ffmpeg needed.
+- The catalog carries a **media type**: `catalog.media_type` in the D1 schema
+  (`'zmbc'`, the default, or `'av1_mkv'`), exposed by `GET /api/catalog` and
+  written into `manifest.json` as `mediaType`. The public catalog view selects
+  only `zmbc`, so an AV1 rendition can be stored and referenced without ever
+  appearing in the library until browser playback ships. An absent value means
+  `zmbc`, so existing manifests and rows need no backfill.
+- `testdata/av1/` — small real-muxer fixtures (an AV1 + Opus MKV and the
+  H.264 / VP9 / no-audio / wrong-container / truncated negatives) shared by
+  the Rust and `worker-ts` test suites, so the two checks cannot drift.
 - `worker-ts/scripts/dev-seed-admin.mjs` prepares the local database for a
   local API run: migrations plus one admin account, replacing a hand-run
   `wrangler d1 execute --remote` against production.

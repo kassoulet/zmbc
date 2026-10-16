@@ -25,17 +25,26 @@ Environment variables:
   PRESIGN_API_TOKEN   — bearer token required on POST / and POST /upload
                         (required — no default; unset = write routes 503)
   CORS_ALLOW_ORIGINS  — comma-separated allowed origins     [default: http://localhost:5173]
-  MAX_UPLOAD_BYTES    — max `.zmbc` payload the relay accepts [default: 8 GiB]
+  MAX_UPLOAD_BYTES    — max video payload the relay accepts   [default: 8 GiB]
   RELAY_PUBLIC_URL    — public URL of POST /upload returned by POST /
                         [default: derived from the request's Host header]
   MAX_CONCURRENT_ZMBC — `.zmbc` uploads validated at once    [default: 2]
 
-Object policy: the relay writes exactly three kinds of object under the
-prefix — `<stem>.zmbc`, `<stem>-thumbgrid.avif`, `<stem>.meta.json` —
-with server-chosen Content-Type / Cache-Control (client values are
-ignored). An existing `.zmbc` is never overwritten (409). A thumbgrid is
-only accepted with the upload grant returned by that stem's `.zmbc`
-upload, so a token holder cannot replace another video's grid.
+Object policy: the relay writes these object kinds under the prefix —
+`<stem>.zmbc`, `<stem>.mkv` (an AV1 + Opus rendition), 
+`<stem>-thumbgrid.avif`, `<stem>.meta.json` — with server-chosen
+Content-Type / Cache-Control (client values are ignored). An existing
+video is never overwritten (409). A thumbgrid is only accepted with the
+upload grant returned by that stem's `.zmbc` upload, so a token holder
+cannot replace another video's grid.
+
+An `.mkv` is validated on the way in (`zmbc-inspect container`: a
+Matroska file with AV1 video + Opus audio, real geometry and duration)
+and stored, but deliberately NOT catalogued: no META stamp, no thumbgrid,
+no manifest entry. It stays invisible until the playback work lands — a
+card that cannot play is worse than no card. The poller in `catalog-sync`
+only ever looks at `.zmbc` keys, so such an object cannot leak into the
+catalogue either.
 
 Usage:
   python app.py
@@ -129,6 +138,12 @@ _FILENAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,159}$")
 # suffix → (kind, Content-Type, Cache-Control, max bytes)
 _OBJECT_KINDS: tuple[tuple[str, str, str, str, int], ...] = (
     (".zmbc", "zmbc", "application/octet-stream",
+     "public, max-age=31536000, immutable", MAX_UPLOAD_BYTES),
+    # AV1 renditions: a Matroska file carrying AV1 video + Opus audio, for
+    # captures too large or too noisy for the lossless `.zmbc` budget.
+    # Phase A stores them, validated, without cataloguing them (no META,
+    # no thumbgrid, no manifest entry) — see `upload_file`.
+    (".mkv", "mkv", "video/x-matroska",
      "public, max-age=31536000, immutable", MAX_UPLOAD_BYTES),
     ("-thumbgrid.avif", "thumbgrid", "image/avif",
      "public, max-age=31536000, immutable", 32 * 1024 * 1024),
@@ -312,8 +327,8 @@ def spool_temp_zmbc(src: BinaryIO) -> tuple[str, int]:
         return tf.name, tf.tell()
 
 
-def validate_zmbc(path: str) -> tuple[bool, str]:
-    """Run `zmbc-inspect validate` on the uploaded temp file.
+def _run_validator(subcommand: str, label: str, path: str) -> tuple[bool, str]:
+    """Run one `zmbc-inspect <subcommand>` check on an uploaded temp file.
 
     Returns ``(ok, detail)`` — ``detail`` carries the validator's reason
     on rejection (first failed check) or the VALID summary on success.
@@ -324,7 +339,7 @@ def validate_zmbc(path: str) -> tuple[bool, str]:
     """
     try:
         proc = subprocess.run(
-            [ZMBC_INSPECT_BIN, "validate", path],
+            [ZMBC_INSPECT_BIN, subcommand, path],
             capture_output=True,
             text=True,
             timeout=VALIDATE_TIMEOUT_S,
@@ -333,10 +348,11 @@ def validate_zmbc(path: str) -> tuple[bool, str]:
             return True, (proc.stdout or "").strip()
         reason = (proc.stderr or proc.stdout or "").strip()
         # Log the exit code so a misconfigured/stale validator binary
-        # (e.g. one without the `validate` subcommand, exit 2) is
-        # distinguishable from a genuinely invalid file (exit 1).
+        # (e.g. one without the subcommand, exit 2) is distinguishable
+        # from a genuinely invalid file (exit 1).
         log.warning(
-            "Validator rejected key: exit=%d reason=%s",
+            "Validator rejected %s upload: exit=%d reason=%s",
+            label,
             proc.returncode,
             reason.splitlines()[0] if reason else "(no output)",
         )
@@ -349,8 +365,23 @@ def validate_zmbc(path: str) -> tuple[bool, str]:
         )
         raise HTTPException(status_code=503, detail="upload validator unavailable")
     except subprocess.TimeoutExpired:
-        log.error("zmbc-inspect validate timed out after %.0fs", VALIDATE_TIMEOUT_S)
+        log.error("zmbc-inspect %s timed out after %.0fs", subcommand, VALIDATE_TIMEOUT_S)
         raise HTTPException(status_code=503, detail="upload validator timed out")
+
+
+def validate_zmbc(path: str) -> tuple[bool, str]:
+    """`zmbc-inspect validate` — header chunk + ZIDX walk + CRC spot-check."""
+    return _run_validator("validate", ".zmbc", path)
+
+
+def validate_container(path: str) -> tuple[bool, str]:
+    """`zmbc-inspect container` — an AV1-rendition check on an MKV upload:
+    EBML magic + DocType, the Segment size rule, `Info` (Duration,
+    TimestampScale) and `Tracks` (AV1 video + Opus audio, real geometry).
+    A few hundred bytes off the front, so multi-gigabyte renditions are
+    checked without reading them.
+    """
+    return _run_validator("container", ".mkv", path)
 
 
 def generate_thumbgrid(src_path: str) -> bytes | None:
@@ -965,7 +996,10 @@ def _object_kind(key: str) -> tuple[str, str, str, int]:
             return kind, ctype, cache, max_bytes
     raise HTTPException(
         status_code=400,
-        detail="only <name>.zmbc, <name>-thumbgrid.avif and <name>.meta.json can be uploaded",
+        detail=(
+            "only <name>.zmbc, <name>.mkv, <name>-thumbgrid.avif and "
+            "<name>.meta.json can be uploaded"
+        ),
     )
 
 
@@ -1087,7 +1121,11 @@ async def upload_file(
     kind, content_type, cache_control, max_bytes = _object_kind(key)
     client = get_s3_client()
 
+    # `zmbc` = the lossless container; `mkv` = an AV1 + Opus rendition of a
+    # capture that does not fit it. Both are videos: spooled to disk, size
+    # capped, validated — but only `.zmbc` is catalogued (phase A).
     is_zmbc = kind == "zmbc"
+    is_video = kind in ("zmbc", "mkv")
 
     # Per-kind size cap, checked on the spooled upload before anything is
     # read into memory (sidecars used to be read whole, up to 8 GiB).
@@ -1100,7 +1138,7 @@ async def upload_file(
 
     # Never overwrite a video; replacing a thumbgrid needs this stem's grant.
     zmbc_key = _zmbc_key_for(key, kind)
-    if is_zmbc:
+    if is_video:
         if await asyncio.to_thread(_object_exists, client, key):
             raise HTTPException(status_code=409, detail="a video with this name already exists")
     elif kind == "thumbgrid":
@@ -1117,7 +1155,7 @@ async def upload_file(
     # memory — the META-stamp step below parses the JSON.
     tmp_path = None
     body = b""
-    if is_zmbc:
+    if is_video:
         # Bounded concurrency: validation + thumbgrid run up to 60 + 120 s
         # each in the thread pool; unbounded parallel uploads starved it.
         await _zmbc_slots.acquire()
@@ -1143,7 +1181,7 @@ async def upload_file(
     # before this check — the cap bounds how far that can go).
     if size > max_bytes:
         _unlink_quietly(tmp_path)
-        if is_zmbc:
+        if is_video:
             _zmbc_slots.release()
         log.warning("Upload rejected: too large key=%s size=%d > %d",
                     key, size, MAX_UPLOAD_BYTES)
@@ -1155,22 +1193,25 @@ async def upload_file(
     log.info("Relay upload: key=%s filename=%r content-type=%s size=%.1f KB",
              key, (file.filename or "?")[:200], content_type, size / 1024)
 
-    if is_zmbc and size == 0:
+    if is_video and size == 0:
         _unlink_quietly(tmp_path)
         _zmbc_slots.release()
         raise HTTPException(status_code=422, detail="empty upload")
     thumb_key: str | None = None
     try:
         # ── Server-side validation before the object hits S3 ──
-        # Only `.zmbc` payloads are validated; sidecars (.meta.json,
-        # thumbnails) pass through as before. The temp file spooled above is
-        # reused by validation AND thumbgrid, so the payload is only written to
-        # disk once.
-        if VALIDATE_UPLOADS and is_zmbc:
-            ok, detail = await asyncio.to_thread(validate_zmbc, tmp_path)
+        # Only video payloads are validated (`.zmbc` by `validate`, an AV1
+        # `.mkv` by `container`); sidecars (.meta.json, thumbnails) pass
+        # through as before. The temp file spooled above is reused by
+        # validation AND thumbgrid, so the payload is only written to disk
+        # once.
+        if VALIDATE_UPLOADS and is_video:
+            validator = validate_zmbc if is_zmbc else validate_container
+            extension = ".zmbc" if is_zmbc else ".mkv"
+            ok, detail = await asyncio.to_thread(validator, tmp_path)
             if not ok:
                 log.warning("Upload rejected by validator: key=%s reason=%s", key, detail)
-                raise HTTPException(status_code=422, detail=f"invalid .zmbc: {detail}")
+                raise HTTPException(status_code=422, detail=f"invalid {extension}: {detail}")
             log.info("Upload validated: key=%s — %s", key,
                      detail.splitlines()[0] if detail else "OK")
 
@@ -1181,7 +1222,7 @@ async def upload_file(
         # switches to multipart on its own for large objects. `put_object` would
         # have to hold the whole body in memory and is capped at 5 GB per object.
         try:
-            if is_zmbc:
+            if is_video:
                 await asyncio.to_thread(
                     client.upload_file,
                     tmp_path,
@@ -1289,6 +1330,9 @@ async def upload_file(
         # failure must never fail the upload (logged above/below). Grid
         # key follows the CLI naming: `<stem>-thumbgrid.avif` (fixed
         # 8-col geometry, no layout.json).
+        #
+        # `.zmbc` only: an `.mkv` rendition is uncatalogued in phase A, and a
+        # grid nothing references would just be a public object to clean up.
         if GENERATE_THUMBGRID and VALIDATE_UPLOADS and is_zmbc:
             # tmp_path is guaranteed set here: every `.zmbc` upload is
             # spooled to it, independently of this block's gate.
@@ -1312,6 +1356,8 @@ async def upload_file(
                               thumb_key, exc)
 
         # ── Update manifest.json so the web player sees the new video ──
+        # `.zmbc` only: an `.mkv` must not appear in the catalogue until it
+        # can play (phase B), so it gets no manifest entry and no grant.
         if UPLOAD_MANIFEST and is_zmbc:
             # Read just the header off the spooled file. `body` is empty for a
             # `.zmbc` now that the payload is streamed to disk instead of held
@@ -1327,7 +1373,7 @@ async def upload_file(
                 )
     finally:
         _unlink_quietly(tmp_path)
-        if is_zmbc:
+        if is_video:
             _zmbc_slots.release()
 
     log.info("S3 upload complete: key=%s size=%.1f KB", key, size / 1024)

@@ -1,0 +1,104 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width,initial-scale=1" />
+<title>AV1 WebCodecs probe — lowres.stream dev</title>
+<style>
+  body{font-family:monospace;background:#0d0d0d;color:#cfd8dc;padding:2rem}
+  h1{font-size:1.2rem;margin:0 0 1rem;color:#80cbc4}
+  pre{background:#111;border:1px solid #333;padding:.6rem 1rem;border-radius:4px;white-space:pre-wrap;word-break:break-all}
+  .ok{color:#8bc34a}
+  .no{color:#ff8a80}
+  .err{color:#ffab91}
+</style>
+</head>
+<body>
+<h1>AV1 VideoDecoder / Opus AudioDecoder capability probe</h1>
+<p>This page runs entirely in your browser. It reports whether the browser can decode:</p>
+<ul>
+  <li>AV1 video at 320×200 (the resolution the platform’s captures live at), under both
+     <code>prefer-hardware</code> and <code>prefer-software</code>, and</li>
+  <li>Opus audio at 48 kHz stereo.</li>
+</ul>
+<p>If AV1 <code>VideoDecoder</code> is unavailable, the browser cannot own the AV1 upload-thumbgrid
+decode path (option C in the AV1 plan) and we fall back to the server/ffmpeg thumbgrid later.</p>
+<pre id="o">loading…</pre>
+<script>
+const out = (s, cls = '') => {
+  const el = document.getElementById('o');
+  const line = document.createElement('div');
+  line.textContent = s;
+  if (cls) line.className = cls;
+  el.appendChild(line);
+};
+
+const clsFor = (b) => {
+  if (b === true) return 'ok';
+  if (b === false) return 'no';
+  return 'err';
+};
+
+(async () => {
+  const g = globalThis;
+  const t0 = performance.now();
+
+  out(`platform: ${navigator.platform || 'n/a'}`);
+  out(`userAgent: ${navigator.userAgent}`);
+  out('--- VideoDecoder ---');
+  out(`VideoDecoder: ${typeof g.VideoDecoder}`);
+  out(`EncodedVideoChunk: ${typeof g.EncodedVideoChunk}`);
+
+  if (typeof g.VideoDecoder !== 'function') {
+    out('NO VideoDecoder — AV1 thumbgrid decode in-browser is not possible here.', 'no');
+    out('--- AudioDecoder ---');
+    out(`AudioDecoder: ${typeof g.AudioDecoder}`);
+    return;
+  }
+
+  const av1Codec = 'av01.0.05M.08'; // 320x200, Main profile, 8-bit
+  const configs = [
+    { label: 'AV1 320x200 Main hw (prefer-hardware)', cfg: { codec: av1Codec, codedWidth: 320, codedHeight: 200, hardwareAcceleration: 'prefer-hardware' } },
+    { label: 'AV1 320x200 Main sw (prefer-software)', cfg: { codec: av1Codec, codedWidth: 320, codedHeight: 200, hardwareAcceleration: 'prefer-software' } },
+  ];
+
+  for (const { label, cfg } of configs) {
+    let ok = false;
+    let thrown = null;
+    try {
+      const r = await g.VideoDecoder.isConfigSupported(cfg);
+      ok = !!r && r.supported === true;
+    } catch (e) {
+      thrown = e.message;
+    }
+    out(`${label}: ${ok ? '{supported: true}' : (thrown ? 'THREW: ' + thrown : 'not supported')}`, clsFor(ok));
+  }
+
+  out('--- AudioDecoder ---');
+  out(`AudioDecoder: ${typeof g.AudioDecoder}`);
+  out(`EncodedAudioChunk: ${typeof g.EncodedAudioChunk}`);
+
+  if (typeof g.AudioDecoder !== 'function') {
+    out('NO AudioDecoder — Opus decode in-browser is not possible here.', 'no');
+    return;
+  }
+
+  let opusOk = false;
+  let opusThrown = null;
+  try {
+    const r = await g.AudioDecoder.isConfigSupported({ codec: 'opus', sampleRate: 48000, numberOfChannels: 2 });
+    opusOk = !!r && r.supported === true;
+  } catch (e) {
+    opusThrown = e.message;
+  }
+  out(`Opus 48k stereo: ${opusOk ? '{supported: true}' : (opusThrown ? 'THREW: ' + opusThrown : 'not supported')}`, clsFor(opusOk));
+
+  const elapsed = (performance.now() - t0).toFixed(1);
+  out(`---`);
+  out(`probe completed in ${elapsed} ms`);
+})().catch((e) => {
+  document.getElementById('o').textContent += '\nPROBE THREW: ' + e;
+});
+</script>
+</body>
+</html>

@@ -1,4 +1,9 @@
-// POST /api/upload-complete — validate the uploaded .zmbc + write the catalog row.
+// POST /api/upload-complete — validate the uploaded video + write the catalog row.
+//
+// `.zmbc` uploads are validated (header + ZIDX + CRC) and catalogued. An AV1
+// `.mkv` rendition is validated with a bounded Matroska walk and deliberately
+// left OUT of the catalog (`completeAv1Upload`), so it cannot appear in
+// browse before it can play.
 //
 // Called after the browser completes the direct-to-R2 presigned PUT. This is
 // the security boundary between "bytes in a bucket" and "public catalog row".
@@ -17,9 +22,14 @@
 //   `rank_status` / `uploader` / arbitrary `thumbnail`; visibility is an
 //   enum; catalog + meta are written in one `db.batch`.
 
-import { Env, jsonResponse, nowSecs, durationMS, MAX_UPLOAD_BYTES, MAX_THUMBGRID_BYTES, MAX_POSTER_BYTES, posterKey, stagingKey, generateShortId } from './utils';
+import { Env, jsonResponse, nowSecs, durationMS, MAX_UPLOAD_BYTES, MAX_THUMBGRID_BYTES, MAX_POSTER_BYTES, posterKey, stagingKey as _stagingKey, generateShortId } from './utils';
+
+const stagingKey = _stagingKey;
+
+export { stagingKey } from './utils';
 import { authenticate, verifyCSRF } from './auth';
 import { metadataError, readJsonObject } from './metadata';
+import { MKV_SCAN_BYTES, checkAv1Matroska } from './matroska';
 
 interface UploadCompleteRequest {
   key: string;
@@ -47,6 +57,21 @@ interface UploadCompleteResponse {
   height: number;
   duration_ms: number;
   thumbnail: string;
+}
+
+/** An AV1 rendition's answer. `catalogued: false` is the contract: the object
+ *  is stored and playable-by-bytes, but has no catalog row, no thumbnail and
+ *  no manifest entry, so it cannot appear in browse until playback ships. */
+export interface Av1CompleteResponse {
+  key: string;
+  validated: boolean;
+  catalogued: false;
+  container: 'matroska';
+  video_codec: 'V_AV1';
+  audio_codec: 'A_OPUS';
+  width: number;
+  height: number;
+  duration_ms: number;
 }
 
 // ── Container parsing ────────────────────────────────────────────────
@@ -240,6 +265,80 @@ async function r2Body(obj: R2ObjectBody): Promise<ReadableStream | ArrayBuffer> 
     : obj.arrayBuffer();
 }
 
+/**
+ * Finish an AV1 `.mkv` rendition upload: check it, publish it, consume its
+ * grant — and stop there.
+ *
+ * Deliberately NOT catalogued: no `catalog` / `catalog_meta` row, no
+ * `-thumbgrid.avif`, no poster, no manifest entry, so the object cannot
+ * appear in browse as a card that cannot play. The ownership and
+ * duplicate-content queries the `.zmbc` path runs are skipped for the same
+ * reason: there is no row for them to match, and both are answered by
+ * `pending_uploads` + the object key already.
+ */
+async function completeAv1Upload(
+  bucket: Env['ZMBC_BUCKET'],
+  db: Env['ZMBC_D1'],
+  key: string,
+  staged: string
+): Promise<Response> {
+  const reject = async (status: number, payload: unknown): Promise<Response> => {
+    await Promise.allSettled([bucket.delete(staged)]);
+    return jsonResponse(status, payload);
+  };
+
+  // Head only: `Info`/`Tracks` precede the first `Cluster`, so the first
+  // `MKV_SCAN_BYTES` decide the question and `object.size` still reports the
+  // full object's size. A rendition is far too large to buffer.
+  const object = await bucket.get(staged, { range: { offset: 0, length: MKV_SCAN_BYTES } });
+  if (!object) {
+    return jsonResponse(404, { error: 'object not found' });
+  }
+  if (object.size > MAX_UPLOAD_BYTES) {
+    return reject(413, { error: 'object too large', max: MAX_UPLOAD_BYTES });
+  }
+
+  const bytes = new Uint8Array(await object.arrayBuffer());
+  const checked = checkAv1Matroska(bytes, object.size);
+  if (typeof checked === 'string') {
+    return reject(422, { error: 'invalid .mkv', reason: checked });
+  }
+
+  // Publish exactly the bytes the check read (`etagMatches`): a second PUT
+  // after the check fails the precondition instead of slipping through.
+  const full = await bucket.get(staged, { onlyIf: { etagMatches: object.etag } });
+  if (!full || !('body' in full)) {
+    return reject(409, { error: 'upload changed during validation — upload again' });
+  }
+  await bucket.put(key, await r2Body(full), {
+    httpMetadata: { contentType: 'video/x-matroska', cacheControl: MEDIA_CACHE_CONTROL },
+  });
+
+  // Consume the grant, then drop the staging copy. The order matters: a
+  // consumed grant with no published object would strand the upload.
+  try {
+    await db.prepare('UPDATE pending_uploads SET consumed = 1 WHERE key = ?1').bind(key).run();
+  } catch (e) {
+    console.error('upload-complete grant update failed', key, e);
+    await Promise.allSettled([bucket.delete(key), bucket.delete(staged)]);
+    return jsonResponse(500, { error: 'grant write failed' });
+  }
+  await Promise.allSettled([bucket.delete(staged)]);
+
+  const response: Av1CompleteResponse = {
+    key,
+    validated: true,
+    catalogued: false,
+    container: 'matroska',
+    video_codec: 'V_AV1',
+    audio_codec: 'A_OPUS',
+    width: checked.width,
+    height: checked.height,
+    duration_ms: checked.durationMs,
+  };
+  return jsonResponse(200, response);
+}
+
 export async function uploadComplete(req: Request, env: Env): Promise<Response> {
   // ── Auth first (never parse the body before auth) ──────────────────
   const payload = await authenticate(env, req);
@@ -270,7 +369,8 @@ export async function uploadComplete(req: Request, env: Env): Promise<Response> 
   // ── The key must be this user's unconsumed pending grant ───────────
   const prefix = env.R2_PREFIX || 'lowres-stream/';
   const expectedPrefix = `${prefix}u/${userId}/`;
-  if (!body.key.startsWith(expectedPrefix) || !body.key.endsWith('.zmbc')) {
+  const isAv1 = body.key.endsWith('.mkv');
+  if (!body.key.startsWith(expectedPrefix) || !(body.key.endsWith('.zmbc') || isAv1)) {
     return jsonResponse(403, { error: 'key not granted to this user' });
   }
   if (body.key.includes('..') || body.key.includes('//')) {
@@ -299,6 +399,13 @@ export async function uploadComplete(req: Request, env: Env): Promise<Response> 
   }
   if (pending.expires_at <= nowSecs()) {
     return jsonResponse(410, { error: 'upload grant expired' });
+  }
+
+  // An AV1 `.mkv` rendition is checked and stored, and that is all: it gets
+  // no catalog row, no thumbnail, no poster and no manifest entry, so it
+  // never shows up in browse as a card that cannot play.
+  if (isAv1) {
+    return completeAv1Upload(bucket, db, body.key, stagingKey(body.key, prefix));
   }
 
   // ── Read + validate the object ──────────────────────────────────────
@@ -404,8 +511,8 @@ export async function uploadComplete(req: Request, env: Env): Promise<Response> 
   const catalogSql = `
     INSERT INTO catalog
         (object_key, status, size, etag, last_modified, first_seen,
-         frame_count, gop_count, moderated, created_at, updated_at, catalog_version, owner_id, short_id)
-     VALUES (?1, 'done', ?2, ?3, ?4, ?4, ?5, ?6, 0, ?7, ?7, 1, ?8, ?9)
+         frame_count, gop_count, moderated, created_at, updated_at, catalog_version, owner_id, short_id, media_type)
+     VALUES (?1, 'done', ?2, ?3, ?4, ?4, ?5, ?6, 0, ?7, ?7, 1, ?8, ?9, 'zmbc')
      ON CONFLICT(object_key) DO UPDATE SET
          status = 'done', size = excluded.size, etag = excluded.etag,
          last_modified = excluded.last_modified,

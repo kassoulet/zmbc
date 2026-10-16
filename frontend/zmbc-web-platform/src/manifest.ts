@@ -122,6 +122,11 @@ export interface ManifestEntry {
    *  timestamp). Written by catalog-sync from the object's last-modified
    *  time; the watch page shows it as the upload date. */
   uploadedAt?: string;
+  /** Container/media kind of the object: `"zmbc"` (the lossless ZMBV
+   *  container; absent means the same) or `"av1_mkv"` (an AV1 + Opus
+   *  Matroska rendition, stored uncatalogued until it can play). Mirrors the
+   *  catalog's `media_type` column (D1 migration 0009). */
+  mediaType?: "zmbc" | "av1_mkv";
 }
 
 export interface Manifest {
@@ -251,6 +256,8 @@ interface WorkerCatalogEntry {
   gop_count?: number;
   moderated: boolean;
   catalog_version: number;
+  /** `'zmbc'` | `'av1_mkv'` — the Worker's `catalog.media_type` (migration 0009). */
+  media_type?: string;
   id?: string;
   title: string;
   description?: string;
@@ -320,6 +327,7 @@ function toManifestEntry(entry: WorkerCatalogEntry, base: string): ManifestEntry
     visibility: entry.visibility as "public" | "private" | "unlisted",
     uploader: entry.uploader,
     uploadedAt: entry.last_modified,
+    mediaType: entry.media_type as ManifestEntry["mediaType"],
   };
 }
 

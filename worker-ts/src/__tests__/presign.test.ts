@@ -8,7 +8,9 @@
 //      key, or any key outside their own namespace;
 //   2. the signature covers the EXACT key (not a `starts-with` prefix
 //      policy), so a granted upload cannot be redirected to another object;
-//   3. the content type is an exact-match allowlist (two entries);
+//   3. the content type is an exact-match allowlist, one entry per video
+//      kind (`.zmbc` → application/octet-stream, AV1 `.mkv` →
+//      video/x-matroska) plus `image/avif` for sidecars;
 //   4. credentials missing → fail closed, never sign with empty keys.
 //
 // Plus the thumbgrid path, which is the one place a client *does* name a key
@@ -67,6 +69,7 @@ function setup(opts: PresignSetup = {}) {
 }
 
 const OCTET = 'application/octet-stream';
+const MATROSKA = 'video/x-matroska';
 
 async function post(env: ReturnType<typeof makeEnv>, body: unknown, token = tokenA) {
   const res = await presignUpload(
@@ -270,7 +273,7 @@ describe('presign request validation', () => {
     expect(res.status).toBe(200);
   });
 
-  it('allows exactly two content types', async () => {
+  it('allows exactly the video kinds plus thumbgrids', async () => {
     // `image/avif` is only meaningful as a thumbgrid sidecar, so it must name
     // an owned `.zmbc` video key — a bare filename is correctly refused.
     const { env } = setup({ routes: [{ match: SQL.pendingGrantForThumbgrid, rows: [{ '1': 1 }] }] });
@@ -281,6 +284,13 @@ describe('presign request validation', () => {
     });
     expect(octet.res.status).toBe(200);
 
+    const matroska = await post(env, {
+      filename: 'a.mkv',
+      file_size: 4096,
+      content_type: MATROSKA,
+    });
+    expect(matroska.res.status).toBe(200);
+
     const avif = await post(env, {
       filename: keyFor(USER_A),
       file_size: 4096,
@@ -289,9 +299,65 @@ describe('presign request validation', () => {
     expect(avif.res.status).toBe(200);
   });
 
+  it('grants an AV1 `.mkv` under its own extension and with no thumbgrid', async () => {
+    const { env } = setup();
+    const { res, json } = await post(env, {
+      filename: 'capture.mkv',
+      file_size: 900 * 1024 * 1024,
+      content_type: MATROSKA,
+    });
+    expect(res.status).toBe(200);
+    const key = json.key as string;
+    expect(key).toMatch(new RegExp(`^lowres-stream/u/${USER_A}/[0-9a-f]{6}-capture\\.mkv$`));
+    expect(json.headers).toEqual({ 'Content-Type': MATROSKA });
+    // An AV1 rendition is uncatalogued, so it has no grid: the empty value is
+    // the client's signal that there is nothing to upload afterwards.
+    expect(json.thumbgrid_key).toBe('');
+  });
+
+  it('refuses a video whose name and content type disagree', async () => {
+    const { env } = setup();
+    // The extension picks the exact content type the PUT is signed for (see
+    // VIDEO_KINDS), so neither format can be uploaded under the other's name.
+    const mkvAsOctet = await post(env, {
+      filename: 'capture.mkv',
+      file_size: 4096,
+      content_type: OCTET,
+    });
+    expect(mkvAsOctet.res.status).toBe(400);
+    expect(mkvAsOctet.json.error).toContain('video/x-matroska');
+
+    const zmbcAsMatroska = await post(env, {
+      filename: 'capture.zmbc',
+      file_size: 4096,
+      content_type: MATROSKA,
+    });
+    expect(zmbcAsMatroska.res.status).toBe(400);
+    expect(zmbcAsMatroska.json.error).toContain('application/octet-stream');
+  });
+
+  it('strips a `.mkv` extension so keys never double up', async () => {
+    const { env } = setup();
+    const { json } = await post(env, {
+      filename: 'capture.mkv',
+      file_size: 4096,
+      content_type: MATROSKA,
+    });
+    expect(json.key).not.toContain('.mkv.mkv');
+    expect((json.key as string).endsWith('.mkv')).toBe(true);
+  });
+
   it('refuses any other content type', async () => {
     const { env } = setup();
-    for (const ct of ['text/html', 'image/png', 'application/json', 'text/plain']) {
+    for (const ct of [
+      'text/html',
+      'image/png',
+      'application/json',
+      'text/plain',
+      'video/mp4',
+      'video/webm',
+      'video/x-matroska-evil',
+    ]) {
       const { res, json } = await post(env, { filename: 'a.avi', file_size: 4096, content_type: ct });
       expect(res.status, ct).toBe(400);
       expect(json.error).toBe('content type not allowed');

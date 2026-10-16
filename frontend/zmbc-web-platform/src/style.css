@@ -4953,6 +4953,24 @@ html.colour-rainbow {
 
 /* ── Upload AVI Settings (Transcode) ────────────────────────────────── */
 
+/* Phase A note on the AV1 `.mkv` flow (checked + stored, not yet playable). */
+.upload-mkv-note {
+  margin-top: 16px;
+  background: var(--bg-card);
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  padding: 14px;
+  font-size: 12px;
+  line-height: 1.6;
+  color: var(--text-muted);
+  animation: fadeSlideIn 0.3s ease;
+}
+
+.upload-mkv-note strong {
+  color: var(--text);
+  font-weight: normal;
+}
+
 .upload-avi-settings {
   margin-top: 16px;
   background: var(--bg-card);

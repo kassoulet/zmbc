@@ -218,5 +218,112 @@ class TestObjectPolicy(unittest.TestCase):
         self.assertEqual(asyncio.run(run()).status_code, 413)
 
 
+# ── AV1 renditions (`.mkv`) ───────────────────────────────────────────────────
+# Phase A: an MKV carrying AV1 video + Opus audio is accepted, checked with
+# `zmbc-inspect container`, and stored — but deliberately NOT catalogued (no
+# META stamp, no thumbgrid, no manifest entry, no grant). The validator is
+# stubbed here; the real check runs in `zmbc-inspect`'s own suite and in the
+# end-to-end upload test.
+
+
+class TestAv1MkvUploads(unittest.TestCase):
+    def setUp(self):
+        self._validate_uploads = relay.VALIDATE_UPLOADS
+        self._thumbgrid = relay.GENERATE_THUMBGRID
+        self._manifest = relay.UPLOAD_MANIFEST
+        # ON, so the assertions below prove the per-kind gating rather than
+        # a suite-wide default that happens to be off.
+        relay.VALIDATE_UPLOADS = True
+        relay.GENERATE_THUMBGRID = True
+        relay.UPLOAD_MANIFEST = True
+        self._real_container = relay.validate_container
+        self._real_zmbc = relay.validate_zmbc
+        self.checked: list[str] = []
+
+    def tearDown(self):
+        relay.VALIDATE_UPLOADS = self._validate_uploads
+        relay.GENERATE_THUMBGRID = self._thumbgrid
+        relay.UPLOAD_MANIFEST = self._manifest
+        relay.validate_container = self._real_container
+        relay.validate_zmbc = self._real_zmbc
+
+    def _status(self, fn):
+        try:
+            fn()
+        except HTTPException as e:
+            return e.status_code
+        return 200
+
+    def _stub_validator(self, ok=True, detail="VALID: demo.mkv — 320x200 AV1 + Opus"):
+        def fake_container(path):
+            self.checked.append(path)
+            self.assertTrue(os.path.exists(path), "the spooled upload is what gets checked")
+            return ok, detail
+
+        def must_not_run(_path):
+            self.fail("a .mkv must go through `container`, not the .zmbc validator")
+
+        relay.validate_container = fake_container
+        relay.validate_zmbc = must_not_run
+
+    def test_an_av1_mkv_is_checked_stored_and_left_out_of_the_catalogue(self):
+        self._stub_validator()
+        stub = StubS3()
+        res = _upload(stub, P + "demo.mkv", body=b"mkv-bytes")
+        self.assertEqual(len(self.checked), 1, "the rendition is validated once")
+        self.assertEqual(
+            stub.puts,
+            [(P + "demo.mkv", "video/x-matroska", "public, max-age=31536000, immutable")],
+            "stored under server headers — and nothing else was written",
+        )
+        self.assertEqual(stub.objects[P + "demo.mkv"], b"mkv-bytes", "bytes relayed verbatim")
+        self.assertNotIn("grant", res, "phase A grants nothing: no thumbgrid can be attached")
+
+    def test_an_mkv_that_fails_the_av1_check_is_rejected(self):
+        self._stub_validator(
+            ok=False,
+            detail="video track codec is 'V_MPEG4/ISO/AVC', expected 'V_AV1' (AV1)",
+        )
+        stub = StubS3()
+        status = self._status(lambda: _upload(stub, P + "h264.mkv", body=b"mkv-bytes"))
+        self.assertEqual(status, 422)
+        self.assertEqual(stub.puts, [], "a rejected rendition never reaches the bucket")
+
+    def test_an_existing_mkv_is_never_overwritten(self):
+        self._stub_validator()
+        stub = StubS3(existing=[P + "demo.mkv"])
+        self.assertEqual(
+            self._status(lambda: _upload(stub, P + "demo.mkv", body=b"mkv-bytes")), 409
+        )
+
+    def test_the_container_subcommand_is_what_the_relay_runs(self):
+        calls = []
+
+        class Proc:
+            returncode = 0
+            stdout = "VALID: demo.mkv — 320x200 V_AV1, A_OPUS, 12.0s"
+            stderr = ""
+
+        def fake_run(argv, **kwargs):
+            calls.append(argv)
+            return Proc()
+
+        original = relay.subprocess.run
+        relay.subprocess.run = fake_run
+        try:
+            ok, detail = relay.validate_container("/tmp/x.mkv")
+            self.assertTrue(ok)
+            self.assertIn("V_AV1", detail)
+            self.assertEqual(calls, [[relay.ZMBC_INSPECT_BIN, "container", "/tmp/x.mkv"]])
+            relay.validate_zmbc("/tmp/x.zmbc")
+            self.assertEqual(
+                calls[-1],
+                [relay.ZMBC_INSPECT_BIN, "validate", "/tmp/x.zmbc"],
+                ".zmbc uploads keep their own check",
+            )
+        finally:
+            relay.subprocess.run = original
+
+
 if __name__ == "__main__":
     unittest.main()

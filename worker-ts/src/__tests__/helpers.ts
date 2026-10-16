@@ -155,6 +155,167 @@ export function buildZmbc(spec: ZmbcSpec = {}): Uint8Array {
   ]);
 }
 
+// ── Matroska (`.mkv`) builder ──────────────────────────────────────────────
+//
+// A minimal EBML writer, so the AV1 accept/reject table needs no binary
+// fixtures and no ffmpeg. `testdata/av1/*.mkv` (real ffmpeg output, also read
+// by the Rust suite) covers the other direction: the parser must accept a
+// file a real muxer wrote, not only one this builder wrote.
+
+export interface MkvSpec {
+  docType?: string;
+  /** `V_AV1`, `V_MPEG4/ISO/AVC`, … */
+  videoCodec?: string;
+  audioCodec?: string;
+  width?: number;
+  height?: number;
+  channels?: number;
+  sampleRateHz?: number;
+  timestampScale?: number;
+  /** `Info > Duration` in ticks; `null` omits the element. */
+  durationTicks?: number | null;
+  /** Declare a Segment size other than the real payload length. */
+  segmentSizeOverride?: number;
+  /** Write `Tracks` after `Cluster` (a malformed stream). */
+  clusterBeforeTracks?: boolean;
+  /** Extra `TrackEntry` codec IDs (e.g. a subtitle track). */
+  extraTracks?: { trackType: number; codecId: string }[];
+  /** Omit the video track entirely. */
+  noVideo?: boolean;
+  /** Omit the audio track entirely. */
+  noAudio?: boolean;
+  /** PixelWidth/PixelHeight as written (0 = a geometry-free video track). */
+  widthOverride?: number;
+  heightOverride?: number;
+}
+
+/** EBML size prefix (1–8 bytes, marker bit included). */
+function vintSize(n: number): Uint8Array {
+  for (let len = 1; len <= 8; len++) {
+    const bits = 7 * len;
+    if (n < 2 ** bits) {
+      const value = BigInt(n) | (1n << BigInt(bits));
+      const out = new Uint8Array(len);
+      for (let i = len - 1; i >= 0; i--) {
+        out[i] = Number(value >> BigInt(8 * (len - 1 - i))) & 0xff;
+      }
+      return out;
+    }
+  }
+  throw new Error(`size ${n} does not fit an EBML vint`);
+}
+
+function bigEndian(value: number, bytes: number): Uint8Array {
+  const out = new Uint8Array(bytes);
+  for (let i = bytes - 1; i >= 0; i--) {
+    out[i] = value % 256;
+    value = Math.floor(value / 256);
+  }
+  return out;
+}
+
+function mkvElem(id: number[], payload: Uint8Array): Uint8Array {
+  return concat([new Uint8Array(id), vintSize(payload.length), payload]);
+}
+
+const idBytes = (id: number): number[] => {
+  const out: number[] = [];
+  for (let shift = 24; shift >= 0; shift -= 8) {
+    const b = (id >>> shift) & 0xff;
+    if (out.length || b) out.push(b);
+  }
+  return out.length ? out : [0];
+};
+
+const mkvUint = (id: number, value: number, bytes = 4) => mkvElem(idBytes(id), bigEndian(value, bytes));
+const mkvStr = (id: number, value: string) => mkvElem(idBytes(id), te.encode(value));
+function mkvFloat(id: number, value: number): Uint8Array {
+  const buf = new Uint8Array(8);
+  new DataView(buf.buffer).setFloat64(0, value, false);
+  return mkvElem(idBytes(id), buf);
+}
+
+/**
+ * Build a Matroska file the checker should accept, unless a spec field asks
+ * for one specific defect. Mirrors the Rust `Fixture` builder in
+ * `crates/zmbc-inspect/src/container.rs`.
+ */
+export function buildMkv(spec: MkvSpec = {}): Uint8Array {
+  const {
+    docType = 'matroska',
+    videoCodec = 'V_AV1',
+    audioCodec = 'A_OPUS',
+    width = 320,
+    height = 240,
+    channels = 2,
+    sampleRateHz = 48000,
+    timestampScale = 1_000_000,
+    durationTicks = 1000,
+    segmentSizeOverride,
+    clusterBeforeTracks = false,
+    extraTracks = [],
+    noVideo = false,
+    noAudio = false,
+    widthOverride,
+    heightOverride,
+  } = spec;
+
+  const header = mkvElem(idBytes(0x1a45dfa3), concat([
+    mkvUint(0x4286, 1, 1), // EBMLVersion
+    mkvUint(0x42f7, 1, 1), // EBMLReadVersion
+    mkvStr(0x4282, docType), // DocType
+    mkvUint(0x4287, 4, 1), // DocTypeVersion
+    mkvUint(0x4285, 2, 1), // DocTypeReadVersion
+  ]));
+
+  const infoPayload: Uint8Array[] = [mkvUint(0x2ad7b1, timestampScale, 4)];
+  if (durationTicks !== null) infoPayload.push(mkvFloat(0x4489, durationTicks));
+  const info = mkvElem(idBytes(0x1549a966), concat(infoPayload));
+
+  const trackEntries: Uint8Array[] = [];
+  if (!noVideo) {
+    trackEntries.push(mkvElem(idBytes(0xae), concat([
+      mkvUint(0x83, 1, 1), // TrackType: video
+      mkvStr(0x86, videoCodec),
+      mkvElem(idBytes(0xe0), concat([
+        mkvUint(0xb0, widthOverride ?? width),
+        mkvUint(0xba, heightOverride ?? height),
+      ])),
+    ])));
+  }
+  if (!noAudio) {
+    trackEntries.push(mkvElem(idBytes(0xae), concat([
+      mkvUint(0x83, 2, 1), // TrackType: audio
+      mkvStr(0x86, audioCodec),
+      mkvElem(idBytes(0xe1), concat([
+        mkvFloat(0xb5, sampleRateHz),
+        mkvUint(0x9f, channels, 1),
+      ])),
+    ])));
+  }
+  for (const extra of extraTracks) {
+    trackEntries.push(mkvElem(idBytes(0xae), concat([
+      mkvUint(0x83, extra.trackType, 1),
+      mkvStr(0x86, extra.codecId),
+    ])));
+  }
+  const tracks = mkvElem(idBytes(0x1654ae6b), concat(trackEntries));
+  const cluster = mkvElem(idBytes(0x1f43b675), new Uint8Array([0, 0, 0, 0]));
+
+  const children = clusterBeforeTracks
+    ? concat([info, cluster, tracks])
+    : concat([info, tracks, cluster]);
+
+  const declaredSize = segmentSizeOverride ?? children.length;
+  const segment = concat([
+    new Uint8Array(idBytes(0x18538067)),
+    vintSize(declaredSize),
+    children,
+  ]);
+
+  return concat([header, segment]);
+}
+
 // ── Fake D1 ────────────────────────────────────────────────────────────────
 
 export type Row = Record<string, unknown>;
@@ -392,8 +553,13 @@ export function jsonRequest(path: string, opts: AuthedRequestOptions = {}): Requ
 }
 
 /** The per-user key namespace presign issues and upload-complete demands. */
-export function keyFor(userId: string, stem = 'clip', hash = 'a1b2c3'): string {
-  return `lowres-stream/u/${userId}/${hash}-${stem}.zmbc`;
+export function keyFor(
+  userId: string,
+  stem = 'clip',
+  hash = 'a1b2c3',
+  extension: '.zmbc' | '.mkv' = '.zmbc'
+): string {
+  return `lowres-stream/u/${userId}/${hash}-${stem}${extension}`;
 }
 
 /** A row as `pending_uploads` stores it. */

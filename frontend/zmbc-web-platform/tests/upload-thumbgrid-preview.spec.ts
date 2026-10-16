@@ -37,7 +37,7 @@ test.describe("upload thumbgrid preview (real AVIF from the encode worker)", () 
 
     // Wait for the encoder WASM to be ready.
     await expect(page.locator("#upload-status")).toContainText(
-      "Drop a .zmbc or .avi file to begin",
+      "Drop a .zmbc, .avi or .mkv file to begin",
       { timeout: 30_000 },
     );
 

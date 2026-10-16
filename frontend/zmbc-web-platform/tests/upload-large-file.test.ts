@@ -184,9 +184,14 @@ describe("dropping an oversized .avi", () => {
   });
 });
 
-describe("unsupported types", () => {
-  it("rejects a non-zmbc/avi extension without reading it", async () => {
-    const file = hugeFile("clip.mkv", new Uint8Array([0]), THREE_GB);
+describe("an AV1 + Opus .mkv rendition", () => {
+  // Phase A: the container / codec / geometry checks belong to the server, so
+  // the page must not read the file at all — a multi-gigabyte rendition has to
+  // stream straight to the server, exactly like a `.zmbc`.
+  const mkv = () => hugeFile("capture.mkv", new Uint8Array([0x1a, 0x45, 0xdf, 0xa3]), THREE_GB);
+
+  it("accepts it without reading a single byte", async () => {
+    const file = mkv();
     const arrayBuffer = vi.spyOn(file, "arrayBuffer");
     const slice = vi.spyOn(file, "slice");
 
@@ -194,8 +199,56 @@ describe("unsupported types", () => {
 
     expect(arrayBuffer).not.toHaveBeenCalled();
     expect(slice).not.toHaveBeenCalled();
-    expect(container.querySelector("#upload-status")!.textContent).toContain(
-      "Unsupported file type",
+    const status = container.querySelector("#upload-status")!;
+    expect(status.textContent).toContain("AV1 + Opus MKV");
+    expect(status.className).toContain("ready");
+  });
+
+  it("offers the upload, with no transcode and no .zmbc to download", async () => {
+    await drop(container, mkv());
+
+    expect((container.querySelector("#upload-start-btn") as HTMLButtonElement).hidden).toBe(false);
+    expect((container.querySelector("#upload-transcode-btn") as HTMLButtonElement).hidden).toBe(true);
+    expect((container.querySelector("#upload-save-btn") as HTMLButtonElement).hidden).toBe(true);
+  });
+
+  it("says what will happen to it (stored and checked, not in the library yet)", async () => {
+    await drop(container, mkv());
+
+    const note = container.querySelector("#upload-mkv-note") as HTMLElement;
+    expect(note.hidden).toBe(false);
+    expect(note.textContent).toContain("will not appear in the library yet");
+    expect(note.textContent).toContain("AV1");
+  });
+
+  it("is what the file picker offers, and shows no .zmbc-only detail", async () => {
+    await drop(container, mkv());
+
+    expect(container.querySelector("#upload-file-input")!.getAttribute("accept")).toBe(
+      ".zmbc,.avi,.mkv",
     );
+    const grid = container.querySelector("#upload-file-info-grid")!.textContent || "";
+    expect(grid).toContain("Matroska");
+    expect(grid).toContain("Read by the server");
+    expect(grid).not.toContain("Pixel Format"); // that is a .zmbc header field
+  });
+});
+
+describe("unsupported types", () => {
+  it("rejects any other extension without reading it", async () => {
+    for (const name of ["clip.mov", "clip.webm", "clip.mp4", "clip"]) {
+      const file = hugeFile(name, new Uint8Array([0]), THREE_GB);
+      const arrayBuffer = vi.spyOn(file, "arrayBuffer");
+      const slice = vi.spyOn(file, "slice");
+
+      await drop(container, file);
+
+      expect(arrayBuffer, name).not.toHaveBeenCalled();
+      expect(slice, name).not.toHaveBeenCalled();
+      expect(container.querySelector("#upload-status")!.textContent, name).toContain(
+        "Unsupported file type",
+      );
+      vi.restoreAllMocks();
+    }
   });
 });

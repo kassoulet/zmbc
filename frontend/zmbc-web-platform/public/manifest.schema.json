@@ -38,6 +38,11 @@
             "type": "string",
             "description": "Stable unique video id (title slug + 4-hex url hash), used as the #/watch?id= route key so links survive file renames."
           },
+          "mediaType": {
+            "type": "string",
+            "enum": ["zmbc", "av1_mkv"],
+            "description": "Container/media kind of the object: \"zmbc\" (the lossless ZMBV container; the default when absent) or \"av1_mkv\" (an AV1 + Opus Matroska rendition). Mirrors the catalog's `media_type` column (D1 migration 0009). Only \"zmbc\" is listed today — an AV1 rendition is stored uncatalogued until it can play."
+          },
           "title": {
             "type": "string",
             "description": "Display title for the capture."

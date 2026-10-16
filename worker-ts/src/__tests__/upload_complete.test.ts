@@ -13,6 +13,10 @@
 // The `.zmbc` bytes are real containers built by `buildZmbc`, so the container
 // parser runs for real rather than being stubbed — including its CRC-32C
 // integrity checks, which are asserted against an independent bitwise oracle.
+//
+// The AV1 half is the mirror image: an `.mkv` rendition is checked
+// (`checkAv1Matroska`) and published, and must produce NO catalog row, no
+// thumbnail and no batch — a card that cannot play is worse than no card.
 
 import { describe, it, expect, beforeEach } from 'vitest';
 import { uploadComplete, makeMediaId, MEDIA_CACHE_CONTROL } from '../upload_complete';
@@ -28,6 +32,7 @@ import {
   TEST_ORIGIN,
   USER_A,
   USER_B,
+  buildMkv,
   buildZmbc,
   crc32c,
   crc32c_check_value,
@@ -238,11 +243,15 @@ describe('key must match a pending grant', () => {
     }
   });
 
-  it('rejects a non-.zmbc key', async () => {
-    const key = `lowres-stream/u/${USER_A}/manifest.json`;
-    const { env } = setup({ routes: happyRoutes(), objects: objectsFor(key) });
-    const { res } = await complete(env, { key, title: 'x' });
-    expect(res.status).toBe(403);
+  it('rejects a key that is neither .zmbc nor .mkv', async () => {
+    for (const key of [
+      `lowres-stream/u/${USER_A}/manifest.json`,
+      `lowres-stream/u/${USER_A}/clip.avi`,
+    ]) {
+      const { env } = setup({ routes: happyRoutes(), objects: objectsFor(key) });
+      const { res } = await complete(env, { key, title: 'x' });
+      expect(res.status, key).toBe(403);
+    }
   });
 });
 
@@ -287,6 +296,17 @@ describe('moderation tombstone blocks re-upload', () => {
     const { env } = setup({ routes: happyRoutes(), objects: objectsFor(key) });
     const { res } = await complete(env, { key, title: 'fine' });
     expect(res.status).toBe(200);
+  });
+
+  it('blocks a tombstoned AV1 rendition too', async () => {
+    const mkv = keyFor(USER_A, 'clip', 'a1b2c3', '.mkv');
+    const { env, bucket } = setup({
+      routes: [{ match: SQL.tombstoneCheck, rows: [{ '1': 1 }] }, ...happyRoutes()],
+      objects: objectsFor(mkv, buildMkv()),
+    });
+    const { res } = await complete(env, { key: mkv, title: 'banned' });
+    expect(res.status).toBe(403);
+    expect(bucket.reads).toEqual([]);
   });
 });
 
@@ -461,6 +481,183 @@ describe('validation reads the file, not the request', () => {
   });
 });
 
+// ── AV1 `.mkv` rendition (checked and stored, never catalogued) ────────────
+//
+// The phase-A contract: an accepted rendition is published as
+// `video/x-matroska`, its grant is consumed, and it stops there — no catalog
+// row, no catalog_meta row, no thumbgrid, no manifest entry, so browse cannot
+// offer a card that does not play.
+
+describe('AV1 rendition', () => {
+  const key = keyFor(USER_A, 'clip', 'a1b2c3', '.mkv');
+
+  it('publishes a valid AV1 + Opus MKV without cataloguing it', async () => {
+    const { env, d1, bucket } = setup({
+      routes: happyRoutes(),
+      objects: objectsFor(key, buildMkv()),
+    });
+    const puts = new Map<string, unknown>();
+    const put = bucket.put.bind(bucket);
+    bucket.put = (k, b, o) => (puts.set(k, o), put(k, b, o));
+
+    const { res, json } = await complete(env, { key, title: 'rendition' });
+
+    expect(res.status).toBe(200);
+    expect(json).toMatchObject({
+      key,
+      validated: true,
+      catalogued: false,
+      container: 'matroska',
+      video_codec: 'V_AV1',
+      audio_codec: 'A_OPUS',
+      width: 320,
+      height: 240,
+      duration_ms: 1000,
+    });
+    // Published as Matroska, with the media Cache-Control, and the staging
+    // copy removed.
+    expect(puts.get(key)).toMatchObject({
+      httpMetadata: { contentType: 'video/x-matroska', cacheControl: MEDIA_CACHE_CONTROL },
+    });
+    expect(bucket.objects.has(stagingKey(key, 'lowres-stream/'))).toBe(false);
+
+    // The grant is consumed …
+    const consume = d1.executed.find((s) => SQL.pendingConsume.test(s.sql));
+    expect(consume?.params).toEqual([key]);
+    // … and nothing else is written: no batch, no catalog row, no meta row.
+    expect(d1.batches).toEqual([]);
+    expect(d1.executed.some((s) => SQL.catalogInsert.test(s.sql))).toBe(false);
+    expect(d1.executed.some((s) => SQL.catalogMetaInsert.test(s.sql))).toBe(false);
+  });
+
+  it('never runs the ownership or duplicate-content queries', async () => {
+    // Both exist to protect an existing catalog row; an uncatalogued rendition
+    // has none, and the key already proves ownership through its grant.
+    const { env, d1 } = setup({ routes: happyRoutes(), objects: objectsFor(key, buildMkv()) });
+    const { res } = await complete(env, { key, title: 'rendition' });
+    expect(res.status).toBe(200);
+    expect(d1.executed.some((s) => SQL.catalogOwner.test(s.sql))).toBe(false);
+    expect(d1.executed.some((s) => SQL.catalogDuplicate.test(s.sql))).toBe(false);
+  });
+
+  it('renders the uploader request fields inert', async () => {
+    const { env, d1 } = setup({ routes: happyRoutes(), objects: objectsFor(key, buildMkv()) });
+    await complete(env, {
+      key,
+      title: 'rendition',
+      visibility: 'private',
+      thumbnail_gop: 5,
+      tags: ['x'],
+    });
+    // No meta row at all: the request's metadata has nowhere to land.
+    expect(d1.executed.some((s) => SQL.catalogMetaInsert.test(s.sql))).toBe(false);
+  });
+
+  it('rejects an MKV whose video track is not AV1, and deletes the upload', async () => {
+    const { env, bucket } = setup({
+      routes: happyRoutes(),
+      objects: objectsFor(key, buildMkv({ videoCodec: 'V_MPEG4/ISO/AVC' })),
+    });
+    const { res, json } = await complete(env, { key, title: 'h264' });
+    expect(res.status).toBe(422);
+    expect(json.error).toBe('invalid .mkv');
+    expect(json.reason).toContain('V_MPEG4/ISO/AVC');
+    expect(json.reason).toContain('V_AV1');
+    expect(bucket.objects.size).toBe(0);
+  });
+
+  it('rejects an MKV with no Opus audio track', async () => {
+    const { env } = setup({
+      routes: happyRoutes(),
+      objects: objectsFor(key, buildMkv({ noAudio: true })),
+    });
+    const { res, json } = await complete(env, { key, title: 'silent' });
+    expect(res.status).toBe(422);
+    expect(json.reason).toContain('no audio track');
+    expect(json.reason).toContain('Opus');
+  });
+
+  it('rejects a non-Matroska file sent under an .mkv name', async () => {
+    // A `.zmbc` renamed to `.mkv` must not pass the container check.
+    const { env, bucket } = setup({
+      routes: happyRoutes(),
+      objects: objectsFor(key, buildZmbc()),
+    });
+    const { res, json } = await complete(env, { key, title: 'wrong container' });
+    expect(res.status).toBe(422);
+    expect(json.reason).toContain('not a Matroska file');
+    expect(bucket.objects.size).toBe(0);
+  });
+
+  it('does not consume the grant when the rendition is rejected', async () => {
+    const { env, d1 } = setup({
+      routes: happyRoutes(),
+      objects: objectsFor(key, buildMkv({ docType: 'notmatroska' })),
+    });
+    const { res } = await complete(env, { key, title: 'bad doctype' });
+    expect(res.status).toBe(422);
+    expect(d1.executed.some((s) => SQL.pendingConsume.test(s.sql))).toBe(false);
+  });
+
+  it('413s for a rendition over the upload cap, and deletes it', async () => {
+    const { env, bucket } = setup({ routes: happyRoutes(), objects: objectsFor(key, buildMkv()) });
+    bucket.get = async () => ({
+      size: MAX_UPLOAD_BYTES + 1,
+      httpEtag: 'etag-big',
+      arrayBuffer: async () => new ArrayBuffer(0),
+    });
+    const { res, json } = await complete(env, { key, title: 'huge' });
+    expect(res.status).toBe(413);
+    expect(json.max).toBe(MAX_UPLOAD_BYTES);
+    expect(bucket.objects.size).toBe(0);
+  });
+
+  it('409s when the object changes between the check and the publish', async () => {
+    // A second PUT after the check must fail the etag precondition rather than
+    // publish bytes the checker never saw (R2 returns no body in that case).
+    const { env, bucket } = setup({ routes: happyRoutes(), objects: objectsFor(key, buildMkv()) });
+    const realGet = bucket.get.bind(bucket);
+    bucket.get = async (k: string, opts?: { onlyIf?: { etagMatches?: string } }) => {
+      if (opts?.onlyIf) return { size: 10, etag: 'etag-changed', httpEtag: 'etag-changed' };
+      return realGet(k, opts);
+    };
+    const { res, json } = await complete(env, { key, title: 'raced' });
+    expect(res.status).toBe(409);
+    expect(json.error).toContain('upload changed during validation');
+    expect(bucket.objects.has(stagingKey(key, 'lowres-stream/'))).toBe(false);
+  });
+
+  it('reads only the head of a rendition', async () => {
+    const { env, bucket } = setup({ routes: happyRoutes(), objects: objectsFor(key, buildMkv()) });
+    const realGet = bucket.get.bind(bucket);
+    const ranges: unknown[] = [];
+    bucket.get = async (k: string, opts?: { range?: { offset?: number; length?: number } }) => {
+      ranges.push(opts?.range);
+      return realGet(k, opts);
+    };
+    const { res } = await complete(env, { key, title: 'head only' });
+    expect(res.status).toBe(200);
+    expect(ranges[0]).toEqual({ offset: 0, length: expect.any(Number) });
+    expect((ranges[0] as { length: number }).length).toBeLessThanOrEqual(4 * 1024 * 1024);
+  });
+
+  it('requires the .mkv key to be the caller’s own grant', async () => {
+    const foreign = keyFor(USER_A, 'clip', 'a1b2c3', '.mkv');
+    const { env } = setup({ routes: happyRoutes(), objects: objectsFor(foreign, buildMkv()) });
+    const { res, json } = await complete(env, { key: foreign, title: 'stolen' }, tokenB);
+    expect(res.status).toBe(403);
+    expect(json.error).toBe('key not granted to this user');
+  });
+
+  it('rejects traversal in an .mkv key', async () => {
+    const evil = `lowres-stream/u/${USER_A}/../other/evil.mkv`;
+    const { env } = setup({ routes: happyRoutes(), objects: objectsFor(evil, buildMkv()) });
+    const { res, json } = await complete(env, { key: evil, title: 'x' });
+    expect(res.status).toBe(403);
+    expect(json.error).toBe('key not granted to this user');
+  });
+});
+
 // ── R2 + atomic write ──────────────────────────────────────────────────────
 
 describe('upload-complete object handling', () => {
@@ -534,6 +731,18 @@ describe('upload-complete object handling', () => {
     expect(json.error).toBe('catalog write failed');
     // The batch was attempted but nothing was catalogued.
     expect(d1.batches).toHaveLength(1);
+  });
+
+  it('records the media type on the catalog row', async () => {
+    const { env, d1 } = setup({ routes: happyRoutes(), objects: objectsFor(key) });
+    await complete(env, { key, title: 'typed' });
+    const insert = d1.batches[0].find((s) => SQL.catalogInsert.test(s.sql)) as ExecutedStatement;
+    // `media_type` is the durable counterpart of the response's `catalogued`:
+    // a `.zmbc` row can never be read as something the player must not open.
+    expect(insert.sql).toContain('media_type');
+    expect(insert.sql).toContain("'zmbc'");
+    // A literal, not a bind: the client cannot choose it.
+    expect(insert.params).toHaveLength(9);
   });
 
   it('derives the thumbnail key from the granted key, not the request', async () => {

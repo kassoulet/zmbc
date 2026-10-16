@@ -73,10 +73,23 @@ const AVI_MAX_BYTES = 2 * 1024 * 1024 * 1024;
 
 // ── Types ──────────────────────────────────────────────────────────────
 
+/**
+ * What `upload-complete` reports back for an AV1 `.mkv` rendition.
+ *
+ * Phase A: the object is checked and stored, and deliberately NOT catalogued
+ * (`catalogued: false`), so nothing on this page may link to watch/studio.
+ */
+interface Av1RenditionInfo {
+  width: number;
+  height: number;
+  duration_ms: number;
+  catalogued: boolean;
+}
+
 interface UploadState {
   file: File | null;
   bytes: Uint8Array | null;
-  fileType: "zmbc" | "avi" | null;
+  fileType: "zmbc" | "avi" | "mkv" | null;
   header: HeaderInfo | null;
   frameCount: number;
   uploading: boolean;
@@ -107,6 +120,9 @@ interface UploadState {
   /** Grant returned by the relay for the `.zmbc` just uploaded; required
    *  to replace that video's thumbgrid (the relay refuses it otherwise). */
   uploadGrant: string;
+  /** Set once an AV1 `.mkv` rendition has been accepted (phase A: stored and
+   *  checked, but not in the catalog yet — see `showResult`). */
+  mkvInfo: Av1RenditionInfo | null;
   worker: Worker | null;
   /** Compression mode: 0 = zlib, 1 = zstd. */
   compressionMode: number;
@@ -165,6 +181,7 @@ const DEFAULT_STATE: UploadState = {
   posterAvif: null,
   thumbgridPreviewUrl: null,
   uploadGrant: "",
+  mkvInfo: null,
   worker: null,
   compressionMode: 1,
   zstdLevel: 1,
@@ -407,8 +424,11 @@ export async function renderUpload(container: HTMLElement): Promise<void> {
     state.result = "idle";
     state.progress = 0;
     state.mediaUrl = null;
+    state.mkvInfo = null;
+    const mkvNote = document.getElementById("upload-mkv-note");
+    if (mkvNote) mkvNote.hidden = true;
     updateUI();
-    statusEl.textContent = "Drop a .zmbc or .avi file to begin";
+    statusEl.textContent = "Drop a .zmbc, .avi or .mkv file to begin";
     document.getElementById("upload-progress-section")!.hidden = true;
     document.getElementById("upload-result-section")!.hidden = true;
     // Also hide transcode result and meta section
@@ -453,11 +473,11 @@ export async function renderUpload(container: HTMLElement): Promise<void> {
     encoderNotice.style.margin = "12px 0 0";
     encoderNotice.innerHTML =
       "⚠ AVI-to-ZMBC transcoding is not available (encoder WASM not loaded). " +
-      "You can still upload .zmbc files.";
+      "You can still upload .zmbc and .mkv files.";
     document.getElementById("upload-content")!.appendChild(encoderNotice);
   }
 
-  statusEl.textContent = "Drop a .zmbc or .avi file to begin";
+  statusEl.textContent = "Drop a .zmbc, .avi or .mkv file to begin";
 }
 
 // ── Template ───────────────────────────────────────────────────────────
@@ -483,7 +503,8 @@ const TEMPLATE = `
     </div>
 
     <div class="upload-tagline">
-      Upload your .zmbc or .avi captures to lowres.stream.
+      Upload your .zmbc or .avi captures to lowres.stream, or an AV1 + Opus
+      .mkv rendition of one that is too large to store losslessly.
     </div>
 
     <!-- ── Drop Zone ── -->
@@ -497,15 +518,24 @@ const TEMPLATE = `
             <path d="M10 38h28" stroke-width="2"/>
           </svg>
         </div>
-        <p class="upload-drop-text">Drop a .zmbc or .avi file here</p>
+        <p class="upload-drop-text">Drop a .zmbc, .avi or .mkv file here</p>
         <p class="upload-drop-hint">or click to browse</p>
-        <p class="upload-drop-types">Supported: .zmbc &amp; .avi — <span class="avi-note">AVI files are transcoded to .zmbc</span></p>
-        <input type="file" id="upload-file-input" accept=".zmbc,.avi" class="file-input"
-               aria-label="Choose a .zmbc or .avi file to upload" />
+        <p class="upload-drop-types">Supported: .zmbc, .avi &amp; .mkv — <span class="avi-note">AVI files are transcoded to .zmbc; MKV uploads must be AV1 + Opus</span></p>
+        <input type="file" id="upload-file-input" accept=".zmbc,.avi,.mkv" class="file-input"
+               aria-label="Choose a .zmbc, .avi or .mkv file to upload" />
       </div>
     </div>
 
     <div id="upload-status" class="upload-status">Ready</div>
+
+    <!-- Phase A: an AV1 .mkv is checked + stored, not yet catalogued. -->
+    <div id="upload-mkv-note" class="upload-mkv-note" hidden>
+      <!-- Phase A copy — see handleMkvFile / showResult. -->
+      <strong>AV1 + Opus MKV.</strong> The server checks the container, the video
+      codec and the audio track before storing it. Playback support is still
+      being built, so the video will not appear in the library yet — you will
+      get a confirmation once it has been accepted.
+    </div>
 
     <!-- ── Settings Panel (AVI transcode) ── -->
     <div id="upload-avi-settings" class="upload-avi-settings" hidden>
@@ -834,8 +864,9 @@ async function handleFile(file: File): Promise<void> {
   const ext = file.name.split(".").pop()?.toLowerCase() || "";
 
   // Reject unsupported file types
-  if (ext !== "zmbc" && ext !== "avi") {
-    statusEl.textContent = `Unsupported file type: .${ext} — only .zmbc and .avi files are accepted.`;
+  if (ext !== "zmbc" && ext !== "avi" && ext !== "mkv") {
+    statusEl.textContent =
+      `Unsupported file type: .${ext} — only .zmbc, .avi and .mkv files are accepted.`;
     statusEl.className = "upload-status error";
     return;
   }
@@ -843,9 +874,15 @@ async function handleFile(file: File): Promise<void> {
   state.file = file;
   state.result = "idle";
   state.progress = 0;
+  state.mkvInfo = null;
 
   if (ext === "avi") {
     await handleAviFile(file);
+    return;
+  }
+
+  if (ext === "mkv") {
+    await handleMkvFile(file);
     return;
   }
 
@@ -895,6 +932,36 @@ async function handleFile(file: File): Promise<void> {
     statusEl.textContent = `Error reading file: ${e.message}`;
     statusEl.className = "upload-status error";
   }
+}
+
+// ── AV1 MKV Handling ───────────────────────────────────────────────────
+
+/**
+ * An MKV with AV1 video + Opus audio: the rendition for a capture too large
+ * or too noisy for the lossless `.zmbc` budget.
+ *
+ * Nothing is read in the browser: the container, codec and geometry checks
+ * belong to the server (`zmbc-inspect container` on the relay, a bounded EBML
+ * walk in the Worker), and the upload body streams straight off the `File`.
+ * The page only has to say what the file is and what will happen to it —
+ * stored and checked, but not catalogued yet.
+ */
+async function handleMkvFile(file: File): Promise<void> {
+  state.fileType = "mkv";
+  state.bytes = null;
+  state.header = null;
+  state.frameCount = 0;
+  state.mkvInfo = null;
+
+  const statusEl = document.getElementById("upload-status")!;
+  statusEl.textContent = `Ready to upload: ${file.name} — AV1 + Opus MKV, checked by the server`;
+  statusEl.className = "upload-status ready";
+
+  updateFileInfo();
+  updateAviSettings(false);
+  const note = document.getElementById("upload-mkv-note");
+  if (note) note.hidden = false;
+  updateUI();
 }
 
 // ── AVI File Handling ──────────────────────────────────────────────────
@@ -1288,6 +1355,11 @@ function updateFileInfo(): void {
   const h = state.header;
   const rows: { label: string; value: string }[] = [];
 
+  if (state.fileType === "mkv") {
+    rows.push({ label: "Format", value: "Matroska — AV1 video + Opus audio" });
+    rows.push({ label: "Geometry & duration", value: "Read by the server" });
+  }
+
   if (h) {
     rows.push({ label: "Resolution", value: `${h.width} × ${h.height}` });
     rows.push({ label: "Frames", value: state.frameCount.toLocaleString() });
@@ -1673,11 +1745,51 @@ interface PresignGrant {
 }
 
 /**
+ * Worker upload of an AV1 `.mkv` rendition: presign → PUT the file as it is →
+ * upload-complete, which re-checks the container and stores it.
+ *
+ * No META chunk is stamped (that writes into a `.zmbc`'s own chunk layout and
+ * would corrupt a Matroska file), and no thumbgrid, poster or `.meta.json`
+ * follows it: the Worker deliberately leaves a rendition out of the catalog,
+ * so there is nothing for those sidecars to attach to (`thumbgrid_key` comes
+ * back empty for exactly this reason).
+ */
+async function uploadMkvViaWorker(api: string): Promise<void> {
+  const file = state.file!;
+  const title = buildMetaPayload().title || file.name.replace(/\.mkv$/i, "").replace(/[-_]+/g, " ").trim() || "Untitled";
+
+  updateProgress(0.05, "Requesting upload token…");
+  const grant = await workerPost<PresignGrant>(`${api}/api/presign-upload`, {
+    filename: sanitizeFilename(file.name),
+    file_size: file.size,
+    content_type: "video/x-matroska",
+  });
+  dbg(`[upload] Worker presign granted ${grant.key} (AV1 MKV rendition)`);
+
+  await putPresigned(grant.url, grant.headers, file, (f) => {
+    const pct = 0.05 + f * 0.85; // 5%–90%
+    updateProgress(pct, `Uploading AV1 MKV… ${Math.round(pct * 100)}%`);
+  });
+
+  updateProgress(0.95, "Checking the container…");
+  const result = await workerPost<Av1RenditionInfo & { key: string }>(
+    `${api}/api/upload-complete`,
+    { key: grant.key, title },
+  );
+  state.mkvInfo = result;
+  state.mediaUrl = null; // no catalog row yet, so no watch/studio link
+  updateProgress(1.0, "Done!");
+  showNotification(`✅ AV1 rendition accepted — ${file.name} checked and stored`);
+}
+
+/**
  * Worker upload: presign → PUT the .zmbc to R2 → PUT the client thumbgrid
  * (needs the still-pending grant) → upload-complete, which validates the
  * object server-side and writes the catalog row from the form metadata.
  */
 async function uploadViaWorker(api: string): Promise<void> {
+  if (state.fileType === "mkv") return uploadMkvViaWorker(api);
+
   const clientThumbgrid: Promise<Blob | null> = state.thumbgridAvif
     ? Promise.resolve(state.thumbgridAvif)
     : renderThumbgridForUpload().catch(() => null);
@@ -1789,12 +1901,18 @@ async function uploadToS3(): Promise<void> {
   // it settles the band reflects whether the client grid will overwrite
   // the relay's (no server-side render to wait for) or the relay still has
   // to render its own.
-  const clientThumbgrid: Promise<Blob | null> = state.thumbgridAvif
-    ? (dbg(
-        `[upload] Thumbgrid: already rendered during the transcode (${(state.thumbgridAvif.size / 1024).toFixed(0)} KB AVIF) — uploading it alongside the .zmbc; the relay skips its own render`,
-      ),
-      Promise.resolve(state.thumbgridAvif))
-    : renderThumbgridForUpload().catch(() => null);
+  // An AV1 `.mkv` has no client-side grid to render (the page never decodes
+  // it) and gets no sidecars: the relay stores it validated and uncatalogued,
+  // so nothing here may attach a grid or a `.meta.json` to it.
+  const isMkv = state.fileType === "mkv";
+  const clientThumbgrid: Promise<Blob | null> = isMkv
+    ? Promise.resolve(null)
+    : state.thumbgridAvif
+      ? (dbg(
+          `[upload] Thumbgrid: already rendered during the transcode (${(state.thumbgridAvif.size / 1024).toFixed(0)} KB AVIF) — uploading it alongside the .zmbc; the relay skips its own render`,
+        ),
+        Promise.resolve(state.thumbgridAvif))
+      : renderThumbgridForUpload().catch(() => null);
 
   // Stamp the "META" chunk from the metadata form into the .zmbc body.
   // `withMetaChunk` is lazy Blob composition (head parse + tail scan + Blob
@@ -1802,7 +1920,11 @@ async function uploadToS3(): Promise<void> {
   // guarantee holds. With an empty form (no entries) the original bytes go
   // up unchanged; the .meta.json sidecar is still uploaded afterwards for
   // sidecar consumers (uploadMetaSidecar below).
-  const body = await withMetaChunk(state.file!, metaEntriesFromPayload(buildMetaPayload()));
+  // A `.mkv` goes up byte-for-byte: `withMetaChunk` rewrites a `.zmbc`'s own
+  // chunk layout, which would corrupt a Matroska file.
+  const body = isMkv
+    ? state.file!
+    : await withMetaChunk(state.file!, metaEntriesFromPayload(buildMetaPayload()));
 
   const fileName = state.file!.name;
   const fileSize = body.size;
@@ -1852,7 +1974,8 @@ async function uploadToS3(): Promise<void> {
     throw e;
   }
 
-  updateProgress(0.05, "Uploading .zmbc…");
+  const kindLabel = isMkv ? "AV1 MKV" : ".zmbc";
+  updateProgress(0.05, `Uploading ${kindLabel}…`);
   dbg("[upload] Starting XHR upload…");
 
   // 2. Upload via XMLHttpRequest for progress tracking
@@ -1907,7 +2030,7 @@ async function uploadToS3(): Promise<void> {
       if (e.lengthComputable) {
         // The .zmbc body upload occupies the 0–50% band.
         const pct = 0.05 + (e.loaded / e.total) * 0.45; // 5%–50%
-        updateProgress(pct, `Uploading .zmbc… ${Math.round(pct * 100)}%`);
+        updateProgress(pct, `Uploading ${kindLabel}… ${Math.round(pct * 100)}%`);
         // Log at ~12% / 24% / 36% / 48% milestones
         const milestone = Math.round(pct * 100);
         if (milestone >= lastLoggedPct + 12) {
@@ -2053,6 +2176,14 @@ async function uploadToS3(): Promise<void> {
   // `<stem>-thumbgrid.avif` key the relay writes during the .zmbc POST, so
   // the higher-quality client grid wins. Best-effort: the server's grid
   // stands if this fails or no grid was generated (no-AVIF browsers).
+  if (isMkv) {
+    // Stored and validated, nothing else — see `handleMkvFile`.
+    state.mkvInfo = { width: 0, height: 0, duration_ms: 0, catalogued: false };
+    updateProgress(1.0, "Done!");
+    showNotification(`✅ AV1 rendition accepted — ${state.file!.name} checked and stored`);
+    return;
+  }
+
   updateProgress(0.92, "Uploading thumbnails…");
   const clientGrid = await clientThumbgrid;
   if (clientGrid) {
@@ -2151,7 +2282,26 @@ function showResult(success: boolean): void {
     progressSection.hidden = true;
     resultSection.hidden = false;
 
-    if (success) {
+    if (success && state.fileType === "mkv") {
+      // Phase A: accepted and stored, deliberately not catalogued — so there
+      // is no watch page or studio form to link to yet.
+      const info = state.mkvInfo;
+      const dimensions = info && info.width ? `${info.width}×${info.height}` : "its declared geometry";
+      const seconds = info && info.duration_ms ? `, ${(info.duration_ms / 1000).toFixed(1)}s` : "";
+      resultCard.className = "upload-result-card success";
+      resultIcon.textContent = "✓";
+      resultIcon.className = "upload-result-icon success";
+      resultTitle.textContent = "AV1 rendition accepted";
+      resultDetail.innerHTML =
+        `${escapeHtml(state.file?.name || "")} was checked (AV1 video + Opus audio, ` +
+        `${dimensions}${seconds}) and stored on the media server. ` +
+        `Playback support is still being built, so it is not in the library yet.`;
+      resultActions.hidden = false;
+      errorActions.hidden = true;
+      // No catalog row: the watch page and the metadata form would both 404.
+      document.getElementById("upload-open-watch")!.hidden = true;
+      document.getElementById("upload-open-studio")!.hidden = true;
+    } else if (success) {
       resultCard.className = "upload-result-card success";
       resultIcon.textContent = "✓";
       resultIcon.className = "upload-result-icon success";
@@ -2159,6 +2309,9 @@ function showResult(success: boolean): void {
       resultDetail.innerHTML = `${escapeHtml(state.file?.name || "")} uploaded to media server.`;
       resultActions.hidden = false;
       errorActions.hidden = true;
+      // Undo the AV1 branch's link hiding (the same card is reused).
+      document.getElementById("upload-open-watch")!.hidden = false;
+      document.getElementById("upload-open-studio")!.hidden = false;
     } else {
       resultCard.className = "upload-result-card error";
       resultIcon.textContent = "✗";
@@ -2193,8 +2346,11 @@ function updateUI(): void {
   // Show/hide appropriate action buttons based on file type
   const isAvi = state.fileType === "avi";
   const isZmbc = state.fileType === "zmbc";
+  const isMkv = state.fileType === "mkv";
 
-  startBtn.hidden = !isZmbc;
+  // An `.mkv` rendition uploads (start), but there is no encoded `.zmbc` to
+  // download (save) and nothing to transcode in the browser.
+  startBtn.hidden = !(isZmbc || isMkv);
   saveBtn.hidden = !isZmbc;
   transcodeBtn.hidden = !isAvi;
   actions.hidden = state.result === "done";

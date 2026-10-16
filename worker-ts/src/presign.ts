@@ -16,11 +16,12 @@
 //   requires an unexpired matching row, so an upload can only ever be
 //   finalised for the key this endpoint actually granted.
 //
-// The policy allows one content-type (application/octet-stream for .zmbc);
-// thumbgrids and card posters (`kind: 'poster'`) are requested
-// with their own presign call (image/avif).
+// The policy allows exactly one content-type per video extension
+// (`VIDEO_KINDS`: application/octet-stream for `.zmbc`, video/x-matroska for
+// an AV1 `.mkv`); thumbgrids and card posters (`kind: 'poster'`) are
+// requested with their own presign call (image/avif).
 
-import { Env, jsonResponse, sanitizeStem, randomHex, stagingKey, MAX_THUMBGRID_BYTES, MAX_POSTER_BYTES, posterKey, checkUploadRateLimit, PRESIGN_TTL_SECS, COMPLETE_WINDOW_SECS, MAX_UPLOAD_BYTES, MIN_FILE_SIZE } from './utils';
+import { Env, jsonResponse, sanitizeStem, randomHex, stagingKey, MAX_THUMBGRID_BYTES, MAX_POSTER_BYTES, posterKey, checkUploadRateLimit, PRESIGN_TTL_SECS, COMPLETE_WINDOW_SECS, MAX_UPLOAD_BYTES, MIN_FILE_SIZE, VIDEO_KINDS, videoExtension } from './utils';
 import { authenticate, verifyCSRF } from './auth';
 
 interface PresignRequest {
@@ -39,10 +40,15 @@ interface PresignResponse {
   key: string;
   headers: Record<string, string>;
   expires: number;
+  /** Empty for an AV1 rendition — only `.zmbc` gets a thumbgrid. */
   thumbgrid_key: string;
 }
 
-const ALLOWED_EXACT_CONTENT_TYPES = ['application/octet-stream', 'image/avif'];
+/** Video kinds (`VIDEO_KINDS` in utils, so the extension cannot be granted
+ *  a mismatched content type) plus the thumbgrid image type. */
+const ALLOWED_EXACT_CONTENT_TYPES = [
+  ...new Set([...Object.values(VIDEO_KINDS), 'image/avif']),
+];
 
 
 async function hmacSHA256(key: Uint8Array, data: Uint8Array): Promise<Uint8Array> {
@@ -212,7 +218,18 @@ export async function presignUpload(req: Request, env: Env): Promise<Response> {
     return jsonResponse(200, await grant(env, bucket, thumbgridKey, userId, contentType, fileSize));
   }
 
-  const stem = sanitizeStem(String(body.filename || ''));
+  // `.zmbc` (lossless) or `.mkv` (an AV1 + Opus rendition of a capture too
+  // large for it). The extension decides the exact content type the PUT is
+  // signed for — the client cannot upload one under the other's name.
+  const requested = String(body.filename || '');
+  const extension = videoExtension(requested);
+  if (contentType !== VIDEO_KINDS[extension]) {
+    return badRequest(`${extension} uploads must be sent as ${VIDEO_KINDS[extension]}`, {
+      got: contentType,
+    });
+  }
+
+  const stem = sanitizeStem(requested);
   if (!stem) {
     return badRequest('invalid filename');
   }
@@ -224,7 +241,7 @@ export async function presignUpload(req: Request, env: Env): Promise<Response> {
   // would overwrite that video.
   let key = '';
   for (let attempt = 0; attempt < 5 && !key; attempt++) {
-    const candidate = `${prefix}u/${userId}/${randomHex(3)}-${stem}.zmbc`;
+    const candidate = `${prefix}u/${userId}/${randomHex(3)}-${stem}${extension}`;
     const taken = await env.ZMBC_D1
       .prepare(
         'SELECT 1 FROM pending_uploads WHERE key = ?1 UNION ALL SELECT 1 FROM catalog WHERE object_key = ?1'
@@ -237,7 +254,7 @@ export async function presignUpload(req: Request, env: Env): Promise<Response> {
     return jsonResponse(503, { error: 'could not allocate an upload key, retry' });
   }
 
-  return jsonResponse(200, await grant(env, bucket, key, userId, contentType, fileSize, stem));
+  return jsonResponse(200, await grant(env, bucket, key, userId, contentType, fileSize, stem, extension));
 }
 
 /** Sign a presigned PUT for `key`, record the pending_uploads grant, and
@@ -249,7 +266,8 @@ async function grant(
   userId: string,
   contentType: string,
   contentLength: number,
-  stem?: string
+  stem?: string,
+  extension: keyof typeof VIDEO_KINDS = '.zmbc'
 ): Promise<PresignResponse> {
   const secretKey = env.R2_SECRET_ACCESS_KEY || '';
   const accessKey = env.R2_ACCESS_KEY_ID || '';
@@ -288,8 +306,13 @@ async function grant(
       'Content-Type': contentType,
     },
     expires: PRESIGN_TTL_SECS,
-    thumbgrid_key: stem
-      ? `${key.slice(0, -'.zmbc'.length)}-thumbgrid.avif`
-      : `${key.slice(0, -'.avif'.length)}`,
+    // An AV1 rendition is deliberately uncatalogued, so it has no grid to
+    // attach — the client is told so by the empty value instead of being
+    // handed a key that would be refused later.
+    thumbgrid_key: !stem
+      ? `${key.slice(0, -'.avif'.length)}`
+      : extension === '.zmbc'
+        ? `${key.slice(0, -'.zmbc'.length)}-thumbgrid.avif`
+        : '',
   };
 }
