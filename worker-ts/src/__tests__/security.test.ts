@@ -144,10 +144,14 @@ describe('metadata caps', () => {
   it('caps every field, not just the title', () => {
     expect(metadataError({ title: 'x'.repeat(201) })).toBe('invalid title');
     expect(metadataError({ description: 'x'.repeat(5001) })).toBe('invalid description');
+    expect(metadataError({ type: 'x'.repeat(65) })).toBe('invalid type');
+    expect(metadataError({ type_: 'x'.repeat(65) })).toBe('invalid type_');
     expect(metadataError({ tags: Array(33).fill('t') })).toBe('invalid tags');
     expect(metadataError({ title: 'two\r\nlines' })).toBe('invalid title');
     expect(metadataError({ pouet_id: 'NaN' })).toBe('invalid pouet_id');
-    expect(metadataError({ description: 'multi\nline\tok', tags: ['a'], pouet_id: 42 })).toBeNull();
+    expect(metadataError({ pouet_id: true })).toBe('invalid pouet_id');
+    expect(metadataError({ pouet_id: { id: 123 } })).toBe('invalid pouet_id');
+    expect(metadataError({ description: 'multi\nline\tok', tags: ['a'], pouet_id: 42, type: 'demo' })).toBeNull();
   });
 });
 

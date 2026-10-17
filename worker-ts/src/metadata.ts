@@ -16,6 +16,7 @@ const LIST_ITEM_MAX = 64;
 const TEXT: Record<string, number> = {
   title: 200,
   description: 5000,
+  type: 64,
   type_: 64,
   release_date: 32,
   release_party: 200,
@@ -47,6 +48,9 @@ export function metadataError(body: Record<string, unknown>): string | null {
   }
   const pouet = body.pouet_id;
   if (pouet !== undefined && pouet !== null && pouet !== '') {
+    if (typeof pouet === 'boolean' || (typeof pouet === 'object' && pouet !== null)) {
+      return 'invalid pouet_id';
+    }
     const n = Number(pouet);
     if (!Number.isInteger(n) || n <= 0 || Number.isNaN(n)) {
       return 'invalid pouet_id';
