@@ -157,6 +157,24 @@ function fakeVideo(log: VideoLog, opts: { supported?: boolean } = {}): Av1WebCod
   };
 }
 
+/**
+ * The indexed fixture with its `SeekHead` no longer naming `Cues` — the shape
+ * of a rendition muxed without a seek index. The rewrite stays inside the
+ * `SeekHead` (the first few hundred bytes) so the Cues element itself is still
+ * there at the end: a player that ignored the `SeekHead` would still find it.
+ */
+function withoutCues(): Uint8Array {
+  const bytes = fixture("av1-opus-indexed.mkv").slice();
+  const cuesId = [0x1c, 0x53, 0xbb, 0x6b];
+  for (let at = 0; at < 256; at++) {
+    if (cuesId.every((byte, k) => bytes[at + k] === byte)) {
+      bytes[at + 3] = 0x6a; // Cues → an id no walker cares about
+      return bytes;
+    }
+  }
+  throw new Error("fixture has no Cues entry in its SeekHead");
+}
+
 /** An `AudioDecoder` that emits one 960-frame silence chunk per packet. */
 function fakeOpus(): WebCodecsGlobals {
   class FakeAudioDecoder implements AudioDecoderLike {
@@ -498,8 +516,9 @@ describe("seeking", () => {
     const requestsBefore = harness.fetched.requests.length;
 
     harness.player.seek(0.5);
-    // A backward seek has no keyframe before the target other than the first
-    // one, so the walk restarts from the cluster data's first byte.
+    // The fixture's only keyframe is at 0.0, so the walk restarts from the
+    // cluster data's first byte — and the file's one cue agrees.
+    expect(harness.player.indexedKeyframes).toBe(1);
     expect(harness.fetched.requests.length).toBeGreaterThan(requestsBefore);
     for (let i = 0; i < 14; i++) await harness.tick(120);
     // Strictly past the target: `seek()` alone echoes 0.5 to `onTime`, so a
@@ -531,6 +550,45 @@ describe("seeking", () => {
     // the target. Frames 0.0 to 0.6 were decoded (the decoder needs the lead-in
     // from the keyframe) and dropped, and nothing moved the position backwards.
     expect(times[1]).toBe(0.7);
+    harness.player.destroy();
+  });
+
+  it("jumps to the container's cue instead of decoding from the head", async () => {
+    const harness = makeHarness(fixture, "av1-opus-indexed.mkv", {});
+    await harness.player.open("https://example.test/a.mkv");
+    // The rendition's own index: a keyframe every second for three seconds.
+    expect(harness.player.indexedKeyframes).toBe(3);
+
+    const chunksBefore = harness.videoLog.chunks.length;
+    harness.player.seek(2.5);
+    for (let i = 0; i < 8; i++) await harness.tick(120);
+
+    // The first chunk submitted after the seek is the 2.0 s cue's keyframe:
+    // the reader resumed at that cluster rather than at the first one and
+    // decoding two seconds of lead-in it would then drop. Without the index
+    // this test sees a chunk at 0 first.
+    const after = harness.videoLog.chunks.slice(chunksBefore);
+    expect(after[0]).toEqual({ type: "key", timestamp: 2_000_000 });
+    expect(after.every((chunk) => chunk.timestamp >= 2_000_000)).toBe(true);
+    expect(harness.player.currentTimeSecs).toBeGreaterThanOrEqual(2.5);
+    harness.player.destroy();
+  });
+
+  it("falls back to walking clusters when the file has no seek index", async () => {
+    const bytes = withoutCues();
+    const harness = makeHarness(() => bytes, "x", {});
+    await harness.player.open("https://example.test/a.mkv");
+    expect(harness.player.indexedKeyframes).toBe(0);
+
+    const chunksBefore = harness.videoLog.chunks.length;
+    harness.player.seek(2.5);
+    for (let i = 0; i < 16; i++) await harness.tick(120);
+
+    // Without an index the only resume point before 2.5 s is the first
+    // cluster, so the lead-in is decoded from 0 — slower, still correct.
+    const after = harness.videoLog.chunks.slice(chunksBefore);
+    expect(after[0]).toEqual({ type: "key", timestamp: 0 });
+    expect(harness.player.currentTimeSecs).toBeGreaterThanOrEqual(2.5);
     harness.player.destroy();
   });
 

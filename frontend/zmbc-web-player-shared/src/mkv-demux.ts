@@ -33,6 +33,14 @@
  * that writes a *file* (as opposed to a live stream) writes real sizes, and the
  * alternative is a second, subtly different incremental parser for a case the
  * platform never produces.
+ *
+ * ## Seeking
+ *
+ * Matroska writes its own seek index: a `SeekHead` at the front points at a
+ * `Cues` element (usually at the end) holding one time → cluster position pair
+ * per keyframe. `parseMkvHeader` reports where that `Cues` is and
+ * {@link parseCues} turns it into the index the player seeks with; without one,
+ * the player falls back to walking clusters.
  */
 
 /** Structural failure inside an EBML/Matroska stream. */
@@ -61,6 +69,16 @@ const SAMPLING_FREQUENCY = 0xb5;
 const CHANNELS = 0x9f;
 const CLUSTER = 0x1f43b675;
 const CLUSTER_TIMESTAMP = 0xe7;
+const SEEK_HEAD = 0x114d9b74;
+const SEEK = 0x4dbb;
+const SEEK_ID = 0x53ab;
+const SEEK_POSITION = 0x53ac;
+const CUES = 0x1c53bb6b;
+const CUE_POINT = 0xbb;
+const CUE_TIME = 0xb3;
+const CUE_TRACK_POSITIONS = 0xb7;
+const CUE_TRACK = 0xf7;
+const CUE_CLUSTER_POSITION = 0xf1;
 const SIMPLE_BLOCK = 0xa3;
 const BLOCK_GROUP = 0xa0;
 const BLOCK = 0xa1;
@@ -255,6 +273,20 @@ export interface MkvHeader {
    * are not re-read.)
    */
   clustersStart: number;
+  /**
+   * Absolute offset of the Segment's first payload byte. `SeekPosition` and
+   * `CueClusterPosition` are both relative to it, not to the file.
+   */
+  segmentDataStart: number;
+  /**
+   * Absolute offset of the `Cues` element, when the file's `SeekHead` names
+   * one. Cues is the container's own seek index — one entry per keyframe — and
+   * it is what lets a seek jump straight to the right cluster instead of
+   * walking every cluster before it. `null` when the file has no `SeekHead`
+   * entry for it, or an entry that points nowhere useful; seeking then falls
+   * back to walking clusters.
+   */
+  cuesOffset: number | null;
 }
 
 /** The 19-byte `OpusHead`, as stored in an Opus track's `CodecPrivate`. */
@@ -317,6 +349,8 @@ export function parseMkvHeader(bytes: Uint8Array, fileSize: number): MkvHeader {
     video: null,
     audio: null,
     clustersStart: 0,
+    segmentDataStart: 0,
+    cuesOffset: null,
   };
 
   const root = new EbmlReader(bytes, bytes.length, 0);
@@ -349,6 +383,8 @@ export function parseMkvHeader(bytes: Uint8Array, fileSize: number): MkvHeader {
         );
       }
       segment = root.child(size, true);
+      // Everything the Segment's own elements reference is measured from here.
+      header.segmentDataStart = segment.pos;
       break;
     }
     root.skip(size);
@@ -389,6 +425,8 @@ export function parseMkvHeader(bytes: Uint8Array, fileSize: number): MkvHeader {
           info.skip(childSize);
         }
       }
+    } else if (id === SEEK_HEAD) {
+      readSeekHead(segment.child(size), header);
     } else if (id === TRACKS) {
       const tracks = segment.child(size);
       while (!tracks.finished) {
@@ -408,6 +446,44 @@ export function parseMkvHeader(bytes: Uint8Array, fileSize: number): MkvHeader {
   throw new MkvError(
     "no Cluster inside the scanned window — the Tracks element must precede the frame data",
   );
+}
+
+/**
+ * Read a `SeekHead`: the file's table of contents.
+ *
+ * Only the `Cues` entry is kept — the other three (`Info`, `Tracks`, `Tags`)
+ * are already read from the head by the walk itself. A position of 0 would point
+ * at the Segment's first payload byte, which is the `SeekHead` itself and can
+ * never be `Cues`, so it is treated as "no index" rather than followed.
+ */
+function readSeekHead(head: EbmlReader, header: MkvHeader): void {
+  while (!head.finished) {
+    const id = head.id();
+    const size = head.vint();
+    if (id !== SEEK) {
+      head.skip(size);
+      continue;
+    }
+    const seek = head.child(size);
+    let target = 0;
+    let position: number | null = null;
+    while (!seek.finished) {
+      const childId = seek.id();
+      const childSize = seek.vint();
+      if (childId === SEEK_ID) {
+        const inner = seek.child(childSize);
+        target = 0;
+        while (!inner.finished) target = target * 256 + inner.byte();
+      } else if (childId === SEEK_POSITION) {
+        position = seek.uint(childSize);
+      } else {
+        seek.skip(childSize);
+      }
+    }
+    if (target === CUES && position !== null && position > 0) {
+      header.cuesOffset = header.segmentDataStart + position;
+    }
+  }
 }
 
 /** `Info > Duration` (ticks) × `TimestampScale` → nanoseconds. */
@@ -546,6 +622,115 @@ export function scanElement(bytes: Uint8Array, pos: number): MkvElement | null {
 
 /** The `Cluster` element ID, for callers walking the Segment. */
 export const CLUSTER_ID = CLUSTER;
+
+/** The `Cues` element ID, for callers fetching the seek index. */
+export const CUES_ID = CUES;
+
+/** One entry of the container's seek index. */
+export interface MkvCue {
+  /** The keyframe's time in the segment's timeline, in milliseconds. */
+  timeMs: number;
+  /** Absolute offset of the `Cluster` element that holds the keyframe. */
+  offset: number;
+}
+
+/**
+ * Parse a `Cues` element into a keyframe index, sorted by time.
+ *
+ * `bytes` must start at the `Cues` element itself (header included); the
+ * offsets it reports are made absolute against `segmentDataStart`, because
+ * Matroska stores `CueClusterPosition` relative to the Segment's payload.
+ *
+ * A cue point is skipped rather than guessed at when it has no `CueTime` or no
+ * `CueClusterPosition`, and a cue for a track other than the video one is used
+ * only as a fallback: audio and subtitle cues point into the same clusters, so
+ * they are still better than no index at all. A malformed `Cues` yields `[]` —
+ * losing the index costs a slower seek, which must never cost the playback.
+ */
+export function parseCues(
+  bytes: Uint8Array,
+  segmentDataStart: number,
+  timestampScaleNs: number,
+  videoTrackNumber: number | null,
+): MkvCue[] {
+  const out: MkvCue[] = [];
+  try {
+    const reader = new EbmlReader(bytes, bytes.length, 0);
+    if (reader.id() !== CUES) return [];
+    const cues = reader.child(reader.vint());
+    while (!cues.finished) {
+      const id = cues.id();
+      const size = cues.vint();
+      if (id !== CUE_POINT) {
+        cues.skip(size);
+        continue;
+      }
+      const cue = readCuePoint(
+        cues.child(size),
+        segmentDataStart,
+        timestampScaleNs,
+        videoTrackNumber,
+      );
+      if (cue) out.push(cue);
+    }
+  } catch (e) {
+    if (e instanceof MkvError) return [];
+    throw e;
+  }
+  out.sort((a, b) => a.timeMs - b.timeMs);
+  return out;
+}
+
+function readCuePoint(
+  point: EbmlReader,
+  segmentDataStart: number,
+  timestampScaleNs: number,
+  videoTrackNumber: number | null,
+): MkvCue | null {
+  let timeMs: number | null = null;
+  /** Cue for another track — used only when this cue has no video position. */
+  let other: number | null = null;
+  /** Cue for the video track. */
+  let video: number | null = null;
+
+  while (!point.finished) {
+    const id = point.id();
+    const size = point.vint();
+    if (id === CUE_TIME) {
+      timeMs = (point.uint(size) * timestampScaleNs) / 1e6;
+    } else if (id === CUE_TRACK_POSITIONS) {
+      const positions = readCueTrackPositions(point.child(size));
+      if (positions.clusterPosition !== null) {
+        other ??= positions.clusterPosition;
+        if (videoTrackNumber === null || positions.track === videoTrackNumber) {
+          video ??= positions.clusterPosition;
+        }
+      }
+    } else {
+      point.skip(size);
+    }
+  }
+
+  const clusterPosition = video ?? other;
+  if (timeMs === null || clusterPosition === null) return null;
+  return { timeMs, offset: segmentDataStart + clusterPosition };
+}
+
+function readCueTrackPositions(positions: EbmlReader): {
+  track: number | null;
+  clusterPosition: number | null;
+} {
+  let track: number | null = null;
+  let clusterPosition: number | null = null;
+  while (!positions.finished) {
+    const id = positions.id();
+    const size = positions.vint();
+    if (id === CUE_TRACK) track = positions.uint(size);
+    else if (id === CUE_CLUSTER_POSITION) clusterPosition = positions.uint(size);
+    else positions.skip(size);
+  }
+  return { track, clusterPosition };
+}
 
 /**
  * Parse one `Cluster`'s payload into samples, in file order.

@@ -23,17 +23,18 @@ import { readFileSync } from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 
-const FIXTURE = readFileSync(
-  path.join(
-    path.dirname(fileURLToPath(import.meta.url)),
-    "..",
-    "..",
-    "..",
-    "testdata",
-    "av1",
-    "av1-opus.mkv",
-  ),
+const AV1_DIR = path.join(
+  path.dirname(fileURLToPath(import.meta.url)),
+  "..",
+  "..",
+  "..",
+  "testdata",
+  "av1",
 );
+const FIXTURE = readFileSync(path.join(AV1_DIR, "av1-opus.mkv"));
+/** 3 s, a keyframe every second, four clusters and a real `Cues` index — so a
+ *  seek to 2.5 s has three keyframe clusters before it to skip. */
+const INDEXED_FIXTURE = readFileSync(path.join(AV1_DIR, "av1-opus-indexed.mkv"));
 
 interface RangeLog {
   ranges: { start: number; end: number | null; bytes: number }[];
@@ -54,13 +55,18 @@ const FALLBACK_PATH = "/fixtures/av1-fallback.mkv";
  * ending in the file name matches that *document* navigation too, replacing the
  * whole SPA with the video file (rather than testing the player).
  */
-async function serveRendition(page: Page, pathname: string, log: RangeLog): Promise<void> {
+async function serveRendition(
+  page: Page,
+  pathname: string,
+  log: RangeLog,
+  bytes: Buffer = FIXTURE,
+): Promise<void> {
   await page.route(
     (url) => url.pathname === pathname,
     async (route) => {
       const header = route.request().headers()["range"];
       if (!header) {
-        await route.fulfill({ status: 200, body: FIXTURE });
+        await route.fulfill({ status: 200, body: bytes });
         return;
       }
       const match = header.match(/bytes=(\d+)-(\d*)/);
@@ -69,14 +75,14 @@ async function serveRendition(page: Page, pathname: string, log: RangeLog): Prom
         return;
       }
       const start = parseInt(match[1], 10);
-      const end = match[2] ? parseInt(match[2], 10) : FIXTURE.length - 1;
-      const slice = FIXTURE.subarray(start, end + 1);
+      const end = match[2] ? parseInt(match[2], 10) : bytes.length - 1;
+      const slice = bytes.subarray(start, end + 1);
       log.ranges.push({ start, end: match[2] ? end : null, bytes: slice.length });
       await route.fulfill({
         status: 206,
         contentType: "video/x-matroska",
         headers: {
-          "Content-Range": `bytes ${start}-${end}/${FIXTURE.length}`,
+          "Content-Range": `bytes ${start}-${end}/${bytes.length}`,
           "Content-Length": String(slice.length),
           "Accept-Ranges": "bytes",
         },
@@ -160,6 +166,33 @@ test.describe("AV1 rendition in /player", () => {
     // end, would not.
     await expect.poll(() => scrubberValue(page), { timeout: 30_000 }).toBe(500);
     expect(log.ranges.length).toBeGreaterThan(before);
+  });
+
+  test("seeks straight to the keyframe cluster the file's Cues index names", async ({ page }) => {
+    const log: RangeLog = { ranges: [] };
+    await serveRendition(page, RENDITION_PATH, log, INDEXED_FIXTURE);
+    await page.goto(`/player?url=${RENDITION_PATH}`);
+    await expect(page.locator("#status-text")).toContainText("AV1 in WebCodecs");
+    await page.click("#btn-play");
+    await expect.poll(() => scrubberValue(page), { timeout: 30_000 }).toBeGreaterThan(100);
+    await page.click("#btn-play"); // pause: only the seek may move the position
+
+    const before = log.ranges.length;
+    await scrubTo(page, 2.5);
+    // The rendition has a keyframe on each whole second, and 2.5 s is between
+    // two frames, so landing on 2.5 s means a frame at 2.5 s was decoded and
+    // uploaded — which only happens after the 2.0 s keyframe.
+    await expect.poll(() => scrubberValue(page), { timeout: 30_000 }).toBe(2500);
+
+    // The resume read happened in the last third of the file: the player took
+    // the cue's cluster rather than walking the three clusters before it. A
+    // linear resume would start its first read at the cluster data's first
+    // byte, near the top of the file.
+    const after = log.ranges.slice(before);
+    expect(after.length).toBeGreaterThan(0);
+    expect(Math.min(...after.map((range) => range.start))).toBeGreaterThan(
+      INDEXED_FIXTURE.length / 2,
+    );
   });
 
   test("hands the file to <video> when the browser has no WebCodecs video", async ({ page }) => {

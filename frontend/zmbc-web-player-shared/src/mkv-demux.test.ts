@@ -9,6 +9,8 @@
  *
  *     av1-opus.mkv   320×240 AV1 Main, 10 fps, 1.008 s → 10 video packets,
  *                    51 mono Opus packets, 1 video keyframe at 0.000
+ *     av1-opus-indexed.mkv  the same idea at 3 s with a keyframe every second,
+ *                    four clusters and a real `Cues` index at the end
  *     av1-noaudio.mkv  the same without the audio track
  *     h264-opus.mkv   H.264 video: the demuxer must refuse it
  *     truncated.mkv   a cut-off head: a structural error, not a wrong answer
@@ -19,10 +21,12 @@ import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import {
   CLUSTER_ID,
+  CUES_ID,
   MkvError,
   MkvHeader,
   MkvSample,
   parseCluster,
+  parseCues,
   parseMkvHeader,
   parseOpusHead,
   scanElement,
@@ -237,5 +241,71 @@ describe("cluster demuxing", () => {
     }
     expect(clusters).toBeGreaterThan(0);
     expect(pos).toBe(bytes.length);
+  });
+});
+
+describe("the container's seek index (Cues)", () => {
+  it("finds the Cues element through the SeekHead", () => {
+    const bytes = fixture("av1-opus-indexed.mkv");
+    const header = parseMkvHeader(bytes, bytes.length);
+
+    // SeekPosition is relative to the Segment payload, not to the file: a
+    // parser that forgot that would be 52 bytes off and land in frame data.
+    expect(header.segmentDataStart).toBeGreaterThan(0);
+    expect(header.cuesOffset).not.toBeNull();
+    const at = scanElement(bytes, header.cuesOffset!);
+    expect(at?.id).toBe(CUES_ID);
+  });
+
+  it("indexes every keyframe of the rendition, in time order", () => {
+    const bytes = fixture("av1-opus-indexed.mkv");
+    const header = parseMkvHeader(bytes, bytes.length);
+    const cues = parseCues(
+      bytes.subarray(header.cuesOffset!),
+      header.segmentDataStart,
+      header.timestampScaleNs,
+      header.video!.trackNumber,
+    );
+
+    // ffprobe: keyframes at 0.000, 1.000 and 2.000 s, one per second.
+    expect(cues.map((c) => c.timeMs)).toEqual([0, 1000, 2000]);
+    for (const cue of cues) {
+      // Each cue has to land on a Cluster's first byte — that is what the
+      // player hands back to its element reader when it seeks.
+      const element = scanElement(bytes, cue.offset);
+      expect(element?.id).toBe(CLUSTER_ID);
+      const first = parseCluster(
+        bytes.subarray(element!.dataStart, element!.end),
+        element!.dataStart,
+        header.timestampScaleNs,
+      ).find((s) => s.trackNumber === header.video!.trackNumber);
+      expect(first?.keyframe).toBe(true);
+      expect(Math.round(first!.timestampNs / MS)).toBe(cue.timeMs);
+    }
+  });
+
+  it("skips the CRC-32 element the muxer writes inside Cues", () => {
+    // Every fixture's Cues starts with a `CRC-32` child (id 0xBF, four bytes)
+    // before the first CuePoint. A parser that insisted Cues begin with a
+    // CuePoint would find no index in a perfectly indexed file.
+    const bytes = fixture("av1-opus.mkv");
+    const header = parseMkvHeader(bytes, bytes.length);
+    expect(header.cuesOffset).not.toBeNull();
+    const cues = parseCues(
+      bytes.subarray(header.cuesOffset!),
+      header.segmentDataStart,
+      header.timestampScaleNs,
+      header.video!.trackNumber,
+    );
+    expect(cues).toEqual([{ timeMs: 0, offset: header.clustersStart }]);
+  });
+
+  it("yields nothing rather than throwing for bytes that are not Cues", () => {
+    const bytes = fixture("av1-opus.mkv");
+    const header = parseMkvHeader(bytes, bytes.length);
+    const notCues = bytes.subarray(header.clustersStart);
+    expect(
+      parseCues(notCues, header.segmentDataStart, header.timestampScaleNs, 1),
+    ).toEqual([]);
   });
 });

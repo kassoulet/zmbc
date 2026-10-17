@@ -32,17 +32,22 @@
  *
  * ## Seeking
  *
- * Linear, as scoped: there is no sidecar index, so a seek re-reads from a
- * cluster boundary. Two things keep that from being naive:
+ * A seek restarts at a cluster boundary. Which one comes from two indexes, and
+ * the later of what each knows wins:
  *
- * 1. Keyframe clusters are recorded **in memory** as the file is walked
- *    (`this.keys`), so a forward seek within the part already scanned resumes at
- *    the right cluster; a backward seek re-reads from the head. Nothing is
- *    written anywhere — this is not §4.4's sidecar index, which would need the
- *    upload path to produce it.
- * 2. Decoding always restarts at the keyframe at or before the target and
- *    frames before the target are closed without being drawn: the decoder needs
- *    the lead-in, the viewer does not see it.
+ * 1. The container's own **`Cues`** (`this.cues`), fetched once from the
+ *    `SeekHead` at open — a few kilobytes for an hour-long rendition, and free
+ *    when the head read already covers it. It lists every keyframe, so a jump
+ *    anywhere in the file costs one cluster read: no re-scan, no decoding of
+ *    the lead-in from the head.
+ * 2. The clusters walked so far (`this.keys`), which is all a file muxed to a
+ *    non-seekable sink has. A seek into a region not yet read then resumes at
+ *    the latest keyframe before the target, or from the first cluster when the
+ *    file has no keyframe before it — the linear fallback.
+ *
+ * Either way, decoding restarts at the keyframe at or before the target and
+ * frames before the target are closed without being drawn: the decoder needs
+ * the lead-in, the viewer does not see it.
  *
  * ## Timeline units
  *
@@ -61,13 +66,16 @@ import type { Renderer } from "./renderer";
 import { OPUS_PACKET_SAMPLES, WebCodecsOpusDecoder, type WebCodecsGlobals } from "./opus-webcodecs";
 import {
   CLUSTER_ID,
+  CUES_ID,
   MkvError,
   MkvHeader,
   MkvSample,
   parseCluster,
+  parseCues,
   parseMkvHeader,
   parseOpusHead,
   scanElement,
+  type MkvCue,
 } from "./mkv-demux";
 import { av1CodecStringFor } from "./av1-codec";
 
@@ -79,6 +87,11 @@ const HEAD_BYTES_RETRY = 4 * 1024 * 1024;
 
 /** One element header, read on its own before the element's payload. */
 const ELEMENT_HEADER_BYTES = 64;
+
+/** Ceiling on the `Cues` index a player will fetch. A cue per keyframe is
+ *  ~20 bytes, so even an hour-long rendition is a few kilobytes; anything past
+ *  this is not an index worth a round trip, and the linear seek still works. */
+const MAX_CUES_BYTES = 2 * 1024 * 1024;
 
 /** Decoded-but-not-shown video frames held before the reader pauses. Bounds
  *  memory: a 1080p RGBA frame is 8 MiB and a `VideoFrame` is comparable. */
@@ -267,6 +280,11 @@ export class Av1MkvPlayer {
   private source: HttpRangeSource | null = null;
 
   private header: MkvHeader | null = null;
+  /** The head read, kept so a small file's `Cues` needs no second request. */
+  private headBytes: Uint8Array | null = null;
+  /** The container's own keyframe index, from `Cues`, sorted by time. Empty
+   *  for a file muxed without one — then seeking stays linear. */
+  private cues: MkvCue[] = [];
   private videoDecoder: Av1VideoDecoderLike | null = null;
   /** The config the decoder was last given. `reset()` clears the decoder's
    *  configuration too (WebCodecs: it "resets all state including
@@ -410,6 +428,11 @@ export class Av1MkvPlayer {
 
       this.codec = codec;
       this.pos = header.clustersStart;
+      // The container's own index, read before anything is decoded: a seek
+      // that has it costs one cluster read no matter how far into the file it
+      // lands. It is a few kilobytes, and `Cues` inside the head read costs
+      // no request at all.
+      this.cues = await this.loadCues();
       this.configureVideo(codec, header);
       this.configureAudio(header);
       // Pin the viewport to the stream's own geometry: individual frames are
@@ -437,6 +460,7 @@ export class Av1MkvPlayer {
   /** Parse the head, growing the window once if the muxer front-loads junk. */
   private async readHead(): Promise<MkvHeader> {
     const first = await this.source!.read(0, HEAD_BYTES);
+    this.headBytes = first;
     try {
       return parseMkvHeader(first, this.fileSize(first));
     } catch (e) {
@@ -447,6 +471,7 @@ export class Av1MkvPlayer {
       const notEbml = e instanceof MkvError && /not a Matroska file/.test(e.message);
       if (!(e instanceof MkvError) || notEbml || first.length >= HEAD_BYTES_RETRY) throw e;
       const bigger = await this.source!.read(0, HEAD_BYTES_RETRY);
+      this.headBytes = bigger;
       return parseMkvHeader(bigger, this.fileSize(bigger));
     }
   }
@@ -470,6 +495,46 @@ export class Av1MkvPlayer {
       return result?.supported !== false;
     } catch {
       return false;
+    }
+  }
+
+  /**
+   * Read the file's `Cues` into `this.cues`.
+   *
+   * Three cases, in the order they cost: no `Cues` at all (a file muxed to a
+   * pipe), `Cues` inside the head bytes already fetched, or one ranged read of
+   * the element. A failure at any point yields no index rather than an error:
+   * seeking is then the linear path, which is slower but correct.
+   */
+  private async loadCues(): Promise<MkvCue[]> {
+    const header = this.header!;
+    const offset = header.cuesOffset;
+    if (offset === null) return [];
+    if (this.source!.size !== null && offset >= this.source!.size) return [];
+    const parse = (bytes: Uint8Array) =>
+      parseCues(
+        bytes,
+        header.segmentDataStart,
+        header.timestampScaleNs,
+        header.video?.trackNumber ?? null,
+      );
+
+    const head = this.headBytes;
+    if (head && offset < head.length) {
+      const element = scanElement(head, offset);
+      if (element && element.id === CUES_ID && element.end <= head.length) {
+        return parse(head.subarray(offset, element.end));
+      }
+    }
+
+    try {
+      const element = await this.readElementAt(offset, this.generation);
+      if (!element || element.id !== CUES_ID) return [];
+      if (element.size === null || element.size > MAX_CUES_BYTES) return [];
+      const bytes = await this.source!.read(offset, element.end - offset);
+      return parse(bytes);
+    } catch {
+      return [];
     }
   }
 
@@ -867,6 +932,11 @@ export class Av1MkvPlayer {
     return this.codec;
   }
 
+  /** Keyframes the container itself indexed; 0 when the file has no `Cues`. */
+  get indexedKeyframes(): number {
+    return this.cues.length;
+  }
+
   /** Bytes this session has actually consumed — the accounting byte-bounded
    *  streaming is judged on. */
   get bytesFetched(): number {
@@ -922,9 +992,9 @@ export class Av1MkvPlayer {
   }
 
   /**
-   * Jump to `seconds`. Linear, as scoped: resume at the closest keyframe cluster
-   * at or before the target (from the clusters already scanned), or at the head
-   * of the cluster data when the target precedes everything read so far.
+   * Jump to `seconds`, resuming at the closest keyframe cluster at or before
+   * the target — from the container's `Cues` when it has one, else from the
+   * clusters already walked, else from the head of the cluster data.
    */
   seek(seconds: number): void {
     const target = Math.max(0, Math.min(seconds, this.durationSecs)) * 1000;
@@ -959,11 +1029,14 @@ export class Av1MkvPlayer {
   }
 
   /**
-   * The byte offset to resume from: the latest recorded keyframe cluster at or
-   * before `targetMs`, else the first cluster. The pump records these as it
-   * walks, so this only knows the part of the file already read — a backward
-   * seek therefore re-reads from the head, the documented cost of having no
-   * sidecar index.
+   * The byte offset to resume from: the latest keyframe cluster at or before
+   * `targetMs`, else the first cluster.
+   *
+   * Two sources, and the newer of what each knows wins: the clusters the pump
+   * has walked (which is all a file without `Cues` ever has), and the file's
+   * own cue index (which covers the whole file, including the parts never
+   * read). With cues, a backward seek or a jump past the scanned region lands
+   * on the nearest keyframe instead of re-reading from the first cluster.
    */
   private keyframeAtOrBefore(targetMs: number): number {
     let best = this.header?.clustersStart ?? 0;
@@ -973,6 +1046,23 @@ export class Av1MkvPlayer {
         bestTime = timeMs;
         best = offset;
       }
+    }
+    // Cues are sorted, so the answer is a binary search for the last cue at or
+    // before the target — a few thousand entries stay instant.
+    let lo = 0;
+    let hi = this.cues.length - 1;
+    let at = -1;
+    while (lo <= hi) {
+      const mid = (lo + hi) >> 1;
+      if (this.cues[mid].timeMs <= targetMs) {
+        at = mid;
+        lo = mid + 1;
+      } else {
+        hi = mid - 1;
+      }
+    }
+    if (at >= 0 && this.cues[at].timeMs > bestTime) {
+      return this.cues[at].offset;
     }
     return best;
   }

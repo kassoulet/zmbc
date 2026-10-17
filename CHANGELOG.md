@@ -30,7 +30,9 @@ written by an older release may need to be re-encoded.
   sniffs the container's magic bytes and, when it is Matroska, demuxes it in the
   browser and decodes it with WebCodecs — our own range fetching, one `Cluster`
   per request, so a seek costs the spans we choose rather than the 21–29 % of
-  the object a native `<video>` seek reads. Same scrubber, scale/CRT controls,
+  the object a native `<video>` seek reads. A seek jumps straight to the
+  rendition's own `Cues` keyframe index, so it lands on the nearest keyframe
+  instead of walking the clusters before it. Same scrubber, scale/CRT controls,
   fullscreen and audio path as a `.zmbc`. Browsers with no WebCodecs AV1
   (Safari on devices without an AV1 hardware decoder) get a native `<video>`
   fallback with a note saying so. No server-side change: a `.zmbc` URL behaves
