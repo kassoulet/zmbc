@@ -11,9 +11,10 @@
  *     property the whole option-C design exists to keep (AV1.md §4.3)?
  *   - does the `<video>` handover actually happen when WebCodecs is absent?
  *
- * The rendition is served by a `Range`-aware route from the committed fixture
- * `zmbc/testdata/av1/av1-opus.mkv` (320×240, 10 fps, 1 s, AV1 Main + mono
- * Opus), so no server or catalogue is involved.
+ * The renditions are served by a `Range`-aware route from the committed
+ * fixtures in `zmbc/testdata/av1/` (`av1-opus.mkv` for the basic paths,
+ * `av1-opus-indexed.mkv` for a real `Cues` index, `av1-seek-indexed.mkv` for
+ * the seek-latency test), so no server or catalogue is involved.
  *
  * @probe chromium: WebCodecs `VideoDecoder` with software AV1 (dav1d). The
  *   other engines run only `browser-matrix.spec.ts` (see playwright.config.ts).
@@ -35,6 +36,9 @@ const FIXTURE = readFileSync(path.join(AV1_DIR, "av1-opus.mkv"));
 /** 3 s, a keyframe every second, four clusters and a real `Cues` index — so a
  *  seek to 2.5 s has three keyframe clusters before it to skip. */
 const INDEXED_FIXTURE = readFileSync(path.join(AV1_DIR, "av1-opus-indexed.mkv"));
+/** 20 s, video only, a keyframe per second and twenty clusters: long enough
+ *  that walking it to reach its end is the cost the index is meant to avoid. */
+const SEEK_FIXTURE = readFileSync(path.join(AV1_DIR, "av1-seek-indexed.mkv"));
 
 interface RangeLog {
   ranges: { start: number; end: number | null; bytes: number }[];
@@ -43,6 +47,18 @@ interface RangeLog {
 /** Served from `tests/`, so the page's own URL can never be mistaken for it. */
 const RENDITION_PATH = "/fixtures/av1-rendition.mkv";
 const FALLBACK_PATH = "/fixtures/av1-fallback.mkv";
+
+interface ServeOptions {
+  /** The rendition to serve; the small AV1 + Opus fixture by default. */
+  bytes?: Buffer;
+  /**
+   * Delay before every response, to stand in for a network round trip. A local
+   * `fulfill` answers in ~0 ms, which hides how many *requests* a seek makes —
+   * and the request count is exactly what the cue index reduces. Any test that
+   * measures seek latency has to set this, or it measures only decode time.
+   */
+  latencyMs?: number;
+}
 
 /**
  * Serve the fixture at `pathname` with real `Range` semantics, recording every
@@ -59,8 +75,10 @@ async function serveRendition(
   page: Page,
   pathname: string,
   log: RangeLog,
-  bytes: Buffer = FIXTURE,
+  options: ServeOptions = {},
 ): Promise<void> {
+  const bytes = options.bytes ?? FIXTURE;
+  const latencyMs = options.latencyMs ?? 0;
   await page.route(
     (url) => url.pathname === pathname,
     async (route) => {
@@ -77,7 +95,11 @@ async function serveRendition(
       const start = parseInt(match[1], 10);
       const end = match[2] ? parseInt(match[2], 10) : bytes.length - 1;
       const slice = bytes.subarray(start, end + 1);
+      // Logged before the latency below, so a test that takes a request count
+      // around an action sees the requests that action *issued*, not the ones
+      // still waiting on their response.
       log.ranges.push({ start, end: match[2] ? end : null, bytes: slice.length });
+      if (latencyMs > 0) await new Promise((resolve) => setTimeout(resolve, latencyMs));
       await route.fulfill({
         status: 206,
         contentType: "video/x-matroska",
@@ -94,6 +116,34 @@ async function serveRendition(
 
 const scrubberValue = (page: Page): Promise<number> =>
   page.evaluate(() => Number((document.getElementById("scrubber") as HTMLInputElement).value));
+
+/**
+ * Scrub to `seconds` as a user would, and time how long it takes until a frame
+ * *after* the target is on screen.
+ *
+ * `seconds` must not be a frame boundary: `seek()` echoes the target straight to
+ * `onTime` (so the scrubber shows it immediately), and only a value past the
+ * target proves a frame was decoded and uploaded. Timing starts at the pointer
+ * event and ends at that value, so it covers the whole user-visible seek.
+ */
+async function timeSeek(page: Page, seconds: number, expectMs: number): Promise<number> {
+  return page.evaluate(
+    async ({ targetSecs, want }) => {
+      const scrubber = document.getElementById("scrubber") as HTMLInputElement;
+      const start = performance.now();
+      scrubber.dispatchEvent(new PointerEvent("pointerdown", { bubbles: true }));
+      scrubber.value = String(Math.round(targetSecs * 1000));
+      scrubber.dispatchEvent(new Event("input", { bubbles: true }));
+      scrubber.dispatchEvent(new Event("change", { bubbles: true }));
+      for (;;) {
+        if (Number(scrubber.value) === want) return performance.now() - start;
+        if (performance.now() - start > 20_000) return -1;
+        await new Promise((resolve) => requestAnimationFrame(() => resolve(null)));
+      }
+    },
+    { targetSecs: seconds, want: expectMs },
+  );
+}
 
 /** Drag the scrubber to `seconds` and release, as a user would. */
 async function scrubTo(page: Page, seconds: number): Promise<void> {
@@ -170,7 +220,7 @@ test.describe("AV1 rendition in /player", () => {
 
   test("seeks straight to the keyframe cluster the file's Cues index names", async ({ page }) => {
     const log: RangeLog = { ranges: [] };
-    await serveRendition(page, RENDITION_PATH, log, INDEXED_FIXTURE);
+    await serveRendition(page, RENDITION_PATH, log, { bytes: INDEXED_FIXTURE });
     await page.goto(`/player?url=${RENDITION_PATH}`);
     await expect(page.locator("#status-text")).toContainText("AV1 in WebCodecs");
     await page.click("#btn-play");
@@ -193,6 +243,41 @@ test.describe("AV1 rendition in /player", () => {
     expect(Math.min(...after.map((range) => range.start))).toBeGreaterThan(
       INDEXED_FIXTURE.length / 2,
     );
+  });
+
+  test("a far seek is fast enough — one cluster read, not the whole file", async ({ page }) => {
+    const log: RangeLog = { ranges: [] };
+    // A 25 ms round trip: local fulfilment answers instantly, which would make
+    // both the indexed and the linear seek look fast. Measured on this fixture
+    // (20 s, 20 clusters, an 18.55 s seek) with the same latency: an indexed
+    // seek presents its frame in ~60 ms over 2 reads, the same file with its
+    // `Cues` entry removed takes ~730 ms over 27. The budget below leaves the
+    // indexed path ~6x of headroom for a loaded machine and still fails the
+    // linear one.
+    const RTT_MS = 25;
+    await serveRendition(page, RENDITION_PATH, log, { bytes: SEEK_FIXTURE, latencyMs: RTT_MS });
+    await page.goto(`/player?url=${RENDITION_PATH}`);
+    await expect(page.locator("#status-text")).toContainText("AV1 in WebCodecs");
+    await page.click("#btn-play");
+    await expect.poll(() => scrubberValue(page), { timeout: 30_000 }).toBeGreaterThan(100);
+    await page.click("#btn-play"); // pause: only the seek may move the position
+
+    const before = log.ranges.length;
+    // 18.55 s sits between the frames at 18.5 and 18.6, so 18600 ms on the
+    // scrubber (whose unit is milliseconds) means the 18.6 s frame was decoded
+    // and is on the canvas.
+    const elapsed = await timeSeek(page, 18.55, 18_600);
+    expect(elapsed).toBeGreaterThan(0);
+    expect(elapsed).toBeLessThan(400);
+
+    // The cause, not just the number: the whole seek costs the clusters at
+    // 18 s and 19 s, not the eighteen before them. A seek that walked the file
+    // would issue two reads per cluster (~27 measured) and take an order of
+    // magnitude longer. (That the first read is deep inside the file is
+    // asserted separately, without the injected latency.)
+    const after = log.ranges.slice(before);
+    expect(after.length).toBeGreaterThan(0);
+    expect(after.length).toBeLessThanOrEqual(6);
   });
 
   test("hands the file to <video> when the browser has no WebCodecs video", async ({ page }) => {
