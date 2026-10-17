@@ -13,6 +13,7 @@ import { loadEntryById } from "./manifest";
 import { renderBrowse, type BrowseUrlFilters } from "./browse";
 import { renderWatch } from "./watch";
 import { Player } from "./simple-player";
+import { isAv1MatroskaUrl } from "./av1-probe";
 import { toggleTheme, getCurrentTheme } from "zmbc-web-player-shared/theme";
 import { resolveFetchPolicy } from "zmbc-web-player-shared/fetch-policy";
 import { initColour, getCurrentColour, setColour, VALID_PRESETS, PRESET_LABELS, PRESET_SWATCH } from "zmbc-web-player-shared/colour";
@@ -148,18 +149,43 @@ function renderFeatureDisabled(
 /** Render the standalone simple-player view (playlist, drag-drop, PNG export).
  *  Accepts an optional `?url=` query to auto-load a capture on startup
  *  (used by the landing page's embedded player demo). */
-function renderSimplePlayer(query: URLSearchParams): void {
+async function renderSimplePlayer(
+  query: URLSearchParams,
+  isCurrent: () => boolean,
+): Promise<void> {
+  const url = query.get("url");
+  // An AV1 + Opus Matroska rendition is not a `.zmbc` and the wasm decoder
+  // cannot open one, so the route splits on the container's magic bytes before
+  // anything is built. The probe is one small range request; the AV1 view then
+  // re-reads that same range from the HTTP cache. Anything that is not EBML
+  // keeps the `.zmbc` path below, unchanged.
+  if (url && (await isAv1MatroskaUrl(url))) {
+    if (!isCurrent()) return;
+    const { renderAv1Player } = await import("./av1-player");
+    if (!isCurrent()) return;
+    renderAv1Player(root, url);
+    return;
+  }
+  if (!isCurrent()) return;
+
   root.innerHTML = SIMPLE_PLAYER_HTML;
   root.className = "simple-player";
   // The Player constructor grabs DOM elements by ID from the template above.
   // Pass the session fetch policy (URL params + saved preference) so the
   // embedded player honours `?gops=`/`?floor=` like the watch view does.
   activeSimplePlayer = new Player(resolveFetchPolicy(query));
-  const url = query.get("url");
   if (url) {
     // Auto-load the requested capture (bundled demo for the landing page;
     // any URL works). Loading happens after the decoder worker spawns.
     activeSimplePlayer.loadUrl(url);
+  }
+}
+
+/** Tear down the AV1 `/player` view, when that is what the route mounted. */
+function destroyAv1Player(): void {
+  if ((root as any).__av1Cleanup) {
+    (root as any).__av1Cleanup();
+    delete (root as any).__av1Cleanup;
   }
 }
 
@@ -231,6 +257,7 @@ router.onRoute(async (path, query) => {
     }
   };
   destroySimplePlayer();
+  destroyAv1Player();
   // Call cleanup for any view that registered one (browse, encode, studio,
   // upload, watch, about, stress).
   if ((root as any).__browseCleanup) (root as any).__browseCleanup();
@@ -335,7 +362,7 @@ router.onRoute(async (path, query) => {
     if (!m) return;
     m.renderAdmin(root);
   } else if (path === "/player") {
-    renderSimplePlayer(query);
+    void renderSimplePlayer(query, isCurrent);
   } else if (path === "/browse") {
     // Explicit browse route — the canonical URL for a shareable page link
     // (#/browse?page=N keeps the paged grid position).

@@ -313,10 +313,17 @@ domain. Routes:
 - `#/encode` — in-browser AVI→ZMBC encoder (Web Worker)
 - `#/studio?url=...` or `#/studio?id=...` — metadata editing (see §4.3)
 - `#/upload` — upload portal
-- `#/player` — standalone player for direct `.zmbc` URL input
+- `#/player` — standalone player for direct `.zmbc` URL input, and for a
+  Matroska AV1 + Opus rendition (see above)
 
 **Key characteristics:**
 - Range-request streaming of `.zmbc` files from the media server
+- An **AV1 + Opus Matroska** rendition plays in the same page: `#/player?url=…`
+  sniffs the container's magic bytes, and a browser-side demuxer
+  (`zmbc-web-player-shared/src/mkv-demux.ts`) feeds `VideoDecoder` — and the
+  Opus path the player already has — one `Cluster` per range request, into the
+  shared renderer/timeline. Without WebCodecs AV1 the same URL is played by a
+  native `<video>` instead
 - Shared decoder/renderer library in `frontend/zmbc-web-player-shared/`
 - Every routed view registers a `__<view>Cleanup` on its container (detaches
   window/document listeners, frees wasm-bindgen objects), enforced by

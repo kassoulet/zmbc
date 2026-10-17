@@ -1,0 +1,1043 @@
+/**
+ * The AV1 playback engine: a Matroska (AV1 + Opus) file demuxed in the browser
+ * and decoded through WebCodecs, rendered by the shared `Renderer` and clocked
+ * by the shared `AudioPlayer`.
+ *
+ * ## Why this and not `<video>`
+ *
+ * Option C of the AV1 plan (`AV1.md` §4.3). A `<video src="….mkv">` does play
+ * in Chromium and Firefox — measured, undocumented — but the browser owns the
+ * fetching, so a far seek costs 21–29 % of the object and there is no way to
+ * give it a byte budget. That is the property `.zmbc` exists to guarantee ("one
+ * bounded GOP span per range request"), and the reason a seek here costs the
+ * spans this player chooses.
+ *
+ * `<video>` is still shipped, as the **fallback**: when WebCodecs is missing or
+ * the browser cannot decode the stream's AV1 configuration, `open()` reports
+ * `kind: "fallback"` and the caller plays the URL natively. That covers Safari
+ * on devices without an AV1 hardware decoder, where no JavaScript can help.
+ *
+ * ## Shape
+ *
+ * The demuxer (`./mkv-demux`) and the codec string (`./av1-codec`) are pure and
+ * tested against the committed fixtures. This module is the stateful half:
+ *
+ * - a **range-request source** that reads the head once, then walks clusters
+ *   forward, one `Cluster` element per request (never the whole file);
+ * - **video** → `VideoDecoder` → `VideoFrame` → RGBA → `Renderer.uploadFrame`;
+ * - **audio** → packets batched ~1 s → `WebCodecsOpusDecoder` (the same one the
+ *   `.zmbc` player uses for Opus) → `AudioPlayer.scheduleGop`;
+ * - **pacing** off the audio clock when there is audio, and the wall clock when
+ *   there is not.
+ *
+ * ## Seeking
+ *
+ * Linear, as scoped: there is no sidecar index, so a seek re-reads from a
+ * cluster boundary. Two things keep that from being naive:
+ *
+ * 1. Keyframe clusters are recorded **in memory** as the file is walked
+ *    (`this.keys`), so a forward seek within the part already scanned resumes at
+ *    the right cluster; a backward seek re-reads from the head. Nothing is
+ *    written anywhere — this is not §4.4's sidecar index, which would need the
+ *    upload path to produce it.
+ * 2. Decoding always restarts at the keyframe at or before the target and
+ *    frames before the target are closed without being drawn: the decoder needs
+ *    the lead-in, the viewer does not see it.
+ *
+ * ## Timeline units
+ *
+ * `AudioPlayer.scheduleGop` schedules at `audioTimelineSeconds(startFrame,
+ * header)`, i.e. against a *rational framerate*. Matroska timestamps are
+ * milliseconds, so this engine hands it a synthetic header with
+ * `framerate_num = 1000, framerate_den = 1` and expresses positions in
+ * milliseconds: the timeline then lands on exact 48 kHz sample boundaries (48
+ * samples per millisecond) instead of rounding through a frame rate the
+ * container never had. Per instance, never a shared constant — two players on
+ * one page must not write to the same header.
+ */
+import { AudioPlayer } from "./audio";
+import type { HeaderInfo } from "./decoder";
+import type { Renderer } from "./renderer";
+import { OPUS_PACKET_SAMPLES, WebCodecsOpusDecoder, type WebCodecsGlobals } from "./opus-webcodecs";
+import {
+  CLUSTER_ID,
+  MkvError,
+  MkvHeader,
+  MkvSample,
+  parseCluster,
+  parseMkvHeader,
+  parseOpusHead,
+  scanElement,
+} from "./mkv-demux";
+import { av1CodecStringFor } from "./av1-codec";
+
+/** How much of the head to read looking for `Info`/`Tracks`. Mirrors the upload
+ *  check's `MKV_SCAN_BYTES`; a muxer that puts a big attachment before `Tracks`
+ *  gets one larger read rather than a failure. */
+const HEAD_BYTES = 256 * 1024;
+const HEAD_BYTES_RETRY = 4 * 1024 * 1024;
+
+/** One element header, read on its own before the element's payload. */
+const ELEMENT_HEADER_BYTES = 64;
+
+/** Decoded-but-not-shown video frames held before the reader pauses. Bounds
+ *  memory: a 1080p RGBA frame is 8 MiB and a `VideoFrame` is comparable. */
+const MAX_AHEAD_FRAMES = 90;
+
+/** Opus packets per decode batch (~1 s at 20 ms), the order of magnitude the
+ *  `.zmbc` GOP audio path already works in. */
+const AUDIO_BATCH_PACKETS = 50;
+
+/** Lead used to pick the frame for "now", so a frame is uploaded just before it
+ *  is due rather than exactly as its time passes. */
+const PRESENT_LEAD_MS = 6;
+
+// ── What the caller sees ──────────────────────────────────────────────────
+
+export type Av1PlayerStatus =
+  | { kind: "loading" }
+  | {
+      kind: "ready";
+      codec: string;
+      width: number;
+      height: number;
+      durationSecs: number;
+      hasAudio: boolean;
+      /** What the head read cost, for the fetch accounting. */
+      headBytes: number;
+    }
+  /**
+   * This browser cannot decode the stream through WebCodecs. The caller should
+   * play `url` in a `<video>` element instead — measured to work for a Matroska
+   * AV1 + Opus file in Chromium and Firefox, and the only path for a device
+   * with no AV1 hardware decoder.
+   */
+  | { kind: "fallback"; url: string; reason: string }
+  | { kind: "error"; message: string };
+
+export interface Av1PlayerCallbacks {
+  onStatus?: (status: Av1PlayerStatus) => void;
+  /** The picture advanced; `seconds` is the shown frame's media time. */
+  onTime?: (seconds: number) => void;
+  onEnded?: () => void;
+  onError?: (message: string) => void;
+}
+
+// ── WebCodecs surface (injectable, so the engine is testable) ──────────────
+
+export interface Av1VideoFrameLike {
+  timestamp: number;
+  displayWidth: number;
+  displayHeight: number;
+  copyTo(destination: Uint8Array, options?: unknown): void;
+  close(): void;
+}
+
+export interface Av1VideoDecoderLike {
+  configure(config: Record<string, unknown>): void;
+  decode(chunk: unknown): void;
+  flush(): Promise<void>;
+  reset(): void;
+  close(): void;
+}
+
+export interface Av1WebCodecs {
+  VideoDecoder: {
+    new (init: {
+      output: (frame: Av1VideoFrameLike) => void;
+      error: (error: Error) => void;
+    }): Av1VideoDecoderLike;
+    isConfigSupported?: (
+      config: Record<string, unknown>,
+    ) => Promise<{ supported?: boolean }>;
+  };
+  EncodedVideoChunk: new (init: {
+    type: "key" | "delta";
+    timestamp: number;
+    duration?: number;
+    data: Uint8Array;
+  }) => unknown;
+}
+
+/** Everything the engine needs from its host, all injectable for tests. */
+export interface Av1PlayerEnv {
+  /** `null` when this browser has no WebCodecs video support at all. */
+  video: Av1WebCodecs | null;
+  /** `null` when there is no `AudioDecoder`; audio then plays silent. */
+  opus: WebCodecsGlobals | null;
+  fetch: typeof fetch;
+  now: () => number;
+  scheduleFrame: (callback: (time: number) => void) => number;
+  cancelFrame: (handle: number) => void;
+}
+
+/** The browser's own globals, with absent features reported as `null`. */
+export function browserAv1Env(): Av1PlayerEnv {
+  const g = globalThis as unknown as {
+    VideoDecoder?: Av1WebCodecs["VideoDecoder"];
+    EncodedVideoChunk?: Av1WebCodecs["EncodedVideoChunk"];
+    AudioDecoder?: WebCodecsGlobals["AudioDecoder"];
+    EncodedAudioChunk?: WebCodecsGlobals["EncodedAudioChunk"];
+    requestAnimationFrame?: (cb: (time: number) => void) => number;
+    cancelAnimationFrame?: (handle: number) => void;
+  };
+  const hasVideo =
+    typeof g.VideoDecoder === "function" && typeof g.EncodedVideoChunk === "function";
+  const hasOpus =
+    typeof g.AudioDecoder === "function" && typeof g.EncodedAudioChunk === "function";
+  return {
+    video: hasVideo
+      ? { VideoDecoder: g.VideoDecoder!, EncodedVideoChunk: g.EncodedVideoChunk! }
+      : null,
+    opus: hasOpus
+      ? { AudioDecoder: g.AudioDecoder!, EncodedAudioChunk: g.EncodedAudioChunk! }
+      : null,
+    fetch: (input, init) => fetch(input, init),
+    now: () => performance.now(),
+    scheduleFrame: (cb) =>
+      typeof g.requestAnimationFrame === "function"
+        ? g.requestAnimationFrame(cb)
+        : (setTimeout(() => cb(Date.now()), 16) as unknown as number),
+    cancelFrame: (handle) => {
+      if (typeof g.cancelAnimationFrame === "function") g.cancelAnimationFrame(handle);
+      else clearTimeout(handle);
+    },
+  };
+}
+
+// ── Range fetching ────────────────────────────────────────────────────────
+
+/**
+ * A byte-range reader, one exact request per call.
+ *
+ * Deliberately shaped like `ZmbcRemoteFile`: it asks for a span and **refuses a
+ * whole-file 200**, because a server that ignores `Range` would otherwise make
+ * the player download the entire object on open — the failure the `.zmbc` path
+ * already guards against.
+ */
+export class HttpRangeSource {
+  /** Total object size, from `Content-Range`. */
+  size: number | null = null;
+  /** Bytes the client actually consumed, for the seek-cost accounting. */
+  bytesFetched = 0;
+  requests = 0;
+
+  constructor(
+    readonly url: string,
+    private readonly fetchImpl: typeof fetch,
+  ) {}
+
+  /**
+   * Read up to `length` bytes at `offset` (inclusive). Returns a shorter buffer
+   * only at end of file, or when the server truncates the response.
+   */
+  async read(offset: number, length: number): Promise<Uint8Array> {
+    if (length <= 0) return new Uint8Array(0);
+    const response = await this.fetchImpl(this.url, {
+      headers: { Range: `bytes=${offset}-${offset + length - 1}` },
+    });
+    if (!response.ok) {
+      throw new Error(`HTTP ${response.status} ${response.statusText} for ${this.url}`);
+    }
+    if (response.status !== 206) {
+      throw new Error(
+        `${this.url}: the server ignored the Range request (HTTP ${response.status}) — ` +
+          "the AV1 path streams byte ranges and cannot use a whole-file response",
+      );
+    }
+    const range = response.headers.get("Content-Range");
+    const total = range ? /\/(\d+)\s*$/.exec(range) : null;
+    if (total) this.size = Number(total[1]);
+    const body = new Uint8Array(await response.arrayBuffer());
+    this.requests++;
+    this.bytesFetched += body.length;
+    return body;
+  }
+}
+
+// ── The player ────────────────────────────────────────────────────────────
+
+export class Av1MkvPlayer {
+  /** The Web Audio timeline, exposed so a view can wire volume to it. */
+  readonly audio = new AudioPlayer();
+
+  private readonly renderer: Renderer;
+  private readonly callbacks: Av1PlayerCallbacks;
+  private readonly env: Av1PlayerEnv;
+  private source: HttpRangeSource | null = null;
+
+  private header: MkvHeader | null = null;
+  private videoDecoder: Av1VideoDecoderLike | null = null;
+  /** The config the decoder was last given. `reset()` clears the decoder's
+   *  configuration too (WebCodecs: it "resets all state including
+   *  configuration"), so a seek has to hand this back before decoding again. */
+  private videoConfig: Record<string, unknown> | null = null;
+  private opus: WebCodecsOpusDecoder | null = null;
+  private codec = "";
+
+  /** Next byte offset to read; starts at the first `Cluster`. */
+  private pos = 0;
+  /** Bumped on load, seek and destroy: in-flight work from an older pass is
+   *  dropped instead of mutating the new state. */
+  private generation = 0;
+  private destroyed = false;
+
+  /** Decoded frames awaiting presentation, in the decoder's output order. */
+  private frames: Av1VideoFrameLike[] = [];
+  /** Chunks submitted but not yet emitted: part of the read-ahead budget. */
+  private pendingDecodes = 0;
+  /** False between a decoder `reset()` and the first post-reset keyframe: any
+   *  output in that window belongs to the discarded timeline. */
+  private acceptOutputs = true;
+
+  /** Cluster byte offset → its first video frame's media time (ms). */
+  private readonly keys = new Map<number, number>();
+  private audioBatch: MkvSample[] = [];
+  private audioPreSkip = 0;
+
+  private playing = false;
+  private ended = false;
+  /** A paused seek owes the viewer exactly one frame — the first at or after
+   *  the target — and then the loop stops again. Kept separate from `playing`
+   *  because committing to a still is not the same as resuming playback. */
+  private settling = false;
+  private frameHandle: number | null = null;
+  private wallStartAt = 0;
+  private wallStartMediaMs = 0;
+
+  private presentedMs = 0;
+  /** Media time the next audio anchor should use (a seek's target). */
+  private anchorMs = 0;
+  /** Frames before this are decoded but never drawn (a seek's lead-in). */
+  private dropBeforeMs = 0;
+
+  private drainWaiters: (() => void)[] = [];
+  private rgba: Uint8Array | null = null;
+  /** Size of the frame in `rgba`, so {@link redraw} can re-upload it. */
+  private lastFrameSize: { width: number; height: number } | null = null;
+  /** Set once a `copyTo` format conversion has proven unusable here. */
+  private copyToUnsupported = false;
+  private scratchCanvas: HTMLCanvasElement | null = null;
+  private lastError: string | null = null;
+
+  /**
+   * The synthetic header the audio timeline is scheduled against — the unit is
+   * one millisecond. See the module docs.
+   */
+  private readonly timeline: HeaderInfo = {
+    width: 0,
+    height: 0,
+    framerate_num: 1000,
+    framerate_den: 1,
+    pixel_format: 0,
+    compression: 0,
+    // 0 means "no audio", which is what the shared audio timeline reads to
+    // decide there is nothing to gate on.
+    audio_codec: 0,
+    audio_channels: 0,
+    audio_sample_rate: 0,
+    audio_bits_per_sample: 0,
+    flags: 0,
+    frame_count: 0,
+    gop_count: 0,
+    display_aspect_ratio: 0,
+  };
+
+  constructor(
+    renderer: Renderer,
+    callbacks: Av1PlayerCallbacks = {},
+    env: Av1PlayerEnv = browserAv1Env(),
+  ) {
+    this.renderer = renderer;
+    this.callbacks = callbacks;
+    this.env = env;
+  }
+
+  // ── Loading ─────────────────────────────────────────────────────────────
+
+  /**
+   * Read the head, decide how to play, and start filling the pipeline.
+   *
+   * The return value is the same status the `onStatus` callback receives, so a
+   * view can branch on `kind === "fallback"` without keeping its own copy.
+   */
+  async open(url: string): Promise<Av1PlayerStatus> {
+    this.callbacks.onStatus?.({ kind: "loading" });
+    this.source = new HttpRangeSource(url, this.env.fetch);
+    try {
+      // No AV1 video support at all: nothing to sniff for, and the decision is
+      // already made — hand the URL back for a `<video>` element.
+      if (!this.env.video) {
+        return this.report({
+          kind: "fallback",
+          url,
+          reason: "this browser has no WebCodecs VideoDecoder",
+        });
+      }
+
+      let header: MkvHeader;
+      try {
+        header = await this.readHead();
+      } catch (e) {
+        // Not EBML at all: the caller may have been handed any media URL, and
+        // `<video>` is the right tool for one this player does not understand.
+        // A Matroska file that is malformed or carries no AV1 is a real error
+        // and is reported as one.
+        if (e instanceof MkvError && /not a Matroska file/.test(e.message)) {
+          return this.report({ kind: "fallback", url, reason: e.message });
+        }
+        throw e;
+      }
+      this.header = header;
+
+      const codec = av1CodecStringFor(header, null);
+      if (!codec) {
+        return this.report({
+          kind: "fallback",
+          url,
+          reason:
+            "the file does not describe its AV1 configuration (no av1C record), " +
+            "so it cannot be handed to WebCodecs",
+        });
+      }
+      if (!(await this.videoConfigSupported(codec, header))) {
+        return this.report({
+          kind: "fallback",
+          url,
+          reason: `${codec} is not decodable by this browser`,
+        });
+      }
+
+      this.codec = codec;
+      this.pos = header.clustersStart;
+      this.configureVideo(codec, header);
+      this.configureAudio(header);
+      // Pin the viewport to the stream's own geometry: individual frames are
+      // never a different size here, but the renderer needs it before the first
+      // upload (and the scale/aspect controls work off it).
+      this.renderer.setViewport(header.video!.width, header.video!.height);
+
+      const ready: Av1PlayerStatus = {
+        kind: "ready",
+        codec,
+        width: header.video!.width,
+        height: header.video!.height,
+        durationSecs: this.durationSecs,
+        hasAudio: this.opus !== null,
+        headBytes: this.source.bytesFetched,
+      };
+      this.callbacks.onStatus?.(ready);
+      void this.pump(this.generation);
+      return ready;
+    } catch (e) {
+      return this.report({ kind: "error", message: message(e) });
+    }
+  }
+
+  /** Parse the head, growing the window once if the muxer front-loads junk. */
+  private async readHead(): Promise<MkvHeader> {
+    const first = await this.source!.read(0, HEAD_BYTES);
+    try {
+      return parseMkvHeader(first, this.fileSize(first));
+    } catch (e) {
+      // A pre-`Tracks` element (cover art, a large attachment) can push `Tracks`
+      // past the first window; one bigger read covers it. A genuinely malformed
+      // file fails again, with the same message — and a file that is not EBML at
+      // all will fail identically however much is read, so it is not re-read.
+      const notEbml = e instanceof MkvError && /not a Matroska file/.test(e.message);
+      if (!(e instanceof MkvError) || notEbml || first.length >= HEAD_BYTES_RETRY) throw e;
+      const bigger = await this.source!.read(0, HEAD_BYTES_RETRY);
+      return parseMkvHeader(bigger, this.fileSize(bigger));
+    }
+  }
+
+  /** The object's size for the Segment-size rule; the head read is a floor when
+   *  the server did not send a `Content-Range`. */
+  private fileSize(headBytes: Uint8Array): number {
+    return Math.max(this.source?.size ?? 0, headBytes.length);
+  }
+
+  private async videoConfigSupported(codec: string, header: MkvHeader): Promise<boolean> {
+    const decoder = this.env.video!.VideoDecoder;
+    const probe = decoder.isConfigSupported;
+    if (typeof probe !== "function") return true; // no probe: try it and see
+    try {
+      const result = await probe.call(decoder, {
+        codec,
+        codedWidth: header.video!.width,
+        codedHeight: header.video!.height,
+      });
+      return result?.supported !== false;
+    } catch {
+      return false;
+    }
+  }
+
+  private configureVideo(codec: string, header: MkvHeader): void {
+    this.videoDecoder = new this.env.video!.VideoDecoder({
+      output: (frame) => this.onFrame(frame),
+      error: (error) => this.fail(`AV1 decode failed: ${message(error)}`),
+    });
+    // No `description`: an AV1 rendition in Matroska is self-describing and the
+    // sequence header is in-band in the first keyframe (verified on the
+    // committed fixture). A description would tell the decoder *not* to expect
+    // it in the bitstream.
+    this.videoConfig = {
+      codec,
+      codedWidth: header.video!.width,
+      codedHeight: header.video!.height,
+    };
+    this.videoDecoder.configure(this.videoConfig);
+  }
+
+  /**
+   * Drop the in-flight work and put the decoder back into the state a seek's
+   * keyframe re-read needs.
+   *
+   * `reset()` unconfigures the decoder, so it must be configured again before
+   * the next chunk: without that, the first `decode()` after a seek throws
+   * "Decoder must be configured first" and the player dies on every seek.
+   */
+  private resetVideoDecoder(): void {
+    if (!this.videoDecoder) return;
+    this.videoDecoder.reset();
+    if (this.videoConfig) this.videoDecoder.configure(this.videoConfig);
+  }
+
+  private configureAudio(header: MkvHeader): void {
+    const track = header.audio;
+    if (!track || !this.env.opus) return;
+    const opusHead = parseOpusHead(track.codecPrivate);
+    this.timeline.audio_codec = 1;
+    this.timeline.audio_channels = opusHead?.channels ?? track.channels;
+    this.timeline.audio_sample_rate = track.sampleRateHz || 48000;
+    this.audioPreSkip = opusHead?.preSkip ?? 0;
+    try {
+      this.opus = new WebCodecsOpusDecoder(this.env.opus);
+    } catch {
+      // Audio is optional: a rendition whose Opus cannot be decoded still plays
+      // silently rather than failing the whole load.
+      this.opus = null;
+      this.timeline.audio_codec = 0;
+    }
+  }
+
+  // ── Reading clusters ────────────────────────────────────────────────────
+
+  /**
+   * Walk the Segment's clusters forward, one element at a time.
+   *
+   * Pauses when the read-ahead budget is full, so a fast disk or network cannot
+   * buffer a whole rendition of decoded frames in memory.
+   */
+  private async pump(generation: number): Promise<void> {
+    try {
+      for (;;) {
+        if (this.destroyed || generation !== this.generation) return;
+        if (this.frames.length + this.pendingDecodes >= MAX_AHEAD_FRAMES) {
+          await this.waitForDrain();
+          continue;
+        }
+        // The element's own offset, which is where a seek must resume: the
+        // payload offset is inside the cluster, and reading an element header
+        // from there finds frame data instead.
+        const elementOffset = this.pos;
+        const element = await this.readElementAt(elementOffset, generation);
+        if (this.destroyed || generation !== this.generation) return;
+        if (!element) break; // end of file
+        if (element.size !== null && element.id === CLUSTER_ID) {
+          const payload = await this.source!.read(element.dataStart, element.size);
+          if (this.destroyed || generation !== this.generation) return;
+          if (payload.length < element.size) break; // truncated tail
+          const samples = parseCluster(
+            payload,
+            element.dataStart,
+            this.header!.timestampScaleNs,
+          );
+          this.recordKeyframe(elementOffset, samples);
+          await this.route(samples, generation);
+        }
+        this.pos = element.end;
+      }
+    } catch (e) {
+      if (generation !== this.generation || this.destroyed) return;
+      this.fail(message(e));
+      return;
+    }
+    if (generation === this.generation && !this.destroyed) await this.finish(generation);
+  }
+
+  /**
+   * The element header at `offset`, or `null` at end of file.
+   *
+   * Reads a small window rather than exactly the header: a header is 2–12 bytes
+   * and a fixed window avoids a second round-trip when the size is written in
+   * its 8-byte form.
+   */
+  private async readElementAt(
+    offset: number,
+    generation: number,
+  ): Promise<{ id: number; size: number | null; dataStart: number; end: number } | null> {
+    if (this.source!.size !== null && offset >= this.source!.size) return null;
+    const window = await this.source!.read(offset, ELEMENT_HEADER_BYTES);
+    if (generation !== this.generation) return null;
+    const element = window.length > 0 ? scanElement(window, 0) : null;
+    if (!element || element.size === null) {
+      // A truncated tail, or a header split across the window: treat it as EOF
+      // rather than looping forever on the same offset.
+      return null;
+    }
+    return {
+      id: element.id,
+      size: element.size,
+      dataStart: offset + element.dataStart,
+      end: offset + element.end,
+    };
+  }
+
+  /**
+   * Remember where a cluster whose first video frame is a keyframe lives, so a
+   * later forward seek resumes there instead of re-reading from the head.
+   *
+   * `clusterOffset` is the cluster *element's* first byte — the offset a seek
+   * hands back to {@link readElementAt}, which reads an element header there.
+   */
+  private recordKeyframe(clusterOffset: number, samples: MkvSample[]): void {
+    const track = this.header?.video?.trackNumber;
+    if (track === undefined) return;
+    const first = samples.find((s) => s.trackNumber === track);
+    if (first?.keyframe) this.keys.set(clusterOffset, first.timestampNs / 1e6);
+  }
+
+  /** Send this cluster's samples to the video decoder and the audio batcher. */
+  private async route(samples: MkvSample[], generation: number): Promise<void> {
+    const videoTrack = this.header?.video?.trackNumber;
+    const audioTrack = this.header?.audio?.trackNumber;
+    for (const sample of samples) {
+      if (sample.trackNumber === videoTrack) this.decodeVideoSample(sample);
+      else if (audioTrack !== undefined && sample.trackNumber === audioTrack) {
+        this.audioBatch.push(sample);
+        if (this.audioBatch.length >= AUDIO_BATCH_PACKETS) await this.flushAudio(generation);
+      }
+    }
+  }
+
+  private decodeVideoSample(sample: MkvSample): void {
+    if (!this.videoDecoder) return;
+    // The first frame after a reset is the keyframe the decoder needs; from
+    // there on its outputs belong to this timeline again.
+    if (sample.keyframe) this.acceptOutputs = true;
+    const durationNs = this.header?.video?.defaultDurationNs ?? 0;
+    this.pendingDecodes++;
+    try {
+      this.videoDecoder.decode(
+        new this.env.video!.EncodedVideoChunk({
+          type: sample.keyframe ? "key" : "delta",
+          timestamp: Math.round(sample.timestampNs / 1000), // µs
+          duration: durationNs > 0 ? Math.round(durationNs / 1000) : undefined,
+          data: sample.data,
+        }),
+      );
+    } catch (e) {
+      this.pendingDecodes--;
+      this.fail(`AV1 decode failed: ${message(e)}`);
+    }
+  }
+
+  /**
+   * Decode the batched Opus packets and place them on the timeline.
+   *
+   * The batch's slot starts at its first packet's media time and is as long as
+   * the packets actually decode to — `OPUS_PACKET_SAMPLES` per packet, the same
+   * 20 ms assumption the shared Opus decoder makes, so the two cannot disagree
+   * about where a batch ends and the next begins. The container's millisecond
+   * timestamps are deliberately *not* used for the length: the muxer's rounding
+   * would leave a few tens of samples of silence or truncate real audio at every
+   * batch boundary.
+   */
+  private async flushAudio(generation: number): Promise<void> {
+    const batch = this.audioBatch;
+    if (batch.length === 0 || !this.opus) return;
+    this.audioBatch = [];
+    const channels = this.timeline.audio_channels;
+    const sampleRate = this.timeline.audio_sample_rate;
+
+    let total = 0;
+    for (const sample of batch) total += sample.data.length;
+    const payload = new Uint8Array(total);
+    const packetLens: number[] = [];
+    let at = 0;
+    for (const sample of batch) {
+      payload.set(sample.data, at);
+      packetLens.push(sample.data.length);
+      at += sample.data.length;
+    }
+
+    const startMs = batch[0].timestampNs / 1e6;
+    let pcm: Float32Array;
+    try {
+      pcm = await this.opus.decodeGop({
+        payload,
+        packetLens,
+        // The encoder lookahead is dropped once, from the head of the stream.
+        preSkip: startMs <= 0 ? this.audioPreSkip : 0,
+        spanSamples: batch.length * OPUS_PACKET_SAMPLES,
+        channels,
+        sampleRate,
+      });
+    } catch {
+      // A batch that will not decode plays silent; the rest of the file is
+      // unaffected, which matters more than one second of audio.
+      return;
+    }
+    if (generation !== this.generation || this.destroyed) return;
+    // Entirely before the seek target: nothing of it is owed to the viewer.
+    if (startMs + (batch.length * OPUS_PACKET_SAMPLES * 1000) / sampleRate <= this.dropBeforeMs) {
+      return;
+    }
+    try {
+      this.audio.scheduleGop(
+        new Uint8Array(pcm.buffer, pcm.byteOffset, pcm.byteLength),
+        startMs,
+        this.timeline,
+        {
+          sampleRate,
+          channels,
+          audioKey: `${startMs}:${batch.length}`,
+          // Only consulted when the timeline is unanchored (a load or a seek):
+          // a batch that starts before the target is entered part-way through.
+          playbackFrame: this.anchorMs,
+        },
+      );
+    } catch {
+      // A browser that will not give us an AudioContext (a blocked or absent
+      // Web Audio) plays the rendition silently: losing the sound must not cost
+      // the picture.
+    }
+  }
+
+  // ── Presentation ────────────────────────────────────────────────────────
+
+  private onFrame(frame: Av1VideoFrameLike): void {
+    this.pendingDecodes = Math.max(0, this.pendingDecodes - 1);
+    if (this.destroyed || !this.acceptOutputs) {
+      frame.close();
+      this.releaseDrain();
+      return;
+    }
+    this.frames.push(frame);
+    this.releaseDrain();
+  }
+
+  /** The media clock: the audio timeline when it is anchored, else the wall
+   *  clock — the same reconciliation `resyncFrame` does for `.zmbc`. */
+  private mediaTimeMs(): number {
+    if (!this.playing) return this.presentedMs;
+    const audioPos = this.audio.mediaPosition;
+    if (audioPos !== null) return audioPos * 1000;
+    return this.wallStartMediaMs + (this.env.now() - this.wallStartAt);
+  }
+
+  private tick = (): void => {
+    this.frameHandle = null;
+    if (this.destroyed) return;
+    if (this.playing) this.present(this.mediaTimeMs());
+    else if (this.settling) this.settle();
+
+    // End of stream: everything was read, decoded and shown.
+    if (this.ended && this.frames.length === 0 && this.pendingDecodes === 0) {
+      const wasPlaying = this.playing;
+      this.playing = false;
+      this.settling = false;
+      if (wasPlaying) this.callbacks.onEnded?.();
+      return;
+    }
+    // Nothing left to show: a paused player must not hold a rAF loop open just
+    // because the reader still has frames buffered ahead.
+    if (!this.playing && !this.settling) return;
+    this.frameHandle = this.env.scheduleFrame(this.tick);
+  };
+
+  /** Show the newest frame whose timestamp has arrived, dropping older ones. */
+  private present(nowMs: number): void {
+    let show: Av1VideoFrameLike | null = null;
+    while (
+      this.frames.length > 0 &&
+      this.frames[0].timestamp / 1000 <= nowMs + PRESENT_LEAD_MS
+    ) {
+      const frame = this.frames.shift()!;
+      if (show) show.close();
+      show = frame;
+    }
+    if (!show) {
+      this.releaseDrain();
+      return;
+    }
+    const atMs = show.timestamp / 1000;
+    if (atMs >= this.dropBeforeMs) this.commit(show);
+    show.close();
+    this.releaseDrain();
+  }
+
+  /**
+   * The paused seek's one frame: the first at or after the target.
+   *
+   * Distinct from {@link present} on purpose — `present` picks the newest frame
+   * the clock has passed, which for a still would pick a frame *before* a target
+   * that falls between two frames, and then never draw one at all.
+   */
+  private settle(): void {
+    while (this.frames.length > 0 && this.frames[0].timestamp / 1000 < this.dropBeforeMs) {
+      this.frames.shift()!.close();
+    }
+    if (this.frames.length === 0) return; // more frames are still being read
+    const frame = this.frames.shift()!;
+    this.commit(frame);
+    frame.close();
+    this.settling = false;
+  }
+
+  /** Upload one frame and record it as the current position. */
+  private commit(frame: Av1VideoFrameLike): void {
+    try {
+      this.draw(frame);
+      this.presentedMs = frame.timestamp / 1000;
+      this.callbacks.onTime?.(this.presentedMs / 1000);
+    } catch (e) {
+      this.fail(`cannot render an AV1 frame: ${message(e)}`);
+    }
+  }
+
+  /** One `VideoFrame` → RGBA → the shared WebGL renderer. */
+  private draw(frame: Av1VideoFrameLike): void {
+    const width = frame.displayWidth;
+    const height = frame.displayHeight;
+    const need = width * height * 4;
+    if (need <= 0) return;
+    if (!this.rgba || this.rgba.length < need) this.rgba = new Uint8Array(need);
+    this.lastFrameSize = { width, height };
+    const buffer = this.rgba.length === need ? this.rgba : this.rgba.subarray(0, need);
+
+    if (!this.copyToUnsupported) {
+      try {
+        frame.copyTo(buffer, { format: "RGBA" });
+        this.renderer.uploadFrame(buffer, width, height);
+        return;
+      } catch {
+        // Browsers differ on `copyTo` format conversion; a canvas round-trip is
+        // the portable equivalent and costs one copy.
+        this.copyToUnsupported = true;
+      }
+    }
+    this.drawViaCanvas(frame, width, height);
+  }
+
+  private drawViaCanvas(frame: Av1VideoFrameLike, width: number, height: number): void {
+    if (typeof document === "undefined") {
+      throw new Error("VideoFrame.copyTo refused the conversion and there is no canvas");
+    }
+    if (!this.scratchCanvas) this.scratchCanvas = document.createElement("canvas");
+    const canvas = this.scratchCanvas;
+    if (canvas.width !== width || canvas.height !== height) {
+      canvas.width = width;
+      canvas.height = height;
+    }
+    const ctx = canvas.getContext("2d", { willReadFrequently: true });
+    if (!ctx) throw new Error("no 2D canvas context for the AV1 frame conversion");
+    ctx.drawImage(frame as unknown as CanvasImageSource, 0, 0);
+    const image = ctx.getImageData(0, 0, width, height);
+    this.renderer.uploadFrame(new Uint8Array(image.data.buffer), width, height);
+  }
+
+  // ── Transport ───────────────────────────────────────────────────────────
+
+  get durationSecs(): number {
+    return (this.header?.durationNs ?? 0) / 1e9;
+  }
+
+  get currentTimeSecs(): number {
+    return this.presentedMs / 1000;
+  }
+
+  get isPlaying(): boolean {
+    return this.playing;
+  }
+
+  get statusCodec(): string {
+    return this.codec;
+  }
+
+  /** Bytes this session has actually consumed — the accounting byte-bounded
+   *  streaming is judged on. */
+  get bytesFetched(): number {
+    return this.source?.bytesFetched ?? 0;
+  }
+
+  get requestCount(): number {
+    return this.source?.requests ?? 0;
+  }
+
+  get error(): string | null {
+    return this.lastError;
+  }
+
+  /**
+   * Re-upload the frame that is already on screen.
+   *
+   * The renderer applies scale, aspect and CRT at *draw* time, so changing any
+   * of them only needs the last frame back — a re-decode or a seek would both
+   * be wasted work, and a seek would move the position.
+   */
+  redraw(): void {
+    const size = this.lastFrameSize;
+    if (!this.rgba || !size) return;
+    const need = size.width * size.height * 4;
+    this.renderer.uploadFrame(
+      this.rgba.length === need ? this.rgba : this.rgba.subarray(0, need),
+      size.width,
+      size.height,
+    );
+  }
+
+  play(): void {
+    if (this.playing || this.destroyed) return;
+    this.settling = false;
+    this.playing = true;
+    this.wallStartAt = this.env.now();
+    this.wallStartMediaMs = this.presentedMs;
+    this.audio.resume();
+    if (this.frameHandle === null) this.frameHandle = this.env.scheduleFrame(this.tick);
+    // A pump waiting on the read-ahead budget has to be let go: it was only
+    // waiting because nothing was draining.
+    this.releaseDrain();
+  }
+
+  pause(): void {
+    this.playing = false;
+    this.audio.pause();
+    if (this.frameHandle !== null) {
+      this.env.cancelFrame(this.frameHandle);
+      this.frameHandle = null;
+    }
+  }
+
+  /**
+   * Jump to `seconds`. Linear, as scoped: resume at the closest keyframe cluster
+   * at or before the target (from the clusters already scanned), or at the head
+   * of the cluster data when the target precedes everything read so far.
+   */
+  seek(seconds: number): void {
+    const target = Math.max(0, Math.min(seconds, this.durationSecs)) * 1000;
+    const resumeAt = this.keyframeAtOrBefore(target);
+    this.generation++;
+    const generation = this.generation;
+
+    this.dropBeforeMs = target;
+    this.anchorMs = target;
+    this.presentedMs = target;
+    this.frames.forEach((f) => f.close());
+    this.frames = [];
+    this.pendingDecodes = 0;
+    this.audioBatch = [];
+    this.audio.resetTimeline();
+    this.ended = false;
+    this.releaseDrain();
+
+    // A reset decoder must be given the keyframe before the target: it cannot
+    // be handed a delta frame as its first input. Outputs in the window between
+    // the reset and that keyframe belong to the discarded timeline.
+    this.acceptOutputs = false;
+    this.resetVideoDecoder();
+    this.pos = resumeAt;
+    this.callbacks.onTime?.(target / 1000);
+    // A seek after the stream ended (or while paused) still owes the viewer a
+    // picture at the new position: the loop is off in both cases, so restart it
+    // for one frame. While playing, the loop is simply already running.
+    if (!this.playing) this.settling = true;
+    if (this.frameHandle === null) this.frameHandle = this.env.scheduleFrame(this.tick);
+    void this.pump(generation);
+  }
+
+  /**
+   * The byte offset to resume from: the latest recorded keyframe cluster at or
+   * before `targetMs`, else the first cluster. The pump records these as it
+   * walks, so this only knows the part of the file already read — a backward
+   * seek therefore re-reads from the head, the documented cost of having no
+   * sidecar index.
+   */
+  private keyframeAtOrBefore(targetMs: number): number {
+    let best = this.header?.clustersStart ?? 0;
+    let bestTime = -Infinity;
+    for (const [offset, timeMs] of this.keys) {
+      if (timeMs <= targetMs && timeMs > bestTime) {
+        bestTime = timeMs;
+        best = offset;
+      }
+    }
+    return best;
+  }
+
+  /** End of file: drain what is left, and only then declare the end — frames
+   *  emitted by a flush are still owed to the viewer. */
+  private async finish(generation: number): Promise<void> {
+    if (generation !== this.generation) return;
+    await this.flushAudio(generation);
+    try {
+      await this.videoDecoder?.flush();
+    } catch {
+      /* a decoder that will not flush has already been reported */
+    }
+    if (generation !== this.generation) return;
+    this.ended = true;
+  }
+
+  destroy(): void {
+    this.destroyed = true;
+    this.generation++;
+    this.playing = false;
+    if (this.frameHandle !== null) this.env.cancelFrame(this.frameHandle);
+    this.frameHandle = null;
+    this.frames.forEach((f) => f.close());
+    this.frames = [];
+    this.releaseDrain();
+    try {
+      this.videoDecoder?.close();
+    } catch {
+      /* already closed */
+    }
+    this.videoDecoder = null;
+    this.opus?.close();
+    this.opus = null;
+    this.audio.close();
+  }
+
+  // ── Read-ahead gate ─────────────────────────────────────────────────────
+
+  private waitForDrain(): Promise<void> {
+    return new Promise((resolve) => this.drainWaiters.push(resolve));
+  }
+
+  private releaseDrain(): void {
+    const waiters = this.drainWaiters;
+    this.drainWaiters = [];
+    for (const resolve of waiters) resolve();
+  }
+
+  private report(status: Av1PlayerStatus): Av1PlayerStatus {
+    this.callbacks.onStatus?.(status);
+    if (status.kind === "error") {
+      this.lastError = status.message;
+      this.callbacks.onError?.(status.message);
+    }
+    return status;
+  }
+
+  private fail(msg: string): void {
+    this.pause();
+    this.report({ kind: "error", message: msg });
+  }
+}
+
+function message(e: unknown): string {
+  return e instanceof Error ? e.message : String(e);
+}

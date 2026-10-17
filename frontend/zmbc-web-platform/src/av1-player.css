@@ -1,0 +1,23 @@
+/* AV1 `/player` view — only what the shared simple-player.css does not cover.
+
+   The markup reuses the simple player's element IDs so its layout, transport
+   row and viewport rules apply unchanged; these are the two things it adds. */
+
+/* The native `<video>` fallback, for a browser that cannot decode the stream
+   through WebCodecs. Sized like the canvas so the viewport does not reflow when
+   the engine hands over to it. */
+#av1-fallback {
+  max-width: 100%;
+  max-height: 100%;
+  background: #000;
+}
+
+/* `hidden` has to beat the more specific display rules in simple-player.css
+   (`#app.simple-player canvas { display: block }`), which otherwise keep the
+   canvas on screen after the fallback element has taken over — and vice versa.
+   An author `display` beats the user agent's `[hidden]` rule, so both need an
+   explicit one. */
+#app.simple-player canvas[hidden],
+#av1-fallback[hidden] {
+  display: none;
+}

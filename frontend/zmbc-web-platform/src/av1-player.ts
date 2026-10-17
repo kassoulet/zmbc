@@ -1,0 +1,294 @@
+import "./simple-player.css";
+import "./av1-player.css";
+/**
+ * `/player?url=…` for an **AV1 + Opus Matroska rendition** — the browser side
+ * of the platform's AV1 fallback (AV1.md phase B).
+ *
+ * ## How a URL gets here
+ *
+ * `main.ts` asks `./av1-probe` before building the `.zmbc` player: a URL whose
+ * first four bytes are the EBML magic is a Matroska file, which the wasm
+ * decoder cannot open and this view can. Everything else keeps the exact
+ * behaviour it had. Nothing about the catalogue is involved — the route already
+ * accepts an arbitrary media URL, which is what makes this testable today,
+ * before an `av1_mkv` row is ever listed.
+ *
+ * ## Two playback paths
+ *
+ * `Av1MkvPlayer` demuxes and decodes through WebCodecs, which is the path that
+ * keeps our byte-bounded range fetching. When the engine reports
+ * `kind: "fallback"` — no `VideoDecoder`, or the stream's AV1 configuration is
+ * not decodable here — this view plays the same URL in a native `<video>`.
+ * That is the compatibility floor: measured to work for Matroska AV1 + Opus in
+ * Chromium and Firefox, and the only path for a device with no AV1 hardware
+ * decoder (Safari on older Apple hardware), where no JavaScript can help.
+ *
+ * ## Conventions
+ *
+ * The routed view registers `__av1Cleanup` for `main.ts` to call on navigation,
+ * frees the wasm/WebCodecs objects it created (`destroy()`), and reads no
+ * `window.ZMBC_*` value directly.
+ */
+import {
+  DisplayControls,
+  crtOptionsHtml,
+  scaleOptionsHtml,
+} from "zmbc-web-player-shared/display-controls";
+import { Renderer } from "zmbc-web-player-shared/renderer";
+import { Av1MkvPlayer, type Av1PlayerStatus } from "zmbc-web-player-shared/av1-mkv-player";
+import { isCrtEnabled } from "./features";
+
+const AV1_PLAYER_HTML = `
+  <div id="viewport">
+    <canvas id="canvas" tabindex="0" role="button" aria-label="Play video"></canvas>
+    <video id="av1-fallback" controls playsinline hidden></video>
+  </div>
+  <div id="controls">
+    <div id="control-bar">
+      <button id="btn-play">▶ Play</button>
+      <input type="range" id="scrubber" min="0" max="1000" value="0" step="1"
+             aria-label="Seek" />
+      <span id="frame-info">0:00 / 0:00</span>
+      <span id="res-info"></span>
+      <div class="scale-method" title="How the low-res frame is upscaled to the viewport">
+        <label for="sel-scale" class="scale-method-label">Scale method</label>
+        <select id="sel-scale" class="control-select" title="Scale method">${scaleOptionsHtml()}</select>
+        <button id="btn-aspect" class="control-btn aspect-btn" hidden></button>
+      </div>
+      <button id="btn-fullscreen" class="control-btn" title="Toggle Fullscreen"
+              aria-label="Toggle Fullscreen">⛶</button>
+      <label for="s-volume" class="volume-label" id="s-volume-label" title="Volume">🔊</label>
+      <input type="range" id="s-volume" class="volume-slider" min="0" max="1" step="0.05"
+             value="1" title="Volume" />
+      ${isCrtEnabled() ? `<label class="crt-label" for="sel-crt">CRT:</label>
+      <select id="sel-crt" title="CRT emulation (C)">
+        ${crtOptionsHtml()}
+      </select>
+      <button id="btn-crt-settings" class="control-btn" title="CRT Deluxe settings"
+              aria-label="CRT Deluxe settings" hidden>⚙</button>
+      <div id="s-crt-panel" class="crt-panel" hidden></div>` : ""}
+    </div>
+    <div id="status">
+      <span id="status-text">Loading…</span>
+    </div>
+  </div>
+`;
+
+interface Av1View {
+  cleanup(): void;
+}
+
+function formatTime(seconds: number): string {
+  if (!Number.isFinite(seconds) || seconds < 0) return "0:00";
+  const whole = Math.floor(seconds);
+  const mins = Math.floor(whole / 60);
+  const secs = whole % 60;
+  return `${mins}:${secs.toString().padStart(2, "0")}`;
+}
+
+/**
+ * Mount the AV1 player into `root` and return its teardown.
+ *
+ * Loading is asynchronous and the route can change while it runs, so every
+ * continuation checks `destroyed` before touching the DOM — the same
+ * discipline the lazy-route loader uses.
+ */
+export function renderAv1Player(container: HTMLElement, url: string): Av1View {
+  container.innerHTML = AV1_PLAYER_HTML;
+  container.className = "simple-player";
+
+  const canvas = document.getElementById("canvas") as HTMLCanvasElement;
+  const video = document.getElementById("av1-fallback") as HTMLVideoElement;
+  const btnPlay = document.getElementById("btn-play") as HTMLButtonElement;
+  const scrubber = document.getElementById("scrubber") as HTMLInputElement;
+  const frameInfo = document.getElementById("frame-info") as HTMLSpanElement;
+  const resInfo = document.getElementById("res-info") as HTMLSpanElement;
+  const statusText = document.getElementById("status-text") as HTMLSpanElement;
+  const volume = document.getElementById("s-volume") as HTMLInputElement;
+  const volumeLabel = document.getElementById("s-volume-label") as HTMLElement;
+  const btnFullscreen = document.getElementById("btn-fullscreen") as HTMLButtonElement;
+
+  let destroyed = false;
+  let durationSecs = 0;
+  /** True while the user drags the scrubber, so `onTime` does not fight them. */
+  let scrubbing = false;
+
+  const renderer = new Renderer(canvas);
+  const player = new Av1MkvPlayer(renderer, {
+    onStatus: (status) => applyStatus(status),
+    onTime: (seconds) => {
+      if (destroyed || scrubbing) return;
+      scrubber.value = String(Math.round(seconds * 1000));
+      frameInfo.textContent = `${formatTime(seconds)} / ${formatTime(durationSecs)}`;
+    },
+    onEnded: () => {
+      btnPlay.textContent = "▶ Play";
+    },
+    onError: (message) => {
+      statusText.textContent = message;
+    },
+  });
+
+  const display = new DisplayControls({
+    renderer,
+    scaleSelect: document.getElementById("sel-scale") as HTMLSelectElement | null,
+    crtSelect: isCrtEnabled()
+      ? (document.getElementById("sel-crt") as HTMLSelectElement | null)
+      : null,
+    aspectButton: document.getElementById("btn-aspect") as HTMLButtonElement | null,
+    crtSettingsButton: document.getElementById("btn-crt-settings") as HTMLButtonElement | null,
+    crtPanel: document.getElementById("s-crt-panel"),
+    crtEnabled: isCrtEnabled(),
+    // Scale, aspect and CRT are applied by the renderer at draw time, so the
+    // frame already on screen only needs re-uploading.
+    redraw: () => player.redraw(),
+    notify: (message) => {
+      statusText.textContent = message;
+    },
+  });
+
+  const setStatusText = (message: string): void => {
+    if (!destroyed) statusText.textContent = message;
+  };
+
+  /** Once the engine has yielded to `<video>`, the DOM belongs to the element. */
+  const useFallbackVideo = (reason: string): void => {
+    canvas.hidden = true;
+    video.hidden = false;
+    video.src = url;
+    video.volume = Number(volume.value);
+    scrubber.disabled = true;
+    btnPlay.textContent = "▶ Play";
+    // `video.onTimeUpdate` drives the same controls the engine does.
+    setStatusText(`Playing natively in <video> — ${reason}`);
+  };
+
+  const applyStatus = (status: Av1PlayerStatus): void => {
+    if (destroyed) return;
+    if (status.kind === "loading") {
+      setStatusText("Loading…");
+      return;
+    }
+    if (status.kind === "fallback") {
+      useFallbackVideo(status.reason);
+      return;
+    }
+    if (status.kind === "error") {
+      setStatusText(status.message);
+      return;
+    }
+    durationSecs = status.durationSecs;
+    scrubber.max = String(Math.max(1, Math.round(durationSecs * 1000)));
+    resInfo.textContent =
+      `${status.width}×${status.height} · ${status.codec}` +
+      (status.hasAudio ? " · Opus" : " · no audio");
+    frameInfo.textContent = `0:00 / ${formatTime(durationSecs)}`;
+    setStatusText(
+      `AV1 in WebCodecs · ${status.width}×${status.height} · ` +
+        `${formatTime(durationSecs)} · head ${status.headBytes} B`,
+    );
+  };
+
+  const togglePlay = (): void => {
+    if (!video.hidden) {
+      if (video.paused) void video.play();
+      else video.pause();
+      return;
+    }
+    if (player.isPlaying) {
+      player.pause();
+      btnPlay.textContent = "▶ Play";
+    } else {
+      player.play();
+      btnPlay.textContent = "❚❚ Pause";
+    }
+  };
+
+  btnPlay.addEventListener("click", togglePlay);
+  canvas.addEventListener("click", togglePlay);
+  canvas.addEventListener("keydown", (event) => {
+    if (event.key === "Enter" || event.key === " ") {
+      event.preventDefault();
+      togglePlay();
+    }
+  });
+
+  scrubber.addEventListener("pointerdown", () => {
+    scrubbing = true;
+  });
+  const endScrub = (): void => {
+    if (!scrubbing) return;
+    scrubbing = false;
+    player.seek(Number(scrubber.value) / 1000);
+  };
+  scrubber.addEventListener("pointerup", endScrub);
+  scrubber.addEventListener("change", endScrub);
+  scrubber.addEventListener("input", () => {
+    // Show where the scrubber is while dragging, without seeking yet.
+    frameInfo.textContent = `${formatTime(Number(scrubber.value) / 1000)} / ${formatTime(durationSecs)}`;
+  });
+
+  volume.addEventListener("input", () => {
+    const value = parseFloat(volume.value);
+    player.audio.volume = value;
+    video.volume = value;
+    volumeLabel.textContent = value < 0.01 ? "🔇" : value < 0.4 ? "🔉" : "🔊";
+  });
+
+  btnFullscreen.addEventListener("click", () => {
+    const target: HTMLElement = video.hidden ? canvas : video;
+    if (document.fullscreenElement) void document.exitFullscreen();
+    else void target.requestFullscreen?.();
+  });
+
+  // `<video>` drives its own transport; mirror it into the same controls.
+  const onVideoTime = (): void => {
+    if (scrubbing) return;
+    scrubber.value = String(Math.round(video.currentTime * 1000));
+    frameInfo.textContent = `${formatTime(video.currentTime)} / ${formatTime(video.duration || 0)}`;
+  };
+  video.addEventListener("timeupdate", onVideoTime);
+  video.addEventListener("play", () => {
+    btnPlay.textContent = "❚❚ Pause";
+  });
+  video.addEventListener("pause", () => {
+    btnPlay.textContent = "▶ Play";
+  });
+
+  const onResize = (): void => renderer.resize();
+  window.addEventListener("resize", onResize);
+
+  let cleanedUp = false;
+  const view: Av1View = {
+    cleanup(): void {
+      if (cleanedUp) return;
+      cleanedUp = true;
+      destroyed = true;
+      window.removeEventListener("resize", onResize);
+      player.destroy();
+      display.destroy();
+      video.pause();
+      video.removeAttribute("src");
+      video.load();
+    },
+  };
+  // The teardown convention for a routed view (CONTRIBUTING → "View teardown").
+  // This is a variant of the `/player` route rather than a route of its own, so
+  // `main.ts` reaches it through this key exactly as it does the other views.
+  (container as any).__av1Cleanup = () => view.cleanup();
+
+  const path = (() => {
+    try {
+      return new URL(url, location.href).pathname;
+    } catch {
+      return url;
+    }
+  })();
+  // Before the open, not after: when WebCodecs is missing `open()` resolves
+  // synchronously (its early return has no await), so a status written after
+  // the call would overwrite the fallback notice it had just produced.
+  setStatusText(`Loading ${path}…`);
+  void player.open(url);
+
+  return view;
+}
