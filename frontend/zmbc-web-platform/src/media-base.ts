@@ -49,6 +49,7 @@ declare global {
     ZMBC_SCENEID_USERINFO_URL?: string;
     ZMBC_SCENEID_SCOPES?: string;
     ZMBC_TURNSTILE_SITE_KEY?: string;
+    ZMBC_AV1_FALLBACK_BYTES?: string | number;
   }
 }
 
@@ -160,6 +161,25 @@ export function uploadBucket(): string {
  *
  * @returns The token, or `""` when the deployment does not use the relay.
  */
+/**
+ * Default served-byte budget for a `.zmbc`.
+ *
+ * Past this the upload page stops treating the lossless file as the delivery
+ * copy and produces the AV1 + Opus rendition instead (the 0.4.0 fallback).
+ * The value is a product decision — "how large may a served file be?" — so it
+ * is configuration, not a codec constant: override it at serve time with
+ * `ZMBC_AV1_FALLBACK_BYTES`. 200 MiB sits well under the 1 GiB upload cap and
+ * above every capture the catalog serves today (the largest is ~52 MB).
+ */
+export const DEFAULT_AV1_FALLBACK_BYTES = 200 * 1024 * 1024;
+
+/** The configured `.zmbc` size budget, in bytes. */
+export function av1FallbackBytes(): number {
+  const raw = window.ZMBC_AV1_FALLBACK_BYTES;
+  const parsed = typeof raw === "number" ? raw : Number.parseInt(String(raw ?? ""), 10);
+  return Number.isFinite(parsed) && parsed > 0 ? parsed : DEFAULT_AV1_FALLBACK_BYTES;
+}
+
 export function s3UploadToken(): string {
   return (window.ZMBC_S3_UPLOAD_TOKEN || "").trim();
 }

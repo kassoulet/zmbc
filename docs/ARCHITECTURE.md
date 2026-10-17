@@ -324,7 +324,16 @@ domain. Routes:
   Opus path the player already has — one `Cluster` per range request, into the
   shared renderer/timeline. Without WebCodecs AV1 the same URL is played by a
   native `<video>` instead
-- Shared decoder/renderer library in `frontend/zmbc-web-player-shared/`
+- The upload portal produces the **AV1 + Opus Matroska** rendition when an AVI
+  transcodes to a `.zmbc` over the served-size budget
+  (`ZMBC_AV1_FALLBACK_BYTES`, default 200 MiB): the wasm encoder's
+  `AviFrameSource` hands out RGBA frames plus their per-frame PCM, WebCodecs
+  `VideoEncoder`/`AudioEncoder` encode AV1 and Opus in the worker, and
+  `zmbc-web-player-shared/src/mkv-writer.ts` muxes the file (SeekHead, Info,
+  Tracks, keyframe-aligned Clusters, Cues). Chromium-only — it gates on
+  `av1FallbackSupported()`, and everywhere else the oversized `.zmbc` is
+  offered with a warning. Shared decoder/renderer library in
+  `frontend/zmbc-web-player-shared/`
 - Every routed view registers a `__<view>Cleanup` on its container (detaches
   window/document listeners, frees wasm-bindgen objects), enforced by
   `tests/view-cleanup-convention.test.ts`

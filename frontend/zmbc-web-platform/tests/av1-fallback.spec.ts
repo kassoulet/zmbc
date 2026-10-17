@@ -1,0 +1,198 @@
+/**
+ * The 0.4.0 fallback, end to end, in a real browser:
+ *
+ *   drop a ZMBV + PCM `.avi`
+ *   → wasm encodes the `.zmbc`
+ *   → the `.zmbc` is over the size budget
+ *   → the worker encodes AV1 + Opus with WebCodecs and muxes Matroska
+ *   → the `.mkv` uploads through the Worker presign + upload-complete path
+ *
+ * The budget is forced to 1 KiB so a 2-second fixture trips it; without that
+ * the whole path is unreachable from a test (and from most real captures).
+ * The bytes that reach the object store are then read back and demuxed, so
+ * the assertion is on the file a user would actually download — not on the
+ * status line.
+ *
+ * Run: `npx playwright test tests/av1-fallback.spec.ts`
+ */
+import { test, expect } from "@playwright/test";
+import { readFileSync } from "node:fs";
+import { fileURLToPath } from "node:url";
+import {
+  CLUSTER_ID,
+  parseCluster,
+  parseMkvHeader,
+  parseOpusHead,
+  scanElement,
+  type MkvHeader,
+  type MkvSample,
+} from "zmbc-web-player-shared/mkv-demux";
+import { parseAv1CodecPrivate } from "zmbc-web-player-shared/av1-codec";
+
+const AVI = readFileSync(fileURLToPath(new URL("./fixtures/zmbv-pcm.avi", import.meta.url)));
+
+/** The mocked hosts are outside the app's CSP connect-src. */
+test.use({ bypassCSP: true });
+
+function demuxAll(bytes: Uint8Array, header: MkvHeader): MkvSample[] {
+  const out: MkvSample[] = [];
+  let pos = header.clustersStart;
+  while (pos < bytes.length) {
+    const element = scanElement(bytes, pos);
+    if (!element) break;
+    if (element.id === CLUSTER_ID) {
+      out.push(
+        ...parseCluster(
+          bytes.subarray(element.dataStart, element.end),
+          element.dataStart,
+          header.timestampScaleNs,
+        ),
+      );
+    }
+    pos = element.end;
+  }
+  return out;
+}
+
+test("an over-budget AVI becomes an AV1 + Opus MKV and uploads", async ({ page }) => {
+  test.setTimeout(240_000);
+
+  await page.addInitScript(() => {
+    Object.defineProperty(window as any, "ZMBC_API_BASE_URL", {
+      value: "https://api.example",
+      writable: false,
+      configurable: false,
+    });
+    // Small enough that the fixture's `.zmbc` is over it, which is what makes
+    // the worker run the AV1 fallback instead of shipping the lossless file.
+    Object.defineProperty(window as any, "ZMBC_AV1_FALLBACK_BYTES", {
+      value: 1024,
+      writable: false,
+      configurable: false,
+    });
+    // A local dev stack (up.sh) sets `ZMBC_DISABLE_WORKER_UPLOAD=1`, which
+    // would route this through the presigned-POST relay instead of the Worker
+    // contract under test. "0" (not "") because the accessor treats an empty
+    // runtime value as absent and falls back to the build-time default.
+    Object.defineProperty(window as any, "ZMBC_DISABLE_WORKER_UPLOAD", {
+      value: "0",
+      writable: false,
+      configurable: false,
+    });
+  });
+  await page.addInitScript(() => {
+    sessionStorage.setItem(
+      "zmbc-mock-user",
+      JSON.stringify({ id: "user_x", name: "Tester", username: "t@x.test", email: "t@x.test", avatar: "👤" }),
+    );
+  });
+
+  const calls: string[] = [];
+  let uploaded: Uint8Array | null = null;
+  const KEY = "lowres-stream/u/user_x/abc-zmbv-pcm.mkv";
+
+  await page.route("https://api.example/**", async (route) => {
+    const req = route.request();
+    const path = new URL(req.url()).pathname;
+    const body = (req.postDataJSON?.() ?? {}) as Record<string, unknown>;
+    if (path === "/api/presign-upload") {
+      calls.push(`presign:${String(body.content_type)}`);
+      return route.fulfill({
+        status: 200,
+        contentType: "application/json",
+        body: JSON.stringify({
+          url: "https://r2.example/rendition",
+          method: "PUT",
+          key: KEY,
+          headers: { "Content-Type": String(body.content_type) },
+        }),
+      });
+    }
+    if (path === "/api/auth/me") {
+      return route.fulfill({
+        status: 200,
+        contentType: "application/json",
+        body: JSON.stringify({ id: "user_x", name: "Tester", email: "t@x.test", admin: false }),
+      });
+    }
+    if (path === "/api/upload-complete") {
+      calls.push(`complete:${String(body.key)}`);
+      return route.fulfill({
+        status: 200,
+        contentType: "application/json",
+        body: JSON.stringify({ key: KEY, width: 320, height: 240, duration_ms: 2000, catalogued: false }),
+      });
+    }
+    return route.fulfill({ status: 404, body: "" });
+  });
+
+  await page.route("https://r2.example/**", async (route) => {
+    const req = route.request();
+    calls.push(`${req.method()}:${new URL(req.url()).pathname}`);
+    const data = req.postDataBuffer();
+    if (data) uploaded = new Uint8Array(data);
+    await route.fulfill({ status: 200, body: "" });
+  });
+
+  await page.goto("/upload");
+  await page.waitForLoadState("networkidle");
+
+  await page.locator("#upload-file-input").setInputFiles({
+    name: "zmbv-pcm.avi",
+    mimeType: "video/x-msvideo",
+    buffer: AVI,
+  });
+
+  await expect(page.locator("#upload-transcode-btn")).toBeVisible({ timeout: 30_000 });
+  await page.locator("#upload-transcode-btn").click();
+
+  // The `.zmbc` encode runs first (that is how the budget is known), then the
+  // AV1 pass; the status line is the page's report of both.
+  await expect(page.locator("#upload-status")).toContainText(/AV1 \+ Opus MKV/i, {
+    timeout: 120_000,
+  });
+  await expect(page.locator("#upload-start-btn")).toBeEnabled({ timeout: 15_000 });
+
+  await page.locator("#upload-start-btn").click();
+  await expect(page.locator("#upload-result-card")).toBeVisible({ timeout: 60_000 });
+  // The MKV path reports the acceptance it got from `upload-complete`.
+  await expect(page.locator("#upload-result-title")).toContainText(/AV1 rendition accepted|Upload complete/i);
+
+  // The rendition went up as Matroska, and the Worker accepted it.
+  expect(calls).toContain("presign:video/x-matroska");
+  expect(calls).toContain(`complete:${KEY}`);
+  expect(uploaded).not.toBeNull();
+
+  // ── The file itself ────────────────────────────────────────────────────
+  const bytes = uploaded!;
+  const header = parseMkvHeader(bytes, bytes.length);
+  expect(header.docType).toBe("matroska");
+  expect(header.video?.codecId).toBe("V_AV1");
+  expect(header.video?.width).toBe(320);
+  expect(header.video?.height).toBe(240);
+  expect(header.audio?.codecId).toBe("A_OPUS");
+  expect(header.audio?.channels).toBe(2);
+  expect(header.durationNs).not.toBeNull();
+  expect(Math.round(header.durationNs! / 1e6)).toBe(2000);
+
+  // Real codec describes: an av1C record from the encoded sequence header and
+  // an OpusHead with the encoder's lookahead.
+  expect(parseAv1CodecPrivate(header.video!.codecPrivate)).not.toBeNull();
+  const opus = parseOpusHead(header.audio!.codecPrivate);
+  expect(opus?.channels).toBe(2);
+  expect(opus?.inputSampleRate).toBe(48_000);
+
+  const samples = demuxAll(bytes, header);
+  const video = samples.filter((s) => s.trackNumber === header.video!.trackNumber);
+  const audio = samples.filter((s) => s.trackNumber === header.audio!.trackNumber);
+  expect(video.length).toBe(20); // the AVI's 20 frames at 10 fps
+  expect(video[0].keyframe).toBe(true);
+  expect(video[0].timestampNs).toBe(0);
+  expect(video[video.length - 1].timestampNs).toBe(1900 * 1e6);
+  // 2 s of Opus: 100 packets of 20 ms, give or take the encoder's lookahead.
+  expect(audio.length).toBeGreaterThanOrEqual(95);
+  expect(audio.length).toBeLessThanOrEqual(105);
+
+  // A seek index, which is the whole reason the player can jump cheaply.
+  expect(header.cuesOffset).not.toBeNull();
+});

@@ -26,6 +26,15 @@ written by an older release may need to be re-encoded.
 
 ### Added
 
+- The upload portal can produce the **AV1 + Opus Matroska** fallback in the
+  browser. When an AVI's `.zmbc` comes out over the served-size budget
+  (`ZMBC_AV1_FALLBACK_BYTES`, default 200 MiB), the page does not stop at the
+  lossless file: the wasm encoder hands out decoded frames and their PCM one at
+  a time, the browser's own WebCodecs encoders produce AV1 and Opus, and a new
+  Matroska writer muxes them with a `Cues` index — so the rendition plays and
+  seeks in the existing AV1 player. Chromium only, since AV1 *encode* has no
+  Firefox or Safari implementation yet; the page feature-detects it and offers
+  the oversized `.zmbc` with a warning where it is unavailable.
 - The web player plays an **AV1 + Opus Matroska** rendition. `/player?url=…`
   sniffs the container's magic bytes and, when it is Matroska, demuxes it in the
   browser and decodes it with WebCodecs — our own range fetching, one `Cluster`

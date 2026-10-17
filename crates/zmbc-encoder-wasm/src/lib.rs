@@ -5,7 +5,10 @@
 //! returns the .zmbc bytes ready for download.
 
 mod encoder;
+mod frame_source;
 mod thumbgrid;
+
+pub use frame_source::AviFrameSource;
 
 use zmbc_avi::avi;
 use zmbc_core::AudioCodec as CoreAudioCodec;

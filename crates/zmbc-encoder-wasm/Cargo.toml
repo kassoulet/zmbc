@@ -8,7 +8,7 @@ description = "WASM encoder: AVI (ZMBV) → .zmbc conversion in the browser"
 rust-version = "1.97.0"
 
 [lib]
-crate-type = ["cdylib"]
+crate-type = ["cdylib", "rlib"]
 
 [dependencies]
 zmbv-decoder = { path = "../zmbv-decoder" }

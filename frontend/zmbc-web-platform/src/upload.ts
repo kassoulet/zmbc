@@ -18,7 +18,7 @@ import { escapeHtml } from "zmbc-web-player-shared/dom";
 import { formatSize, setupDropZone } from "zmbc-web-player-shared/dom-helpers";
 import { navigate } from "./router";
 import { apiFetch, getCurrentUser, renderAuthButton, requireAuth } from "./auth";
-import { resolveLinkUrl, resolveMediaUrl, uploadEndpoint, uploadBucket, mediaBase, linkBase, apiBase, s3UploadToken } from "./media-base";
+import { resolveLinkUrl, resolveMediaUrl, uploadEndpoint, uploadBucket, mediaBase, linkBase, apiBase, s3UploadToken, av1FallbackBytes } from "./media-base";
 import {
   audioCodecMode,
   compressionMode,
@@ -1469,7 +1469,8 @@ async function doTranscode(): Promise<void> {
         state.encodeProgress = msg.progress;
         progressFill.style.width = `${pct}%`;
         progressPct.textContent = `${pct}%`;
-        progressText.textContent = `Transcoding… ${pct}%`;
+        progressText.textContent =
+          msg.phase === "av1" ? `Encoding AV1 fallback… ${pct}%` : `Transcoding… ${pct}%`;
         // Log at milestones (every 10% plus first/last)
         if (pct >= _lastLoggedPct + 10 || pct === 0 || pct === 100) {
           _lastLoggedPct = pct - (pct % 10);
@@ -1485,7 +1486,27 @@ async function doTranscode(): Promise<void> {
           msg.zmbcBytes as Uint8Array,
           msg.thumbgridBytes as Uint8Array | null,
           msg.posterBytes as Uint8Array | null,
+          msg.overBudget === true,
+          Number(msg.budgetBytes ?? 0),
         );
+        break;
+
+      case "av1Result":
+        dbg(
+          `[upload] [${t()}s] AV1 fallback encoded — ${msg.mkvBytes?.length ?? 0} bytes ` +
+            `from a ${msg.zmbcSize} byte .zmbc (budget ${msg.budgetBytes})`,
+        );
+        finishAv1Fallback(
+          msg.mkvBytes as Uint8Array,
+          Number(msg.zmbcSize ?? 0),
+          Number(msg.budgetBytes ?? 0),
+          Number(msg.durationMs ?? 0),
+        );
+        break;
+
+      case "av1Error":
+        // Non-fatal: the worker still posts the `.zmbc` result afterwards.
+        dbg(`[upload] [${t()}s] AV1 fallback failed: ${msg.message}`);
         break;
 
       case "error":
@@ -1533,6 +1554,9 @@ async function doTranscode(): Promise<void> {
       audioSampleRate: meta.audio_sample_rate,
       flacLevel: state.flacLevel,
       opusBitrate: state.opusBitrate,
+      // Over this, the worker encodes the AV1 rendition instead of shipping
+      // an unservable .zmbc (see `media-base.ts: av1FallbackBytes`).
+      av1BudgetBytes: av1FallbackBytes(),
     },
     { transfer: [aviBytes.buffer as ArrayBuffer] },
   );
@@ -1544,6 +1568,8 @@ function finishAviTranscode(
   zmbcBytes: Uint8Array,
   thumbgridBytes?: Uint8Array | null,
   posterBytes?: Uint8Array | null,
+  overBudget = false,
+  budgetBytes = 0,
 ): void {
   state.worker?.terminate();
   state.worker = null;
@@ -1614,6 +1640,79 @@ function finishAviTranscode(
 
   // Show the download result card (download-only mode)
   showTranscodeResult(zmbcBytes, zmbcFileName, abortSignal);
+
+  // Over the served-size budget with no AV1 encoder to fall back to: say so
+  // instead of letting the upload fail later at the Worker's size check.
+  if (overBudget) {
+    const statusEl = document.getElementById("upload-status");
+    if (statusEl) {
+      statusEl.textContent =
+        `This capture encodes to ${formatSize(zmbcBytes.length)}, over the ` +
+        `${formatSize(budgetBytes)} served-size budget — and this browser cannot encode AV1. ` +
+        `Upload it anyway, or produce the AV1 + Opus rendition with the zmbc-encoder CLI.`;
+      statusEl.className = "upload-status warn";
+    }
+  }
+}
+
+/**
+ * The AV1 fallback replaced the `.zmbc`: the capture was over the budget and
+ * the worker encoded an AV1 + Opus Matroska in the browser instead.
+ *
+ * The state becomes exactly what an uploaded `.mkv` has (`fileType: "mkv"`,
+ * no `.zmbc` bytes), so the rest of the page — metadata, Worker presign,
+ * `upload-complete`, the note about it not being catalogued yet — needs no
+ * AV1-specific branch.
+ */
+function finishAv1Fallback(
+  mkvBytes: Uint8Array,
+  zmbcSize: number,
+  budgetBytes: number,
+  durationMs: number,
+): void {
+  state.worker?.terminate();
+  state.worker = null;
+  state.encoding = false;
+  state.encodeProgress = 1;
+
+  const progressSection = document.getElementById("upload-progress-section");
+  if (progressSection) progressSection.hidden = true;
+
+  const baseName = (state.file?.name || "untitled").replace(/\.avi$/i, "");
+  const mkvFileName = `${baseName}.mkv`;
+
+  state.fileType = "mkv";
+  state.bytes = null;
+  state.header = null;
+  state.frameCount = 0;
+  state.encodedZmbcBytes = null;
+  state.mkvInfo = null;
+  // No client thumbgrid for an AV1 file: the page has no way to render the
+  // AVIF grid from it, and the relay's is canonical for a non-`.zmbc` object.
+  state.thumbgridAvif = null;
+  state.posterAvif = null;
+  state.file = new File([mkvBytes as BlobPart], mkvFileName, { type: "video/x-matroska" });
+
+  updateFileInfo();
+  updateAviSettings(false);
+  const note = document.getElementById("upload-mkv-note");
+  if (note) note.hidden = false;
+  showMetaSection();
+  prefillMetaTitle(mkvFileName);
+  updateUI();
+
+  const statusEl = document.getElementById("upload-status");
+  if (statusEl) {
+    statusEl.textContent =
+      `This capture's .zmbc would be ${formatSize(zmbcSize)}, over the ${formatSize(budgetBytes)} ` +
+      `budget — encoded as AV1 + Opus MKV (${formatSize(mkvBytes.length)}). Ready to upload.`;
+    statusEl.className = "upload-status ready";
+  }
+
+  dbg(
+    `[upload] AV1 fallback ready: ${mkvFileName} — ${formatSize(mkvBytes.length)} ` +
+      `(from a ${formatSize(zmbcSize)} .zmbc, ${Math.round(durationMs)} ms)`,
+  );
 }
 
 function failAviTranscode(message: string): void {

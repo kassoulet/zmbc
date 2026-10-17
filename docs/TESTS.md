@@ -110,6 +110,18 @@ inputs intercept the request and serve the committed fixtures in
 (`serveZmbcWithRangeSupport` in `tests/e2e-helpers.ts`), so the streaming
 range-request path is exercised end to end.
 
+`av1-fallback.spec.ts` runs the upload page's AV1 fallback end to end in
+Chromium: a ZMBV + PCM AVI (`tests/fixtures/zmbv-pcm.avi`) is transcoded with
+the budget forced to 1 KiB (`ZMBC_AV1_FALLBACK_BYTES`), so the worker encodes
+AV1 + Opus with the browser's own WebCodecs encoders and muxes Matroska. The
+bytes that reach the mocked object store are demuxed with the player's own
+`mkv-demux` — tracks, `av1C`/`OpusHead`, timestamps, keyframes and the `Cues`
+index — so the assertion is on the delivered file, not the status line. It
+needs a browser with AV1 *encode* (Chromium); the page feature-detects, so a
+browser without one never takes this path. The same artifact passes
+`zmbc-inspect container` and the Worker's `checkAv1Matroska`, which is the
+acceptance the upload endpoints apply.
+
 Three measurement specs — `audio-boundary-glitch`, `backward-scrub-latency`,
 `decoded-residency` — play long real captures that are not in the repo
 (`mediaFixturePath` in `tests/e2e-helpers.ts`). They fail with a regeneration

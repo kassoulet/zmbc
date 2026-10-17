@@ -294,6 +294,41 @@ export function parseAv1Obus(bytes: Uint8Array): Av1CodecInfo | null {
   return null;
 }
 
+/**
+ * The `SEQ_HEADER` OBU itself — header, size and payload, exactly as it sits
+ * in the bitstream.
+ *
+ * A muxer needs the OBU bytes, not just the parsed fields: `av1C` carries the
+ * stream's sequence header inside `configOBUs`, and rewriting it from parsed
+ * values would risk a record that describes a different stream than the one
+ * the frame data decodes to.
+ */
+export function extractAv1SequenceHeaderObu(bytes: Uint8Array): Uint8Array | null {
+  let pos = 0;
+  while (pos < bytes.length) {
+    const start = pos;
+    const header = bytes[pos];
+    const type = (header >> 3) & 0x0f;
+    const extension = (header >> 2) & 0x01;
+    const hasSize = (header >> 1) & 0x01;
+    pos++;
+    if (extension) pos++;
+    let size: number;
+    if (hasSize) {
+      const read = readLeb128(bytes, pos);
+      if (!read) return null;
+      size = read.value;
+      pos = read.next;
+    } else {
+      size = bytes.length - pos;
+    }
+    if (pos + size > bytes.length) return null;
+    if (type === OBU_SEQUENCE_HEADER) return bytes.subarray(start, pos + size);
+    pos += size;
+  }
+  return null;
+}
+
 /** LEB128 as OBUs use it: 7 bits per byte, MSB set on every byte but the last. */
 function readLeb128(bytes: Uint8Array, at: number): { value: number; next: number } | null {
   let value = 0;

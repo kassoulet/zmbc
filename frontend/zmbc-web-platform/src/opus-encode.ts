@@ -92,7 +92,7 @@ export function computePcmFrameOffsets(
  * isolation lands on the same phase a single file-spanning pass would
  * have produced.
  */
-class Resampler {
+export class Resampler {
   private readonly channels: number;
   private readonly ratio: number;
   private phase: number;

@@ -31,6 +31,7 @@
 
 import { dbg } from "./debug";
 import { preencodeAviOpus } from "./opus-encode";
+import { av1FallbackSupported, encodeAv1Mkv, type Av1FrameSource } from "./av1-encode";
 
 let wasmReady = false;
 let encodeStartTime = 0;
@@ -51,6 +52,8 @@ interface EncodeMessage {
   flacLevel?: number;
   /** Opus target bitrate in kbps (32–256). */
   opusBitrate?: number;
+  /** Served-byte budget; a larger `.zmbc` is re-encoded as AV1 + Opus MKV. */
+  av1BudgetBytes?: number;
 }
 
 interface ThumbgridMessage {
@@ -225,9 +228,76 @@ self.onmessage = async (e: MessageEvent) => {
       );
     }
 
+    // ── Size budget: over it, the fallback rendition replaces the .zmbc ──
+    // The budget exists because a `.zmbc`'s size is a property of the
+    // capture: past it the object is not something the platform can serve
+    // (and past 1 GiB not even something it can accept). The AV1 encode runs
+    // here, on the same bytes, so the AVI never has to cross threads twice.
+    const budget = data.av1BudgetBytes ?? 0;
+    const overBudget = budget > 0 && result.length > budget;
+    if (overBudget) {
+      dbg(
+        `[encode-worker] .zmbc is ${(result.length / 1024 / 1024).toFixed(1)} MB, over the ` +
+          `${(budget / 1024 / 1024).toFixed(0)} MB budget — trying the AV1 fallback`,
+      );
+      const supported = await av1FallbackSupported();
+      if (supported) {
+        try {
+          const meta = mod.probe_avi_details(data.aviBytes!) as any;
+          const frameCount = Number(meta?.frame_count ?? 0);
+          const source = new mod.AviFrameSource(data.aviBytes!) as Av1FrameSource;
+          self.postMessage({ type: "progress", progress: 0, phase: "av1" });
+          const av1 = await encodeAv1Mkv({
+            source,
+            frameCount,
+            budgetBytes: budget,
+            onProgress: (p) => {
+              // Video dominates; the bar reaches 90% there, the mux finishes it.
+              const progress = p.phase === "video" ? p.fraction * 0.9 : 0.9 + p.fraction * 0.1;
+              self.postMessage({ type: "progress", progress, phase: "av1" });
+            },
+          });
+          dbg(
+            `[encode-worker] AV1 fallback encoded: ${(av1.bytes.length / 1024 / 1024).toFixed(1)} MB ` +
+              `(${av1.width}×${av1.height}, ${av1.durationMs} ms, ${av1.videoBitrate} bps video)`,
+          );
+          // The oversized .zmbc is dropped: the rendition is what gets uploaded.
+          self.postMessage(
+            {
+              type: "av1Result",
+              mkvBytes: av1.bytes,
+              zmbcSize: result.length,
+              width: av1.width,
+              height: av1.height,
+              durationMs: av1.durationMs,
+              budgetBytes: budget,
+            },
+            { transfer: [av1.bytes.buffer as ArrayBuffer] },
+          );
+          return;
+        } catch (e: any) {
+          console.error("[encode-worker] AV1 fallback failed:", e?.stack ?? e?.message ?? String(e));
+          self.postMessage({
+            type: "av1Error",
+            message: e?.message ?? String(e),
+          });
+          // Fall through: the .zmbc still gets offered (with the warning).
+        }
+      } else {
+        dbg("[encode-worker] AV1 fallback unavailable in this browser");
+      }
+    }
+
     // Transfer the result buffer to avoid copying back to the main thread.
     self.postMessage(
-      { type: "result", zmbcBytes: result, thumbgridBytes, posterBytes: renderPoster(mod, result) },
+      {
+        type: "result",
+        zmbcBytes: result,
+        thumbgridBytes,
+        posterBytes: renderPoster(mod, result),
+        overBudget,
+        budgetBytes: budget,
+      },
       { transfer: [result.buffer as ArrayBuffer] },
     );
   } catch (e: any) {
