@@ -425,6 +425,17 @@ describe('presign thumbgrid targeting', () => {
     expect(json.error).toBe('invalid thumbgrid target');
   });
 
+  it('refuses a thumbgrid target containing path traversal', async () => {
+    const { env } = setup({ routes: [granted()] });
+    const { res, json } = await post(env, {
+      filename: `lowres-stream/u/${USER_A}/../../u/${USER_B}/stolen.zmbc`,
+      file_size: 8192,
+      content_type: 'image/avif',
+    });
+    expect(res.status).toBe(400);
+    expect(json.error).toBe('invalid thumbgrid target');
+  });
+
   it('refuses a thumbgrid for a video with no pending grant', async () => {
     const { env } = setup({ routes: [{ match: SQL.pendingGrantForThumbgrid, rows: [] }] });
     const { res, json } = await post(env, {

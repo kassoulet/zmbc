@@ -154,6 +154,23 @@ describe('upload-complete auth', () => {
     const { res } = await complete(env, { key, title: 'x'.repeat(201) });
     expect(res.status).toBe(400);
   });
+
+  it('rejects invalid thumbnail_gop and thumbnail_keyframe values', async () => {
+    const { env } = setup({ routes: happyRoutes(), objects: objectsFor(key) });
+    for (const badVal of [true, false, [1], {}, 'abc', -1, 'Infinity', 'NaN']) {
+      const gopRes = await complete(env, { key, title: 'x', thumbnail_gop: badVal });
+      expect(gopRes.res.status, `thumbnail_gop: ${String(badVal)}`).toBe(400);
+
+      const kfRes = await complete(env, { key, title: 'x', thumbnail_keyframe: badVal });
+      expect(kfRes.res.status, `thumbnail_keyframe: ${String(badVal)}`).toBe(400);
+    }
+  });
+
+  it('accepts valid non-negative integer thumbnail_gop and thumbnail_keyframe', async () => {
+    const { env } = setup({ routes: happyRoutes(), objects: objectsFor(key) });
+    const { res } = await complete(env, { key, title: 'x', thumbnail_gop: 5, thumbnail_keyframe: 10 });
+    expect(res.status).toBe(200);
+  });
 });
 
 // ── The key must be granted to this user ───────────────────────────────────
