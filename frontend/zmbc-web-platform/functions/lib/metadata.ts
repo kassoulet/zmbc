@@ -56,6 +56,18 @@ export function metadataError(body: Record<string, unknown>): string | null {
       return 'invalid pouet_id';
     }
   }
+  for (const field of ['thumbnail_gop', 'thumbnail_keyframe']) {
+    const val = body[field];
+    if (val !== undefined && val !== null && val !== '') {
+      if (typeof val === 'boolean' || (typeof val === 'object' && val !== null)) {
+        return `invalid ${field}`;
+      }
+      const n = Number(val);
+      if (!Number.isInteger(n) || n < 0 || !Number.isFinite(n)) {
+        return `invalid ${field}`;
+      }
+    }
+  }
   return null;
 }
 

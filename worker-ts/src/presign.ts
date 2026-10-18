@@ -189,7 +189,7 @@ export async function presignUpload(req: Request, env: Env): Promise<Response> {
     // own a pending grant for that video key.
     const videoKey = String(body.filename || '');
     const expectedPrefix = `${prefix}u/${userId}/`;
-    if (!videoKey.startsWith(expectedPrefix) || !videoKey.endsWith('.zmbc')) {
+    if (!videoKey.startsWith(expectedPrefix) || !videoKey.endsWith('.zmbc') || videoKey.includes('..') || videoKey.includes('//')) {
       return badRequest('invalid thumbgrid target');
     }
     const granted = await env.ZMBC_D1
