@@ -130,6 +130,24 @@ if (!app) {
 // Non-null root for use in closures where TS can't narrow.
 const root = app;
 
+/** Drop the inline boot splash (index.html) once the first route has painted
+ *  into #app. If JS never runs, the splash simply stays up. */
+function hideBootSplashWhenReady(): void {
+  const splash = document.getElementById("boot-splash");
+  if (!splash) return;
+  if (root.childElementCount > 0) {
+    splash.remove();
+    return;
+  }
+  const observer = new MutationObserver(() => {
+    if (root.childElementCount > 0) {
+      observer.disconnect();
+      splash.remove();
+    }
+  });
+  observer.observe(root, { childList: true });
+}
+
 /** Render a friendly "not available" notice for a disabled feature route. */
 function renderFeatureDisabled(
   container: HTMLElement,
@@ -450,6 +468,7 @@ router.onRoute(() => {
  *  at build time (virtual:zmbc-versions) and linked to its commit page when
  *  the repo URL resolves — mirroring the About page footer. */
 renderFooterBuildInfo();
+hideBootSplashWhenReady();
 
 function renderFooterBuildInfo(): void {
   const el = document.getElementById("site-footer-build");
