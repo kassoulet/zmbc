@@ -77,7 +77,9 @@ pub fn encode_avi(
         0,
         None,
         5,
+        false,
     )
+    .map(|(zmbc, _)| zmbc)
 }
 
 /// Encode an AVI file with per-GOP progress reporting.
@@ -106,7 +108,9 @@ pub fn encode_avi_with_progress(
         0,
         None,
         5,
+        false,
     )
+    .map(|(zmbc, _)| zmbc)
 }
 
 /// Audio codec (0 = FLAC, 1 = Opus) for `encode_avi_with_audio_codec`.
@@ -183,6 +187,95 @@ pub fn encode_avi_with_audio_codec_quality(
     opus_audio_json: Option<String>,
     flac_level: u8,
 ) -> Result<Vec<u8>, JsValue> {
+    encode_avi_with_audio_codec_quality_inner(
+        avi_bytes,
+        compression_mode,
+        zstd_level,
+        gop_size,
+        progress_callback,
+        metadata_json,
+        audio_codec,
+        opus_audio_json,
+        flac_level,
+        false,
+    )
+    .map(|(zmbc, _)| zmbc)
+}
+
+/// Encode an AVI exactly like [`encode_avi_with_audio_codec_quality`], but
+/// also render the AVIF thumbgrid + poster *during* the encode pass and
+/// return them alongside the `.zmbc` bytes — no second pass over the file.
+///
+/// Returns a JS object `{ zmbcBytes, thumbgridBytes, posterBytes }`, where
+/// `thumbgridBytes` / `posterBytes` are `Uint8Array` or `null`. Artifacts are
+/// best-effort: a render failure yields `null` rather than failing the encode.
+#[allow(clippy::too_many_arguments)]
+#[wasm_bindgen]
+pub fn encode_avi_with_audio_codec_quality_and_thumbgrid(
+    avi_bytes: &[u8],
+    compression_mode: u8,
+    zstd_level: i32,
+    gop_size: u32,
+    progress_callback: js_sys::Function,
+    metadata_json: Option<String>,
+    audio_codec: u8,
+    opus_audio_json: Option<String>,
+    flac_level: u8,
+) -> Result<JsValue, JsValue> {
+    let (zmbc, grid) = encode_avi_with_audio_codec_quality_inner(
+        avi_bytes,
+        compression_mode,
+        zstd_level,
+        gop_size,
+        progress_callback,
+        metadata_json,
+        audio_codec,
+        opus_audio_json,
+        flac_level,
+        true,
+    )?;
+    grid_capture_to_js(zmbc, grid)
+}
+
+/// Build the `{ zmbcBytes, thumbgridBytes, posterBytes }` object returned by
+/// [`encode_avi_with_audio_codec_quality_and_thumbgrid`].
+fn grid_capture_to_js(zmbc: Vec<u8>, grid: encoder::CapturedGrid) -> Result<JsValue, JsValue> {
+    let obj = js_sys::Object::new();
+    set_u8_prop(&obj, "zmbcBytes", &zmbc)?;
+    set_opt_u8_prop(&obj, "thumbgridBytes", grid.thumbgrid.as_deref())?;
+    set_opt_u8_prop(&obj, "posterBytes", grid.poster.as_deref())?;
+    Ok(obj.into())
+}
+
+fn set_u8_prop(obj: &js_sys::Object, key: &str, bytes: &[u8]) -> Result<(), JsValue> {
+    let arr = js_sys::Uint8Array::from(bytes);
+    js_sys::Reflect::set(obj.as_ref(), &JsValue::from_str(key), &arr.into()).map(|_| ())
+}
+
+fn set_opt_u8_prop(obj: &js_sys::Object, key: &str, bytes: Option<&[u8]>) -> Result<(), JsValue> {
+    match bytes {
+        Some(bytes) => set_u8_prop(obj, key, bytes),
+        None => {
+            js_sys::Reflect::set(obj.as_ref(), &JsValue::from_str(key), &JsValue::NULL).map(|_| ())
+        }
+    }
+}
+
+/// Shared body for the audio-codec-quality entry points. `capture_grid` asks
+/// the encoder to render the in-pass thumbgrid + poster.
+#[allow(clippy::too_many_arguments)]
+fn encode_avi_with_audio_codec_quality_inner(
+    avi_bytes: &[u8],
+    compression_mode: u8,
+    zstd_level: i32,
+    gop_size: u32,
+    progress_callback: js_sys::Function,
+    metadata_json: Option<String>,
+    audio_codec: u8,
+    opus_audio_json: Option<String>,
+    flac_level: u8,
+    capture_grid: bool,
+) -> Result<(Vec<u8>, encoder::CapturedGrid), JsValue> {
     let codec = audio_codec_from_mode(audio_codec)?;
 
     // ── Parse the per-GOP Opus packet tables (base64, no serde-b64 dep) ──
@@ -294,6 +387,7 @@ pub fn encode_avi_with_audio_codec_quality(
         audio_codec,
         opus_input.as_ref(),
         flac_level,
+        capture_grid,
     )
 }
 
@@ -477,7 +571,8 @@ fn encode_avi_impl(
     audio_codec: u8,
     opus_input: Option<&encoder::OpusGopsInput>,
     flac_level: u8,
-) -> Result<Vec<u8>, JsValue> {
+    capture_grid: bool,
+) -> Result<(Vec<u8>, encoder::CapturedGrid), JsValue> {
     let compression = match compression_mode {
         0 => zmbc_core::CompressionType::Zlib,
         1 => zmbc_core::CompressionType::Zstd,
@@ -529,7 +624,7 @@ fn encode_avi_impl(
     let cb_ref: Option<&mut dyn FnMut(f64, f64)> =
         wrapped_cb.as_mut().map(|f| f as &mut dyn FnMut(f64, f64));
 
-    encoder::encode_avi_with_opus(avi_bytes, &options, opus_input, cb_ref)
+    encoder::encode_avi_with_opus_captured(avi_bytes, &options, opus_input, cb_ref, capture_grid)
         .map_err(|e| JsValue::from_str(&e))
 }
 

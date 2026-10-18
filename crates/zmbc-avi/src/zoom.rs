@@ -45,6 +45,23 @@ pub fn is_dos_resolution(width: u16, height: u16) -> bool {
         .any(|&(w, h)| w == width && h == height)
 }
 
+/// True if `(width, height)` is a plausible *native* size to downscale a
+/// zoomed capture to: either a known DOS resolution or at least a minimum
+/// capture size.
+///
+/// The content vote alone cannot tell a true integer zoom from a frame that
+/// is merely mostly flat — uniform blocks pass at 4× for any flat content —
+/// so a base the vote lands on is only trusted when it is a size a capture
+/// plausibly uses. This is what keeps a 4× vote on flat 640×400 content from
+/// rescaling to 160×100, while still admitting non-DOS bases such as
+/// 800×600 → 400×300.
+///
+/// ponytail: the 256×192 floor is a heuristic, not a codec rule; raise it or
+/// replace with a known-resolution table if a real capture is mis-scaled.
+pub fn is_plausible_zoom_base(width: u16, height: u16) -> bool {
+    is_dos_resolution(width, height) || (width >= 256 && height >= 192)
+}
+
 // ── `detect_zoom` ─────────────────────────────────────────────────────────
 //
 // Detect if the source dimensions are an integer-scaled (zoomed)
@@ -341,7 +358,22 @@ fn raw_is_solid(raw: &[u8], frame_bytes: usize, bppb: usize) -> bool {
 // ── Content-based zoom detection unit tests ───────────────────────────────
 #[cfg(test)]
 mod zoom_content_tests {
-    use super::detect_zoom_content_from_rgba_frames;
+    use super::{detect_zoom_content_from_rgba_frames, is_plausible_zoom_base};
+
+    #[test]
+    fn plausible_zoom_base_accepts_dos_and_large_non_dos_but_rejects_tiny() {
+        assert!(is_plausible_zoom_base(320, 200), "DOS resolution");
+        assert!(is_plausible_zoom_base(400, 300), "800×600 → 400×300");
+        assert!(
+            is_plausible_zoom_base(256, 192),
+            "exactly at the plausibility floor"
+        );
+        assert!(
+            !is_plausible_zoom_base(160, 100),
+            "a 4× vote on flat 640×400 must not shrink to 160×100"
+        );
+        assert!(!is_plausible_zoom_base(200, 150), "just below the floor");
+    }
 
     fn make_native_rgba(width: usize, height: usize) -> Vec<u8> {
         // Checkerboard-ish pattern: every pixel is different from its

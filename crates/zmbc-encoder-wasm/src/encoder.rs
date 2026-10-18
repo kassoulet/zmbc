@@ -5,14 +5,94 @@
 
 use std::io::Cursor;
 use zmbc_avi::avi::{self, AviReader};
-use zmbc_avi::zoom::{detect_zoom, gop_integer_zoom_factor, is_dos_resolution};
+use zmbc_avi::zoom::{
+    detect_zoom, gop_integer_zoom_factor, is_dos_resolution, is_plausible_zoom_base,
+};
 use zmbc_core::chunk::write_chunk;
 use zmbc_core::{
-    compute_pcm_frame_offsets, cumulative_samples, AudioCodec, CompressionType, Framerate,
-    GopAudioStream, GopBlock, GopOpusPackets, GopTimeAudio, GopVideoStream, HeaderFlags,
-    PixelFormat, ZmbzEncoder,
+    compute_pcm_frame_offsets, cumulative_samples, raw_to_rgba, resample_bilinear, AudioCodec,
+    CompressionType, Framerate, GopAudioStream, GopBlock, GopOpusPackets, GopTimeAudio,
+    GopVideoStream, HeaderFlags, PixelFormat, ZmbzEncoder,
 };
 use zmbv_decoder::Decoder;
+
+use crate::thumbgrid::{
+    compose_grid_avif, compose_poster_avif, sampled_gop_indices, CELL_H, CELL_W, POSTER_H, POSTER_W,
+};
+
+/// AVIF artifacts rendered *during* the encode pass, so the caller never has
+/// to re-parse the finished `.zmbc` to build them. Either field is `None`
+/// when the corresponding render failed (best-effort — never fails the
+/// encode) or when there was nothing to render.
+#[derive(Default)]
+pub struct CapturedGrid {
+    /// 8-column AVIF contact sheet (one 160×120 cell per sampled GOP).
+    pub thumbgrid: Option<Vec<u8>>,
+    /// 320×240 AVIF browse-card poster (GOP 0's keyframe).
+    pub poster: Option<Vec<u8>>,
+}
+
+/// Accumulates sampled GOP keyframe cells + the GOP-0 poster while the
+/// encoder seals GOPs, then composes the AVIF artifacts once at the end.
+struct GridCapture {
+    sampled: Vec<u32>,
+    next: usize,
+    cells: Vec<Vec<u8>>,
+    poster: Option<Vec<u8>>,
+}
+
+impl GridCapture {
+    fn new(gop_count: u32) -> Self {
+        let sampled = sampled_gop_indices(gop_count);
+        Self {
+            sampled,
+            next: 0,
+            cells: Vec::new(),
+            poster: None,
+        }
+    }
+
+    /// Record a sealed GOP's keyframe. `keyframe` is the raw first frame of
+    /// the GOP at `w×h` in `bpp` layout (already zoom-downscaled, so the
+    /// cells match what the container stores); `palette` is the 768-byte
+    /// PAL8 palette or an all-zero placeholder for non-paletted formats.
+    fn observe(
+        &mut self,
+        gop_idx: u32,
+        w: u16,
+        h: u16,
+        bpp: u8,
+        keyframe: &[u8],
+        palette: &[u8; 768],
+    ) {
+        if gop_idx == 0 {
+            let px = raw_to_rgba(keyframe, bpp, palette);
+            self.poster = Some(resample_bilinear(
+                &px, w as u32, h as u32, POSTER_W, POSTER_H,
+            ));
+        }
+        if self.next < self.sampled.len() && self.sampled[self.next] == gop_idx {
+            let px = raw_to_rgba(keyframe, bpp, palette);
+            self.cells
+                .push(resample_bilinear(&px, w as u32, h as u32, CELL_W, CELL_H));
+            self.next += 1;
+        }
+    }
+
+    /// Best-effort AVIF composition — a render failure yields `None` rather
+    /// than aborting an otherwise-good encode.
+    fn finish(self) -> CapturedGrid {
+        CapturedGrid {
+            thumbgrid: (!self.cells.is_empty())
+                .then(|| compose_grid_avif(&self.cells).ok())
+                .flatten(),
+            poster: self
+                .poster
+                .as_deref()
+                .and_then(|p| compose_poster_avif(p).ok()),
+        }
+    }
+}
 
 /// Canonical Opus sample rate. Sources at any other rate are
 /// resampled to this before packetisation, matching the native encoder.
@@ -262,8 +342,22 @@ pub fn encode_avi_with_opus(
     avi_bytes: &[u8],
     options: &EncodeOptions,
     opus_input: Option<&OpusGopsInput>,
-    mut progress_callback: Option<&mut dyn FnMut(f64, f64)>,
+    progress_callback: Option<&mut dyn FnMut(f64, f64)>,
 ) -> Result<Vec<u8>, String> {
+    Ok(encode_avi_with_opus_captured(avi_bytes, options, opus_input, progress_callback, false)?.0)
+}
+
+/// Same as [`encode_avi_with_opus`], but when `capture_grid` is true it also
+/// renders the AVIF thumbgrid + poster *during* the encode pass (from the
+/// already-decoded keyframes) and returns them alongside the `.zmbc` bytes,
+/// so the caller needs no second pass over the finished file.
+pub fn encode_avi_with_opus_captured(
+    avi_bytes: &[u8],
+    options: &EncodeOptions,
+    opus_input: Option<&OpusGopsInput>,
+    mut progress_callback: Option<&mut dyn FnMut(f64, f64)>,
+    capture_grid: bool,
+) -> Result<(Vec<u8>, CapturedGrid), String> {
     // Initial tick so the bar leaves 0% immediately, before the first pass.
     // Second argument: no GOP has been written yet, so 0.0 kbps.
     if let Some(ref mut cb) = progress_callback {
@@ -357,10 +451,11 @@ pub fn encode_avi_with_opus(
     // when each GOP is sealed during the encode pass, EVERY frame of that
     // GOP votes (see `seal_gop_zoom`): solid frames abstain, the rest look
     // for N×N uniform blocks, and the GOP is downscaled nearest-neighbour
-    // to the DOS candidate base only if its content confirms it. Candidate
-    // sources are exact DOS resolutions that are also an integer multiple
-    // ≥ 2 of a smaller DOS base (e.g. 640×400 → 320×200); non-candidates
-    // (native VESA like 800×600) are never downscaled.
+    // only if its content confirms an integer zoom. Exact DOS resolutions
+    // that are also an integer multiple ≥ 2 of a smaller DOS base (e.g.
+    // 640×400 → 320×200) must land on that candidate base; other sizes
+    // (including non-DOS captures like 800×600 → 400×300) are accepted as
+    // long as the base is plausible (`is_plausible_zoom_base`).
     let src_w = w;
     let src_h = h;
     let zoom_base: Option<(u16, u16)> = if is_dos_resolution(src_w, src_h) {
@@ -458,6 +553,11 @@ pub fn encode_avi_with_opus(
     // decoded pixel data lives in memory at any moment.
     let gop_size_usize = options.gop_size.max(1) as usize;
     let total_gops = (total_frames as usize).div_ceil(gop_size_usize) as u32;
+
+    // In-pass thumbgrid capture. The sampled GOP indices are known up front
+    // (total_frames was counted in pass 1), so each sealed GOP's keyframe is
+    // grabbed as it goes by — no second parse of the finished file.
+    let mut grid_capture = capture_grid.then(|| GridCapture::new(total_gops));
 
     // Build header now that we know pixel_format and total_frames.
     // For Opus the header advertises the canonical 48 kHz timeline
@@ -665,6 +765,15 @@ pub fn encode_avi_with_opus(
                 );
             }
 
+            // In-pass thumbgrid/poster capture from this GOP's keyframe
+            // (post-zoom, so the cell matches what the container stores).
+            if let Some(ref mut cap) = grid_capture {
+                if let Some(kf) = gop_frames.first() {
+                    let palette = palette_owned.unwrap_or([0u8; 768]);
+                    cap.observe(gop_idx, gop_w, gop_h, zmbv_decoder.bpp(), kf, &palette);
+                }
+            }
+
             // Encode video
             let mut encoder = ZmbzEncoder::new(gop_w, gop_h, pixel_format, options.compression);
             if options.compression == CompressionType::Zstd {
@@ -805,6 +914,14 @@ pub fn encode_avi_with_opus(
                  → {gop_w}x{gop_h} ({}× zoom)",
                 src_w / gop_w
             );
+        }
+
+        // In-pass thumbgrid/poster capture (same as the main seal site).
+        if let Some(ref mut cap) = grid_capture {
+            if let Some(kf) = gop_frames.first() {
+                let palette = palette_owned.unwrap_or([0u8; 768]);
+                cap.observe(gop_idx, gop_w, gop_h, zmbv_decoder.bpp(), kf, &palette);
+            }
         }
 
         let mut encoder = ZmbzEncoder::new(gop_w, gop_h, pixel_format, options.compression);
@@ -950,7 +1067,9 @@ pub fn encode_avi_with_opus(
         }
     }
 
-    Ok(out)
+    // ── 8. Compose the in-pass AVIF artifacts (best-effort) ────────────
+    let grid = grid_capture.map(GridCapture::finish).unwrap_or_default();
+    Ok((out, grid))
 }
 
 /// Serialize a [`ChunkHeader`] to its 12 canonical bytes.
@@ -1002,11 +1121,14 @@ fn nearest_neighbor_downscale_raw(
 /// Per-GOP integer-zoom decision, shared by both GOP-seal sites.
 ///
 /// Votes over ALL raw frames of the GOP (solid frames abstain) via the
-/// shared detector in `zmbc-avi`; when a strict majority confirms the DOS
-/// candidate base, every frame is downscaled nearest-neighbour to
-/// (base_w, base_h). Returns the GOP dims + the (possibly downscaled)
-/// frames. A 4× vote on flat 640×400 content can't rescale to a nonsense
-/// 160×100 because the factor must land exactly on the candidate base.
+/// shared detector in `zmbc-avi`; when a strict majority confirms an integer
+/// zoom, every frame is downscaled nearest-neighbour to the resulting base.
+/// When `zoom_base` is `Some` (this input was an ambiguous DOS resolution,
+/// e.g. 640×400), the factor must land exactly on that candidate base so a 4×
+/// vote on flat content can't rescale to a nonsense 160×100. When it is
+/// `None` (a non-DOS input such as 800×600), the content factor is trusted as
+/// long as it lands on a plausible base — see [`is_plausible_zoom_base`].
+/// Returns the GOP dims + the (possibly downscaled) frames.
 #[allow(clippy::too_many_arguments)]
 fn seal_gop_zoom(
     frames: Vec<Vec<u8>>,
@@ -1017,9 +1139,6 @@ fn seal_gop_zoom(
     palette: Option<[u8; 768]>,
     zoom_base: Option<(u16, u16)>,
 ) -> (u16, u16, Vec<Vec<u8>>) {
-    let Some((base_w, base_h)) = zoom_base else {
-        return (src_w, src_h, frames);
-    };
     let Some(n) = gop_integer_zoom_factor(
         &frames,
         src_w as usize,
@@ -1034,7 +1153,12 @@ fn seal_gop_zoom(
         return (src_w, src_h, frames);
     }
     let (bw, bh) = (src_w / n, src_h / n);
-    if (bw, bh) != (base_w, base_h) || !is_dos_resolution(bw, bh) {
+    if let Some((base_w, base_h)) = zoom_base {
+        if (bw, bh) != (base_w, base_h) {
+            return (src_w, src_h, frames);
+        }
+    }
+    if !is_plausible_zoom_base(bw, bh) {
         return (src_w, src_h, frames);
     }
     let scaled = frames
