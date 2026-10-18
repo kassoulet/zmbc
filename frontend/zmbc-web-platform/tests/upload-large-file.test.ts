@@ -22,12 +22,6 @@ vi.mock("zmbc-encoder-wasm", () => ({
   probe_avi_details: vi.fn(() => null),
 }));
 
-// The media-type rule feature-detects AV1 encode (`handleAviFile`); jsdom has
-// no WebCodecs, so stub the detector to keep the probe-time decision testable.
-vi.mock("../src/av1-encode", () => ({
-  av1FallbackSupported: vi.fn(async () => true),
-}));
-
 import { probe_avi_details } from "zmbc-encoder-wasm";
 import { renderUpload } from "../src/upload";
 
@@ -311,6 +305,7 @@ describe("AVI pre-transcode checks", () => {
     await drop(container, avi());
     const grid = container.querySelector("#upload-file-info-grid")!;
     expect(grid.textContent).toContain("1.50 Mbps");
+    expect(grid.querySelector(".upload-info-target")?.textContent).toBe("ZMBC");
     expect(grid.textContent).toContain(".zmbc");
     expect(container.querySelector<HTMLElement>("#upload-av1-note")!.hidden).toBe(true);
   });
@@ -319,6 +314,7 @@ describe("AVI pre-transcode checks", () => {
     vi.mocked(probe_avi_details).mockReturnValue(meta({ video_bitrate_bps: 3_200_000 }) as never);
     await drop(container, avi());
     const grid = container.querySelector("#upload-file-info-grid")!;
+    expect(grid.querySelector(".upload-info-target")?.textContent).toBe("AV1");
     expect(grid.textContent).toContain("AV1 + Opus MKV (HQ)");
     const note = container.querySelector<HTMLElement>("#upload-av1-note")!;
     expect(note.hidden).toBe(false);

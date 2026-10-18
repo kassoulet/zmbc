@@ -1059,16 +1059,12 @@ async function handleAviFile(file: File): Promise<void> {
 
     state.aviMeta = meta;
 
-    // Media type from the input video bitrate: >= 2 Mbps → HQ AV1. Lossless
-    // `.zmbc` is sub-optimal there, so encode AV1 up front (encode worker
-    // Phase 0, `preferAv1`) and tell the user before they click Transcode.
-    // Gated on the browser actually having a WebCodecs AV1 encoder (Chromium):
-    // elsewhere the `.zmbc` path stands, so the notice would be a lie. Loaded
-    // lazily so the AV1 encoder code stays out of this page's main bundle.
-    if (meta.video_bitrate_bps >= AV1_MIN_VIDEO_BITRATE_BPS) {
-      const { av1FallbackSupported } = await import("./av1-encode");
-      state.preferAv1 = await av1FallbackSupported();
-    }
+    // Media type from the input (ZMBV) video bitrate: >= 2 Mbps → HQ AV1.
+    // Lossless `.zmbc` is sub-optimal there, so the encode worker produces AV1
+    // up front (Phase 0, `preferAv1`) and the pre-encode screen says so before
+    // the user clicks Transcode. The type follows the bitrate alone — the
+    // worker still gates the AV1 *encode* on browser capability.
+    state.preferAv1 = meta.video_bitrate_bps >= AV1_MIN_VIDEO_BITRATE_BPS;
 
     // Probing is done: release the AVI buffer. The user may spend minutes on
     // the metadata form before clicking Transcode, and holding several hundred
@@ -1142,7 +1138,11 @@ function updateAviInfo(meta: AviMetadata | null): void {
     rows.push({ label: "Frames", value: meta.frame_count.toLocaleString() });
     rows.push({ label: "Framerate", value: `${meta.fps_num}/${meta.fps_den} (${fps.toFixed(4)} fps)` });
     rows.push({ label: "Duration", value: `${mins}:${secs.toString().padStart(2, "0")}` });
-    rows.push({ label: "Video bitrate", value: formatBitrate(meta.video_bitrate_bps) });
+    // The bitrate is what picks the media type, so name the pick right here.
+    rows.push({
+      label: "Video bitrate",
+      value: `${formatBitrate(meta.video_bitrate_bps)} <span class="upload-info-target">${state.preferAv1 ? "AV1" : "ZMBC"}</span>`,
+    });
 
     if (meta.has_audio) {
       const freq = meta.audio_sample_rate >= 1000

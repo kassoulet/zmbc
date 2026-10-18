@@ -4579,6 +4579,19 @@ html.colour-rainbow {
   font-variant-numeric: tabular-nums;
 }
 
+/* The media type the input picks (ZMBC or AV1), shown beside the bitrate. */
+.upload-info-target {
+  display: inline-block;
+  margin-left: 6px;
+  padding: 1px 6px;
+  border: 1px solid var(--border);
+  border-radius: 3px;
+  font-size: 10px;
+  letter-spacing: 0.5px;
+  color: var(--text-muted);
+  vertical-align: 1px;
+}
+
 /* Pre-transcode verdict marks: green ✓ accepted, red ✗ rejected. */
 .upload-info-check {
   font-weight: 700;
