@@ -71,6 +71,16 @@ const ZMBC_HEAD_BYTES = 8 * 1024 * 1024;
  */
 const AVI_MAX_BYTES = 2 * 1024 * 1024 * 1024;
 
+/**
+ * Media-type rule for an AVI transcode: pick lossless `.zmbc` below this input
+ * video bitrate, and the HQ AV1 + Opus rendition at/above it — past this the
+ * capture carries enough detail that a lossless `.zmbc` stops being worth its
+ * size, so the browser encodes AV1 up front instead of making one and then
+ * finding it over the served-size budget. Decided at probe time in
+ * `handleAviFile`; the encode worker's Phase 0 (`preferAv1`) acts on it.
+ */
+const AV1_MIN_VIDEO_BITRATE_BPS = 2_000_000;
+
 // ── Types ──────────────────────────────────────────────────────────────
 
 /**
@@ -100,6 +110,10 @@ interface UploadState {
   mediaUrl: string | null;
   // ── AVI transcode state ──
   aviMeta: AviMetadata | null;
+  /** Probe-time media type: the input video bitrate is at/above
+   *  `AV1_MIN_VIDEO_BITRATE_BPS`, so the encode worker produces the HQ AV1 +
+   *  Opus rendition instead of lossless `.zmbc`. */
+  preferAv1: boolean;
   encoding: boolean;
   encodeProgress: number;
   encodedZmbcBytes: Uint8Array | null;
@@ -174,6 +188,7 @@ const DEFAULT_STATE: UploadState = {
   resultMessage: "",
   mediaUrl: null,
   aviMeta: null,
+  preferAv1: false,
   encoding: false,
   encodeProgress: 0,
   encodedZmbcBytes: null,
@@ -425,8 +440,10 @@ export async function renderUpload(container: HTMLElement): Promise<void> {
     state.progress = 0;
     state.mediaUrl = null;
     state.mkvInfo = null;
+    state.preferAv1 = false;
     const mkvNote = document.getElementById("upload-mkv-note");
     if (mkvNote) mkvNote.hidden = true;
+    updateAv1Note(false);
     updateUI();
     statusEl.textContent = "Drop a .zmbc, .avi or .mkv file to begin";
     document.getElementById("upload-progress-section")!.hidden = true;
@@ -535,6 +552,14 @@ const TEMPLATE = `
       codec and the audio track before storing it. Playback support is still
       being built, so the video will not appear in the library yet — you will
       get a confirmation once it has been accepted.
+    </div>
+
+    <!-- Media-type selection: a source above the .zmbc bitrate threshold is
+         encoded as HQ AV1 instead. Toggled by updateAv1Note. -->
+    <div id="upload-av1-note" class="upload-mkv-note" hidden>
+      <strong>HQ AV1 + Opus.</strong> This capture's video bitrate is above the
+      lossless <code>.zmbc</code> threshold, where <code>.zmbc</code> is
+      sub-optimal — it will be encoded as AV1 + Opus MKV instead.
     </div>
 
     <!-- ── Settings Panel (AVI transcode) ── -->
@@ -921,6 +946,7 @@ async function handleFile(file: File): Promise<void> {
     updateFileInfo();
     showGopPanel(head, file.size);
     updateAviSettings(false);
+    updateAv1Note(false);
     updateUI();
     showMetaSection();
     prefillMetaTitle(file.name);
@@ -959,6 +985,7 @@ async function handleMkvFile(file: File): Promise<void> {
 
   updateFileInfo();
   updateAviSettings(false);
+  updateAv1Note(false);
   const note = document.getElementById("upload-mkv-note");
   if (note) note.hidden = false;
   updateUI();
@@ -971,6 +998,12 @@ async function handleAviFile(file: File): Promise<void> {
   state.encodedZmbcBytes = null;
   state.encoding = false;
   state.encodeProgress = 0;
+  // A rejected drop must not leave the previous file's metadata eligible for
+  // transcoding (the drop dispatcher reuses `state.file` for the new file).
+  state.aviMeta?.free?.();
+  state.aviMeta = null;
+  state.preferAv1 = false;
+  updateAv1Note(false);
 
   const statusEl = document.getElementById("upload-status")!;
 
@@ -1009,18 +1042,33 @@ async function handleAviFile(file: File): Promise<void> {
     if (!meta) {
       statusEl.textContent = "Could not parse this file as AVI.";
       statusEl.className = "upload-status error";
+      updateAviInfo(null);
+      updateAviSettings(false);
+      updateUI();
       return;
     }
 
     if (!meta.is_zmbv) {
       statusEl.textContent = "This AVI does not contain a ZMBV video stream.";
       statusEl.className = "upload-status error";
+      updateAviInfo(meta);
+      updateAviSettings(false);
+      updateUI();
       return;
     }
 
-    // Free any previous AviMetadata wrapper before replacing it.
-    state.aviMeta?.free?.();
     state.aviMeta = meta;
+
+    // Media type from the input video bitrate: >= 2 Mbps → HQ AV1. Lossless
+    // `.zmbc` is sub-optimal there, so encode AV1 up front (encode worker
+    // Phase 0, `preferAv1`) and tell the user before they click Transcode.
+    // Gated on the browser actually having a WebCodecs AV1 encoder (Chromium):
+    // elsewhere the `.zmbc` path stands, so the notice would be a lie. Loaded
+    // lazily so the AV1 encoder code stays out of this page's main bundle.
+    if (meta.video_bitrate_bps >= AV1_MIN_VIDEO_BITRATE_BPS) {
+      const { av1FallbackSupported } = await import("./av1-encode");
+      state.preferAv1 = await av1FallbackSupported();
+    }
 
     // Probing is done: release the AVI buffer. The user may spend minutes on
     // the metadata form before clicking Transcode, and holding several hundred
@@ -1032,6 +1080,7 @@ async function handleAviFile(file: File): Promise<void> {
     // Show file info + settings + transcode button — wait for user click
     updateAviInfo(meta);
     updateAviSettings(true);
+    updateAv1Note(state.preferAv1);
     updateUI();
 
     dbg("[upload] AVI parsed, waiting for user to click Transcode:", {
@@ -1053,7 +1102,22 @@ async function handleAviFile(file: File): Promise<void> {
 
 // ── AVI Info Display ───────────────────────────────────────────────────
 
-function updateAviInfo(meta: AviMetadata): void {
+/** Input video bitrate for the media-type rule, e.g. "1.42 Mbps". */
+function formatBitrate(bps: number): string {
+  if (!(bps > 0)) return "unknown";
+  return bps >= 1_000_000
+    ? `${(bps / 1_000_000).toFixed(2)} Mbps`
+    : `${Math.round(bps / 1000)} kbps`;
+}
+
+/** Show/hide the HQ-AV1 media-type notice on the pre-encode screen. */
+function updateAv1Note(show: boolean): void {
+  const note = document.getElementById("upload-av1-note");
+  if (note) note.hidden = !show;
+}
+
+function updateAviInfo(meta: AviMetadata | null): void {
+  const infoEl = document.getElementById("upload-file-info")!;
   const nameEl = document.getElementById("upload-file-name")!;
   const sizeEl = document.getElementById("upload-file-size")!;
   const gridEl = document.getElementById("upload-file-info-grid")!;
@@ -1061,41 +1125,58 @@ function updateAviInfo(meta: AviMetadata): void {
   nameEl.textContent = state.file?.name || "";
   sizeEl.textContent = state.file ? formatSize(state.file.size) : "";
 
-  const fps = meta.fps_num / meta.fps_den;
-  const duration = meta.frame_count / fps;
-  const mins = Math.floor(duration / 60);
-  const secs = Math.floor(duration % 60);
-
-  const rows: { label: string; value: string }[] = [
-    { label: "Type", value: "AVI (ZMBV)" },
-    { label: "Resolution", value: `${meta.width} × ${meta.height}` },
-    { label: "Frames", value: meta.frame_count.toLocaleString() },
-    { label: "Framerate", value: `${meta.fps_num}/${meta.fps_den} (${fps.toFixed(4)} fps)` },
-    { label: "Duration", value: `${mins}:${secs.toString().padStart(2, "0")}` },
+  // `ok` drives a ✓ (green) / ✗ (red) marker: the pre-transcode verdict for
+  // the container type and each codec. `undefined` rows are plain details.
+  const rows: { label: string; value: string; ok?: boolean }[] = [
+    { label: "Type", value: meta ? "AVI" : "not an AVI", ok: !!meta },
   ];
 
-  if (meta.has_audio) {
-    const freq = meta.audio_sample_rate >= 1000
-      ? `${(meta.audio_sample_rate / 1000).toFixed(1)} kHz`
-      : `${meta.audio_sample_rate} Hz`;
-    const chLabel = meta.audio_channels === 1 ? "Mono" : meta.audio_channels === 2 ? "Stereo" : `${meta.audio_channels} ch`;
-    rows.push({ label: "Audio", value: `PCM · ${chLabel} · ${freq}` });
-  } else {
-    rows.push({ label: "Audio", value: "No audio stream" });
+  if (meta) {
+    const fps = meta.fps_num / meta.fps_den;
+    const duration = meta.frame_count / fps;
+    const mins = Math.floor(duration / 60);
+    const secs = Math.floor(duration % 60);
+
+    rows.push({ label: "Video codec", value: meta.is_zmbv ? "ZMBV" : "not ZMBV", ok: meta.is_zmbv });
+    rows.push({ label: "Resolution", value: `${meta.width} × ${meta.height}` });
+    rows.push({ label: "Frames", value: meta.frame_count.toLocaleString() });
+    rows.push({ label: "Framerate", value: `${meta.fps_num}/${meta.fps_den} (${fps.toFixed(4)} fps)` });
+    rows.push({ label: "Duration", value: `${mins}:${secs.toString().padStart(2, "0")}` });
+    rows.push({ label: "Video bitrate", value: formatBitrate(meta.video_bitrate_bps) });
+
+    if (meta.has_audio) {
+      const freq = meta.audio_sample_rate >= 1000
+        ? `${(meta.audio_sample_rate / 1000).toFixed(1)} kHz`
+        : `${meta.audio_sample_rate} Hz`;
+      const chLabel = meta.audio_channels === 1 ? "Mono" : meta.audio_channels === 2 ? "Stereo" : `${meta.audio_channels} ch`;
+      rows.push({ label: "Audio codec", value: `PCM · ${chLabel} · ${freq}`, ok: true });
+    } else {
+      rows.push({ label: "Audio", value: "No audio stream" });
+    }
+
+    rows.push({
+      label: "Destination",
+      value: state.preferAv1 ? "AV1 + Opus MKV (HQ)" : ".zmbc",
+    });
   }
 
-  rows.push({ label: "Destination", value: ".zmbc" });
-
   gridEl.innerHTML = rows
-    .map(
-      (r) => `
+    .map((r) => {
+      const mark = r.ok === undefined
+        ? ""
+        : `<span class="upload-info-check ${r.ok ? "ok" : "fail"}" aria-hidden="true">${r.ok ? "✓" : "✗"}</span> `;
+      return `
     <div class="upload-info-cell">
       <span class="upload-info-label">${r.label}</span>
-      <span class="upload-info-value">${r.value}</span>
+      <span class="upload-info-value">${mark}${r.value}</span>
     </div>
-  `
-    )
+  `;
+    })
     .join("");
+
+  // Rejections return before `updateUI()`, so reveal the panel here to show
+  // the failing check instead of leaving the page silent.
+  infoEl.hidden = false;
 }
 
 function updateAviSettings(show: boolean): void {
@@ -1493,14 +1574,16 @@ async function doTranscode(): Promise<void> {
 
       case "av1Result":
         dbg(
-          `[upload] [${t()}s] AV1 fallback encoded — ${msg.mkvBytes?.length ?? 0} bytes ` +
-            `from a ${msg.zmbcSize} byte .zmbc (budget ${msg.budgetBytes})`,
+          `[upload] [${t()}s] AV1 ${msg.forced ? "rendition" : "fallback"} encoded — ` +
+            `${msg.mkvBytes?.length ?? 0} bytes` +
+            (msg.forced ? "" : ` from a ${msg.zmbcSize} byte .zmbc (budget ${msg.budgetBytes})`),
         );
         finishAv1Fallback(
           msg.mkvBytes as Uint8Array,
           Number(msg.zmbcSize ?? 0),
           Number(msg.budgetBytes ?? 0),
           Number(msg.durationMs ?? 0),
+          msg.forced === true,
         );
         break;
 
@@ -1557,6 +1640,9 @@ async function doTranscode(): Promise<void> {
       // Over this, the worker encodes the AV1 rendition instead of shipping
       // an unservable .zmbc (see `media-base.ts: av1FallbackBytes`).
       av1BudgetBytes: av1FallbackBytes(),
+      // Probe-time media type: high-bitrate input → HQ AV1 up front, no
+      // `.zmbc` pass (encode worker Phase 0).
+      preferAv1: state.preferAv1,
     },
     { transfer: [aviBytes.buffer as ArrayBuffer] },
   );
@@ -1669,6 +1755,7 @@ function finishAv1Fallback(
   zmbcSize: number,
   budgetBytes: number,
   durationMs: number,
+  forced = false,
 ): void {
   state.worker?.terminate();
   state.worker = null;
@@ -1695,6 +1782,7 @@ function finishAv1Fallback(
 
   updateFileInfo();
   updateAviSettings(false);
+  updateAv1Note(false);
   const note = document.getElementById("upload-mkv-note");
   if (note) note.hidden = false;
   showMetaSection();
@@ -1703,15 +1791,20 @@ function finishAv1Fallback(
 
   const statusEl = document.getElementById("upload-status");
   if (statusEl) {
-    statusEl.textContent =
-      `This capture's .zmbc would be ${formatSize(zmbcSize)}, over the ${formatSize(budgetBytes)} ` +
-      `budget — encoded as AV1 + Opus MKV (${formatSize(mkvBytes.length)}). Ready to upload.`;
+    statusEl.textContent = forced
+      ? `Encoded as HQ AV1 + Opus MKV (${formatSize(mkvBytes.length)}) — the source ` +
+        `bitrate is above the lossless .zmbc threshold, where .zmbc is sub-optimal. Ready to upload.`
+      : `This capture's .zmbc would be ${formatSize(zmbcSize)}, over the ${formatSize(budgetBytes)} ` +
+        `budget — encoded as AV1 + Opus MKV (${formatSize(mkvBytes.length)}). Ready to upload.`;
     statusEl.className = "upload-status ready";
   }
 
   dbg(
-    `[upload] AV1 fallback ready: ${mkvFileName} — ${formatSize(mkvBytes.length)} ` +
-      `(from a ${formatSize(zmbcSize)} .zmbc, ${Math.round(durationMs)} ms)`,
+    forced
+      ? `[upload] AV1 rendition ready: ${mkvFileName} — ${formatSize(mkvBytes.length)} ` +
+          `(high-bitrate source, ${Math.round(durationMs)} ms)`
+      : `[upload] AV1 fallback ready: ${mkvFileName} — ${formatSize(mkvBytes.length)} ` +
+          `(from a ${formatSize(zmbcSize)} .zmbc, ${Math.round(durationMs)} ms)`,
   );
 }
 
@@ -2451,12 +2544,13 @@ function updateUI(): void {
   // download (save) and nothing to transcode in the browser.
   startBtn.hidden = !(isZmbc || isMkv);
   saveBtn.hidden = !isZmbc;
-  transcodeBtn.hidden = !isAvi;
-  actions.hidden = state.result === "done";
+  transcodeBtn.hidden = !isAvi || state.aviMeta === null;
+  actions.hidden = state.result === "done" || (isAvi && state.aviMeta === null);
 
   startBtn.disabled = state.uploading || state.encoding || state.result === "done";
   saveBtn.disabled = state.uploading || state.encoding;
-  transcodeBtn.disabled = state.uploading || state.encoding || !state.encoderWasmReady;
+  transcodeBtn.disabled =
+    state.uploading || state.encoding || !state.encoderWasmReady || state.aviMeta === null;
 
   updateCompressionUI();
 }

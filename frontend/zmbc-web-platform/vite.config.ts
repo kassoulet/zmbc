@@ -438,6 +438,13 @@ export default defineConfig({
     exclude: ["zmbc-decoder-wasm", "zmbc-encoder-wasm", "zmbc-web-player-shared"],
   },
   server: {
+    // Hostnames the dev server answers to, beyond localhost and any IP
+    // address (Vite always allows those). Set this to reach the stack by a
+    // LAN/mDNS name; comma-separated. Example: ZMBC_DEV_ALLOWED_HOSTS=zen.local
+    allowedHosts: (process.env.ZMBC_DEV_ALLOWED_HOSTS ?? "")
+      .split(",")
+      .map((h) => h.trim())
+      .filter(Boolean),
     // Use polling instead of native file watching to avoid ENOSPC
     // (inotify watcher limit) on systems with many watched files.
     watch: {

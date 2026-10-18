@@ -239,12 +239,14 @@ fn check_gop_count_invariant(
 /// re-encoding. This reduces peak memory from `N × frame_bytes` to
 /// `K × frame_bytes + overhead` where K = GOP size (default 255).
 ///
-/// `progress_callback` is called after each GOP with a fraction 0.0–1.0.
+/// `progress_callback` is called after each GOP with a fraction 0.0–1.0
+/// and that GOP's compressed bitrate in kbps (bits written for the GOP
+/// over its media duration; the initial pre-work tick passes 0.0).
 #[allow(dead_code)] // wasm-bindgen callers live in lib.rs; kept for in-crate tests
 pub fn encode_avi(
     avi_bytes: &[u8],
     options: &EncodeOptions,
-    progress_callback: Option<&mut dyn FnMut(f64)>,
+    progress_callback: Option<&mut dyn FnMut(f64, f64)>,
 ) -> Result<Vec<u8>, String> {
     encode_avi_with_opus(avi_bytes, options, None, progress_callback)
 }
@@ -260,11 +262,12 @@ pub fn encode_avi_with_opus(
     avi_bytes: &[u8],
     options: &EncodeOptions,
     opus_input: Option<&OpusGopsInput>,
-    mut progress_callback: Option<&mut dyn FnMut(f64)>,
+    mut progress_callback: Option<&mut dyn FnMut(f64, f64)>,
 ) -> Result<Vec<u8>, String> {
     // Initial tick so the bar leaves 0% immediately, before the first pass.
+    // Second argument: no GOP has been written yet, so 0.0 kbps.
     if let Some(ref mut cb) = progress_callback {
-        cb(0.01);
+        cb(0.01, 0.0);
     }
 
     // ── 1. Parse AVI header ─────────────────────────────────────────────
@@ -746,7 +749,26 @@ pub fn encode_avi_with_opus(
             if let Some(ref mut cb) = progress_callback {
                 // No probe phase anymore: per-GOP progress spans the whole
                 // bar, ending at exactly 1.0 on the last GOP.
-                cb(gop_idx as f64 / total_gops as f64);
+                //
+                // Second argument: this GOP's compressed bitrate — the just-
+                // written chunk (out.len() grew by it above) over the GOP's
+                // media duration at the container framerate. Reported for
+                // real GOPs only; the initial tick passes 0.0.
+                let chunk_bytes = out
+                    .len()
+                    .saturating_sub(gop_offsets.last().copied().unwrap_or(0) as usize)
+                    as f64;
+                let gop_secs = if framerate.num > 0 {
+                    gop_frame_count as f64 * framerate.den as f64 / framerate.num as f64
+                } else {
+                    0.0
+                };
+                let gop_kbps = if gop_secs > 0.0 {
+                    chunk_bytes * 8.0 / gop_secs / 1000.0
+                } else {
+                    0.0
+                };
+                cb(gop_idx as f64 / total_gops as f64, gop_kbps);
             }
         }
     }

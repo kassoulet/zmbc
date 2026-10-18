@@ -324,8 +324,11 @@ domain. Routes:
   Opus path the player already has — one `Cluster` per range request, into the
   shared renderer/timeline. Without WebCodecs AV1 the same URL is played by a
   native `<video>` instead
-- The upload portal produces the **AV1 + Opus Matroska** rendition when an AVI
-  transcodes to a `.zmbc` over the served-size budget
+- The upload portal produces the **AV1 + Opus Matroska** rendition in two cases:
+  when an AVI's input video bitrate is at or above 2 Mbps
+  (`AV1_MIN_VIDEO_BITRATE_BPS` — a lossless `.zmbc` is sub-optimal there, so the
+  HQ AV1 rendition is encoded up front and the pre-encode screen says so), or
+  when an AVI transcodes to a `.zmbc` over the served-size budget
   (`ZMBC_AV1_FALLBACK_BYTES`, default 200 MiB): the wasm encoder's
   `AviFrameSource` hands out RGBA frames plus their per-frame PCM, WebCodecs
   `VideoEncoder`/`AudioEncoder` encode AV1 and Opus in the worker, and
@@ -376,7 +379,10 @@ media bucket.
   an opaque `u` + 8 hex handle used in keys and URLs.
 - **Session.** Login/register set an HttpOnly cookie
   `__Host-zmbc_session` (`Secure; HttpOnly; SameSite=Strict; Path=/`, no
-  `Domain` → host-only on `api.lowres.stream`, `Max-Age` = the 7-day JWT TTL);
+  `Domain` → host-only on `api.lowres.stream`, `Max-Age` = the 7-day JWT TTL;
+  in `ENVIRONMENT=development` it is a plain `zmbc_session` without `Secure`,
+  because a browser rejects a `__Host-`/Secure cookie over the plain-HTTP LAN
+  origin the dev stack is reached on);
   the response body carries the user, never the token. `lowres.stream` and
   `api.lowres.stream` are same-site, so the SPA's `credentials: 'include'`
   fetches send it. The SPA holds no token (a stale `zmbc-auth-token` in

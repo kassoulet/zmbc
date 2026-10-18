@@ -22,6 +22,13 @@ vi.mock("zmbc-encoder-wasm", () => ({
   probe_avi_details: vi.fn(() => null),
 }));
 
+// The media-type rule feature-detects AV1 encode (`handleAviFile`); jsdom has
+// no WebCodecs, so stub the detector to keep the probe-time decision testable.
+vi.mock("../src/av1-encode", () => ({
+  av1FallbackSupported: vi.fn(async () => true),
+}));
+
+import { probe_avi_details } from "zmbc-encoder-wasm";
 import { renderUpload } from "../src/upload";
 
 const HEADER_CHUNK = 44;
@@ -250,5 +257,71 @@ describe("unsupported types", () => {
       );
       vi.restoreAllMocks();
     }
+  });
+});
+
+describe("AVI pre-transcode checks", () => {
+  const avi = () => hugeFile("capture.avi", new Uint8Array([0x52, 0x49, 0x46, 0x46]), 1024 * 1024);
+
+  const meta = (over: Record<string, unknown> = {}) => ({
+    width: 320,
+    height: 200,
+    fps_num: 70,
+    fps_den: 1,
+    is_zmbv: true,
+    frame_count: 140,
+    has_audio: true,
+    audio_channels: 2,
+    audio_sample_rate: 44100,
+    audio_bits_per_sample: 16,
+    video_bitrate_bps: 500_000,
+    free() {},
+    ...over,
+  });
+
+  afterEach(() => {
+    vi.mocked(probe_avi_details).mockReturnValue(null);
+  });
+
+  it("marks the accepted type and codecs with green checks", async () => {
+    vi.mocked(probe_avi_details).mockReturnValue(meta() as never);
+    await drop(container, avi());
+    const grid = container.querySelector("#upload-file-info-grid")!;
+    const checks = [...grid.querySelectorAll(".upload-info-check")];
+    const ok = checks.filter((el) => el.classList.contains("ok"));
+    const fail = checks.filter((el) => el.classList.contains("fail"));
+    expect(ok.map((el) => el.textContent)).toEqual(["✓", "✓", "✓"]);
+    expect(fail).toHaveLength(0);
+    expect(grid.textContent).toContain("ZMBV");
+    expect(grid.textContent).toContain("PCM");
+  });
+
+  it("marks a rejected codec in red but still shows the AVI details", async () => {
+    vi.mocked(probe_avi_details).mockReturnValue(meta({ is_zmbv: false }) as never);
+    await drop(container, avi());
+    const grid = container.querySelector("#upload-file-info-grid")!;
+    const fail = grid.querySelector(".upload-info-check.fail");
+    expect(fail?.textContent).toBe("✗");
+    expect(grid.textContent).toContain("not ZMBV");
+    expect(grid.textContent).toContain("320 × 200");
+  });
+
+  it("keeps lossless .zmbc for a sub-2 Mbps source", async () => {
+    vi.mocked(probe_avi_details).mockReturnValue(meta({ video_bitrate_bps: 1_500_000 }) as never);
+    await drop(container, avi());
+    const grid = container.querySelector("#upload-file-info-grid")!;
+    expect(grid.textContent).toContain("1.50 Mbps");
+    expect(grid.textContent).toContain(".zmbc");
+    expect(container.querySelector<HTMLElement>("#upload-av1-note")!.hidden).toBe(true);
+  });
+
+  it("selects HQ AV1 and says so for a >= 2 Mbps source", async () => {
+    vi.mocked(probe_avi_details).mockReturnValue(meta({ video_bitrate_bps: 3_200_000 }) as never);
+    await drop(container, avi());
+    const grid = container.querySelector("#upload-file-info-grid")!;
+    expect(grid.textContent).toContain("AV1 + Opus MKV (HQ)");
+    const note = container.querySelector<HTMLElement>("#upload-av1-note")!;
+    expect(note.hidden).toBe(false);
+    expect(note.textContent).toContain("sub-optimal");
   });
 });

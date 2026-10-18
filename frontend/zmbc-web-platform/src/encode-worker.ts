@@ -54,6 +54,9 @@ interface EncodeMessage {
   opusBitrate?: number;
   /** Served-byte budget; a larger `.zmbc` is re-encoded as AV1 + Opus MKV. */
   av1BudgetBytes?: number;
+  /** Probe-time media-type selection (input video bitrate ≥ 2 Mbps): encode
+   *  the HQ AV1 + Opus MKV rendition directly instead of lossless `.zmbc`. */
+  preferAv1?: boolean;
 }
 
 interface ThumbgridMessage {
@@ -80,6 +83,72 @@ function renderPoster(mod: any, zmbcBytes: Uint8Array): Uint8Array | null {
   } catch (e: any) {
     console.warn("[encode-worker] Poster generation failed (non-fatal):", e?.message ?? String(e));
     return null;
+  }
+}
+
+/**
+ * Encode the AV1 + Opus Matroska rendition and post `av1Result` on success.
+ *
+ * Shared by the two AV1 entry points: the budget fallback (an oversized
+ * `.zmbc` is replaced, `zmbcSize` = its size) and the probe-time media-type
+ * selection (`forced` — input video ≥ 2 Mbps, no `.zmbc` is made at all,
+ * `zmbcSize` = 0). Posts `av1Error` and returns false on failure so the
+ * caller can fall back to the `.zmbc` path.
+ */
+async function encodeAndPostAv1(
+  mod: any,
+  data: EncodeMessage,
+  budgetBytes: number,
+  zmbcSize: number,
+  forced: boolean,
+): Promise<boolean> {
+  try {
+    const meta = mod.probe_avi_details(data.aviBytes!) as any;
+    const frameCount = Number(meta?.frame_count ?? 0);
+    const source = new mod.AviFrameSource(data.aviBytes!) as Av1FrameSource;
+    self.postMessage({ type: "progress", progress: 0, phase: "av1" });
+    const av1 = await encodeAv1Mkv({
+      source,
+      frameCount,
+      budgetBytes,
+      opusBitrateKbps: data.opusBitrate,
+      onProgress: (p) => {
+        // Video dominates; the bar reaches 90% there, the mux finishes it.
+        const progress = p.phase === "video" ? p.fraction * 0.9 : 0.9 + p.fraction * 0.1;
+        self.postMessage({ type: "progress", progress, phase: "av1" });
+      },
+    });
+    dbg(
+      `[encode-worker] AV1 ${forced ? "rendition" : "fallback"} encoded: ` +
+        `${(av1.bytes.length / 1024 / 1024).toFixed(1)} MB ` +
+        `(${av1.width}×${av1.height}, ${av1.durationMs} ms, ${av1.videoBitrate} bps video)`,
+    );
+    // On the budget path the oversized .zmbc is dropped: the rendition is
+    // what gets uploaded. On the forced path there is no .zmbc at all.
+    self.postMessage(
+      {
+        type: "av1Result",
+        mkvBytes: av1.bytes,
+        zmbcSize,
+        width: av1.width,
+        height: av1.height,
+        durationMs: av1.durationMs,
+        budgetBytes,
+        forced,
+      },
+      { transfer: [av1.bytes.buffer as ArrayBuffer] },
+    );
+    return true;
+  } catch (e: any) {
+    console.error(
+      `[encode-worker] AV1 ${forced ? "rendition" : "fallback"} failed:`,
+      e?.stack ?? e?.message ?? String(e),
+    );
+    self.postMessage({
+      type: "av1Error",
+      message: e?.message ?? String(e),
+    });
+    return false;
   }
 }
 
@@ -140,7 +209,35 @@ self.onmessage = async (e: MessageEvent) => {
       audioCodec: audioCodec === 1 ? "opus" : "flac",
       flacLevel: data.flacLevel ?? 5,
       opusBitrate: data.opusBitrate ?? 128,
+      preferAv1: data.preferAv1 ?? false,
     });
+
+    // Served-byte budget for every AV1 entry point (hoisted — Phase 0 may
+    // encode AV1 before any `.zmbc` exists).
+    const budget = data.av1BudgetBytes ?? 0;
+
+    // ── Phase 0 (media-type selection): input video ≥ 2 Mbps → HQ AV1 ──
+    // The probe-time rule (upload.ts, AV1_MIN_VIDEO_BITRATE_BPS) picked the
+    // AV1 rendition up front: lossless `.zmbc` is sub-optimal at that
+    // bitrate, so when the browser can encode AV1 the `.zmbc` pass is
+    // skipped entirely and this posts `av1Result` (forced = true).
+    if (data.preferAv1) {
+      if (await av1FallbackSupported()) {
+        dbg("[encode-worker] preferAv1: encoding the HQ AV1 rendition directly (no .zmbc pass)");
+        const av1Mod = await encoderModule();
+        encodeStartTime = performance.now();
+        const done = await encodeAndPostAv1(av1Mod, data, budget, 0, true);
+        if (done) return;
+        // av1Error already posted — fall through to the `.zmbc` path below.
+        dbg("[encode-worker] forced AV1 encode failed — falling back to the .zmbc path");
+      } else {
+        dbg("[encode-worker] preferAv1 but AV1 encode is unavailable in this browser");
+        self.postMessage({
+          type: "av1Error",
+          message: "this browser cannot encode AV1 — producing the .zmbc rendition instead",
+        });
+      }
+    }
 
     // ── Phase 1 (Opus only): browser-side audio pre-encode ─────────────
     // No wasm needed for this phase; run it before the module import so a
@@ -177,12 +274,20 @@ self.onmessage = async (e: MessageEvent) => {
     // tick to the main thread via postMessage.
     dbg("[encode-worker] Starting encode…");
 
-    const reportMuxProgress = (progress: number) => {
-      gopCount++;
-      const elapsed = ((performance.now() - encodeStartTime) / 1000).toFixed(1);
-      dbg(
-        `[encode-worker] GOP ${gopCount} done — ${Math.round(progress * 100)}% overall (${elapsed}s elapsed)`,
-      );
+    // `gopKbps` is the GOP's compressed bitrate, computed by the Rust
+    // encoder from the just-written chunk bytes over the GOP's media
+    // duration (second callback argument; 0.0 on the initial pre-work
+    // tick, which still moves the bar but counts no GOP).
+    const reportMuxProgress = (progress: number, gopKbps = 0) => {
+      const now = performance.now();
+      const elapsedSec = (now - encodeStartTime) / 1000;
+      if (gopKbps > 0) {
+        gopCount++;
+        dbg(
+          `[encode-worker] GOP ${gopCount} done — ${Math.round(progress * 100)}% overall ` +
+            `(${elapsedSec.toFixed(1)}s elapsed) ${gopKbps.toFixed(1)} kbps`,
+        );
+      }
       // Opus: mux is phase 2 → map onto the upper half of the bar.
       const mapped = audioCodec === 1 ? 0.5 + progress * 0.5 : progress;
       self.postMessage({ type: "progress", progress: mapped, phase: "mux" });
@@ -233,7 +338,6 @@ self.onmessage = async (e: MessageEvent) => {
     // capture: past it the object is not something the platform can serve
     // (and past 1 GiB not even something it can accept). The AV1 encode runs
     // here, on the same bytes, so the AVI never has to cross threads twice.
-    const budget = data.av1BudgetBytes ?? 0;
     const overBudget = budget > 0 && result.length > budget;
     if (overBudget) {
       dbg(
@@ -242,47 +346,11 @@ self.onmessage = async (e: MessageEvent) => {
       );
       const supported = await av1FallbackSupported();
       if (supported) {
-        try {
-          const meta = mod.probe_avi_details(data.aviBytes!) as any;
-          const frameCount = Number(meta?.frame_count ?? 0);
-          const source = new mod.AviFrameSource(data.aviBytes!) as Av1FrameSource;
-          self.postMessage({ type: "progress", progress: 0, phase: "av1" });
-          const av1 = await encodeAv1Mkv({
-            source,
-            frameCount,
-            budgetBytes: budget,
-            onProgress: (p) => {
-              // Video dominates; the bar reaches 90% there, the mux finishes it.
-              const progress = p.phase === "video" ? p.fraction * 0.9 : 0.9 + p.fraction * 0.1;
-              self.postMessage({ type: "progress", progress, phase: "av1" });
-            },
-          });
-          dbg(
-            `[encode-worker] AV1 fallback encoded: ${(av1.bytes.length / 1024 / 1024).toFixed(1)} MB ` +
-              `(${av1.width}×${av1.height}, ${av1.durationMs} ms, ${av1.videoBitrate} bps video)`,
-          );
-          // The oversized .zmbc is dropped: the rendition is what gets uploaded.
-          self.postMessage(
-            {
-              type: "av1Result",
-              mkvBytes: av1.bytes,
-              zmbcSize: result.length,
-              width: av1.width,
-              height: av1.height,
-              durationMs: av1.durationMs,
-              budgetBytes: budget,
-            },
-            { transfer: [av1.bytes.buffer as ArrayBuffer] },
-          );
-          return;
-        } catch (e: any) {
-          console.error("[encode-worker] AV1 fallback failed:", e?.stack ?? e?.message ?? String(e));
-          self.postMessage({
-            type: "av1Error",
-            message: e?.message ?? String(e),
-          });
-          // Fall through: the .zmbc still gets offered (with the warning).
-        }
+        // Posts `av1Result` and returns on success (the oversized .zmbc is
+        // dropped — the rendition is what gets uploaded).
+        const done = await encodeAndPostAv1(mod, data, budget, result.length, false);
+        if (done) return;
+        // Fall through: the .zmbc still gets offered (with the warning).
       } else {
         dbg("[encode-worker] AV1 fallback unavailable in this browser");
       }

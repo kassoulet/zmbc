@@ -23,6 +23,18 @@ written by an older release may need to be re-encoded.
 - Local benchmark scripts moved to `scripts/bench/`.
 - The integer-zoom detector binary is found through `ZMBC_INTEGER_ZOOM_BIN` or
   `PATH` instead of a hard-coded home-directory path.
+- The encode farm encodes AV1 with `libsvtav1` at 10-bit 4:2:0
+  (`yuv420p10le`) by default — roughly 4× faster than `libaom-av1` (which stays
+  selectable for 4:4:4 pixel art), and the extra bit depth cuts banding on the
+  gradients a lossy pass introduces.
+- The upload page's AVI pre-transcode status is a checklist: the container type
+  and each codec get a green ✓ when accepted, or a red ✗ on the item that made
+  the file ineligible (with the parsed details still shown).
+- The upload page picks the media type from the input video bitrate: below
+  2 Mbps it produces lossless `.zmbc`; at or above it encodes the HQ AV1 + Opus
+  MKV rendition up front and says so on the pre-encode screen, since a lossless
+  `.zmbc` is sub-optimal at that bitrate. Chromium only — elsewhere the
+  `.zmbc` path stands.
 
 ### Added
 

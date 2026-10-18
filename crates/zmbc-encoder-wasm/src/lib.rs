@@ -84,7 +84,9 @@ pub fn encode_avi(
 ///
 /// Same parameters as `encode_avi`, plus:
 /// - `progress_callback`: A JS function called after each GOP with the
-///   progress fraction (0.0–1.0) as the first argument.
+///   progress fraction (0.0–1.0) as the first argument and that GOP's
+///   compressed bitrate in kbps as the second (0.0 on the initial
+///   pre-work tick).
 #[wasm_bindgen]
 pub fn encode_avi_with_progress(
     avi_bytes: &[u8],
@@ -511,14 +513,21 @@ fn encode_avi_impl(
         metadata,
     };
 
-    // Wrap the optional JS callback into a Rust closure.
+    // Wrap the optional JS callback into a Rust closure. The second
+    // argument is the GOP's compressed bitrate in kbps (0.0 on the
+    // initial pre-work tick) — see `encode_avi_with_progress`.
     let mut wrapped_cb = progress_callback.map(|cb| {
-        move |progress: f64| {
-            let _ = cb.call1(&JsValue::null(), &JsValue::from_f64(progress));
+        move |progress: f64, gop_kbps: f64| {
+            let _ = cb.call2(
+                &JsValue::null(),
+                &JsValue::from_f64(progress),
+                &JsValue::from_f64(gop_kbps),
+            );
         }
     });
 
-    let cb_ref: Option<&mut dyn FnMut(f64)> = wrapped_cb.as_mut().map(|f| f as &mut dyn FnMut(f64));
+    let cb_ref: Option<&mut dyn FnMut(f64, f64)> =
+        wrapped_cb.as_mut().map(|f| f as &mut dyn FnMut(f64, f64));
 
     encoder::encode_avi_with_opus(avi_bytes, &options, opus_input, cb_ref)
         .map_err(|e| JsValue::from_str(&e))
@@ -578,6 +587,11 @@ pub struct AviMetadata {
     pub audio_channels: u8,
     pub audio_sample_rate: u32,
     pub audio_bits_per_sample: u8,
+    /// Average video-stream bitrate in bits per second (video chunk bytes over
+    /// the capture's duration). The upload page uses it to pick the media type:
+    /// lossless `.zmbc` below `AV1_MIN_VIDEO_BITRATE_BPS`, HQ AV1 above. 0.0
+    /// when the duration is unknown (no frames or a zero framerate).
+    pub video_bitrate_bps: f64,
 }
 
 /// Get detailed metadata from an AVI file without encoding it.
@@ -593,15 +607,30 @@ pub fn probe_avi_details(avi_bytes: &[u8]) -> Result<Option<AviMetadata>, JsValu
 
     let is_zmbv = avi::is_zmbv_fourcc(&info.codec_fourcc);
 
-    // Count frames
+    // Count frames and sum the video payload, both from the same walk.
     let mut frame_count: u32 = 0;
+    let mut video_bytes: u64 = 0;
     while let Some((tag, payload)) = reader.next_chunk().map_err(|e| JsValue::from_str(&e))? {
         // Skip zero-length chunks (DOSBox "screen unchanged" markers) so
         // the reported count matches what encode_avi actually produces.
         if (&tag == b"00dc" || &tag == b"00db") && !payload.is_empty() {
             frame_count += 1;
+            video_bytes += payload.len() as u64;
         }
     }
+
+    // Average video bitrate over the capture duration. fps_num/fps_den is the
+    // framerate, so duration = frames / fps = frames * fps_den / fps_num.
+    let video_bitrate_bps = if frame_count > 0 && info.fps_num > 0 && info.fps_den > 0 {
+        let duration_secs = frame_count as f64 * info.fps_den as f64 / info.fps_num as f64;
+        if duration_secs > 0.0 {
+            video_bytes as f64 * 8.0 / duration_secs
+        } else {
+            0.0
+        }
+    } else {
+        0.0
+    };
 
     Ok(Some(AviMetadata {
         width: info.width as u32,
@@ -614,6 +643,7 @@ pub fn probe_avi_details(avi_bytes: &[u8]) -> Result<Option<AviMetadata>, JsValu
         audio_channels: audio.as_ref().map(|a| a.channels).unwrap_or(0),
         audio_sample_rate: audio.as_ref().map(|a| a.sample_rate).unwrap_or(0),
         audio_bits_per_sample: audio.as_ref().map(|a| a.bits_per_sample).unwrap_or(0),
+        video_bitrate_bps,
     }))
 }
 
@@ -886,6 +916,8 @@ mod tests {
         assert_eq!(meta.height, 1);
         assert!(meta.is_zmbv);
         assert_eq!(meta.frame_count, 1);
+        // One non-empty video chunk → a finite positive bitrate.
+        assert!(meta.video_bitrate_bps > 0.0);
     }
 
     #[test]
@@ -911,6 +943,57 @@ mod tests {
         assert_eq!(header.pixel_format, zmbc_core::PixelFormat::Pal8);
         assert_eq!(header.frame_count, 1);
         assert_eq!(header.gop_count, 1);
+    }
+
+    #[test]
+    fn test_progress_callback_reports_initial_tick_and_per_gop_kbps() {
+        use crate::encoder::EncodeOptions;
+
+        // 4 frames @ gop_size 2 → 2 sealed GOPs, plus the initial
+        // pre-work tick: the contract is (progress, gop_kbps) per tick.
+        let frame = vec![0u8; 4]; // 4×1 pal8 pixels
+        let avi = build_pal8_multi_keyframe_avi(
+            4,
+            1,
+            &gray_palette(),
+            &[frame.clone(), frame.clone(), frame.clone(), frame],
+        );
+        let opts = EncodeOptions {
+            compression: zmbc_core::CompressionType::Zlib,
+            gop_size: 2,
+            ..Default::default()
+        };
+
+        let mut ticks: Vec<(f64, f64)> = Vec::new();
+        let mut collect = |progress: f64, kbps: f64| ticks.push((progress, kbps));
+        let zmbc = crate::encoder::encode_avi(&avi, &opts, Some(&mut collect)).unwrap();
+        assert!(!zmbc.is_empty());
+
+        assert_eq!(
+            ticks.len(),
+            3,
+            "expected the initial tick + one tick per sealed GOP: {ticks:?}"
+        );
+
+        // Initial pre-work tick: 1% progress, nothing written yet → 0.0 kbps.
+        assert_eq!(ticks[0], (0.01, 0.0));
+
+        // Every real GOP tick reports a positive compressed bitrate
+        // (this is the "kbps is always zero" regression fence).
+        for &(progress, kbps) in &ticks[1..] {
+            assert!(progress > 0.0 && progress <= 1.0, "bad progress {progress}");
+            assert!(
+                kbps > 0.0,
+                "per-GOP kbps must be > 0, got {kbps} (ticks: {ticks:?})"
+            );
+            assert!(
+                kbps < 100_000.0,
+                "kbps implausible for a tiny fixture: {kbps} (ticks: {ticks:?})"
+            );
+        }
+
+        // Progress ends at exactly 1.0 on the last GOP.
+        assert_eq!(ticks.last().unwrap().0, 1.0);
     }
 
     #[test]

@@ -54,9 +54,9 @@ interface LoginRequest {
 
 /** A signed-in answer: the user in the body, the JWT only in the HttpOnly
  *  cookie — page JS never sees it. */
-function sessionResponse(status: number, token: string, user: { id: string; email: string; name: string }): Response {
+function sessionResponse(env: Env, status: number, token: string, user: { id: string; email: string; name: string }): Response {
   const resp = jsonResponse(status, { user });
-  resp.headers.append('Set-Cookie', sessionCookie(token));
+  resp.headers.append('Set-Cookie', sessionCookie(env, token));
   return resp;
 }
 
@@ -188,7 +188,7 @@ export async function register(req: Request, env: Env): Promise<Response> {
   // Generate JWT
   const token = await generateJWT(env, userId, email, name, false, 0);
 
-  return sessionResponse(201, token, { id: userId, email, name });
+  return sessionResponse(env, 201, token, { id: userId, email, name });
 }
 
 export async function login(req: Request, env: Env): Promise<Response> {
@@ -267,7 +267,7 @@ export async function login(req: Request, env: Env): Promise<Response> {
   // Generate JWT
   const token = await generateJWT(env, userId, userEmail, userName, isAdmin, Number(user.token_version ?? 0));
 
-  return sessionResponse(200, token, { id: userId, email: userEmail, name: userName });
+  return sessionResponse(env, 200, token, { id: userId, email: userEmail, name: userName });
 }
 
 // Dummy PBKDF2 hash — verified against when an email is unknown (or
@@ -296,7 +296,7 @@ export async function logout(req: Request, env: Env): Promise<Response> {
       .run();
   }
   const resp = jsonResponse(200, { ok: true });
-  resp.headers.append('Set-Cookie', sessionCookie(null));
+  resp.headers.append('Set-Cookie', sessionCookie(env, null));
   return resp;
 }
 

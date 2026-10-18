@@ -4579,6 +4579,19 @@ html.colour-rainbow {
   font-variant-numeric: tabular-nums;
 }
 
+/* Pre-transcode verdict marks: green ✓ accepted, red ✗ rejected. */
+.upload-info-check {
+  font-weight: 700;
+}
+
+.upload-info-check.ok {
+  color: #44aa66;
+}
+
+.upload-info-check.fail {
+  color: var(--error);
+}
+
 /* ── Upload Actions ────────────────────────────────────────────────── */
 
 .upload-actions {
