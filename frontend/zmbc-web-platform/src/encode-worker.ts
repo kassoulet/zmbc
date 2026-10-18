@@ -296,7 +296,9 @@ self.onmessage = async (e: MessageEvent) => {
     // The quality-aware entry point handles both codecs: FLAC uses the
     // selected lossless compression effort, while Opus consumes the
     // browser-pre-encoded packet tables above.
-    const result: Uint8Array = mod.encode_avi_with_audio_codec_quality(
+    // Renders the AVIF thumbgrid + poster during the encode pass and returns
+    // them alongside the .zmbc, so no second pass over the finished file.
+    const enc = mod.encode_avi_with_audio_codec_quality_and_thumbgrid(
       data.aviBytes!,
       data.compressionMode ?? 1,
       data.zstdLevel ?? 19,
@@ -306,7 +308,12 @@ self.onmessage = async (e: MessageEvent) => {
       audioCodec,
       opusAudioJson,
       data.flacLevel ?? 5,
-    );
+    ) as {
+      zmbcBytes: Uint8Array;
+      thumbgridBytes: Uint8Array | null;
+      posterBytes: Uint8Array | null;
+    };
+    const result: Uint8Array = enc.zmbcBytes;
 
     const totalTime = ((performance.now() - encodeStartTime) / 1000).toFixed(1);
     const resultSize = `${(result.length / 1024).toFixed(0)} KB`;
@@ -314,22 +321,19 @@ self.onmessage = async (e: MessageEvent) => {
       `[encode-worker] Encode complete: ${resultSize} in ${totalTime}s (${gopCount} GOPs)`,
     );
 
-    // ── Thumbgrid: render the per-GOP AVIF contact sheet NOW, off the main
-    // thread, from the bytes already in this worker's memory (the upload
-    // page ships it as <stem>-thumbgrid.avif so the studio has thumbnails
-    // the moment the upload lands — no server-side wait). Real AVIF via
-    // Rust ravif, so every browser gets the higher-quality client grid.
-    // Best-effort: a failure must never fail the encode.
-    let thumbgridBytes: Uint8Array | null = null;
-    try {
-      thumbgridBytes = mod.render_zmbc_thumbgrid(result) as Uint8Array;
+    // ── Thumbgrid / poster ────────────────────────────────────────────
+    // Captured during the encode pass above: the encoder grabbed every
+    // sampled GOP keyframe as it sealed it and composed the AVIF contact
+    // sheet + GOP-0 poster in the same wasm call (the upload page ships them
+    // as <stem>-thumbgrid.avif / <stem>.thumb.avif, so the studio has
+    // thumbnails the moment the upload lands — no second pass, no
+    // server-side wait). Real AVIF via Rust ravif. Best-effort: a render
+    // failure rides along as null and must never fail the encode.
+    const thumbgridBytes: Uint8Array | null = enc.thumbgridBytes ?? null;
+    const posterBytes: Uint8Array | null = enc.posterBytes ?? null;
+    if (thumbgridBytes) {
       dbg(
-        `[encode-worker] Thumbgrid rendered: ${(thumbgridBytes.length / 1024).toFixed(0)} KB AVIF`,
-      );
-    } catch (e: any) {
-      console.warn(
-        "[encode-worker] Thumbgrid generation failed (non-fatal):",
-        e?.message ?? String(e),
+        `[encode-worker] Thumbgrid captured in-pass: ${(thumbgridBytes.length / 1024).toFixed(0)} KB AVIF`,
       );
     }
 
@@ -356,17 +360,20 @@ self.onmessage = async (e: MessageEvent) => {
       }
     }
 
-    // Transfer the result buffer to avoid copying back to the main thread.
+    // Transfer every buffer to avoid copying back to the main thread.
+    const transfers: ArrayBuffer[] = [result.buffer as ArrayBuffer];
+    if (thumbgridBytes) transfers.push(thumbgridBytes.buffer as ArrayBuffer);
+    if (posterBytes) transfers.push(posterBytes.buffer as ArrayBuffer);
     self.postMessage(
       {
         type: "result",
         zmbcBytes: result,
         thumbgridBytes,
-        posterBytes: renderPoster(mod, result),
+        posterBytes,
         overBudget,
         budgetBytes: budget,
       },
-      { transfer: [result.buffer as ArrayBuffer] },
+      { transfer: transfers },
     );
   } catch (e: any) {
     console.error("[encode-worker] Encode failed:", e.message ?? String(e));

@@ -423,4 +423,13 @@ describe("zmbc-encoder-wasm wasm API", () => {
     // fail with a clear error, not panic or emit a corrupt file.
     expect(() => encode_avi(buildAviAllEmptyChunks(), 1, 19, 1)).toThrow(/0 video frames/);
   });
+
+  // NOTE: `encode_avi_with_audio_codec_quality_and_thumbgrid` (the in-pass
+  // thumbgrid export) is intentionally NOT exercised here. Its AVIF work
+  // (ravif) runs against the *dev* wasm build in this file, which is
+  // unoptimized and takes minutes per render. The in-pass == second-pass
+  // equality is covered by the host unit test
+  // `thumbgrid::tests::in_pass_grid_and_poster_match_the_second_pass`, and
+  // the real flow (release wasm) by the Playwright
+  // `tests/encode-thumbgrid-preview.spec.ts`.
 });
