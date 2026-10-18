@@ -22,7 +22,15 @@ vi.mock("zmbc-encoder-wasm", () => ({
   probe_avi_details: vi.fn(() => null),
 }));
 
+// `handleAviFile` feature-detects WebCodecs AV1 encode to decide whether a
+// high-bitrate source can be transcoded at all; jsdom has no WebCodecs, so
+// stub the detector (default: the Chromium case).
+vi.mock("../src/av1-encode", () => ({
+  av1EncodeSupported: vi.fn(async () => true),
+}));
+
 import { probe_avi_details } from "zmbc-encoder-wasm";
+import { av1EncodeSupported } from "../src/av1-encode";
 import { renderUpload } from "../src/upload";
 
 const HEADER_CHUNK = 44;
@@ -275,6 +283,7 @@ describe("AVI pre-transcode checks", () => {
 
   afterEach(() => {
     vi.mocked(probe_avi_details).mockReturnValue(null);
+    vi.mocked(av1EncodeSupported).mockResolvedValue(true);
   });
 
   it("marks the accepted type and codecs with green checks", async () => {
@@ -319,5 +328,20 @@ describe("AVI pre-transcode checks", () => {
     const note = container.querySelector<HTMLElement>("#upload-av1-note")!;
     expect(note.hidden).toBe(false);
     expect(note.textContent).toContain("sub-optimal");
+  });
+
+  it("disables Transcode when the browser cannot encode AV1", async () => {
+    vi.mocked(av1EncodeSupported).mockResolvedValue(false);
+    vi.mocked(probe_avi_details).mockReturnValue(meta({ video_bitrate_bps: 13_000_000 }) as never);
+    await drop(container, avi());
+    // The rule still labels the source AV1 …
+    const grid = container.querySelector("#upload-file-info-grid")!;
+    expect(grid.querySelector(".upload-info-target")?.textContent).toBe("AV1");
+    // … but there is no encoder here to make it, so Transcode is off.
+    const note = container.querySelector<HTMLElement>("#upload-av1-note")!;
+    expect(note.hidden).toBe(false);
+    expect(note.textContent).toContain("cannot encode AV1");
+    const btn = container.querySelector<HTMLButtonElement>("#upload-transcode-btn")!;
+    expect(btn.disabled).toBe(true);
   });
 });

@@ -1,10 +1,11 @@
 /**
- * Browser-side AV1 fallback encoder: an AVI (ZMBV + PCM) → AV1 + Opus
- * Matroska, with no server-side encode.
+ * Browser-side AV1 encoder: an AVI (ZMBV + PCM) → AV1 + Opus Matroska, with
+ * no server-side encode.
  *
- * This is the 0.4.0 fallback path for a capture whose `.zmbc` is too large to
- * serve. The upload page already transcodes the AVI to `.zmbc` in wasm; when
- * that result is over the size budget, this runs instead:
+ * The upload page picks this rendition itself for a high-bitrate capture
+ * (where a lossless `.zmbc` is sub-optimal), and as the replacement when the
+ * `.zmbc` encode comes out over the served-size budget. Either way the wasm
+ * encoder would have written a `.zmbc`; this runs instead:
  *
  *   AVI ──wasm `AviFrameSource`──► RGBA frames + per-frame PCM
  *        ├─► `VideoEncoder` (av01.…, WebCodecs) ─┐
@@ -14,15 +15,16 @@
  * (already true of the `.zmbc` Opus path, which is why `opus-encode.ts`
  * exists), and a wasm build of rav1e is one to two orders of magnitude slower
  * than native — minutes of CPU per minute of video. The browser's own encoder
- * is the only implementation that makes an upload-page fallback practical.
- * The trade-off is coverage: AV1 *encode* exists in Chromium today and not in
- * Firefox/Safari, so `av1FallbackSupported()` gates the feature and the page
+ * is the only implementation that makes a browser-side AV1 encode practical.
+ * The trade-off is coverage: AV1 *encode* via WebCodecs is not in every
+ * browser today, so `av1EncodeSupported()` gates the feature and the page
  * keeps its `.zmbc` path everywhere else.
  *
- * Quality is chosen to fit the budget, not to a fixed CRF: the whole point of
- * the fallback is a delivery copy that can be served, so the video bitrate is
- * `budgetBits / duration − audioBitrate` clamped to a sane range. The result
- * stays under the budget unless the clip is so short that the clamp floors it.
+ * Quality is chosen to fit the budget, not to a fixed CRF: the over-budget
+ * rendition is a delivery copy that has to be servable, so the video bitrate
+ * is `budgetBits / duration − audioBitrate` clamped to a sane range. The
+ * result stays under the budget unless the clip is so short that the clamp
+ * floors it.
  */
 import {
   buildAv1CodecPrivate,
@@ -40,9 +42,6 @@ import {
   opusPreSkipFromDescription,
   Resampler,
 } from "./opus-encode";
-
-/** Default budget for a served `.zmbc` — over this, ship the AV1 rendition. */
-export const DEFAULT_AV1_FALLBACK_BYTES = 200 * 1024 * 1024;
 
 /** Opus bitrate written into the rendition (matches the `.zmbc` default). */
 export const AV1_OPUS_BITRATE_KBPS = 128;
@@ -115,8 +114,8 @@ export class Av1UnsupportedError extends Error {
   }
 }
 
-/** Feature check the upload page uses before offering the fallback. */
-export async function av1FallbackSupported(env?: Partial<Av1CodecEnv>): Promise<boolean> {
+/** Feature check the upload page uses before offering the AV1 rendition. */
+export async function av1EncodeSupported(env?: Partial<Av1CodecEnv>): Promise<boolean> {
   const e = codecEnv(env);
   if (!e.VideoEncoder || !e.VideoFrame || !e.AudioEncoder || !e.AudioData) return false;
   try {

@@ -1,4 +1,4 @@
-//! A decoded AVI frame source for the browser's AV1 fallback path.
+//! A decoded AVI frame source for the browser's AV1 encode path.
 //!
 //! The `.zmbc` encoder consumes this same AVI inside one wasm call
 //! ([`crate::encoder`]), which WebCodecs cannot participate in: AV1 encoding

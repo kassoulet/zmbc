@@ -1,5 +1,5 @@
 /**
- * The 0.4.0 fallback, end to end, in a real browser:
+ * The over-budget AV1 rendition, end to end, in a real browser:
  *
  *   drop a ZMBV + PCM `.avi`
  *   → wasm encodes the `.zmbc`
@@ -13,7 +13,7 @@
  * the assertion is on the file a user would actually download — not on the
  * status line.
  *
- * Run: `npx playwright test tests/av1-fallback.spec.ts`
+ * Run: `npx playwright test tests/av1-encode.spec.ts`
  */
 import { test, expect } from "@playwright/test";
 import { readFileSync } from "node:fs";
@@ -64,8 +64,8 @@ test("an over-budget AVI becomes an AV1 + Opus MKV and uploads", async ({ page }
       configurable: false,
     });
     // Small enough that the fixture's `.zmbc` is over it, which is what makes
-    // the worker run the AV1 fallback instead of shipping the lossless file.
-    Object.defineProperty(window as any, "ZMBC_AV1_FALLBACK_BYTES", {
+    // the worker produce the AV1 rendition instead of shipping the lossless file.
+    Object.defineProperty(window as any, "ZMBC_AV1_BUDGET_BYTES", {
       value: 1024,
       writable: false,
       configurable: false,

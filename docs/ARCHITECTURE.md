@@ -329,13 +329,16 @@ domain. Routes:
   (`AV1_MIN_VIDEO_BITRATE_BPS` — a lossless `.zmbc` is sub-optimal there, so the
   HQ AV1 rendition is encoded up front and the pre-encode screen says so), or
   when an AVI transcodes to a `.zmbc` over the served-size budget
-  (`ZMBC_AV1_FALLBACK_BYTES`, default 200 MiB): the wasm encoder's
+  (`ZMBC_AV1_BUDGET_BYTES`, default 200 MiB): the wasm encoder's
   `AviFrameSource` hands out RGBA frames plus their per-frame PCM, WebCodecs
   `VideoEncoder`/`AudioEncoder` encode AV1 and Opus in the worker, and
   `zmbc-web-player-shared/src/mkv-writer.ts` muxes the file (SeekHead, Info,
-  Tracks, keyframe-aligned Clusters, Cues). Chromium-only — it gates on
-  `av1FallbackSupported()`, and everywhere else the oversized `.zmbc` is
-  offered with a warning. Shared decoder/renderer library in
+  Tracks, keyframe-aligned Clusters, Cues). AV1 is encoded in the browser and
+  nowhere else — there is no server-side encoder — so a bitrate-selected AV1
+  source is transcoded only where the browser has a WebCodecs AV1 encoder
+  (`av1EncodeSupported()`); everywhere else Transcode is disabled with an
+  explanation, and an over-budget `.zmbc` keeps its `.zmbc` with a warning.
+  Shared decoder/renderer library in
   `frontend/zmbc-web-player-shared/`
 - Every routed view registers a `__<view>Cleanup` on its container (detaches
   window/document listeners, frees wasm-bindgen objects), enforced by

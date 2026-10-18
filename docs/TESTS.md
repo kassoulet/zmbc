@@ -110,9 +110,9 @@ inputs intercept the request and serve the committed fixtures in
 (`serveZmbcWithRangeSupport` in `tests/e2e-helpers.ts`), so the streaming
 range-request path is exercised end to end.
 
-`av1-fallback.spec.ts` runs the upload page's AV1 fallback end to end in
-Chromium: a ZMBV + PCM AVI (`tests/fixtures/zmbv-pcm.avi`) is transcoded with
-the budget forced to 1 KiB (`ZMBC_AV1_FALLBACK_BYTES`), so the worker encodes
+`av1-encode.spec.ts` runs the upload page's over-budget AV1 rendition end to
+end in Chromium: a ZMBV + PCM AVI (`tests/fixtures/zmbv-pcm.avi`) is
+transcoded with the budget forced to 1 KiB (`ZMBC_AV1_BUDGET_BYTES`), so the worker encodes
 AV1 + Opus with the browser's own WebCodecs encoders and muxes Matroska. The
 bytes that reach the mocked object store are demuxed with the player's own
 `mkv-demux` — tracks, `av1C`/`OpusHead`, timestamps, keyframes and the `Cues`

@@ -2,7 +2,7 @@ import "./simple-player.css";
 import "./av1-player.css";
 /**
  * `/player?url=…` for an **AV1 + Opus Matroska rendition** — the browser side
- * of the platform's AV1 fallback (AV1.md phase B).
+ * of the platform's AV1 rendition (AV1.md phase B).
  *
  * ## How a URL gets here
  *

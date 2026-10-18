@@ -18,7 +18,7 @@ import { escapeHtml } from "zmbc-web-player-shared/dom";
 import { formatSize, setupDropZone } from "zmbc-web-player-shared/dom-helpers";
 import { navigate } from "./router";
 import { apiFetch, getCurrentUser, renderAuthButton, requireAuth } from "./auth";
-import { resolveLinkUrl, resolveMediaUrl, uploadEndpoint, uploadBucket, mediaBase, linkBase, apiBase, s3UploadToken, av1FallbackBytes } from "./media-base";
+import { resolveLinkUrl, resolveMediaUrl, uploadEndpoint, uploadBucket, mediaBase, linkBase, apiBase, s3UploadToken, av1BudgetBytes } from "./media-base";
 import {
   audioCodecMode,
   compressionMode,
@@ -114,6 +114,11 @@ interface UploadState {
    *  `AV1_MIN_VIDEO_BITRATE_BPS`, so the encode worker produces the HQ AV1 +
    *  Opus rendition instead of lossless `.zmbc`. */
   preferAv1: boolean;
+  /** Whether this browser can AV1-encode (WebCodecs). When the input bitrate
+   *  selects AV1 and this is false there is nothing that can make the
+   *  rendition — there is no server-side encoder — so transcoding is disabled
+   *  rather than silently producing a `.zmbc` the screen didn't promise. */
+  av1EncodeSupported: boolean;
   encoding: boolean;
   encodeProgress: number;
   encodedZmbcBytes: Uint8Array | null;
@@ -189,6 +194,7 @@ const DEFAULT_STATE: UploadState = {
   mediaUrl: null,
   aviMeta: null,
   preferAv1: false,
+  av1EncodeSupported: false,
   encoding: false,
   encodeProgress: 0,
   encodedZmbcBytes: null,
@@ -441,6 +447,7 @@ export async function renderUpload(container: HTMLElement): Promise<void> {
     state.mediaUrl = null;
     state.mkvInfo = null;
     state.preferAv1 = false;
+    state.av1EncodeSupported = false;
     const mkvNote = document.getElementById("upload-mkv-note");
     if (mkvNote) mkvNote.hidden = true;
     updateAv1Note(false);
@@ -1003,6 +1010,7 @@ async function handleAviFile(file: File): Promise<void> {
   state.aviMeta?.free?.();
   state.aviMeta = null;
   state.preferAv1 = false;
+  state.av1EncodeSupported = false;
   updateAv1Note(false);
 
   const statusEl = document.getElementById("upload-status")!;
@@ -1062,9 +1070,16 @@ async function handleAviFile(file: File): Promise<void> {
     // Media type from the input (ZMBV) video bitrate: >= 2 Mbps → HQ AV1.
     // Lossless `.zmbc` is sub-optimal there, so the encode worker produces AV1
     // up front (Phase 0, `preferAv1`) and the pre-encode screen says so before
-    // the user clicks Transcode. The type follows the bitrate alone — the
-    // worker still gates the AV1 *encode* on browser capability.
+    // the user clicks Transcode. The type follows the bitrate alone.
     state.preferAv1 = meta.video_bitrate_bps >= AV1_MIN_VIDEO_BITRATE_BPS;
+    // AV1 is encoded in the browser (WebCodecs) and nowhere else — no
+    // server-side encoder exists — so when the bitrate selects AV1 the browser
+    // must be able to make it. Probe lazily so the AV1 code stays out of this
+    // page's main bundle; when unsupported, `updateUI` disables Transcode.
+    if (state.preferAv1) {
+      const { av1EncodeSupported } = await import("./av1-encode");
+      state.av1EncodeSupported = await av1EncodeSupported();
+    }
 
     // Probing is done: release the AVI buffer. The user may spend minutes on
     // the metadata form before clicking Transcode, and holding several hundred
@@ -1088,8 +1103,13 @@ async function handleAviFile(file: File): Promise<void> {
       audio: meta.has_audio ? `${meta.audio_channels}ch ${meta.audio_sample_rate}Hz` : "none",
     });
 
-    statusEl.textContent = `AVI parsed: ${file.name} (${meta.width}×${meta.height}, ${meta.frame_count} frames) — click Transcode to encode`;
-    statusEl.className = "upload-status ready";
+    if (state.preferAv1 && !state.av1EncodeSupported) {
+      statusEl.textContent = `AVI parsed: ${file.name} — this capture needs AV1, which this browser cannot encode`;
+      statusEl.className = "upload-status error";
+    } else {
+      statusEl.textContent = `AVI parsed: ${file.name} (${meta.width}×${meta.height}, ${meta.frame_count} frames) — click Transcode to encode`;
+      statusEl.className = "upload-status ready";
+    }
   } catch (e: any) {
     statusEl.textContent = `Error reading AVI: ${e.message}`;
     statusEl.className = "upload-status error";
@@ -1106,10 +1126,22 @@ function formatBitrate(bps: number): string {
     : `${Math.round(bps / 1000)} kbps`;
 }
 
-/** Show/hide the HQ-AV1 media-type notice on the pre-encode screen. */
+/** The HQ-AV1 media-type notice on the pre-encode screen: say which rendition
+ *  the input bitrate selected, or why it cannot be produced here. */
 function updateAv1Note(show: boolean): void {
   const note = document.getElementById("upload-av1-note");
-  if (note) note.hidden = !show;
+  if (!note) return;
+  note.hidden = !show;
+  if (!show) return;
+  note.innerHTML = state.av1EncodeSupported
+    ? `<strong>HQ AV1 + Opus.</strong> This capture's video bitrate is above the
+       lossless <code>.zmbc</code> threshold, where <code>.zmbc</code> is
+       sub-optimal — it will be encoded as AV1 + Opus MKV instead.`
+    : `<strong>Cannot transcode here.</strong> This capture's video bitrate is
+       above the lossless <code>.zmbc</code> threshold, so it must ship as AV1 +
+       Opus MKV — but this browser cannot encode AV1 and there is no server-side
+       encoder. Use the <code>zmbc-encoder</code> CLI, or a browser with a
+       WebCodecs AV1 encoder.`;
 }
 
 function updateAviInfo(meta: AviMetadata | null): void {
@@ -1551,7 +1583,7 @@ async function doTranscode(): Promise<void> {
         progressFill.style.width = `${pct}%`;
         progressPct.textContent = `${pct}%`;
         progressText.textContent =
-          msg.phase === "av1" ? `Encoding AV1 fallback… ${pct}%` : `Transcoding… ${pct}%`;
+          msg.phase === "av1" ? `Encoding AV1… ${pct}%` : `Transcoding… ${pct}%`;
         // Log at milestones (every 10% plus first/last)
         if (pct >= _lastLoggedPct + 10 || pct === 0 || pct === 100) {
           _lastLoggedPct = pct - (pct % 10);
@@ -1574,11 +1606,11 @@ async function doTranscode(): Promise<void> {
 
       case "av1Result":
         dbg(
-          `[upload] [${t()}s] AV1 ${msg.forced ? "rendition" : "fallback"} encoded — ` +
+          `[upload] [${t()}s] AV1 ${msg.forced ? "rendition" : "rendition (over budget)"} encoded — ` +
             `${msg.mkvBytes?.length ?? 0} bytes` +
             (msg.forced ? "" : ` from a ${msg.zmbcSize} byte .zmbc (budget ${msg.budgetBytes})`),
         );
-        finishAv1Fallback(
+        finishAv1Encode(
           msg.mkvBytes as Uint8Array,
           Number(msg.zmbcSize ?? 0),
           Number(msg.budgetBytes ?? 0),
@@ -1589,7 +1621,7 @@ async function doTranscode(): Promise<void> {
 
       case "av1Error":
         // Non-fatal: the worker still posts the `.zmbc` result afterwards.
-        dbg(`[upload] [${t()}s] AV1 fallback failed: ${msg.message}`);
+        dbg(`[upload] [${t()}s] AV1 encode failed: ${msg.message}`);
         break;
 
       case "error":
@@ -1638,8 +1670,8 @@ async function doTranscode(): Promise<void> {
       flacLevel: state.flacLevel,
       opusBitrate: state.opusBitrate,
       // Over this, the worker encodes the AV1 rendition instead of shipping
-      // an unservable .zmbc (see `media-base.ts: av1FallbackBytes`).
-      av1BudgetBytes: av1FallbackBytes(),
+      // an unservable .zmbc (see `media-base.ts: av1BudgetBytes`).
+      av1BudgetBytes: av1BudgetBytes(),
       // Probe-time media type: high-bitrate input → HQ AV1 up front, no
       // `.zmbc` pass (encode worker Phase 0).
       preferAv1: state.preferAv1,
@@ -1742,7 +1774,7 @@ function finishAviTranscode(
 }
 
 /**
- * The AV1 fallback replaced the `.zmbc`: the capture was over the budget and
+ * The AV1 rendition replaced the `.zmbc`: the capture was over the budget and
  * the worker encoded an AV1 + Opus Matroska in the browser instead.
  *
  * The state becomes exactly what an uploaded `.mkv` has (`fileType: "mkv"`,
@@ -1750,7 +1782,7 @@ function finishAviTranscode(
  * `upload-complete`, the note about it not being catalogued yet — needs no
  * AV1-specific branch.
  */
-function finishAv1Fallback(
+function finishAv1Encode(
   mkvBytes: Uint8Array,
   zmbcSize: number,
   budgetBytes: number,
@@ -1803,7 +1835,7 @@ function finishAv1Fallback(
     forced
       ? `[upload] AV1 rendition ready: ${mkvFileName} — ${formatSize(mkvBytes.length)} ` +
           `(high-bitrate source, ${Math.round(durationMs)} ms)`
-      : `[upload] AV1 fallback ready: ${mkvFileName} — ${formatSize(mkvBytes.length)} ` +
+      : `[upload] AV1 rendition ready: ${mkvFileName} — ${formatSize(mkvBytes.length)} ` +
           `(from a ${formatSize(zmbcSize)} .zmbc, ${Math.round(durationMs)} ms)`,
   );
 }
@@ -2549,8 +2581,12 @@ function updateUI(): void {
 
   startBtn.disabled = state.uploading || state.encoding || state.result === "done";
   saveBtn.disabled = state.uploading || state.encoding;
+  // The input bitrate selected AV1 but this browser cannot encode it, and no
+  // server-side encoder exists: there is nothing to run, so Transcode is off.
+  const av1Blocked = state.preferAv1 && !state.av1EncodeSupported;
   transcodeBtn.disabled =
-    state.uploading || state.encoding || !state.encoderWasmReady || state.aviMeta === null;
+    state.uploading || state.encoding || !state.encoderWasmReady || state.aviMeta === null ||
+    av1Blocked;
 
   updateCompressionUI();
 }

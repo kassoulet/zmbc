@@ -33,20 +33,22 @@ written by an older release may need to be re-encoded.
 - The upload page picks the media type from the input video bitrate: below
   2 Mbps it produces lossless `.zmbc`; at or above it encodes the HQ AV1 + Opus
   MKV rendition up front and says so on the pre-encode screen, since a lossless
-  `.zmbc` is sub-optimal at that bitrate. Chromium only — elsewhere the
-  `.zmbc` path stands.
+  `.zmbc` is sub-optimal at that bitrate. AV1 is encoded in the browser only —
+  there is no server-side encoder — so where the browser has no WebCodecs AV1
+  encoder (e.g. Firefox, Safari, or a non-secure origin) Transcode is disabled
+  with an explanation instead of silently producing a `.zmbc`.
 
 ### Added
 
-- The upload portal can produce the **AV1 + Opus Matroska** fallback in the
+- The upload portal can produce the **AV1 + Opus Matroska** rendition in the
   browser. When an AVI's `.zmbc` comes out over the served-size budget
-  (`ZMBC_AV1_FALLBACK_BYTES`, default 200 MiB), the page does not stop at the
+  (`ZMBC_AV1_BUDGET_BYTES`, default 200 MiB), the page does not stop at the
   lossless file: the wasm encoder hands out decoded frames and their PCM one at
   a time, the browser's own WebCodecs encoders produce AV1 and Opus, and a new
   Matroska writer muxes them with a `Cues` index — so the rendition plays and
-  seeks in the existing AV1 player. Chromium only, since AV1 *encode* has no
-  Firefox or Safari implementation yet; the page feature-detects it and offers
-  the oversized `.zmbc` with a warning where it is unavailable.
+  seeks in the existing AV1 player. AV1 *encode* is not available in every
+  browser (and WebCodecs needs a secure origin); the page feature-detects it and
+  offers the oversized `.zmbc` with a warning where it is unavailable.
 - The web player plays an **AV1 + Opus Matroska** rendition. `/player?url=…`
   sniffs the container's magic bytes and, when it is Matroska, demuxes it in the
   browser and decodes it with WebCodecs — our own range fetching, one `Cluster`

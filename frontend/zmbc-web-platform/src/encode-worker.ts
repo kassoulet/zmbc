@@ -31,7 +31,7 @@
 
 import { dbg } from "./debug";
 import { preencodeAviOpus } from "./opus-encode";
-import { av1FallbackSupported, encodeAv1Mkv, type Av1FrameSource } from "./av1-encode";
+import { av1EncodeSupported, encodeAv1Mkv, type Av1FrameSource } from "./av1-encode";
 
 let wasmReady = false;
 let encodeStartTime = 0;
@@ -89,11 +89,11 @@ function renderPoster(mod: any, zmbcBytes: Uint8Array): Uint8Array | null {
 /**
  * Encode the AV1 + Opus Matroska rendition and post `av1Result` on success.
  *
- * Shared by the two AV1 entry points: the budget fallback (an oversized
- * `.zmbc` is replaced, `zmbcSize` = its size) and the probe-time media-type
- * selection (`forced` — input video ≥ 2 Mbps, no `.zmbc` is made at all,
- * `zmbcSize` = 0). Posts `av1Error` and returns false on failure so the
- * caller can fall back to the `.zmbc` path.
+ * Shared by the two AV1 entry points: the over-budget replacement (an
+ * oversized `.zmbc` is replaced, `zmbcSize` = its size) and the probe-time
+ * media-type selection (`forced` — input video ≥ 2 Mbps, no `.zmbc` is made
+ * at all, `zmbcSize` = 0). Posts `av1Error` and returns false on failure so
+ * the caller can fall back to the `.zmbc` path.
  */
 async function encodeAndPostAv1(
   mod: any,
@@ -119,7 +119,7 @@ async function encodeAndPostAv1(
       },
     });
     dbg(
-      `[encode-worker] AV1 ${forced ? "rendition" : "fallback"} encoded: ` +
+      `[encode-worker] AV1 ${forced ? "rendition" : "rendition (over budget)"} encoded: ` +
         `${(av1.bytes.length / 1024 / 1024).toFixed(1)} MB ` +
         `(${av1.width}×${av1.height}, ${av1.durationMs} ms, ${av1.videoBitrate} bps video)`,
     );
@@ -141,7 +141,7 @@ async function encodeAndPostAv1(
     return true;
   } catch (e: any) {
     console.error(
-      `[encode-worker] AV1 ${forced ? "rendition" : "fallback"} failed:`,
+      `[encode-worker] AV1 ${forced ? "rendition" : "rendition (over budget)"} failed:`,
       e?.stack ?? e?.message ?? String(e),
     );
     self.postMessage({
@@ -222,7 +222,7 @@ self.onmessage = async (e: MessageEvent) => {
     // bitrate, so when the browser can encode AV1 the `.zmbc` pass is
     // skipped entirely and this posts `av1Result` (forced = true).
     if (data.preferAv1) {
-      if (await av1FallbackSupported()) {
+      if (await av1EncodeSupported()) {
         dbg("[encode-worker] preferAv1: encoding the HQ AV1 rendition directly (no .zmbc pass)");
         const av1Mod = await encoderModule();
         encodeStartTime = performance.now();
@@ -333,7 +333,7 @@ self.onmessage = async (e: MessageEvent) => {
       );
     }
 
-    // ── Size budget: over it, the fallback rendition replaces the .zmbc ──
+    // ── Size budget: over it, the AV1 rendition replaces the .zmbc ──
     // The budget exists because a `.zmbc`'s size is a property of the
     // capture: past it the object is not something the platform can serve
     // (and past 1 GiB not even something it can accept). The AV1 encode runs
@@ -342,9 +342,9 @@ self.onmessage = async (e: MessageEvent) => {
     if (overBudget) {
       dbg(
         `[encode-worker] .zmbc is ${(result.length / 1024 / 1024).toFixed(1)} MB, over the ` +
-          `${(budget / 1024 / 1024).toFixed(0)} MB budget — trying the AV1 fallback`,
+          `${(budget / 1024 / 1024).toFixed(0)} MB budget — switching to the AV1 rendition`,
       );
-      const supported = await av1FallbackSupported();
+      const supported = await av1EncodeSupported();
       if (supported) {
         // Posts `av1Result` and returns on success (the oversized .zmbc is
         // dropped — the rendition is what gets uploaded).
@@ -352,7 +352,7 @@ self.onmessage = async (e: MessageEvent) => {
         if (done) return;
         // Fall through: the .zmbc still gets offered (with the warning).
       } else {
-        dbg("[encode-worker] AV1 fallback unavailable in this browser");
+        dbg("[encode-worker] AV1 encode unavailable in this browser");
       }
     }
 

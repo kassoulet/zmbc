@@ -1,5 +1,5 @@
 //! `container` subcommand — fast accept/reject of an uploaded MKV that is
-//! meant to be an AV1 + Opus rendition (the "AV1 fallback" upload path).
+//! meant to be an AV1 + Opus rendition (the AV1 upload path).
 //!
 //! Matroska is EBML, and EBML cannot be checked by scanning bytes: element IDs
 //! and sizes are variable-length integers, and strings are length-prefixed with

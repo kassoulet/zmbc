@@ -8,8 +8,8 @@
 //! - **`.zmbc`** — one cell per GOP keyframe, extracted with the keyframe
 //!   early-stop (`decompress_prefix` of `[0..keyframe_decompressed]` — no
 //!   delta decoding), in-process.
-//! - **Matroska (`.mkv`)** — an AV1 + Opus rendition (the "AV1 fallback"
-//!   upload path), one cell per **AV1 keyframe** (the AV1 GOP boundary).
+//! - **Matroska (`.mkv`)** — an AV1 + Opus rendition (the AV1 upload path),
+//!   one cell per **AV1 keyframe** (the AV1 GOP boundary).
 //!   There is no in-process AV1 decoder, so this path shells out to
 //!   `ffprobe` (keyframe timestamps + geometry, a demux walk) and `ffmpeg`
 //!   (one frame per sampled keyframe). The frames are stretched to the cell by

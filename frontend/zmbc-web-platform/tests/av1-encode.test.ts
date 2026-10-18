@@ -1,7 +1,7 @@
 /**
  * @vitest-environment node
  *
- * The AV1 fallback encoder, driven with fake WebCodecs.
+ * The browser AV1 encoder, driven with fake WebCodecs.
  *
  * The fakes enforce the contract the real encoders have (output callbacks
  * carry chunks with byteLength/copyTo/timestamp/type, `configure` must be
@@ -17,7 +17,7 @@ import { CLUSTER_ID, parseCluster, parseMkvHeader, scanElement, type MkvHeader, 
 import { parseAv1CodecPrivate, parseAv1Obus } from "zmbc-web-player-shared/av1-codec";
 import {
   av1CodecForSize,
-  av1FallbackSupported,
+  av1EncodeSupported,
   Av1UnsupportedError,
   encodeAv1Mkv,
   planAv1Budget,
@@ -236,13 +236,13 @@ describe("rgbaToI420", () => {
   });
 });
 
-describe("av1FallbackSupported", () => {
+describe("av1EncodeSupported", () => {
   it("is false without WebCodecs", async () => {
-    expect(await av1FallbackSupported({})).toBe(false);
+    expect(await av1EncodeSupported({})).toBe(false);
   });
 
   it("is true when both encoders accept the configuration", async () => {
-    expect(await av1FallbackSupported(fakeEnv())).toBe(true);
+    expect(await av1EncodeSupported(fakeEnv())).toBe(true);
   });
 });
 

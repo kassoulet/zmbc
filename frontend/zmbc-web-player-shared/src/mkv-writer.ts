@@ -2,7 +2,7 @@
  * Write a Matroska file (AV1 video + Opus audio) from encoded frames —
  * the browser's counterpart to the demuxer in `mkv-demux.ts`.
  *
- * Why this exists: the upload page can produce the 0.4.0 AV1 fallback in the
+ * Why this exists: the upload page can produce the AV1 rendition in the
  * browser only if something turns WebCodecs' raw encoder output into a file
  * the platform accepts. `ffmpeg -c copy` is not available there, so this
  * writes the few EBML elements a player (and the upload check) needs:
