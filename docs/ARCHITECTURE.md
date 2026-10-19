@@ -186,7 +186,7 @@ Per-crate one-liner:
 | `zmbc-encoder` | native CLI binary | `encode` (source video → `.zmbc`), `info` (header + frame count + seek-index dump), `verify` (integrity check), `tags` (metadata) and `thumbgrid`. Decodes ZMBV+PCM AVIs in-process; shells out to `ffmpeg` / `ffprobe` for other sources. Does the re-encode + per-GOP FLAC/Opus encoding in-process (no external audio binaries required). Opus compresses to between a third and half of FLAC's file size at transparent-quality encoding (128 kbps). |
 | `zmbc-player` | native `egui` / `eframe` binary | Desktop viewer. 1:1 nearest-neighbor texture blitter, hot-keys M / O / B / T / P, ±10 page-step, `ZMBC_PLAYER_SCREENSHOT=1` headless backdoor. Drives `SeekableZmbcReader` for fast seek; cpal for PCM output; claxon for FLAC decode; `opus` crate for Opus decode. |
 | `zmbc-decoder-wasm` | `.wasm` (via `wasm-pack`) | `wasm-bindgen` bindings exposing a stateful `ZmbcWasmDecoder` (keeps `ZmbzDecoder` warm across calls). Consumers (the Vite + TypeScript web shell in `frontend/zmbc-web-platform/`) range-request the header + at-start index + GOP blocks and feed them to the decoder. |
-| `zmbc-encoder-wasm` | `.wasm` (via `wasm-pack`, wasm32 only) | AVI (ZMBV)→`.zmbc` conversion in the browser. Exposes `probe_avi()`, `probe_avi_details()`, `encode_avi()`, `encode_avi_with_progress()` and the thumbnail renderers `render_zmbc_thumbgrid()` / `render_zmbc_poster()`. Lives outside the workspace (`Cargo.toml` has it in `exclude`); build via `wasm-pack build crates/zmbc-encoder-wasm`. |
+| `zmbc-encoder-wasm` | `.wasm` (via `wasm-pack`, wasm32 only) | AVI (ZMBV)→`.zmbc` conversion in the browser. Exposes `probe_avi()`, `probe_avi_details()`, `encode_avi()`, `encode_avi_with_progress()`, `encode_avi_with_audio_codec_quality_and_thumbgrid()` (the encode pass also returns the AVIF grid + poster) and the thumbnail renderers `render_zmbc_thumbgrid()` / `render_zmbc_poster()`. Lives outside the workspace (`Cargo.toml` has it in `exclude`); build via `wasm-pack build crates/zmbc-encoder-wasm`. |
 | `zmbc-inspect` | native CLI binary | Analyzer for `.zmbc` files: `zmbc` (HTML report via `SeekableZmbcReader` + `ZmbzDecoder`), `validate`, `thumbgrid`, and `container` (the AV1 + Opus Matroska upload check). |
 
 ---
@@ -795,12 +795,16 @@ agree on what a GOP looks like:
   `<stem>.thumb.avif` card (fixed 4:3 320×240 stretch) are written
   next to the output, and `thumbnail_frame=<N>` is stamped into the file's
   META chunk.
-- **Upload page** (`zmbc-encoder-wasm` `render_zmbc_thumbgrid`, driven
-  by `encode-worker.ts` / `upload.ts`) — the browser-side mirror of
-  `zmbc-inspect thumbgrid`: same keyframe early-stop, bilinear
-  cells and fixed geometry, but decoding only the sampled keyframes.
-  After an AVI transcode the grid renders INSIDE the encode worker
-  before the result is posted; direct `.zmbc` uploads render it in a
+- **Upload page** (`zmbc-encoder-wasm`, driven by `encode-worker.ts` /
+  `upload.ts`) — the browser-side mirror of `zmbc-inspect thumbgrid`: same
+  keyframe early-stop, bilinear cells and fixed geometry. An AVI transcode
+  captures each sampled GOP's keyframe as the encode pass runs
+  (`encode_avi_with_audio_codec_quality_and_thumbgrid`) and composes the grid
+  + poster from the frames already in memory at the end — no second parse of
+  the finished `.zmbc`, and byte-identical to `render_zmbc_thumbgrid` /
+  `render_zmbc_poster` over it. Direct `.zmbc` uploads (and the worker's
+  `{type:"thumbgrid"}` render request) still call those renderers, which
+  decode only the sampled keyframes; a direct upload renders in a
   one-off worker in parallel with the `.zmbc` upload (≤ 1 GiB — larger
   files keep the relay's grid, since the upload page never materialises
   multi-GB files). Real AVIF via Rust ravif in every browser (canvas

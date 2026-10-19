@@ -30,6 +30,16 @@ written by an older release may need to be re-encoded.
 - The upload page's AVI pre-transcode status is a checklist: the container type
   and each codec get a green ✓ when accepted, or a red ✗ on the item that made
   the file ineligible (with the parsed details still shown).
+- The web platform's `.zmbc` upload renders its AVIF thumbgrid and
+  browse-card poster *during* the encode pass instead of re-parsing the
+  finished file for a second pass — the frames are already in memory, so the
+  result is identical for less work. The direct-upload thumbgrid path is
+  unchanged.
+- Integer-zoom (GOP-resolution) detection in the browser encoder no longer
+  requires a DOS resolution: any 4:3-ish base at least 256×192 (e.g.
+  800×600 → 400×300) is considered, so upscaled non-DOS captures are
+  downscaled per GOP too. DOS candidates (640×400, etc.) are still confirmed
+  against the exact base.
 - The upload page picks the media type from the input video bitrate: below
   2 Mbps it produces lossless `.zmbc`; at or above it encodes the HQ AV1 + Opus
   MKV rendition up front and says so on the pre-encode screen, since a lossless
