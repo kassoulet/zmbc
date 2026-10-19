@@ -11,7 +11,7 @@ rust-version = "1.97.0"
 zmbc-core = { path = "../zmbc-core" }
 claxon = "0.4"
 cpal = "0.18"
-eframe = "0.36"
+eframe = "0.37"
 opus = "0.4"
 png = "0.18"
 ravif = { version = "0.13", default-features = false, features = ["threading"] }
