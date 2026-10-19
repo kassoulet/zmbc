@@ -3,6 +3,15 @@ import { fileURLToPath } from "url";
 
 const __dirname = fileURLToPath(new URL(".", import.meta.url));
 
+// Overriding the port (the pre-push hook does, to dodge a running `up.sh`
+// stack) also opts out of server reuse: the specs assert on the app's default
+// env, and `reuseExistingServer` would hand them the dev stack's env instead
+// (18 specs fail against it). CI has no server to reuse, so it always starts
+// fresh — this gives the local hook the same clean slate.
+const port = Number(process.env.ZMBC_E2E_PORT ?? 5173);
+const baseURL = `http://localhost:${port}`;
+const reuseServer = !process.env.CI && process.env.ZMBC_E2E_PORT === undefined;
+
 /**
  * Playwright configuration for zmbc-web-platform browser E2E tests.
  *
@@ -21,7 +30,11 @@ export default defineConfig({
   // `mediaFixturePath`) — not part of this repo, so NOT present on a
   // fresh zmbc checkout. They still run locally where that dir
   // exists; CI skips them and runs the 9 self-contained specs instead.
-  testIgnore: process.env.CI
+  // ZMBC_E2E_SKIP_MEASUREMENT does the same for the pre-push hook: on a dev
+  // box that dir *does* exist, so the hook would otherwise spend ~14 min on
+  // the load-sensitive measurement specs instead of the self-contained gate.
+  testIgnore:
+    process.env.CI || process.env.ZMBC_E2E_SKIP_MEASUREMENT === "1"
     ? [
         "**/audio-boundary-glitch.spec.ts",
         "**/backward-scrub-latency.spec.ts",
@@ -40,7 +53,7 @@ export default defineConfig({
   timeout: 120_000,
   expect: { timeout: 15_000 },
   use: {
-    baseURL: "http://localhost:5173",
+    baseURL,
     trace: "on-first-retry",
     screenshot: "only-on-failure",
   },
@@ -62,9 +75,9 @@ export default defineConfig({
   // (note: the vite argv carries no port, so a `vite.*5173` pattern misses it)
   // or `fuser -k 5173/tcp`.
   webServer: {
-    command: "npx vite --host 0.0.0.0 --port 5173 --strictPort",
-    url: "http://localhost:5173/src/main.ts",
-    reuseExistingServer: !process.env.CI,
+    command: `npx vite --host 0.0.0.0 --port ${port} --strictPort`,
+    url: `${baseURL}/src/main.ts`,
+    reuseExistingServer: reuseServer,
     timeout: 30_000,
     cwd: __dirname,
     // Mock auth is dev-only and opt-in (see auth.ts MOCK_MACHINERY_ACTIVE);

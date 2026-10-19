@@ -93,6 +93,30 @@ repos:
         pass_filenames: false
         stages: [pre-push]
 
+      # Browser E2E at pre-push. The specs drive the real encode/upload path in
+      # Chromium (WebCodecs AV1, the Worker presign + upload-complete contract)
+      # that vitest mocks away — the AVIF-sidecar-overwrites-the-MKV regression
+      # only showed up here. `pkg-encoder` is what makes av1-encode.spec.ts
+      # meaningful (the wasm-side ThumbgridBuilder export), and a stale artifact
+      # there fails the spec with a misleading "cannot encode AV1", so rebuild
+      # it first (incremental: ~7 s when the Rust is unchanged).
+      # chromium only — matches the staging deploy gate; firefox/webkit are
+      # CI-only (`install --with-deps` pulls system packages a dev box may lack).
+      # ZMBC_E2E_SKIP_MEASUREMENT drops the 3 load-sensitive measurement specs
+      # (exactly what CI's `testIgnore` does) so the hook is the fast gate, not
+      # the 14-minute measurement run. ZMBC_E2E_PORT starts a dedicated Vite on
+      # 5199 instead of reusing a running `up.sh` stack on 5173 — those specs
+      # assert the app's default env and fail against the dev stack's.
+      # Needs `npx playwright install chromium` once. Skip with SKIP=web-playwright.
+      - id: web-playwright
+        name: playwright e2e (zmbc-web-platform, chromium)
+        entry: bash -c 'cd frontend/zmbc-web-platform && npm run build:wasm-encoder && ZMBC_E2E_SKIP_MEASUREMENT=1 ZMBC_E2E_PORT=5199 npx --yes playwright test --project=chromium'
+        language: system
+        types: [file]
+        files: ^frontend/zmbc-web-platform/
+        pass_filenames: false
+        stages: [pre-push]
+
       # Pre-push guard against accidental pushes of oversize fixture files.
       # Threshold 50 MiB matches GitHub's "use Git LFS" recommendation
       # boundary. Inspects only files added or modified in the push range
