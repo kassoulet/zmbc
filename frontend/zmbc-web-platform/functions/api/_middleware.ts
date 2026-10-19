@@ -1,4 +1,5 @@
 // CORS middleware for API routes
+import { isAllowedOrigin } from '../lib/auth';
 import type { Env } from '../lib/media-base';
 
 export async function onRequest(context: { request: Request; env: Env; next: () => Promise<Response> }) {
@@ -18,18 +19,6 @@ export async function onRequest(context: { request: Request; env: Env; next: () 
   }
   
   return response;
-}
-
-function isAllowedOrigin(env: Env, origin: string): boolean {
-  const devOrigin = env.DEV_ORIGIN;
-  const prodOrigins = [
-    'https://lowres.stream',
-    'https://lowres-web-staging.pages.dev',
-    'https://staging.lowres.stream',
-  ];
-  
-  const allowed = [devOrigin, ...prodOrigins];
-  return allowed.includes(origin);
 }
 
 function corsHeaders(request: Request, env: Env): Record<string, string> {

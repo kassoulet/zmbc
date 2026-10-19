@@ -101,6 +101,8 @@ function getAllowedOrigins(env: Env): string[] {
   const origins = [
     'https://lowres.stream',
     'https://www.lowres.stream',
+    'https://staging.lowres.stream',
+    'https://lowres-stream-staging.pages.dev',
   ];
 
   if (env.ENVIRONMENT === 'development') {
@@ -242,12 +244,18 @@ export function verifyCSRF(env: Env, req: Request): void {
 /// Verify Origin/Referer headers against allowed origins (exact match).
 /// A request with neither header passes (non-browser clients); a mismatching
 /// header is rejected.
+///
+/// The request's own origin is always accepted: Pages Functions serve the SPA
+/// and this API from the same host, and a browser cannot forge `Origin` for a
+/// cross-site request — so `*.pages.dev` staging/preview hostnames work
+/// without being enumerated here (the same rule `requestToken` uses).
 function verifyOrigin(env: Env, req: Request): void {
   const allowed = getAllowedOrigins(env);
+  const selfOrigin = new URL(req.url).origin;
 
   // Check Origin header first
   const origin = req.headers.get('Origin');
-  if (origin && !isOriginAllowed(origin, allowed)) {
+  if (origin && origin !== selfOrigin && !isOriginAllowed(origin, allowed)) {
     throw new Error('Invalid Origin');
   }
 
@@ -260,7 +268,7 @@ function verifyOrigin(env: Env, req: Request): void {
     } catch {
       throw new Error('Invalid Referer');
     }
-    if (!isOriginAllowed(refererOrigin, allowed)) {
+    if (refererOrigin !== selfOrigin && !isOriginAllowed(refererOrigin, allowed)) {
       throw new Error('Invalid Referer');
     }
   }

@@ -114,6 +114,8 @@ function getAllowedOrigins(env: Env): string[] {
     'https://www.lowres.stream',
     'https://lowres-web.pages.dev',
     'https://lowres-web-staging.pages.dev',
+    'https://lowres-stream-staging.pages.dev',
+    'https://staging.lowres.stream',
   ];
 
   if (env.ENVIRONMENT === 'development') {

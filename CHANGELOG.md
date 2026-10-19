@@ -120,6 +120,12 @@ written by an older release may need to be re-encoded.
 
 ### Fixed
 
+- Signing in on a staging/preview Pages deployment no longer answers
+  `{"error":"origin verification failed"}`: the Pages Functions copy of the
+  origin check rejects an `Origin` it did not enumerate, while the SPA and the
+  API share that same `*.pages.dev` host. A request's own origin is now
+  accepted (a browser cannot forge `Origin` cross-site), and the staging
+  hostnames are on the allowlist too.
 - Uploads through the presigned-POST relay (`backend/zmbc-s3-presign`,
   local dev and self-hosted studio deployments) authenticate again: the
   upload portal sends the relay's `Authorization: Bearer` token, read from
