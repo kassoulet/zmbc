@@ -89,6 +89,7 @@ test("an over-budget AVI becomes an AV1 + Opus MKV and uploads", async ({ page }
 
   const calls: string[] = [];
   let uploaded: Uint8Array | null = null;
+  const avif: Uint8Array[] = [];
   const KEY = "lowres-stream/u/user_x/abc-zmbv-pcm.mkv";
 
   await page.route("https://api.example/**", async (route) => {
@@ -96,12 +97,15 @@ test("an over-budget AVI becomes an AV1 + Opus MKV and uploads", async ({ page }
     const path = new URL(req.url()).pathname;
     const body = (req.postDataJSON?.() ?? {}) as Record<string, unknown>;
     if (path === "/api/presign-upload") {
+      // The video PUT is one URL; the in-pass thumbgrid/poster sidecars land
+      // on another, so the mock can tell the rendition's bytes from the AVIF.
+      const isVideo = String(body.content_type) === "video/x-matroska";
       calls.push(`presign:${String(body.content_type)}`);
       return route.fulfill({
         status: 200,
         contentType: "application/json",
         body: JSON.stringify({
-          url: "https://r2.example/rendition",
+          url: isVideo ? "https://r2.example/rendition" : `https://r2.example/sidecar-${calls.length}`,
           method: "PUT",
           key: KEY,
           headers: { "Content-Type": String(body.content_type) },
@@ -128,9 +132,11 @@ test("an over-budget AVI becomes an AV1 + Opus MKV and uploads", async ({ page }
 
   await page.route("https://r2.example/**", async (route) => {
     const req = route.request();
-    calls.push(`${req.method()}:${new URL(req.url()).pathname}`);
+    const path = new URL(req.url()).pathname;
+    calls.push(`${req.method()}:${path}`);
     const data = req.postDataBuffer();
-    if (data) uploaded = new Uint8Array(data);
+    if (data && path === "/rendition") uploaded = new Uint8Array(data);
+    else if (data) avif.push(new Uint8Array(data));
     await route.fulfill({ status: 200, body: "" });
   });
 
@@ -158,9 +164,13 @@ test("an over-budget AVI becomes an AV1 + Opus MKV and uploads", async ({ page }
   // The MKV path reports the acceptance it got from `upload-complete`.
   await expect(page.locator("#upload-result-title")).toContainText(/AV1 rendition accepted|Upload complete/i);
 
-  // The rendition went up as Matroska, and the Worker accepted it.
+  // The rendition went up as Matroska, and the Worker accepted it. The
+  // in-pass grid + card poster went up beside it as AVIF (that is what makes
+  // the rendition catalogued); `uploaded` is the video PUT, not a sidecar.
   expect(calls).toContain("presign:video/x-matroska");
   expect(calls).toContain(`complete:${KEY}`);
+  expect(calls.filter((c) => c === "presign:image/avif").length).toBeGreaterThanOrEqual(1);
+  expect(avif.length).toBeGreaterThanOrEqual(1);
   expect(uploaded).not.toBeNull();
 
   // ── The file itself ────────────────────────────────────────────────────
