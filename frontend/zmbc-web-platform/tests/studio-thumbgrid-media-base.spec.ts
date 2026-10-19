@@ -21,6 +21,9 @@ const CORS = {
 };
 
 test("studio requests the thumbgrid from the media host, not the SPA origin", async ({ page }) => {
+  // The SPA origin from config, not hardcoded: the pre-push hook runs the dev
+  // server on a different port to dodge a running `up.sh` stack.
+  const SPA = new URL(test.info().project.use.baseURL!).origin;
   await useSameOriginApi(page);
   await page.addInitScript((m) => {
     (window as any).ZMBC_MEDIA_BASE_URL = m;
@@ -29,7 +32,7 @@ test("studio requests the thumbgrid from the media host, not the SPA origin", as
 
   // Range-aware .zmbc, same-origin (only the thumbnail lives on the media
   // host here — cross-origin Range mocking is not what this spec guards).
-  await page.route((u) => u.origin === "http://localhost:5173" && u.pathname.endsWith(".zmbc"), async (route: Route) => {
+  await page.route((u) => u.origin === SPA && u.pathname.endsWith(".zmbc"), async (route: Route) => {
     const m = route.request().headers()["range"]?.match(/bytes=(\d+)-(\d*)/);
     const start = m ? parseInt(m[1], 10) : 0;
     const end = m && m[2] ? Math.min(parseInt(m[2], 10), ZMBC.length - 1) : ZMBC.length - 1;
