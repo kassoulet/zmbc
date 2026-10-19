@@ -401,6 +401,11 @@ media bucket.
   `Origin` (exact match; a missing Origin does not count) — enforced once in
   `authenticate()`, which every mutating route goes through; `verifyCSRF`
   also rejects a mismatching Origin/Referer, login and register included.
+  The request's own origin is always accepted for the same-host Pages
+  Functions deployment (SPA and API on one `*.pages.dev` host), so a staging
+  or preview hostname needs no enumeration — a browser cannot forge `Origin`
+  cross-site, and the separate Worker (cross-origin) still uses the explicit
+  allowlist.
   CORS answers allowlisted origins only, always with the exact `Origin` and
   `Access-Control-Allow-Credentials: true`, never `*`. Local dev: vite
   `localhost:5173` → `wrangler dev` `localhost:8787` (with
