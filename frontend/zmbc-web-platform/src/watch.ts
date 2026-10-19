@@ -1529,12 +1529,13 @@ class WatchApp {
    *  The grid is generated server-side (encoder / `zmbc-inspect thumbgrid`,
    *  mirrored by catalog-sync) and served next to the `.zmbc` as
    *  `<stem>-thumbgrid.avif`: one 160×120 cell per GOP, 8 columns, every
-   *  GOP rendered. The scrubber clips cells from this sheet with pure CSS —
-   *  it never decodes video frames. Prefer the catalog manifest's
-   *  `thumbnail` URL (the exact served location); fall back to the
-   *  `<stem>-thumbgrid.avif` convention for direct watch URLs that don't
-   *  match a manifest entry. The cell count = the source's GOP count
-   *  (manifest `gopCount` or the loaded decoder's header).
+   *  GOP rendered. An AV1 `.mkv` rendition carries the same sheet beside it.
+   *  The scrubber clips cells from this sheet with pure CSS — it never
+   *  decodes video frames. Prefer the catalog manifest's `thumbnail` URL
+   *  (the exact served location); fall back to the `<stem>-thumbgrid.avif`
+   *  convention for direct watch URLs that don't match a manifest entry.
+   *  The cell count = the source's GOP count (manifest `gopCount` or the
+   *  loaded decoder's header).
    */
   private async _loadServerThumbgrid(): Promise<void> {
     let thumbUrl: string | null = null;
@@ -1559,7 +1560,8 @@ class WatchApp {
       // Manifest unreachable — fall through to the convention URL.
     }
     if (!thumbUrl) {
-      const derived = this.url.replace(/\.zmbc(?:[?#].*)?$/, "-thumbgrid.avif");
+      // Same convention for a `.mkv` rendition: its AVIF grid sits beside it.
+      const derived = this.url.replace(/\.(?:zmbc|mkv)(?:[?#].*)?$/, "-thumbgrid.avif");
       if (derived !== this.url) thumbUrl = derived;
     }
     if (!thumbUrl) return;

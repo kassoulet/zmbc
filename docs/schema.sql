@@ -47,7 +47,7 @@ CREATE TABLE IF NOT EXISTS catalog (
     owner_id         TEXT REFERENCES users(user_id),  -- User who uploaded/owns this video
     hidden           INTEGER NOT NULL DEFAULT 0,  -- admin visibility ceiling: 1 = max unlisted, 2 = private; owners cannot change it
     short_id         TEXT,  -- base62 random ID for /watch?v=SHORT_ID URLs (migration 0006); unique via idx_catalog_short_id
-    media_type       TEXT NOT NULL DEFAULT 'zmbc'  -- container/media kind: 'zmbc' (default), 'av1_mkv' (AV1 + Opus Matroska, uncatalogued today, reserved for phase B)
+    media_type       TEXT NOT NULL DEFAULT 'zmbc'  -- container/media kind: 'zmbc' (default), 'av1_mkv' (AV1 + Opus Matroska rendition; catalogued once it carries a thumbgrid)
 );
 
 -- No index on media_type: it is a low-cardinality filter the public view
@@ -194,5 +194,7 @@ FROM catalog c
 LEFT JOIN catalog_meta m ON m.object_key = c.object_key
 WHERE c.status IN ('done', 'validated', 'thumbnailed', 'processing')
   AND c.hidden < 2
-  AND c.media_type = 'zmbc'
+  -- `.zmbc` and catalogued AV1 renditions (a `.mkv` with a thumbgrid) are the
+  -- public media; a stored-but-uncatalogued `.mkv` never reaches the view.
+  AND c.media_type IN ('zmbc', 'av1_mkv')
   AND (m.visibility IS NULL OR m.visibility = 'public' OR m.visibility = 'unlisted');

@@ -254,9 +254,9 @@ export const MAX_THUMBGRID_BYTES = 16 * 1024 * 1024;
  *  a poster near this cap is not a poster. */
 export const MAX_POSTER_BYTES = 256 * 1024;
 
-/** Bucket key of a video's browse-card poster. */
+/** Bucket key of a video's browse-card poster (`.zmbc` or AV1 `.mkv`). */
 export function posterKey(videoKey: string): string {
-  return `${videoKey.slice(0, -'.zmbc'.length)}.thumb.avif`;
+  return `${videoKey.replace(/\.(zmbc|mkv)$/, '')}.thumb.avif`;
 }
 
 export function sanitizeStem(name: string): string {

@@ -105,6 +105,7 @@ beforeAll(() => {
     getElementById: () => null,
     createElement: () => ({}),
     body: null,
+    documentElement: { toggleAttribute: () => {} },
   };
   (globalThis as any).history = {};
   (globalThis as any).setTimeout = (fn: Function) => fn();

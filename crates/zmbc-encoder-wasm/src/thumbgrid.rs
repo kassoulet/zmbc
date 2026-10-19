@@ -205,6 +205,95 @@ fn encode_avif_rgba(rgba: &[u8], width: u32, height: u32, what: &str) -> Result<
         .map_err(|e| format!("AVIF {what} encode: {e}"))
 }
 
+/// Builds the AVIF grid + poster from keyframes captured during a browser
+/// AV1 encode — the AV1 mirror of the `.zmbc` in-pass capture
+/// (`crate::encoder::GridCapture`). The AV1 encoder already hands us decoded
+/// frames, so each keyframe is fed here as it is encoded; it is resampled to
+/// the fixed cell with the same [`resample_bilinear`] as every other grid
+/// producer. No `.zmbc`, and no second pass over the finished file.
+pub struct KeyframeGridBuilder {
+    /// Ascending keyframe ordinals the grid samples (≤ 64 — see
+    /// [`sampled_gop_indices`]).
+    sampled: Vec<u32>,
+    /// Position in `sampled` of the next keyframe still to be captured.
+    next: usize,
+    cells: Vec<Vec<u8>>,
+    poster: Option<Vec<u8>>,
+    poster_gop: u32,
+}
+
+impl KeyframeGridBuilder {
+    /// `gop_count` is the rendition's keyframe count
+    /// (`ceil(frame_count / keyframe_every)`); `poster_gop` is the keyframe
+    /// the browse-card poster shows (the caller clamps it to the last).
+    pub fn new(gop_count: u32, poster_gop: u32) -> Self {
+        Self {
+            sampled: sampled_gop_indices(gop_count),
+            next: 0,
+            cells: Vec::new(),
+            poster: None,
+            poster_gop,
+        }
+    }
+
+    /// Cells the finished grid will hold.
+    pub fn cell_count(&self) -> usize {
+        self.sampled.len()
+    }
+
+    /// Every sampled keyframe has been captured — nothing further to keep.
+    pub fn is_complete(&self) -> bool {
+        self.next >= self.sampled.len()
+    }
+
+    /// Feed keyframe `gop_index`'s source-resolution RGBA. Only sampled
+    /// keyframes are resampled and kept (≤ 64 cells); the poster GOP's
+    /// keyframe is kept regardless. Keyframes may arrive in any order, but
+    /// the sampled ones must be ascending (they are, when driven by the
+    /// encode loop).
+    pub fn observe(
+        &mut self,
+        gop_index: u32,
+        rgba: &[u8],
+        width: u32,
+        height: u32,
+    ) -> Result<(), String> {
+        if width == 0 || height == 0 {
+            return Err(format!(
+                "keyframe {gop_index}: empty {width}×{height} frame"
+            ));
+        }
+        let expected = width as usize * height as usize * 4;
+        if rgba.len() < expected {
+            return Err(format!(
+                "keyframe {gop_index}: expected {expected} RGBA bytes for {width}×{height}, got {}",
+                rgba.len()
+            ));
+        }
+        if self.next < self.sampled.len() && self.sampled[self.next] == gop_index {
+            self.cells
+                .push(resample_bilinear(rgba, width, height, CELL_W, CELL_H));
+            self.next += 1;
+        }
+        if self.poster.is_none() && gop_index == self.poster_gop {
+            self.poster = Some(resample_bilinear(rgba, width, height, POSTER_W, POSTER_H));
+        }
+        Ok(())
+    }
+
+    /// Compose the artifacts: `(grid, poster)`. The poster is `None` only
+    /// when its keyframe was never observed; an empty cell set is an error
+    /// (there is nothing to thumbnail).
+    pub fn finish(&self) -> Result<(Vec<u8>, Option<Vec<u8>>), String> {
+        let grid = compose_grid_avif(&self.cells)?;
+        let poster = match self.poster.as_deref() {
+            Some(px) => Some(compose_poster_avif(px)?),
+            None => None,
+        };
+        Ok((grid, poster))
+    }
+}
+
 /// Decode exactly a GOP's keyframe: the keyframe early-stop over
 /// `[0..keyframe_decompressed]` (no delta decoding), honoring the GOP's
 /// own pixel format (the header holds the greedy max).
@@ -543,6 +632,63 @@ mod tests {
         assert_eq!(s1000[1], 16);
         assert_eq!(*s1000.last().unwrap(), 999);
         assert!(sampled_gop_indices(10_000).len() <= 64);
+    }
+
+    /// A solid RGBA frame at (width, height) — enough for the resampler.
+    fn solid_rgba(width: u32, height: u32, rgb: [u8; 3]) -> Vec<u8> {
+        let mut px = vec![0u8; (width * height * 4) as usize];
+        for p in px.chunks_exact_mut(4) {
+            p[0] = rgb[0];
+            p[1] = rgb[1];
+            p[2] = rgb[2];
+            p[3] = 255;
+        }
+        px
+    }
+
+    /// The AV1 builder keeps only the sampled keyframes, resamples them to
+    /// the fixed geometry, and composes the same grid + poster sizes.
+    #[test]
+    fn keyframe_builder_samples_and_composes() {
+        // 3 keyframes → stride 1 → 3 cells → 8×1 grid = 1280×120.
+        let mut b = KeyframeGridBuilder::new(3, 0);
+        assert_eq!(b.cell_count(), 3);
+        assert!(!b.is_complete());
+        for i in 0..3u32 {
+            b.observe(i, &solid_rgba(16, 16, [i as u8 * 80, 0, 0]), 16, 16)
+                .unwrap();
+        }
+        assert!(b.is_complete());
+        // Post-completion keyframes are ignored (not cells, not an error).
+        b.observe(3, &solid_rgba(16, 16, [0, 0, 255]), 16, 16)
+            .unwrap();
+        let (grid, poster) = b.finish().unwrap();
+        assert_eq!(avif_grid_dims(&grid), Some((1280, 120)));
+        assert_eq!(avif_grid_dims(&poster.unwrap()), Some((320, 240)));
+    }
+
+    /// The sampling stride matches the `.zmbc` contract: 66 keyframes →
+    /// every second → 33 cells → 8×5 grid.
+    #[test]
+    fn keyframe_builder_caps_at_64_cells() {
+        let mut b = KeyframeGridBuilder::new(66, 0);
+        assert_eq!(b.cell_count(), 33);
+        for i in 0..66u32 {
+            b.observe(i, &solid_rgba(8, 8, [(i % 255) as u8, 0, 0]), 8, 8)
+                .unwrap();
+        }
+        assert!(b.is_complete());
+        let (grid, _) = b.finish().unwrap();
+        assert_eq!(avif_grid_dims(&grid), Some((1280, 600)));
+    }
+
+    #[test]
+    fn keyframe_builder_rejects_short_and_empty_frames() {
+        let mut b = KeyframeGridBuilder::new(1, 0);
+        assert!(b.observe(0, &[0u8; 8], 16, 16).is_err());
+        assert!(b.observe(0, &[], 0, 0).is_err());
+        // Nothing observed → nothing to compose.
+        assert!(KeyframeGridBuilder::new(1, 0).finish().is_err());
     }
 
     /// The in-pass capture must produce byte-identical AVIF to the pass-2

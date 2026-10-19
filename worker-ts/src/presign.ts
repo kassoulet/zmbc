@@ -191,11 +191,15 @@ export async function presignUpload(req: Request, env: Env): Promise<Response> {
   const bucket = env.R2_BUCKET_NAME || 'zmbc-media';
 
   if (isThumbgrid) {
-    // Thumbgrids must name the .zmbc they belong to, and the caller must
-    // own a pending grant for that video key.
+    // Thumbgrids must name the video they belong to (a `.zmbc` or a browser-
+    // encoded AV1 `.mkv`), and the caller must own a pending grant for that
+    // key. The image rides beside the (still-pending) video key.
     const videoKey = String(body.filename || '');
     const expectedPrefix = `${prefix}u/${userId}/`;
-    if (!videoKey.startsWith(expectedPrefix) || !videoKey.endsWith('.zmbc')) {
+    if (
+      !videoKey.startsWith(expectedPrefix) ||
+      !(videoKey.endsWith('.zmbc') || videoKey.endsWith('.mkv'))
+    ) {
       return badRequest('invalid thumbgrid target');
     }
     const granted = await env.ZMBC_D1
@@ -214,7 +218,7 @@ export async function presignUpload(req: Request, env: Env): Promise<Response> {
     if (fileSize > MAX_THUMBGRID_BYTES) {
       return badRequest('thumbgrid too large', { max: MAX_THUMBGRID_BYTES });
     }
-    const thumbgridKey = `${videoKey.slice(0, -'.zmbc'.length)}-thumbgrid.avif`;
+    const thumbgridKey = `${videoKey.replace(/\.(zmbc|mkv)$/, '')}-thumbgrid.avif`;
     return jsonResponse(200, await grant(env, bucket, thumbgridKey, userId, contentType, fileSize));
   }
 
@@ -306,13 +310,10 @@ async function grant(
       'Content-Type': contentType,
     },
     expires: PRESIGN_TTL_SECS,
-    // An AV1 rendition is deliberately uncatalogued, so it has no grid to
-    // attach — the client is told so by the empty value instead of being
-    // handed a key that would be refused later.
+    // The grid key beside the video (`.` + extension stripped). A thumbgrid/
+    // poster presign call (no `stem`) reports its owner video key back.
     thumbgrid_key: !stem
       ? `${key.slice(0, -'.avif'.length)}`
-      : extension === '.zmbc'
-        ? `${key.slice(0, -'.zmbc'.length)}-thumbgrid.avif`
-        : '',
+      : `${key.slice(0, -extension.length)}-thumbgrid.avif`,
   };
 }

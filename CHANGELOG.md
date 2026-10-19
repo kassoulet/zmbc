@@ -35,6 +35,10 @@ written by an older release may need to be re-encoded.
   finished file for a second pass — the frames are already in memory, so the
   result is identical for less work. The direct-upload thumbgrid path is
   unchanged.
+- An AV1 + Opus MKV produced in the browser is now **catalogued** instead of
+  only stored: the encode pass samples keyframes as WebCodecs runs, composes
+  the same fixed-geometry grid + 320×240 poster, and uploads them beside the
+  `.mkv`; a rendition uploaded without a grid stays stored but unlisted.
 - Integer-zoom (GOP-resolution) detection in the browser encoder no longer
   requires a DOS resolution: any 4:3-ish base at least 256×192 (e.g.
   800×600 → 400×300) is considered, so upscaled non-DOS captures are
@@ -83,19 +87,22 @@ written by an older release may need to be re-encoded.
   container, the video codec, the Opus audio track, the geometry and the
   duration; the Worker re-checks the same things from the object's head with
   a bounded EBML walk, and the relay does the same before storing it). This
-  is the rendition for a capture too large to store losslessly: the file is
-  validated and stored, but deliberately **not** catalogued yet — no
-  thumbnail, no metadata sidecar and no manifest entry — so nothing appears
-  in the library before browser playback for AV1 ships.
+  is the rendition for a capture too large to store losslessly: the browser
+  captures the encode pass's keyframes for `<stem>-thumbgrid.avif` and
+  `<stem>.thumb.avif`, and the Worker catalogues the rendition (row +
+  manifest entry) when those sidecars are staged. A `.mkv` with no thumbgrid
+  is still validated and stored, just not listed — nothing appears in the
+  library without a card to show.
 - `zmbc-inspect container <FILE>` — validate a Matroska upload (EBML magic
   and `DocType`, the declared Segment size, `Info` duration, and `Tracks`:
   AV1 video with real geometry plus an Opus audio track). Same accept/reject
   wording as the `.zmbc` `validate` path, and no `ffprobe`/ffmpeg needed.
 - The catalog carries a **media type**: `catalog.media_type` in the D1 schema
   (`'zmbc'`, the default, or `'av1_mkv'`), exposed by `GET /api/catalog` and
-  written into `manifest.json` as `mediaType`. The public catalog view selects
-  only `zmbc`, so an AV1 rendition can be stored and referenced without ever
-  appearing in the library until browser playback ships. An absent value means
+  written into `manifest.json` as `mediaType`. The public catalog view lists
+  both kinds (migration `0010_catalog_public_media_type.sql`), so a
+  catalogued AV1 rendition appears in the library and plays through the same
+  watch page; browse/watch key off the `.mkv` URL. An absent value means
   `zmbc`, so existing manifests and rows need no backfill.
 - `testdata/av1/` — small real-muxer fixtures (an AV1 + Opus MKV and the
   H.264 / VP9 / no-audio / wrong-container / truncated negatives) shared by

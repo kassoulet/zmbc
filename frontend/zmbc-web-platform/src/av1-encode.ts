@@ -50,6 +50,39 @@ export const AV1_OPUS_BITRATE_KBPS = 128;
  *  enough that the Cues index stays small. */
 export const AV1_KEYFRAME_INTERVAL_SECS = 2;
 
+/**
+ * Frames per AV1 keyframe for a framerate — the `keyframeEvery` the encode
+ * loop requests and the GOP size the thumbgrid samples over. A single
+ * definition so the grid's `gopCount` (and its sampling) match what the
+ * encoder actually emits; guarded against the nonsense metadata
+ * `Math.max(1, NaN)` would turn into an NaN keyframe interval.
+ */
+export function av1KeyframeEvery(
+  fpsNum: number,
+  fpsDen: number,
+  keyframeIntervalSecs = AV1_KEYFRAME_INTERVAL_SECS,
+): number {
+  if (!Number.isFinite(fpsNum) || fpsNum <= 0 || !Number.isFinite(fpsDen) || fpsDen <= 0) {
+    return 1;
+  }
+  return Math.max(1, Math.round(keyframeIntervalSecs * (fpsNum / fpsDen)));
+}
+
+/**
+ * The rendition's keyframe count — the `gopCount` recorded in the catalog and
+ * the cell-count basis for its thumbgrid. `ceil(frameCount / keyframeEvery)`.
+ * 0 when the frame count is unknown.
+ */
+export function av1GopCount(
+  frameCount: number,
+  fpsNum: number,
+  fpsDen: number,
+  keyframeIntervalSecs = AV1_KEYFRAME_INTERVAL_SECS,
+): number {
+  if (!Number.isFinite(frameCount) || frameCount <= 0) return 0;
+  return Math.ceil(frameCount / av1KeyframeEvery(fpsNum, fpsDen, keyframeIntervalSecs));
+}
+
 /** Below this the picture falls apart; above it the budget cannot be met anyway. */
 const MIN_VIDEO_BITRATE = 150_000;
 const MAX_VIDEO_BITRATE = 12_000_000;
@@ -246,6 +279,13 @@ export interface EncodeAv1Options {
   opusBitrateKbps?: number;
   keyframeIntervalSecs?: number;
   onProgress?: (progress: Av1EncodeProgress) => void;
+  /**
+   * Called for each encoded keyframe, in order, with its 0-based ordinal and
+   * its source-resolution RGBA (before any coded-size padding). Drives the
+   * AV1 thumbgrid capture so the grid needs no second pass/decode. Keyframe
+   * ordinals are `frameIndex / keyframeEvery`, matching `av1GopCount`.
+   */
+  onKeyframe?: (gopIndex: number, rgba: Uint8Array, width: number, height: number) => void;
   env?: Partial<Av1CodecEnv>;
 }
 
@@ -286,10 +326,7 @@ export async function encodeAv1Mkv(options: EncodeAv1Options): Promise<Av1MkvRes
     durationSecs,
     options.opusBitrateKbps,
   );
-  const keyframeEvery = Math.max(
-    1,
-    Math.round((options.keyframeIntervalSecs ?? AV1_KEYFRAME_INTERVAL_SECS) * (fpsNum / fpsDen)),
-  );
+  const keyframeEvery = av1KeyframeEvery(fpsNum, fpsDen, options.keyframeIntervalSecs);
 
   if (!env.VideoEncoder || !env.VideoFrame || !env.AudioEncoder || !env.AudioData) {
     throw new Av1UnsupportedError("this browser has no WebCodecs AV1 encoder");
@@ -393,8 +430,20 @@ export async function encodeAv1Mkv(options: EncodeAv1Options): Promise<Av1MkvRes
         timestamp: Math.round(frame.ptsUs),
         duration: Math.round(frameDurationUs),
       });
-      videoEncoder.encode(videoFrame, { keyFrame: frameIndex % keyframeEvery === 0 });
+      const isKeyframe = frameIndex % keyframeEvery === 0;
+      videoEncoder.encode(videoFrame, { keyFrame: isKeyframe });
       videoFrame.close();
+
+      // Hand the keyframe to the thumbgrid capture (source-resolution RGBA,
+      // before padding) — the grid is built from these, not a second pass.
+      if (isKeyframe && options.onKeyframe) {
+        options.onKeyframe(
+          Math.floor(frameIndex / keyframeEvery),
+          frame.rgba,
+          source.width,
+          source.height,
+        );
+      }
 
       if (audioEncoder) {
         const pcm = resampler

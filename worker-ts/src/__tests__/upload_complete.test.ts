@@ -14,9 +14,10 @@
 // parser runs for real rather than being stubbed — including its CRC-32C
 // integrity checks, which are asserted against an independent bitwise oracle.
 //
-// The AV1 half is the mirror image: an `.mkv` rendition is checked
-// (`checkAv1Matroska`) and published, and must produce NO catalog row, no
-// thumbnail and no batch — a card that cannot play is worse than no card.
+// The AV1 half checks the mirrored boundary: an `.mkv` is always validated
+// (`checkAv1Matroska`) and published; it is catalogued only when the browser
+// staged its in-pass thumbgrid, and a grid-less `.mkv` must produce no row
+// and no batch — a card with no thumbnails is worse than no card.
 
 import { describe, it, expect, beforeEach } from 'vitest';
 import { uploadComplete, makeMediaId, MEDIA_CACHE_CONTROL } from '../upload_complete';
@@ -530,14 +531,47 @@ describe('AV1 rendition', () => {
     expect(d1.executed.some((s) => SQL.catalogMetaInsert.test(s.sql))).toBe(false);
   });
 
-  it('never runs the ownership or duplicate-content queries', async () => {
-    // Both exist to protect an existing catalog row; an uncatalogued rendition
-    // has none, and the key already proves ownership through its grant.
+  it('catalogues a rendition that staged its in-pass thumbgrid', async () => {
+    const grid = new Uint8Array([0x00, 0x00, 0x00, 0x1c, 0x66, 0x74, 0x79, 0x70]);
+    const staged = stagingKey(
+      key.replace(/\.mkv$/, '-thumbgrid.avif'),
+      'lowres-stream/'
+    );
+    const { env, d1 } = setup({
+      routes: happyRoutes(),
+      objects: { ...objectsFor(key, buildMkv()), [staged]: grid },
+    });
+
+    const { res, json } = await complete(env, {
+      key,
+      title: 'rendition',
+      gop_count: 7,
+      visibility: 'public',
+    });
+
+    expect(res.status).toBe(200);
+    expect(json.catalogued).toBe(true);
+    // One atomic batch: catalog row + meta row + grant consumption.
+    expect(d1.batches).toHaveLength(1);
+    expect(d1.batches[0]).toHaveLength(3);
+    const insert = d1.executed.find((s) => SQL.catalogInsert.test(s.sql));
+    expect(insert?.sql).toContain("'av1_mkv'");
+    // gop_count comes from the client here (a display hint), clamped.
+    expect(insert?.params).toContain(7);
+    expect(insert?.params).toContain(0); // frame_count unknown for WebCodecs
+    expect(d1.executed.some((s) => SQL.catalogMetaInsert.test(s.sql))).toBe(true);
+    expect(d1.executed.find((s) => SQL.pendingConsume.test(s.sql))?.params).toEqual([key]);
+  });
+
+  it('runs the ownership and duplicate-content guards for a rendition', async () => {
+    // A publication that can have a row must obey the same takeover/duplicate
+    // rules as `.zmbc` — including when no grid is staged (the queries run
+    // before the grid is read).
     const { env, d1 } = setup({ routes: happyRoutes(), objects: objectsFor(key, buildMkv()) });
     const { res } = await complete(env, { key, title: 'rendition' });
     expect(res.status).toBe(200);
-    expect(d1.executed.some((s) => SQL.catalogOwner.test(s.sql))).toBe(false);
-    expect(d1.executed.some((s) => SQL.catalogDuplicate.test(s.sql))).toBe(false);
+    expect(d1.executed.some((s) => SQL.catalogOwner.test(s.sql))).toBe(true);
+    expect(d1.executed.some((s) => SQL.catalogDuplicate.test(s.sql))).toBe(true);
   });
 
   it('renders the uploader request fields inert', async () => {

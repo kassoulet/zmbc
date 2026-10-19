@@ -221,12 +221,12 @@ describe("an AV1 + Opus .mkv rendition", () => {
     expect((container.querySelector("#upload-save-btn") as HTMLButtonElement).hidden).toBe(true);
   });
 
-  it("says what will happen to it (stored and checked, not in the library yet)", async () => {
+  it("says what will happen to it (checked, stored, catalogued only with a grid)", async () => {
     await drop(container, mkv());
 
     const note = container.querySelector("#upload-mkv-note") as HTMLElement;
     expect(note.hidden).toBe(false);
-    expect(note.textContent).toContain("will not appear in the library yet");
+    expect(note.textContent).toContain("stored and confirmed but kept out of the catalog");
     expect(note.textContent).toContain("AV1");
   });
 

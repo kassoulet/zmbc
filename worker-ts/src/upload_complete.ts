@@ -1,9 +1,10 @@
 // POST /api/upload-complete — validate the uploaded video + write the catalog row.
 //
 // `.zmbc` uploads are validated (header + ZIDX + CRC) and catalogued. An AV1
-// `.mkv` rendition is validated with a bounded Matroska walk and deliberately
-// left OUT of the catalog (`completeAv1Upload`), so it cannot appear in
-// browse before it can play.
+// `.mkv` rendition is validated with a bounded Matroska walk and catalogued
+// too when the browser staged the in-pass thumbgrid it captured while
+// encoding (`completeAv1Upload`); a `.mkv` with no grid is stored only, so it
+// cannot appear in browse as a card with no thumbnails.
 //
 // Called after the browser completes the direct-to-R2 presigned PUT. This is
 // the security boundary between "bytes in a bucket" and "public catalog row".
@@ -46,6 +47,10 @@ interface UploadCompleteRequest {
   thumbnail_gop?: number;
   thumbnail_keyframe?: number;
   visibility?: string;
+  /** Browser-encoded AV1 renditions only: the keyframe (GOP) count the
+   *  encoder produced. A display hint for the watch thumbgrid, clamped
+   *  server-side; ignored for `.zmbc` (whose header carries the real count). */
+  gop_count?: number;
 }
 
 interface UploadCompleteResponse {
@@ -59,13 +64,14 @@ interface UploadCompleteResponse {
   thumbnail: string;
 }
 
-/** An AV1 rendition's answer. `catalogued: false` is the contract: the object
- *  is stored and playable-by-bytes, but has no catalog row, no thumbnail and
- *  no manifest entry, so it cannot appear in browse until playback ships. */
+/** An AV1 rendition's answer. `catalogued: true` once a thumbgrid was staged
+ *  (the rendition then has a `catalog` / `catalog_meta` row and a manifest
+ *  entry); `false` for a plain `.mkv` with no grid, which is stored and
+ *  playable-by-bytes but has no row to card. */
 export interface Av1CompleteResponse {
   key: string;
   validated: boolean;
-  catalogued: false;
+  catalogued: boolean;
   container: 'matroska';
   video_codec: 'V_AV1';
   audio_codec: 'A_OPUS';
@@ -265,25 +271,96 @@ async function r2Body(obj: R2ObjectBody): Promise<ReadableStream | ArrayBuffer> 
     : obj.arrayBuffer();
 }
 
+/** `catalog_meta` upsert, shared by the `.zmbc` and AV1 paths. */
+const META_UPSERT_SQL = `
+    INSERT INTO catalog_meta
+        (object_key, title, description, tags, groups, pouet_id,
+         platforms, type, release_date, release_party, compo,
+         visibility, uploader, thumbnail_gop, thumbnail_keyframe, thumbnail, catalog_version, id)
+     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, 1, ?17)
+     ON CONFLICT(object_key) DO UPDATE SET
+         id = COALESCE(catalog_meta.id, excluded.id),
+         title = excluded.title,
+         description = excluded.description,
+         tags = excluded.tags,
+         groups = excluded.groups,
+         pouet_id = excluded.pouet_id,
+         platforms = excluded.platforms,
+         type = excluded.type,
+         release_date = excluded.release_date,
+         release_party = excluded.release_party,
+         compo = excluded.compo,
+         visibility = excluded.visibility,
+         uploader = excluded.uploader,
+         thumbnail_gop = excluded.thumbnail_gop,
+         thumbnail_keyframe = excluded.thumbnail_keyframe,
+         thumbnail = excluded.thumbnail,
+         catalog_version = catalog_version + 1`;
+
+/** Bind values for `META_UPSERT_SQL`. Server-owned fields (`visibility`,
+ *  `uploader`, `thumbnail`) are passed in, never read off the request. */
+function metaBindValues(
+  key: string,
+  body: UploadCompleteRequest,
+  uploader: string,
+  visibility: string,
+  thumbnail: string,
+): (string | number)[] {
+  return [
+    key,
+    body.title,
+    String(body.description || ''),
+    jsonStr(body.tags),
+    jsonStr(body.groups),
+    body.pouet_id ? String(body.pouet_id) : '',
+    jsonStr(body.platforms),
+    String(body.type_ || ''),
+    String(body.release_date || ''),
+    String(body.release_party || ''),
+    String(body.compo || ''),
+    visibility,
+    uploader,
+    body.thumbnail_gop !== undefined ? String(Math.max(0, Math.floor(Number(body.thumbnail_gop) || 0))) : '0',
+    body.thumbnail_keyframe !== undefined ? String(Math.max(0, Math.floor(Number(body.thumbnail_keyframe) || 0))) : '0',
+    thumbnail,
+    makeMediaId(body.title, key),
+  ];
+}
+
 /**
  * Finish an AV1 `.mkv` rendition upload: check it, publish it, consume its
- * grant — and stop there.
+ * grant — and catalogue it when the browser also staged its in-pass
+ * thumbgrid.
  *
- * Deliberately NOT catalogued: no `catalog` / `catalog_meta` row, no
- * `-thumbgrid.avif`, no poster, no manifest entry, so the object cannot
- * appear in browse as a card that cannot play. The ownership and
- * duplicate-content queries the `.zmbc` path runs are skipped for the same
- * reason: there is no row for them to match, and both are answered by
- * `pending_uploads` + the object key already.
+ * The grid's presence is the whole signal. A rendition produced by the upload
+ * page captured its grid from the keyframes the encoder was already handed, so
+ * it can appear in browse; a `.mkv` dropped in without one is validated and
+ * stored only (no row, so it cannot show up as a card that has no thumbnails).
+ * `gop_count` is a display hint from the client, clamped — `frame_count` is
+ * left 0 (WebCodecs never reports it) and the browser's encode fixes the GOP
+ * size client-side.
  */
 async function completeAv1Upload(
-  bucket: Env['ZMBC_BUCKET'],
-  db: Env['ZMBC_D1'],
-  key: string,
-  staged: string
+  env: Env,
+  body: UploadCompleteRequest,
+  userId: string,
+  uploader: string,
+  staged: string,
+  prefix: string
 ): Promise<Response> {
+  const db = env.ZMBC_D1;
+  const bucket = env.ZMBC_BUCKET;
+  const key = body.key;
+
+  // Grid/poster the browser staged beside the `.mkv` (absent for a plain
+  // `.mkv` — nothing to catalogue).
+  const finalGrid = `${key.replace(/\.mkv$/, '')}-thumbgrid.avif`;
+  const stagedGrid = stagingKey(finalGrid, prefix);
+  const finalPoster = posterKey(key);
+  const stagedPoster = stagingKey(finalPoster, prefix);
+
   const reject = async (status: number, payload: unknown): Promise<Response> => {
-    await Promise.allSettled([bucket.delete(staged)]);
+    await Promise.allSettled([bucket.delete(staged), bucket.delete(stagedGrid), bucket.delete(stagedPoster)]);
     return jsonResponse(status, payload);
   };
 
@@ -304,31 +381,124 @@ async function completeAv1Upload(
     return reject(422, { error: 'invalid .mkv', reason: checked });
   }
 
+  // Ownership / duplicate guard — only meaningful once a rendition can have a
+  // row (a re-upload of a catalogued rendition hits the same rules as .zmbc).
+  const existing = await db
+    .prepare('SELECT owner_id FROM catalog WHERE object_key = ?1')
+    .bind(key)
+    .first<{ owner_id: string | null }>();
+  if (existing && existing.owner_id !== null && existing.owner_id !== userId) {
+    return jsonResponse(403, { error: 'video belongs to another user' });
+  }
+  const duplicate = await db
+    .prepare(
+      "SELECT object_key FROM catalog WHERE owner_id = ?1 AND etag = ?2 AND status = 'done' AND object_key != ?3"
+    )
+    .bind(userId, object.httpEtag, key)
+    .first<{ object_key: string }>();
+  if (duplicate) {
+    return reject(409, { error: 'already uploaded', key: duplicate.object_key });
+  }
+
   // Publish exactly the bytes the check read (`etagMatches`): a second PUT
   // after the check fails the precondition instead of slipping through.
   const full = await bucket.get(staged, { onlyIf: { etagMatches: object.etag } });
   if (!full || !('body' in full)) {
     return reject(409, { error: 'upload changed during validation — upload again' });
   }
-  await bucket.put(key, await r2Body(full), {
+  const published = await bucket.put(key, await r2Body(full), {
     httpMetadata: { contentType: 'video/x-matroska', cacheControl: MEDIA_CACHE_CONTROL },
   });
 
-  // Consume the grant, then drop the staging copy. The order matters: a
-  // consumed grant with no published object would strand the upload.
-  try {
-    await db.prepare('UPDATE pending_uploads SET consumed = 1 WHERE key = ?1').bind(key).run();
-  } catch (e) {
-    console.error('upload-complete grant update failed', key, e);
-    await Promise.allSettled([bucket.delete(key), bucket.delete(staged)]);
-    return jsonResponse(500, { error: 'grant write failed' });
+  const grid = await bucket.get(stagedGrid);
+  let thumbnail = '';
+  if (grid && 'body' in grid && grid.size <= MAX_THUMBGRID_BYTES) {
+    await bucket.put(finalGrid, await r2Body(grid), {
+      httpMetadata: { contentType: 'image/avif', cacheControl: MEDIA_CACHE_CONTROL },
+    });
+    thumbnail = finalGrid;
   }
-  await Promise.allSettled([bucket.delete(staged)]);
+  const poster = await bucket.get(stagedPoster);
+  if (poster && 'body' in poster && poster.size <= MAX_POSTER_BYTES) {
+    await bucket.put(finalPoster, await r2Body(poster), {
+      httpMetadata: { contentType: 'image/avif', cacheControl: MEDIA_CACHE_CONTROL },
+    });
+  }
+
+  // No grid → nothing to card: consume the grant, drop staging, stay out of
+  // the catalog (the object is still playable by direct URL).
+  if (!thumbnail) {
+    try {
+      await db.prepare('UPDATE pending_uploads SET consumed = 1 WHERE key = ?1').bind(key).run();
+    } catch (e) {
+      console.error('upload-complete grant update failed', key, e);
+      await Promise.allSettled([bucket.delete(key), bucket.delete(staged), bucket.delete(finalPoster)]);
+      return jsonResponse(500, { error: 'grant write failed' });
+    }
+    await Promise.allSettled([bucket.delete(staged), bucket.delete(stagedGrid), bucket.delete(stagedPoster)]);
+    const response: Av1CompleteResponse = {
+      key,
+      validated: true,
+      catalogued: false,
+      container: 'matroska',
+      video_codec: 'V_AV1',
+      audio_codec: 'A_OPUS',
+      width: checked.width,
+      height: checked.height,
+      duration_ms: checked.durationMs,
+    };
+    return jsonResponse(200, response);
+  }
+
+  const visibility =
+    body.visibility && VISIBILITIES.has(body.visibility) ? body.visibility : 'public';
+  const gopCount = Math.max(
+    0,
+    Math.min(MAX_GOP_COUNT, Math.floor(Number(body.gop_count) || 0))
+  );
+  const shortId = await generateShortId(env);
+  const now = nowSecs();
+
+  const catalogSql = `
+    INSERT INTO catalog
+        (object_key, status, size, etag, last_modified, first_seen,
+         frame_count, gop_count, moderated, created_at, updated_at, catalog_version, owner_id, short_id, media_type)
+     VALUES (?1, 'done', ?2, ?3, ?4, ?4, ?5, ?6, 0, ?7, ?7, 1, ?8, ?9, 'av1_mkv')
+     ON CONFLICT(object_key) DO UPDATE SET
+         status = 'done', size = excluded.size, etag = excluded.etag,
+         last_modified = excluded.last_modified,
+         frame_count = excluded.frame_count, gop_count = excluded.gop_count,
+         moderated = 0, updated_at = excluded.updated_at,
+         catalog_version = catalog_version + 1`;
+  const catalogBind = [
+    key,
+    object.size,
+    published?.httpEtag || '',
+    new Date().toISOString(),
+    0,
+    gopCount,
+    now,
+    userId,
+    shortId,
+  ];
+
+  try {
+    await db.batch([
+      db.prepare(catalogSql).bind(...catalogBind),
+      db.prepare(META_UPSERT_SQL).bind(...metaBindValues(key, body, uploader, visibility, thumbnail)),
+      db.prepare('UPDATE pending_uploads SET consumed = 1 WHERE key = ?1').bind(key),
+    ]);
+  } catch (e) {
+    console.error('upload-complete AV1 catalog write failed', key, e);
+    await Promise.allSettled([bucket.delete(key), bucket.delete(finalGrid), bucket.delete(finalPoster)]);
+    return jsonResponse(500, { error: 'catalog write failed' });
+  }
+  await Promise.allSettled([bucket.delete(staged), bucket.delete(stagedGrid), bucket.delete(stagedPoster)]);
 
   const response: Av1CompleteResponse = {
     key,
     validated: true,
-    catalogued: false,
+    catalogued: true,
     container: 'matroska',
     video_codec: 'V_AV1',
     audio_codec: 'A_OPUS',
@@ -401,11 +571,14 @@ export async function uploadComplete(req: Request, env: Env): Promise<Response> 
     return jsonResponse(410, { error: 'upload grant expired' });
   }
 
-  // An AV1 `.mkv` rendition is checked and stored, and that is all: it gets
-  // no catalog row, no thumbnail, no poster and no manifest entry, so it
-  // never shows up in browse as a card that cannot play.
+  // Derive a display uploader from the token's own identity — never accept
+  // it from the request (used by both the AV1 and `.zmbc` catalog writes).
+  const uploader = payload.name || payload.email || '';
+
+  // An AV1 `.mkv` rendition: checked and stored. Catalogued too when the
+  // browser staged its in-pass thumbgrid (the grid's presence is the signal).
   if (isAv1) {
-    return completeAv1Upload(bucket, db, body.key, stagingKey(body.key, prefix));
+    return completeAv1Upload(env, body, userId, uploader, stagingKey(body.key, prefix), prefix);
   }
 
   // ── Read + validate the object ──────────────────────────────────────
@@ -467,7 +640,6 @@ export async function uploadComplete(req: Request, env: Env): Promise<Response> 
   const visibility =
     body.visibility && VISIBILITIES.has(body.visibility) ? body.visibility : 'public';
 
-  const stem = body.key.slice(0, -'.zmbc'.length);
   // ── Publish exactly the validated version ──────────────────────────
   // `etagMatches` pins the copy to the object the parse read; a re-PUT in
   // between fails the precondition (no body) instead of slipping through.
@@ -494,10 +666,6 @@ export async function uploadComplete(req: Request, env: Env): Promise<Response> 
       httpMetadata: { contentType: 'image/avif', cacheControl: MEDIA_CACHE_CONTROL },
     });
   }
-
-  // Derive a display uploader from the token's own identity — never accept
-  // it from the request.
-  const uploader = payload.name || payload.email || '';
 
   const now = nowSecs();
   const frameCount = parsed.frame_count;
@@ -531,56 +699,12 @@ export async function uploadComplete(req: Request, env: Env): Promise<Response> 
     shortId,
   ];
 
-  const metaSql = `
-    INSERT INTO catalog_meta
-        (object_key, title, description, tags, groups, pouet_id,
-         platforms, type, release_date, release_party, compo,
-         visibility, uploader, thumbnail_gop, thumbnail_keyframe, thumbnail, catalog_version, id)
-     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, 1, ?17)
-     ON CONFLICT(object_key) DO UPDATE SET
-         id = COALESCE(catalog_meta.id, excluded.id),
-         title = excluded.title,
-         description = excluded.description,
-         tags = excluded.tags,
-         groups = excluded.groups,
-         pouet_id = excluded.pouet_id,
-         platforms = excluded.platforms,
-         type = excluded.type,
-         release_date = excluded.release_date,
-         release_party = excluded.release_party,
-         compo = excluded.compo,
-         visibility = excluded.visibility,
-         uploader = excluded.uploader,
-         thumbnail_gop = excluded.thumbnail_gop,
-         thumbnail_keyframe = excluded.thumbnail_keyframe,
-         thumbnail = excluded.thumbnail,
-         catalog_version = catalog_version + 1`;
-  const metaBind = [
-    body.key,
-    body.title,
-    String(body.description || ''),
-    jsonStr(body.tags),
-    jsonStr(body.groups),
-    body.pouet_id ? String(body.pouet_id) : '',
-    jsonStr(body.platforms),
-    String(body.type_ || ''),
-    String(body.release_date || ''),
-    String(body.release_party || ''),
-    String(body.compo || ''),
-    visibility,
-    uploader,
-    body.thumbnail_gop !== undefined ? String(Math.max(0, Math.floor(Number(body.thumbnail_gop) || 0))) : '0',
-    body.thumbnail_keyframe !== undefined ? String(Math.max(0, Math.floor(Number(body.thumbnail_keyframe) || 0))) : '0',
-    thumbnail,
-    makeMediaId(body.title, body.key),
-  ];
-
   // Catalog + meta + grant consumption in ONE atomic batch: a
   // partial write can never leave a catalogued-but-unowned row.
   try {
     await db.batch([
       db.prepare(catalogSql).bind(...catalogBind),
-      db.prepare(metaSql).bind(...metaBind),
+      db.prepare(META_UPSERT_SQL).bind(...metaBindValues(body.key, body, uploader, visibility, thumbnail)),
       db.prepare('UPDATE pending_uploads SET consumed = 1 WHERE key = ?1').bind(body.key),
     ]);
   } catch (e) {

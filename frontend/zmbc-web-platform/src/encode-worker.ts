@@ -31,7 +31,12 @@
 
 import { dbg } from "./debug";
 import { preencodeAviOpus } from "./opus-encode";
-import { av1EncodeSupported, encodeAv1Mkv, type Av1FrameSource } from "./av1-encode";
+import {
+  av1EncodeSupported,
+  av1GopCount,
+  encodeAv1Mkv,
+  type Av1FrameSource,
+} from "./av1-encode";
 
 let wasmReady = false;
 let encodeStartTime = 0;
@@ -105,30 +110,71 @@ async function encodeAndPostAv1(
   try {
     const meta = mod.probe_avi_details(data.aviBytes!) as any;
     const frameCount = Number(meta?.frame_count ?? 0);
+    const fpsNum = Number(meta?.fps_num ?? 0);
+    const fpsDen = Number(meta?.fps_den ?? 1);
     const source = new mod.AviFrameSource(data.aviBytes!) as Av1FrameSource;
+
+    // ── In-pass thumbgrid ────────────────────────────────────────────
+    // The AV1 encoder is already handed every decoded keyframe; the builder
+    // resamples the sampled ones (≤ 64) and composes the AVIF grid + poster
+    // at the end, so the rendition needs no second pass and no server-side
+    // ffmpeg. Best-effort: a capture failure rides along as null.
+    const gopCount = av1GopCount(frameCount, fpsNum, fpsDen);
+    const gridBuilder: any = gopCount > 0 ? new mod.ThumbgridBuilder(gopCount, 0) : null;
+
     self.postMessage({ type: "progress", progress: 0, phase: "av1" });
     const av1 = await encodeAv1Mkv({
       source,
       frameCount,
       budgetBytes,
       opusBitrateKbps: data.opusBitrate,
+      onKeyframe: gridBuilder
+        ? (gopIndex, rgba, w, h) => {
+            try {
+              gridBuilder.push_keyframe(gopIndex, rgba, w, h);
+            } catch (e: any) {
+              console.warn("[encode-worker] thumbgrid keyframe capture failed:", e?.message ?? e);
+            }
+          }
+        : undefined,
       onProgress: (p) => {
         // Video dominates; the bar reaches 90% there, the mux finishes it.
         const progress = p.phase === "video" ? p.fraction * 0.9 : 0.9 + p.fraction * 0.1;
         self.postMessage({ type: "progress", progress, phase: "av1" });
       },
     });
+
+    let thumbgridBytes: Uint8Array | null = null;
+    let posterBytes: Uint8Array | null = null;
+    if (gridBuilder) {
+      try {
+        const grid = gridBuilder.finish();
+        thumbgridBytes = grid.thumbgridBytes ?? null;
+        posterBytes = grid.posterBytes ?? null;
+      } catch (e: any) {
+        console.warn("[encode-worker] AV1 thumbgrid compose failed (non-fatal):", e?.message ?? e);
+      }
+      gridBuilder.free?.();
+    }
+
     dbg(
       `[encode-worker] AV1 ${forced ? "rendition" : "rendition (over budget)"} encoded: ` +
         `${(av1.bytes.length / 1024 / 1024).toFixed(1)} MB ` +
-        `(${av1.width}×${av1.height}, ${av1.durationMs} ms, ${av1.videoBitrate} bps video)`,
+        `(${av1.width}×${av1.height}, ${av1.durationMs} ms, ${av1.videoBitrate} bps video, ` +
+        `${gopCount} keyframes${thumbgridBytes ? ", grid captured" : ""})`,
     );
     // On the budget path the oversized .zmbc is dropped: the rendition is
     // what gets uploaded. On the forced path there is no .zmbc at all.
+    const transfers: ArrayBuffer[] = [av1.bytes.buffer as ArrayBuffer];
+    if (thumbgridBytes) transfers.push(thumbgridBytes.buffer as ArrayBuffer);
+    if (posterBytes) transfers.push(posterBytes.buffer as ArrayBuffer);
     self.postMessage(
       {
         type: "av1Result",
         mkvBytes: av1.bytes,
+        thumbgridBytes,
+        posterBytes,
+        gopCount,
         zmbcSize,
         width: av1.width,
         height: av1.height,
@@ -136,7 +182,7 @@ async function encodeAndPostAv1(
         budgetBytes,
         forced,
       },
-      { transfer: [av1.bytes.buffer as ArrayBuffer] },
+      { transfer: transfers },
     );
     return true;
   } catch (e: any) {

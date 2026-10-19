@@ -299,7 +299,7 @@ describe('presign request validation', () => {
     expect(avif.res.status).toBe(200);
   });
 
-  it('grants an AV1 `.mkv` under its own extension and with no thumbgrid', async () => {
+  it('grants an AV1 `.mkv` under its own extension with its own grid key', async () => {
     const { env } = setup();
     const { res, json } = await post(env, {
       filename: 'capture.mkv',
@@ -310,9 +310,9 @@ describe('presign request validation', () => {
     const key = json.key as string;
     expect(key).toMatch(new RegExp(`^lowres-stream/u/${USER_A}/[0-9a-f]{6}-capture\\.mkv$`));
     expect(json.headers).toEqual({ 'Content-Type': MATROSKA });
-    // An AV1 rendition is uncatalogued, so it has no grid: the empty value is
-    // the client's signal that there is nothing to upload afterwards.
-    expect(json.thumbgrid_key).toBe('');
+    // The rendition's in-pass grid attaches to the `.mkv`, exactly like a
+    // `.zmbc`'s — same `<stem>-thumbgrid.avif` convention.
+    expect(json.thumbgrid_key).toBe(key.replace(/\.mkv$/, '-thumbgrid.avif'));
   });
 
   it('refuses a video whose name and content type disagree', async () => {

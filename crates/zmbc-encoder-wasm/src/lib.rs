@@ -655,6 +655,72 @@ pub fn render_zmbc_poster(zmbc_bytes: &[u8], gop: u32) -> Result<Vec<u8>, JsValu
     thumbgrid::render_zmbc_poster(zmbc_bytes, gop).map_err(|e| JsValue::from_str(&e))
 }
 
+/// Render the AVIF thumbgrid + poster for an **AV1** rendition from the
+/// keyframes captured during its browser encode — the AV1 mirror of the
+/// `.zmbc` in-pass capture, with no `.zmbc` and no second pass.
+///
+/// The AV1 encoder (`av1-encode.ts`, WebCodecs) already has each decoded
+/// keyframe in hand, so it feeds them here as it encodes:
+///
+/// ```js
+/// const b = new ThumbgridBuilder(gopCount, 0);
+/// b.push_keyframe(gopIndex, rgba, width, height); // per encoded keyframe
+/// const { thumbgridBytes, posterBytes } = b.finish();
+/// ```
+///
+/// Only the ≤ 64 sampled keyframes (the fixed 8-column geometry — every
+/// keyframe up to 64, else every Nth, always ending on the last) are
+/// resampled and kept; the rest are ignored. `finish()` returns a JS object
+/// `{ thumbgridBytes, posterBytes }`; `posterBytes` is `null` when the poster
+/// keyframe was never fed, and an empty cell set is an error.
+#[wasm_bindgen]
+pub struct ThumbgridBuilder {
+    inner: thumbgrid::KeyframeGridBuilder,
+}
+
+#[wasm_bindgen]
+impl ThumbgridBuilder {
+    #[wasm_bindgen(constructor)]
+    pub fn new(gop_count: u32, poster_gop: u32) -> ThumbgridBuilder {
+        ThumbgridBuilder {
+            inner: thumbgrid::KeyframeGridBuilder::new(gop_count, poster_gop),
+        }
+    }
+
+    /// Feed one encoded keyframe. `gop_index` is its 0-based ordinal and
+    /// `rgba` is `width × height × 4` at the source resolution.
+    pub fn push_keyframe(
+        &mut self,
+        gop_index: u32,
+        rgba: &[u8],
+        width: u32,
+        height: u32,
+    ) -> Result<(), JsValue> {
+        self.inner
+            .observe(gop_index, rgba, width, height)
+            .map_err(|e| JsValue::from_str(&e))
+    }
+
+    /// `true` once every sampled keyframe has been captured.
+    pub fn is_complete(&self) -> bool {
+        self.inner.is_complete()
+    }
+
+    /// Cells the finished grid will hold.
+    pub fn cell_count(&self) -> u32 {
+        self.inner.cell_count() as u32
+    }
+
+    /// Compose the artifacts → `{ thumbgridBytes, posterBytes }`.
+    pub fn finish(&self) -> Result<JsValue, JsValue> {
+        let (grid, poster) = self.inner.finish().map_err(|e| JsValue::from_str(&e))?;
+        let obj = js_sys::Object::new();
+        set_u8_prop(&obj, "thumbgridBytes", &grid)?;
+        set_opt_u8_prop(&obj, "posterBytes", poster.as_deref())?;
+        Ok(obj.into())
+    }
+}
+
 /// Quick check whether the supplied bytes appear to be a valid
 /// ZMBV-encoded AVI file. Returns `true` if the AVI header is readable
 /// and the video stream uses the ZMBV fourcc.

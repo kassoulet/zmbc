@@ -323,7 +323,9 @@ domain. Routes:
   (`zmbc-web-player-shared/src/mkv-demux.ts`) feeds `VideoDecoder` — and the
   Opus path the player already has — one `Cluster` per range request, into the
   shared renderer/timeline. Without WebCodecs AV1 the same URL is played by a
-  native `<video>` instead
+  native `<video>` instead. A catalogued AV1 rendition (`mediaType:
+  "av1_mkv"`) reaches this page through the same browse/watch routes as a
+  `.zmbc`; it is listed only when the upload staged its thumbgrid sidecars
 - The upload portal produces the **AV1 + Opus Matroska** rendition in two cases:
   when an AVI's input video bitrate is at or above 2 Mbps
   (`AV1_MIN_VIDEO_BITRATE_BPS` — a lossless `.zmbc` is sub-optimal there, so the
@@ -813,7 +815,12 @@ agree on what a GOP looks like:
   relay's grid), so the studio thumbnail picker / watch scrubber /
   browse cards have thumbnails the moment the post-upload redirect
   lands — no server-side wait; the transcode result card previews the
-  exact grid uploaded.
+  exact grid uploaded. The browser's AV1 + Opus MKV path does the same
+  during its WebCodecs encode: `av1-encode.ts` reports each sampled
+  keyframe through `onKeyframe`, `ThumbgridBuilder` composes the grid +
+  poster from those frames (same geometry, same cell resampler), and
+  the sidecars are uploaded beside the `.mkv` — a rendition whose grid
+  is present is catalogued and listed, a bare `.mkv` is stored only.
 - **Inspection** (`zmbc-inspect thumbgrid`) — the same fixed-geometry
   AVIF for any existing `.zmbc` (used for upload moderation; the
   presign relay renders it at upload time).
