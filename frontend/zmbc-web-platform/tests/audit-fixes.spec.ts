@@ -28,7 +28,12 @@ import { test, expect } from "@playwright/test";
 import { readFileSync } from "fs";
 import { resolve } from "path";
 import { fileURLToPath } from "url";
-import { catalogEntry, fixHeaderCrc, mockCatalog } from "./e2e-helpers";
+import {
+  catalogEntry,
+  fixHeaderCrc,
+  mockCatalog,
+  useSameOriginApi,
+} from "./e2e-helpers";
 
 const __dirname = fileURLToPath(new URL(".", import.meta.url));
 
@@ -202,6 +207,7 @@ test.describe("browse page — filter chip removal", () => {
 
     // Values containing HTML-special characters (the regression trigger).
     // `thumbnail` is set so no WASM decoder is spun up for card previews.
+    await useSameOriginApi(page);
     await mockCatalog(page, [
       catalogEntry({ id: "a", object_key: "a.zmbc", title: "A", platform: "D&B", thumbnail: "thumbs/a.png" }),
       catalogEntry({ id: "b", object_key: "b.zmbc", title: "B", platform: "O'Reilly", thumbnail: "thumbs/b.png" }),

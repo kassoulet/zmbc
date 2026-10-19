@@ -3,8 +3,12 @@
  * must not paint the "Catalog offline" page over the new view.
  */
 import { test, expect } from "@playwright/test";
+import { useSameOriginApi } from "./e2e-helpers";
 
 test("late catalog failure does not overwrite the view navigated to", async ({ page }) => {
+  // Without this the SPA reads the static manifest through the Vite dev
+  // proxy (a live RustFS backend) instead of the mocked `/api/catalog`.
+  await useSameOriginApi(page);
   let failCatalog!: () => void;
   const failed = new Promise<void>((r) => (failCatalog = r));
   await page.route(
