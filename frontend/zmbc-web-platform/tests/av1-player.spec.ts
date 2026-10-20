@@ -331,3 +331,28 @@ test.describe("AV1 rendition in /player", () => {
     await expect(page.locator("#av1-fallback")).toHaveCount(0);
   });
 });
+
+test.describe("AV1 rendition in /watch", () => {
+  test("plays a catalogued AV1 rendition resolved from its short id", async ({ page }) => {
+    // Browse links carry the entry's short id; resolving it returns the `.mkv`
+    // object key, which the watch route must hand to the AV1 view rather than
+    // to the wasm `.zmbc` decoder.
+    await page.addInitScript(() => {
+      (window as unknown as Record<string, unknown>).ZMBC_API_BASE_URL = location.origin;
+    });
+    const rendition = "/lowres-stream/av1-watch.mkv";
+    const log: RangeLog = { ranges: [] };
+    await serveRendition(page, rendition, log);
+    await page.route("**/api/resolve?*", (route) =>
+      route.fulfill({ json: { url: rendition } }),
+    );
+
+    await page.goto("/watch?v=test-av1");
+
+    await expect(page.locator("#status-text")).toContainText("AV1 in WebCodecs");
+    await expect(page.locator("#res-info")).toContainText("320×240");
+    // The `.zmbc` player template (URL input, GOP scrubber preview) must not mount.
+    await expect(page.locator("#url-input")).toHaveCount(0);
+    await expect(page.locator("#watch-thumb-grid")).toHaveCount(0);
+  });
+});

@@ -299,7 +299,7 @@ router.onRoute(async (path, query) => {
     }
     root.classList.add("watch");
     // renderWatch handles all three cases (url, id, v) internally
-    renderWatch(root, url || "", query);
+    renderWatch(root, url || "", query, isCurrent);
   } else if (path === "/encode") {
     root.classList.add("encode-page");
     const m = await lazy(loadEncode);

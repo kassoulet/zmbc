@@ -335,9 +335,14 @@ domain. Routes:
   `AviFrameSource` hands out RGBA frames plus their per-frame PCM, WebCodecs
   `VideoEncoder`/`AudioEncoder` encode AV1 and Opus in the worker, and
   `zmbc-web-player-shared/src/mkv-writer.ts` muxes the file (SeekHead, Info,
-  Tracks, keyframe-aligned Clusters, Cues). AV1 is encoded in the browser and
-  nowhere else — there is no server-side encoder — so a bitrate-selected AV1
-  source is transcoded only where the browser has a WebCodecs AV1 encoder
+  Tracks, keyframe-aligned Clusters, Cues). Video is 8-bit 4:4:4 High profile
+  at quantizer 8 (`AV1_QUANTIZER`), so single-pixel pixel-art chroma survives;
+  audio is Opus at 128 kbps. Decode coverage follows the browser: software
+  dav1d decodes profile 1, some hardware AV1 decoders do not, and the player
+  falls back to a native `<video>` when WebCodecs rejects the profile. AV1
+  is encoded in the browser and nowhere else — there is no server-side
+  encoder — so a bitrate-selected AV1 source is transcoded only where the
+  browser has a WebCodecs AV1 encoder
   (`av1EncodeSupported()`); everywhere else Transcode is disabled with an
   explanation, and an over-budget `.zmbc` keeps its `.zmbc` with a warning.
   Shared decoder/renderer library in
@@ -825,10 +830,12 @@ agree on what a GOP looks like:
   keyframe through `onKeyframe`, `ThumbgridBuilder` composes the grid +
   poster from those frames (same geometry, same cell resampler), and
   the sidecars are uploaded beside the `.mkv` — a rendition whose grid
-  is present is catalogued and listed, a bare `.mkv` is stored only.
+  is present is catalogued and listed. The relay renders a grid when none
+  was staged, so a direct upload is listed too; only the Worker path (no
+  ffmpeg) keeps a grid-less `.mkv` stored but unlisted.
 - **Inspection** (`zmbc-inspect thumbgrid`) — the same fixed-geometry
-  AVIF for any existing `.zmbc` (used for upload moderation; the
-  presign relay renders it at upload time).
+  AVIF for any existing `.zmbc` or AV1 `.mkv` (used for upload moderation;
+  the presign relay renders it at upload time).
 - **In the player** (`zmbc-web-player-shared` `generateThumbnailGrid`) —
   the scrubber builds its own in-memory grid (50 evenly-spaced frames in a
   5-column sprite) for instant CSS-clip hover previews, avoiding a per-

@@ -126,7 +126,6 @@ async function encodeAndPostAv1(
     const av1 = await encodeAv1Mkv({
       source,
       frameCount,
-      budgetBytes,
       opusBitrateKbps: data.opusBitrate,
       onKeyframe: gridBuilder
         ? (gopIndex, rgba, w, h) => {
@@ -160,7 +159,7 @@ async function encodeAndPostAv1(
     dbg(
       `[encode-worker] AV1 ${forced ? "rendition" : "rendition (over budget)"} encoded: ` +
         `${(av1.bytes.length / 1024 / 1024).toFixed(1)} MB ` +
-        `(${av1.width}×${av1.height}, ${av1.durationMs} ms, ${av1.videoBitrate} bps video, ` +
+        `(${av1.width}×${av1.height}, ${av1.durationMs} ms, q${av1.quantizer}, ` +
         `${gopCount} keyframes${thumbgridBytes ? ", grid captured" : ""})`,
     );
     // On the budget path the oversized .zmbc is dropped: the rendition is

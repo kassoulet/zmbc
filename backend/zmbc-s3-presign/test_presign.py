@@ -124,8 +124,16 @@ class TestObjectPolicy(unittest.TestCase):
         self.assertEqual(self._status(lambda: _upload(stub, P + "victim-thumbgrid.avif")), 403)
         other = relay._make_grant(P + "mine.zmbc")
         self.assertEqual(self._status(lambda: _upload(stub, P + "victim-thumbgrid.avif", grant=other)), 403)
-        ok = relay._make_grant(P + "victim.zmbc")
-        _upload(stub, P + "victim-thumbgrid.avif", b"avif", grant=ok)
+        for video_key in ("victim.zmbc", "victim.mkv"):
+            ok = relay._make_grant(P + video_key)
+            _upload(stub, P + "victim-thumbgrid.avif", b"avif", grant=ok)
+            self.assertEqual(stub.puts[-1][1], "image/avif")
+
+    def test_a_poster_needs_the_grant_of_its_own_video(self):
+        stub = StubS3(existing=[P + "victim.mkv"])
+        self.assertEqual(self._status(lambda: _upload(stub, P + "victim.thumb.avif")), 403)
+        grant = relay._make_grant(P + "victim.mkv")
+        _upload(stub, P + "victim.thumb.avif", b"avif", grant=grant)
         self.assertEqual(stub.puts[-1][1], "image/avif")
 
     def test_expired_or_forged_grants_fail(self):
@@ -219,11 +227,12 @@ class TestObjectPolicy(unittest.TestCase):
 
 
 # ── AV1 renditions (`.mkv`) ───────────────────────────────────────────────────
-# Phase A: an MKV carrying AV1 video + Opus audio is accepted, checked with
-# `zmbc-inspect container`, and stored — but deliberately NOT catalogued (no
-# META stamp, no thumbgrid, no manifest entry, no grant). The validator is
-# stubbed here; the real check runs in `zmbc-inspect`'s own suite and in the
-# end-to-end upload test.
+# An MKV carrying AV1 video + Opus audio is accepted, checked with
+# `zmbc-inspect container`, stored, and given the same sidecar grant as a
+# `.zmbc` so the uploader can stage its in-pass grid and poster. When it has
+# no staged grid the relay renders one, which is what makes catalog-sync list
+# the rendition. The validator/thumbnailer are stubbed here; the real checks
+# run in `zmbc-inspect`'s own suite and in the end-to-end upload test.
 
 
 class TestAv1MkvUploads(unittest.TestCase):
@@ -238,7 +247,9 @@ class TestAv1MkvUploads(unittest.TestCase):
         relay.UPLOAD_MANIFEST = True
         self._real_container = relay.validate_container
         self._real_zmbc = relay.validate_zmbc
+        self._real_generate = relay.generate_thumbgrid
         self.checked: list[str] = []
+        self.grids: list[str] = []
 
     def tearDown(self):
         relay.VALIDATE_UPLOADS = self._validate_uploads
@@ -246,6 +257,7 @@ class TestAv1MkvUploads(unittest.TestCase):
         relay.UPLOAD_MANIFEST = self._manifest
         relay.validate_container = self._real_container
         relay.validate_zmbc = self._real_zmbc
+        relay.generate_thumbgrid = self._real_generate
 
     def _status(self, fn):
         try:
@@ -266,18 +278,31 @@ class TestAv1MkvUploads(unittest.TestCase):
         relay.validate_container = fake_container
         relay.validate_zmbc = must_not_run
 
-    def test_an_av1_mkv_is_checked_stored_and_left_out_of_the_catalogue(self):
+    def _stub_grid(self, avif=b"grid-bytes"):
+        def fake_generate(path):
+            self.grids.append(path)
+            return avif
+
+        relay.generate_thumbgrid = fake_generate
+
+    def test_an_av1_mkv_is_validated_stored_and_catalogued_with_a_grid(self):
         self._stub_validator()
+        self._stub_grid()
         stub = StubS3()
         res = _upload(stub, P + "demo.mkv", body=b"mkv-bytes")
         self.assertEqual(len(self.checked), 1, "the rendition is validated once")
         self.assertEqual(
             stub.puts,
-            [(P + "demo.mkv", "video/x-matroska", "public, max-age=31536000, immutable")],
-            "stored under server headers — and nothing else was written",
+            [
+                (P + "demo.mkv", "video/x-matroska", "public, max-age=31536000, immutable"),
+                (P + "demo-thumbgrid.avif", "image/avif", "public, max-age=31536000, immutable"),
+            ],
+            "the rendition and the server-rendered grid are stored",
         )
         self.assertEqual(stub.objects[P + "demo.mkv"], b"mkv-bytes", "bytes relayed verbatim")
-        self.assertNotIn("grant", res, "phase A grants nothing: no thumbgrid can be attached")
+        self.assertEqual(len(self.grids), 1, "the grid is rendered once, from the spooled upload")
+        self.assertTrue(relay._grant_valid(P + "demo.mkv", res["grant"]),
+                        "the rendition gets the grant its sidecars need")
 
     def test_an_mkv_that_fails_the_av1_check_is_rejected(self):
         self._stub_validator(

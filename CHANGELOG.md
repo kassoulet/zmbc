@@ -27,6 +27,10 @@ written by an older release may need to be re-encoded.
   (`yuv420p10le`) by default — roughly 4× faster than `libaom-av1` (which stays
   selectable for 4:4:4 pixel art), and the extra bit depth cuts banding on the
   gradients a lossy pass introduces.
+- The browser AV1 encoder now writes 8-bit 4:4:4 (High profile) at quantizer 8
+  instead of 8-bit 4:2:0 against a bitrate target: single-pixel chroma in pixel
+  art survives, and quality no longer falls as a capture gets longer. 10-bit
+  AV1 encode is still unavailable in Chrome's WebCodecs encoder.
 - The upload page's AVI pre-transcode status is a checklist: the container type
   and each codec get a green ✓ when accepted, or a red ✗ on the item that made
   the file ineligible (with the parsed details still shown).
@@ -93,8 +97,9 @@ written by an older release may need to be re-encoded.
   captures the encode pass's keyframes for `<stem>-thumbgrid.avif` and
   `<stem>.thumb.avif`, and the Worker catalogues the rendition (row +
   manifest entry) when those sidecars are staged. A `.mkv` with no thumbgrid
-  is still validated and stored, just not listed — nothing appears in the
-  library without a card to show.
+  is still validated and stored: the Worker leaves it unlisted, while the
+  relay renders one, so a local/self-hosted catalog lists it — nothing
+  appears in the library without a card to show.
 - `zmbc-inspect container <FILE>` — validate a Matroska upload (EBML magic
   and `DocType`, the declared Segment size, `Info` duration, and `Tracks`:
   AV1 video with real geometry plus an Opus audio track). Same accept/reject
@@ -142,6 +147,12 @@ written by an older release may need to be re-encoded.
   "Catalog offline" — the documented behaviour of that mode.
 - `ZMBC_API_BASE_URL` reaches the dev server's runtime config, so `vite dev`
   can be pointed at a local API the same way a build is.
+- An AV1 `.mkv` uploaded through the presigned relay keeps the thumbgrid and
+  poster the browser produced: the relay returns the same sidecar grant as
+  for a `.zmbc`, accepts `<stem>.thumb.avif`, and validates the grant against
+  either `<stem>.zmbc` or `<stem>.mkv`. The grid and poster used to be
+  rejected `403`/`400`, so the rendition stayed unlisted. When no grid is
+  staged, the relay renders one server-side.
 
 ### Removed
 

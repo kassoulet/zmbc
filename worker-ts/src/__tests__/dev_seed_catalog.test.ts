@@ -35,7 +35,7 @@ const entry = {
 describe('dev-seed-catalog', () => {
   it('emits an upsert into both tables a manifest entry needs', () => {
     const sql = buildSeedSql({ catalogVersion: 7, entries: [entry] }, { now: 1_700_000_000 });
-    expect(sql).toMatch(/INSERT INTO catalog \(object_key, status, size, last_modified, first_seen, frame_count, gop_count, moderated, catalog_version, created_at, short_id\)/);
+    expect(sql).toMatch(/INSERT INTO catalog \(object_key, status, size, last_modified, first_seen, frame_count, gop_count, moderated, catalog_version, created_at, short_id, media_type\)/);
     expect(sql).toMatch(/INSERT INTO catalog_meta \(object_key, id, title,/);
     expect(sql).toMatch(/ON CONFLICT\(object_key\) DO UPDATE SET/);
     // The counts and the editorial fields must carry through.
@@ -44,6 +44,20 @@ describe('dev-seed-catalog', () => {
     expect(sql).toContain("'andropolis-333c'");
     expect(sql).toContain(`'${JSON.stringify(entry.groups)}'`);
     expect(sql).toContain("'2009-07-15'");
+    expect(sql).toContain("'zmbc'");
+  });
+
+  it('mirrors an AV1 .mkv with its media type', () => {
+    const av1 = {
+      url: 'lowres-stream/rendition.mkv',
+      title: 'Rendition',
+      mediaType: 'av1_mkv',
+      thumbnail: 'lowres-stream/rendition-thumbgrid.avif',
+    };
+    const sql = buildSeedSql({ entries: [av1] });
+    expect(sql).toContain("'lowres-stream/rendition.mkv'");
+    expect(sql).toContain("'av1_mkv'");
+    expect(sql).toMatch(/media_type = excluded\.media_type/);
   });
 
   it('writes the status the catalog_public view requires', () => {
@@ -71,9 +85,9 @@ describe('dev-seed-catalog', () => {
     expect(sql).toMatch(/DELETE FROM catalog WHERE object_key NOT IN \(''\)/);
   });
 
-  it('rejects entries that are not .zmbc object keys', () => {
+  it('rejects entries that are not .zmbc/.mkv object keys', () => {
     expect(() => buildSeedSql({ entries: [{ url: 'lowres-stream/a.png', title: 'A' }] }))
-      .toThrow(/not a \.zmbc object key/);
+      .toThrow(/not a \.zmbc\/\.mkv object key/);
     expect(() => buildSeedSql({ entries: [{ title: 'no url' }] }))
       .toThrow(/missing the required/);
   });

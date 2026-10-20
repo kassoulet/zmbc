@@ -120,7 +120,7 @@ export function buildSeedSql(manifest, { prune = true, now = Math.floor(Date.now
       throw new Error("manifest entry is missing the required 'url' and 'title' fields");
     }
     const key = objectKeyOf(entry.url);
-    if (!key.endsWith('.zmbc')) throw new Error(`not a .zmbc object key: ${key}`);
+    if (!/\.(?:zmbc|mkv)$/i.test(key)) throw new Error(`not a .zmbc/.mkv object key: ${key}`);
     const shortId = shortIdFor(key, taken);
     taken.add(shortId);
     keys.push(key);
@@ -139,6 +139,7 @@ export function buildSeedSql(manifest, { prune = true, now = Math.floor(Date.now
         sql(version),
         uploaded,
         sql(shortId),
+        sql(entry.mediaType === 'av1_mkv' ? 'av1_mkv' : 'zmbc'),
       ].join(', ')})`,
     );
     metaRows.push(
@@ -174,7 +175,7 @@ export function buildSeedSql(manifest, { prune = true, now = Math.floor(Date.now
   const statements = [];
   if (catalogRows.length) {
     statements.push(
-      `INSERT INTO catalog (object_key, status, size, last_modified, first_seen, frame_count, gop_count, moderated, catalog_version, created_at, short_id)\nVALUES\n  ${catalogRows.join(',\n  ')}\nON CONFLICT(object_key) DO UPDATE SET\n  status = excluded.status,\n  size = excluded.size,\n  last_modified = excluded.last_modified,\n  frame_count = excluded.frame_count,\n  gop_count = excluded.gop_count,\n  moderated = excluded.moderated,\n  catalog_version = excluded.catalog_version,\n  short_id = excluded.short_id;`,
+      `INSERT INTO catalog (object_key, status, size, last_modified, first_seen, frame_count, gop_count, moderated, catalog_version, created_at, short_id, media_type)\nVALUES\n  ${catalogRows.join(',\n  ')}\nON CONFLICT(object_key) DO UPDATE SET\n  status = excluded.status,\n  size = excluded.size,\n  last_modified = excluded.last_modified,\n  frame_count = excluded.frame_count,\n  gop_count = excluded.gop_count,\n  moderated = excluded.moderated,\n  catalog_version = excluded.catalog_version,\n  short_id = excluded.short_id,\n  media_type = excluded.media_type;`,
     );
     statements.push(
       `INSERT INTO catalog_meta (object_key, id, title, description, tags, group_name, groups, pouet_id, platform, platforms, type, release_date, release_party, compo, ranked, rank_status, popularity, featured, visibility, uploader, thumbnail_gop, thumbnail_keyframe, thumbnail, catalog_version)\nVALUES\n  ${metaRows.join(',\n  ')}\nON CONFLICT(object_key) DO UPDATE SET\n  id = excluded.id,\n  title = excluded.title,\n  description = excluded.description,\n  tags = excluded.tags,\n  group_name = excluded.group_name,\n  groups = excluded.groups,\n  pouet_id = excluded.pouet_id,\n  platform = excluded.platform,\n  platforms = excluded.platforms,\n  type = excluded.type,\n  release_date = excluded.release_date,\n  release_party = excluded.release_party,\n  compo = excluded.compo,\n  ranked = excluded.ranked,\n  rank_status = excluded.rank_status,\n  popularity = excluded.popularity,\n  featured = excluded.featured,\n  visibility = excluded.visibility,\n  uploader = excluded.uploader,\n  thumbnail_gop = excluded.thumbnail_gop,\n  thumbnail_keyframe = excluded.thumbnail_keyframe,\n  thumbnail = excluded.thumbnail,\n  catalog_version = excluded.catalog_version;`,

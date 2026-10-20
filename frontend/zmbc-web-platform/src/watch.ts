@@ -88,8 +88,23 @@ function formatTimeParam(seconds: number): string {
   return `${m}:${String(s).padStart(2, "0")}`;
 }
 
+/** True for an AV1 Matroska rendition: the `.zmbc` watch UI cannot open one,
+ *  the AV1 view can. Catalogued renditions keep their `.mkv` key. */
+const MKV_URL = /\.mkv(?:[?#]|$)/i;
+
+/** Mount the AV1 view in place of the `.zmbc` watch UI. */
+async function renderAv1InWatch(
+  container: HTMLElement,
+  url: string,
+  isCurrent: () => boolean,
+): Promise<void> {
+  const { renderAv1Player } = await import("./av1-player");
+  if (!isCurrent()) return;
+  renderAv1Player(container, url);
+}
+
 /** Resolve a short ID via the Worker API and render the watch page. */
-async function resolveShortIdAndRender(container: HTMLElement, shortId: string, query?: URLSearchParams | null): Promise<void> {
+async function resolveShortIdAndRender(container: HTMLElement, shortId: string, query?: URLSearchParams | null, isCurrent: () => boolean = () => true): Promise<void> {
   try {
     const api = apiBase();
     if (!api) throw new Error('Worker API not configured (ZMBC_API_BASE_URL)');
@@ -107,6 +122,12 @@ async function resolveShortIdAndRender(container: HTMLElement, shortId: string, 
     const normalizedUrl = data.url.replace(/([^:])\/+/g, "$1/").replace(/\/$/, "");
     if (!/^https?:\/\//i.test(normalizedUrl) && !/^\/?lowres-stream\//.test(normalizedUrl)) {
       throw new Error(`Resolve returned an unexpected URL shape: ${data.url}`);
+    }
+
+    // An AV1 rendition is not a `.zmbc`; mount the view that can play it.
+    if (MKV_URL.test(normalizedUrl)) {
+      await renderAv1InWatch(container, normalizedUrl, isCurrent);
+      return;
     }
 
     // Now render with the resolved URL, preserving the t= param if present
@@ -350,12 +371,18 @@ function toggleWatchFullscreen(): void {
   }
 }
 
-export function renderWatch(container: HTMLElement, url: string, query?: URLSearchParams): void {
+export function renderWatch(container: HTMLElement, url: string, query?: URLSearchParams, isCurrent: () => boolean = () => true): void {
   // Handle short ID (v=XXXX) — resolve to full URL first
   const shortId = query?.get("v");
   if (shortId) {
     // Resolve short ID asynchronously, then render
-    resolveShortIdAndRender(container, shortId, query);
+    resolveShortIdAndRender(container, shortId, query, isCurrent);
+    return;
+  }
+
+  // A direct `.mkv` URL is an AV1 rendition, not a `.zmbc`.
+  if (MKV_URL.test(url)) {
+    void renderAv1InWatch(container, url, isCurrent);
     return;
   }
 

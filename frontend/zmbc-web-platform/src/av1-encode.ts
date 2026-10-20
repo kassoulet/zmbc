@@ -20,11 +20,11 @@
  * browser today, so `av1EncodeSupported()` gates the feature and the page
  * keeps its `.zmbc` path everywhere else.
  *
- * Quality is chosen to fit the budget, not to a fixed CRF: the over-budget
- * rendition is a delivery copy that has to be servable, so the video bitrate
- * is `budgetBits / duration − audioBitrate` clamped to a sane range. The
- * result stays under the budget unless the clip is so short that the clamp
- * floors it.
+ * Quality is constant-quantizer, not bitrate: every frame asks for
+ * `AV1_QUANTIZER` (8), and the encoder is free to spend whatever the content
+ * needs. The budget only decides *when* this rendition is used. 4:4:4 High
+ * profile keeps single-pixel chroma; WebCodecs exposes no 10-bit AV1 encode
+ * in Chrome, so 8-bit 4:4:4 is the highest-fidelity portable mode here.
  */
 import {
   buildAv1CodecPrivate,
@@ -49,6 +49,13 @@ export const AV1_OPUS_BITRATE_KBPS = 128;
 /** One keyframe every two seconds: short enough for cheap seeking, long
  *  enough that the Cues index stays small. */
 export const AV1_KEYFRAME_INTERVAL_SECS = 2;
+
+/**
+ * Per-frame AV1 quantizer (0–255, lower is better). 8 is the delivery
+ * setting: visually indistinguishable from 0 on these captures at a fraction
+ * of the size.
+ */
+export const AV1_QUANTIZER = 8;
 
 /**
  * Frames per AV1 keyframe for a framerate — the `keyframeEvery` the encode
@@ -82,10 +89,6 @@ export function av1GopCount(
   if (!Number.isFinite(frameCount) || frameCount <= 0) return 0;
   return Math.ceil(frameCount / av1KeyframeEvery(fpsNum, fpsDen, keyframeIntervalSecs));
 }
-
-/** Below this the picture falls apart; above it the budget cannot be met anyway. */
-const MIN_VIDEO_BITRATE = 150_000;
-const MAX_VIDEO_BITRATE = 12_000_000;
 
 /** One decoded AVI frame plus the PCM that belongs to its timeline span. */
 export interface Av1Frame {
@@ -133,8 +136,8 @@ export interface Av1MkvResult {
   width: number;
   height: number;
   durationMs: number;
-  /** The video bitrate actually requested from the encoder. */
-  videoBitrate: number;
+  /** The per-frame AV1 quantizer requested from the encoder. */
+  quantizer: number;
   /** `true` when the audio track was written. */
   hasAudio: boolean;
 }
@@ -156,10 +159,19 @@ export async function av1EncodeSupported(env?: Partial<Av1CodecEnv>): Promise<bo
       codec: av1CodecForSize(320, 240),
       width: 320,
       height: 240,
-      bitrate: 500_000,
       framerate: 30,
+      latencyMode: "quality",
+      bitrateMode: "quantizer",
     });
     if (video?.supported !== true) return false;
+    // The encoder must also accept the 4:4:4 frames the pipeline feeds it.
+    const probe = new e.VideoFrame(new Uint8Array(320 * 240 * 3), {
+      format: "I444",
+      codedWidth: 320,
+      codedHeight: 240,
+      timestamp: 0,
+    });
+    probe.close?.();
     const audio = await e.AudioEncoder.isConfigSupported({
       codec: "opus",
       sampleRate: OPUS_SAMPLE_RATE,
@@ -173,7 +185,7 @@ export async function av1EncodeSupported(env?: Partial<Av1CodecEnv>): Promise<bo
 }
 
 /**
- * The AV1 level a rendition of this size is allowed to use.
+ * The AV1 High-profile (4:4:4) codec string for a rendition of this size.
  *
  * Levels bound sample rate and picture size; a level under the stream's is a
  * configuration a decoder may refuse, so this rounds up. The muxed `av1C`
@@ -187,85 +199,30 @@ export function av1CodecForSize(width: number, height: number): string {
   else if (pixels <= 640 * 480) level = 5; // 3.1
   else if (pixels <= 1280 * 720) level = 8; // 4.0
   else if (pixels <= 1920 * 1080) level = 9; // 4.1
-  return `av01.0.${String(level).padStart(2, "0")}M.08`;
+  // Profile 1 (High) is 4:4:4. Pixel art keeps single-pixel chroma instead
+  // of having it averaged away by 4:2:0.
+  return `av01.1.${String(level).padStart(2, "0")}M.08`;
 }
 
 /**
- * Split the byte budget into a video bitrate for `durationSecs`.
- *
- * Audio takes its fixed Opus bitrate first; the rest is the video's. The
- * clamp matters at both ends: a long clip gets the floor (and will overshoot
- * the budget, reported by the caller), a very short one does not get an
- * absurd bitrate.
- */
-export function planAv1Budget(
-  budgetBytes: number,
-  durationSecs: number,
-  opusBitrateKbps = AV1_OPUS_BITRATE_KBPS,
-): { videoBitrate: number; audioBitrate: number; fits: boolean } {
-  const audioBitrate = clampOpusBitrateKbps(opusBitrateKbps) * 1000;
-  const seconds = Math.max(durationSecs, 0.001);
-  const target = (budgetBytes * 8) / seconds - audioBitrate;
-  const videoBitrate = Math.round(
-    Math.min(MAX_VIDEO_BITRATE, Math.max(MIN_VIDEO_BITRATE, target)),
-  );
-  return { videoBitrate, audioBitrate, fits: target >= MIN_VIDEO_BITRATE };
-}
-
-/**
- * RGBA → planar I420 (BT.601 limited range, 4:2:0), the format an AV1
+ * RGBA → planar I444 (BT.601 limited range, 4:4:4), the format the AV1
  * encoder is configured for.
  *
  * WebCodecs can take an RGBA `VideoFrame`, but what the encoder does with it
- * is implementation-defined; feeding I420 keeps the muxed `av1C`'s chroma
- * flags (4:2:0, 8-bit) true by construction. Odd dimensions are padded by the
- * caller, so the chroma planes are exactly `ceil(w/2) × ceil(h/2)`.
+ * is implementation-defined; feeding I444 keeps the muxed `av1C`'s chroma
+ * flags (4:4:4, 8-bit) true by construction.
  */
-export function rgbaToI420(rgba: Uint8Array, width: number, height: number): Uint8Array {
-  const ySize = width * height;
-  const chromaWidth = (width + 1) >> 1;
-  const chromaHeight = (height + 1) >> 1;
-  const out = new Uint8Array(ySize + 2 * chromaWidth * chromaHeight);
-  const uPlane = ySize;
-  const vPlane = ySize + chromaWidth * chromaHeight;
-
-  for (let y = 0; y < height; y++) {
-    for (let x = 0; x < width; x++) {
-      const at = (y * width + x) * 4;
-      const r = rgba[at];
-      const g = rgba[at + 1];
-      const b = rgba[at + 2];
-      out[y * width + x] = ((66 * r + 129 * g + 25 * b + 128) >> 8) + 16;
-    }
-  }
-  for (let cy = 0; cy < chromaHeight; cy++) {
-    for (let cx = 0; cx < chromaWidth; cx++) {
-      // Average the 2×2 luma block's chroma; a 1-pixel edge row/column is
-      // sampled from its single available pixel.
-      let r = 0;
-      let g = 0;
-      let b = 0;
-      let n = 0;
-      for (let dy = 0; dy < 2; dy++) {
-        const sy = cy * 2 + dy;
-        if (sy >= height) continue;
-        for (let dx = 0; dx < 2; dx++) {
-          const sx = cx * 2 + dx;
-          if (sx >= width) continue;
-          const at = (sy * width + sx) * 4;
-          r += rgba[at];
-          g += rgba[at + 1];
-          b += rgba[at + 2];
-          n++;
-        }
-      }
-      r = Math.round(r / n);
-      g = Math.round(g / n);
-      b = Math.round(b / n);
-      const index = cy * chromaWidth + cx;
-      out[uPlane + index] = ((-38 * r - 74 * g + 112 * b + 128) >> 8) + 128;
-      out[vPlane + index] = ((112 * r - 94 * g - 18 * b + 128) >> 8) + 128;
-    }
+export function rgbaToI444(rgba: Uint8Array, width: number, height: number): Uint8Array {
+  const planeSize = width * height;
+  const out = new Uint8Array(planeSize * 3);
+  for (let i = 0; i < planeSize; i++) {
+    const at = i * 4;
+    const r = rgba[at];
+    const g = rgba[at + 1];
+    const b = rgba[at + 2];
+    out[i] = ((66 * r + 129 * g + 25 * b + 128) >> 8) + 16;
+    out[planeSize + i] = ((-38 * r - 74 * g + 112 * b + 128) >> 8) + 128;
+    out[planeSize * 2 + i] = ((112 * r - 94 * g - 18 * b + 128) >> 8) + 128;
   }
   return out;
 }
@@ -274,15 +231,13 @@ export interface EncodeAv1Options {
   source: Av1FrameSource;
   /** Frame count from `probe_avi_details`; drives duration and progress. */
   frameCount: number;
-  /** Byte budget the rendition should fit (see `planAv1Budget`). */
-  budgetBytes: number;
   opusBitrateKbps?: number;
   keyframeIntervalSecs?: number;
   onProgress?: (progress: Av1EncodeProgress) => void;
   /**
    * Called for each encoded keyframe, in order, with its 0-based ordinal and
-   * its source-resolution RGBA (before any coded-size padding). Drives the
-   * AV1 thumbgrid capture so the grid needs no second pass/decode. Keyframe
+   * source-resolution RGBA. Drives the AV1 thumbgrid capture so the grid needs
+   * no second pass/decode. Keyframe
    * ordinals are `frameIndex / keyframeEvery`, matching `av1GopCount`.
    */
   onKeyframe?: (gopIndex: number, rgba: Uint8Array, width: number, height: number) => void;
@@ -293,7 +248,7 @@ export interface EncodeAv1Options {
  * Encode the whole source into an AV1 + Opus Matroska.
  *
  * Video and audio are encoded independently and muxed at the end. That costs
- * the memory of the coded chunks (bounded by the budget) and buys something
+ * the memory of the coded chunks and buys something
  * worth more: cluster layout is decided from complete timestamp-sorted data,
  * so an Opus packet that starts before a keyframe still lands in the right
  * cluster instead of racing the video encode's progress.
@@ -301,14 +256,11 @@ export interface EncodeAv1Options {
 export async function encodeAv1Mkv(options: EncodeAv1Options): Promise<Av1MkvResult> {
   const env = codecEnv(options.env);
   const source = options.source;
-  // 4:2:0 needs even coded dimensions; pad rather than refuse a 319-pixel-wide
-  // capture, and let the muxer report the coded size (the picture's right/bottom
-  // edge is the only thing affected, by one pixel).
-  const width = source.width + (source.width & 1);
-  const height = source.height + (source.height & 1);
-  // Refuse nonsense metadata explicitly: `Math.max(1, undefined)` is NaN, and
-  // a NaN bitrate is rejected by WebCodecs with a message about unsigned long
-  // long that tells nobody what actually went wrong.
+  // 4:4:4 has no chroma subsampling, so odd dimensions need no padding.
+  const width = source.width;
+  const height = source.height;
+  // Refuse nonsense metadata explicitly rather than letting the config fail
+  // with a message that tells nobody what actually went wrong.
   if (!Number.isFinite(source.fpsNum) || source.fpsNum <= 0 || !Number.isFinite(source.fpsDen) || source.fpsDen <= 0) {
     throw new Error(`invalid AVI framerate from the frame source: ${source.fpsNum}/${source.fpsDen}`);
   }
@@ -318,14 +270,11 @@ export async function encodeAv1Mkv(options: EncodeAv1Options): Promise<Av1MkvRes
   const fpsNum = source.fpsNum;
   const fpsDen = source.fpsDen;
   const frameDurationUs = (1e6 * fpsDen) / fpsNum;
-  const durationSecs = (options.frameCount * fpsDen) / fpsNum;
   const durationUs = options.frameCount * frameDurationUs;
 
-  const { videoBitrate, audioBitrate } = planAv1Budget(
-    options.budgetBytes,
-    durationSecs,
-    options.opusBitrateKbps,
-  );
+  const audioBitrate = clampOpusBitrateKbps(
+    options.opusBitrateKbps ?? AV1_OPUS_BITRATE_KBPS,
+  ) * 1000;
   const keyframeEvery = av1KeyframeEvery(fpsNum, fpsDen, options.keyframeIntervalSecs);
 
   if (!env.VideoEncoder || !env.VideoFrame || !env.AudioEncoder || !env.AudioData) {
@@ -354,9 +303,9 @@ export async function encodeAv1Mkv(options: EncodeAv1Options): Promise<Av1MkvRes
     codec: av1CodecForSize(width, height),
     width,
     height,
-    bitrate: videoBitrate,
     framerate: fpsNum / fpsDen,
     latencyMode: "quality" as const,
+    bitrateMode: "quantizer" as const,
   };
   try {
     const support = await env.VideoEncoder.isConfigSupported(config);
@@ -418,24 +367,23 @@ export async function encodeAv1Mkv(options: EncodeAv1Options): Promise<Av1MkvRes
       const frameIndex = frame.index ?? index;
       index++;
 
-      // Video: pad the RGBA rows/columns up to the coded size, then I420.
-      const rgba = width === source.width && height === source.height
-        ? frame.rgba
-        : padRgba(frame.rgba, source.width, source.height, width, height);
-      const i420 = rgbaToI420(rgba, width, height);
-      const videoFrame = new env.VideoFrame(i420, {
-        format: "I420",
+      const i444 = rgbaToI444(frame.rgba, width, height);
+      const videoFrame = new env.VideoFrame(i444, {
+        format: "I444",
         codedWidth: width,
         codedHeight: height,
         timestamp: Math.round(frame.ptsUs),
         duration: Math.round(frameDurationUs),
       });
       const isKeyframe = frameIndex % keyframeEvery === 0;
-      videoEncoder.encode(videoFrame, { keyFrame: isKeyframe });
+      videoEncoder.encode(videoFrame, {
+        keyFrame: isKeyframe,
+        av1: { quantizer: AV1_QUANTIZER },
+      });
       videoFrame.close();
 
-      // Hand the keyframe to the thumbgrid capture (source-resolution RGBA,
-      // before padding) — the grid is built from these, not a second pass.
+      // Hand the keyframe to the thumbgrid capture — the grid is built from
+      // the source RGBA, not a second pass.
       if (isKeyframe && options.onKeyframe) {
         options.onKeyframe(
           Math.floor(frameIndex / keyframeEvery),
@@ -531,7 +479,7 @@ export async function encodeAv1Mkv(options: EncodeAv1Options): Promise<Av1MkvRes
     width,
     height,
     durationMs: Math.max(durationUs, 0) / 1000,
-    videoBitrate,
+    quantizer: AV1_QUANTIZER,
     hasAudio: hasAudio && audioSamples > 0,
   };
 }
@@ -555,30 +503,6 @@ function toInt16(bytes: Uint8Array): Int16Array {
   const copy = new Uint8Array(bytes.length - (bytes.length % 2));
   copy.set(bytes.subarray(0, copy.length));
   return new Int16Array(copy.buffer);
-}
-
-/** Grow `rgba` from `w×h` to `toW×toH`, replicating the last row/column. */
-function padRgba(
-  rgba: Uint8Array,
-  width: number,
-  height: number,
-  toWidth: number,
-  toHeight: number,
-): Uint8Array {
-  const out = new Uint8Array(toWidth * toHeight * 4);
-  for (let y = 0; y < toHeight; y++) {
-    const sy = Math.min(y, height - 1);
-    for (let x = 0; x < toWidth; x++) {
-      const sx = Math.min(x, width - 1);
-      const from = (sy * width + sx) * 4;
-      const to = (y * toWidth + x) * 4;
-      out[to] = rgba[from];
-      out[to + 1] = rgba[from + 1];
-      out[to + 2] = rgba[from + 2];
-      out[to + 3] = rgba[from + 3];
-    }
-  }
-  return out;
 }
 
 function message(error: unknown): string {

@@ -127,9 +127,9 @@ except ValueError:
 # ── Object policy ────────────────────────────────────────────────────────────
 # The upload token ships in the public JS bundle (the upload page is
 # anonymous), so the token alone must not be enough to damage the catalog.
-# The relay therefore writes only these three kinds of object, sets their
-# headers itself, never overwrites a video, and requires a per-upload grant
-# (below) to replace a thumbgrid. `manifest.json`, `.html` or any other
+# The relay therefore writes only these kinds of object, sets their headers
+# itself, never overwrites a video, and requires a per-upload grant (below)
+# to replace a thumbgrid or poster. `manifest.json`, `.html` or any other
 # name is refused: a client-chosen key + Content-Type used to let a token
 # holder replace the public catalog or plant `text/html` on the site origin
 # (media is proxied same-origin).
@@ -141,11 +141,13 @@ _OBJECT_KINDS: tuple[tuple[str, str, str, str, int], ...] = (
      "public, max-age=31536000, immutable", MAX_UPLOAD_BYTES),
     # AV1 renditions: a Matroska file carrying AV1 video + Opus audio, for
     # captures too large or too noisy for the lossless `.zmbc` budget.
-    # Phase A stores them, validated, without cataloguing them (no META,
-    # no thumbgrid, no manifest entry) — see `upload_file`.
+    # Catalogued like a `.zmbc` once it has a grid: the uploader may stage the
+    # in-pass grid/poster, otherwise the relay renders the grid server-side.
     (".mkv", "mkv", "video/x-matroska",
      "public, max-age=31536000, immutable", MAX_UPLOAD_BYTES),
     ("-thumbgrid.avif", "thumbgrid", "image/avif",
+     "public, max-age=31536000, immutable", 32 * 1024 * 1024),
+    (".thumb.avif", "poster", "image/avif",
      "public, max-age=31536000, immutable", 32 * 1024 * 1024),
     (".meta.json", "meta", "application/json",
      "public, max-age=86400, stale-while-revalidate=3600", 256 * 1024),
@@ -155,7 +157,7 @@ _OBJECT_KINDS: tuple[tuple[str, str, str, str, int], ...] = (
 # Content-Length before the body is read.
 _FORM_OVERHEAD_BYTES = 64 * 1024
 
-# Lifetime of the grant a `.zmbc` upload returns for its own sidecars.
+# Lifetime of the grant a video upload returns for its own sidecars.
 GRANT_TTL_S = 3600
 
 # ── Server-side upload validation + thumbnails ─────────────────────────────
@@ -385,12 +387,12 @@ def validate_container(path: str) -> tuple[bool, str]:
 
 
 def generate_thumbgrid(src_path: str) -> bytes | None:
-    """Render the per-GOP keyframe grid for the validated temp `.zmbc`.
+    """Render the per-GOP keyframe grid for the validated temp video.
 
-    Runs ``zmbc-inspect thumbgrid`` on the given temp file (reused from
-    validation — the body is never written to disk twice) and returns the
-    AVIF grid bytes (8 columns × N rows of 160×120 cells, every GOP
-    rendered — no layout.json sidecar). Best-effort: returns ``None``
+    Runs ``zmbc-inspect thumbgrid`` (both containers) on the given temp file
+    (reused from validation — the body is never written to disk twice) and
+    returns the AVIF grid bytes (8 columns × N rows of 160×120 cells, every
+    GOP rendered — no layout.json sidecar). Best-effort: returns ``None``
     (with a logged error) on any failure — the caller has already
     validated the file, so thumbnails are supplementary and must never
     block the upload.
@@ -997,32 +999,43 @@ def _object_kind(key: str) -> tuple[str, str, str, int]:
     raise HTTPException(
         status_code=400,
         detail=(
-            "only <name>.zmbc, <name>.mkv, <name>-thumbgrid.avif and "
-            "<name>.meta.json can be uploaded"
+            "only <name>.zmbc, <name>.mkv, <name>-thumbgrid.avif, "
+            "<name>.thumb.avif and <name>.meta.json can be uploaded"
         ),
     )
 
 
-def _zmbc_key_for(key: str, kind: str) -> str:
-    """The `.zmbc` key a sidecar belongs to (the key itself for a video)."""
-    if kind == "thumbgrid":
-        return key[: -len("-thumbgrid.avif")] + ".zmbc"
-    if kind == "meta":
-        return key[: -len(".meta.json")] + ".zmbc"
-    return key
+_SIDECAR_SUFFIX = {
+    "thumbgrid": "-thumbgrid.avif",
+    "poster": ".thumb.avif",
+}
 
 
-def _make_grant(zmbc_key: str, now: float | None = None) -> str:
-    """HMAC grant for the sidecars of a `.zmbc` this relay just stored:
+def _video_keys_for(key: str, kind: str) -> tuple[str, ...]:
+    """Video keys a sidecar belongs to (the key itself for a video).
+
+    A grid/poster is derived from the stem, so it may belong to either a
+    `.zmbc` or an AV1 `.mkv` rendition of the same capture. Both are valid
+    grant targets; the caller accepts any one of them.
+    """
+    suffix = _SIDECAR_SUFFIX.get(kind)
+    if suffix is None:
+        return (key,)
+    stem = key[: -len(suffix)]
+    return (f"{stem}.zmbc", f"{stem}.mkv")
+
+
+def _make_grant(video_key: str, now: float | None = None) -> str:
+    """HMAC grant for the sidecars of a video this relay just stored:
     `<expiry>.<hex mac>`, keyed on the relay token (server-side secret —
     the grant cannot be forged from the public bundle, only obtained by
     uploading a NEW video)."""
     exp = int((now if now is not None else time.time()) + GRANT_TTL_S)
-    mac = hmac.new(PRESIGN_API_TOKEN.encode(), f"{zmbc_key}\n{exp}".encode(), hashlib.sha256)
+    mac = hmac.new(PRESIGN_API_TOKEN.encode(), f"{video_key}\n{exp}".encode(), hashlib.sha256)
     return f"{exp}.{mac.hexdigest()}"
 
 
-def _grant_valid(zmbc_key: str, grant: str, now: float | None = None) -> bool:
+def _grant_valid(video_key: str, grant: str, now: float | None = None) -> bool:
     try:
         exp_s, mac = grant.split(".", 1)
         exp = int(exp_s)
@@ -1030,7 +1043,7 @@ def _grant_valid(zmbc_key: str, grant: str, now: float | None = None) -> bool:
         return False
     if exp < (now if now is not None else time.time()):
         return False
-    want = hmac.new(PRESIGN_API_TOKEN.encode(), f"{zmbc_key}\n{exp}".encode(), hashlib.sha256)
+    want = hmac.new(PRESIGN_API_TOKEN.encode(), f"{video_key}\n{exp}".encode(), hashlib.sha256)
     return hmac.compare_digest(mac, want.hexdigest())
 
 
@@ -1136,16 +1149,15 @@ async def upload_file(
             detail=f"{kind} upload exceeds {max_bytes} bytes",
         )
 
-    # Never overwrite a video; replacing a thumbgrid needs this stem's grant.
-    zmbc_key = _zmbc_key_for(key, kind)
+    # Never overwrite a video; replacing a grid/poster needs this stem's grant.
     if is_video:
         if await asyncio.to_thread(_object_exists, client, key):
             raise HTTPException(status_code=409, detail="a video with this name already exists")
-    elif kind == "thumbgrid":
-        if not _grant_valid(zmbc_key, grant):
+    elif kind in _SIDECAR_SUFFIX:
+        if not any(_grant_valid(video_key, grant) for video_key in _video_keys_for(key, kind)):
             raise HTTPException(
                 status_code=403,
-                detail="thumbgrid uploads need the grant returned by the video upload",
+                detail=f"{kind} uploads need the grant returned by the video upload",
             )
 
     # `.zmbc` payloads are spooled to disk and never held in memory: they are the
@@ -1331,15 +1343,16 @@ async def upload_file(
         # key follows the CLI naming: `<stem>-thumbgrid.avif` (fixed
         # 8-col geometry, no layout.json).
         #
-        # `.zmbc` only: an `.mkv` rendition is uncatalogued in phase A, and a
-        # grid nothing references would just be a public object to clean up.
-        if GENERATE_THUMBGRID and VALIDATE_UPLOADS and is_zmbc:
-            # tmp_path is guaranteed set here: every `.zmbc` upload is
-            # spooled to it, independently of this block's gate.
+        # Both formats: a browser-produced `.mkv` normally stages its in-pass
+        # grid, but a direct upload has none. The grid is the signal that
+        # catalog-sync lists the rendition, so render it when it is missing.
+        if GENERATE_THUMBGRID and VALIDATE_UPLOADS:
+            # tmp_path is guaranteed set here: every video upload is spooled
+            # to it, independently of this block's gate.
             assert tmp_path is not None
             avif_bytes = await asyncio.to_thread(generate_thumbgrid, tmp_path)
             if avif_bytes is not None:
-                stem = key[: -len(".zmbc")]
+                stem = key.rsplit(".", 1)[0]
                 thumb_key = f"{stem}-thumbgrid.avif"
                 try:
                     await asyncio.to_thread(
@@ -1356,8 +1369,8 @@ async def upload_file(
                               thumb_key, exc)
 
         # ── Update manifest.json so the web player sees the new video ──
-        # `.zmbc` only: an `.mkv` must not appear in the catalogue until it
-        # can play (phase B), so it gets no manifest entry and no grant.
+        # `.zmbc` only: an AV1 `.mkv` has no ZMBC header to read the counts
+        # from; catalog-sync adds it to the manifest on its next poll.
         if UPLOAD_MANIFEST and is_zmbc:
             # Read just the header off the spooled file. `body` is empty for a
             # `.zmbc` now that the payload is streamed to disk instead of held
@@ -1378,8 +1391,8 @@ async def upload_file(
 
     log.info("S3 upload complete: key=%s size=%.1f KB", key, size / 1024)
     result: dict = {"status": "ok", "key": key, "size": size}
-    if is_zmbc:
-        # Lets the uploader replace this video's thumbgrid (client render).
+    if is_video:
+        # Lets the uploader stage/replace this video's grid and poster.
         result["grant"] = _make_grant(key)
     return result
 

@@ -27,7 +27,10 @@ import {
   type MkvHeader,
   type MkvSample,
 } from "zmbc-web-player-shared/mkv-demux";
-import { parseAv1CodecPrivate } from "zmbc-web-player-shared/av1-codec";
+import {
+  av1CodecString,
+  parseAv1CodecPrivate,
+} from "zmbc-web-player-shared/av1-codec";
 
 const AVI = readFileSync(fileURLToPath(new URL("./fixtures/zmbv-pcm.avi", import.meta.url)));
 
@@ -186,8 +189,13 @@ test("an over-budget AVI becomes an AV1 + Opus MKV and uploads", async ({ page }
   expect(Math.round(header.durationNs! / 1e6)).toBe(2000);
 
   // Real codec describes: an av1C record from the encoded sequence header and
-  // an OpusHead with the encoder's lookahead.
-  expect(parseAv1CodecPrivate(header.video!.codecPrivate)).not.toBeNull();
+  // an OpusHead with the encoder's lookahead. The webapp asks for 4:4:4, so the
+  // record must describe High profile with no chroma subsampling.
+  const av1 = parseAv1CodecPrivate(header.video!.codecPrivate);
+  expect(av1).not.toBeNull();
+  expect(av1!.profile).toBe(1);
+  expect(av1!.bitDepth).toBe(8);
+  expect(header.video!.codecPrivate[2] & 0x18).toBe(0); // chroma_subsampling_x/y
   const opus = parseOpusHead(header.audio!.codecPrivate);
   expect(opus?.channels).toBe(2);
   expect(opus?.inputSampleRate).toBe(48_000);
@@ -205,4 +213,35 @@ test("an over-budget AVI becomes an AV1 + Opus MKV and uploads", async ({ page }
 
   // A seek index, which is the whole reason the player can jump cheaply.
   expect(header.cuesOffset).not.toBeNull();
+
+  // The first keyframe must decode standalone: Matroska AV1 is in-band, and the
+  // player configures `VideoDecoder` without a `description`. Profile 1 /
+  // 4:4:4 is the new part, so a decode failure here is a real regression.
+  const decoded = await page.evaluate(
+    async ({ codec, data }) => {
+      const config: VideoDecoderConfig = { codec, codedWidth: 320, codedHeight: 240 };
+      const support = await VideoDecoder.isConfigSupported(config);
+      if (!support.supported) return "unsupported";
+      let frameInfo: { width: number; height: number } | null = null;
+      let error: string | null = null;
+      const decoder = new VideoDecoder({
+        output: (frame) => {
+          frameInfo ??= { width: frame.codedWidth, height: frame.codedHeight };
+          frame.close();
+        },
+        error: (e) => {
+          error = String(e);
+        },
+      });
+      decoder.configure(config);
+      decoder.decode(
+        new EncodedVideoChunk({ type: "key", timestamp: 0, data: new Uint8Array(data) }),
+      );
+      await decoder.flush();
+      decoder.close();
+      return error ? `error: ${error}` : frameInfo;
+    },
+    { codec: av1CodecString(av1!), data: Array.from(video[0].data) },
+  );
+  expect(decoded).toEqual({ width: 320, height: 240 });
 });

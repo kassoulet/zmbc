@@ -16,12 +16,12 @@ import { fileURLToPath } from "node:url";
 import { CLUSTER_ID, parseCluster, parseMkvHeader, scanElement, type MkvHeader, type MkvSample } from "zmbc-web-player-shared/mkv-demux";
 import { parseAv1CodecPrivate, parseAv1Obus } from "zmbc-web-player-shared/av1-codec";
 import {
+  AV1_QUANTIZER,
   av1CodecForSize,
   av1EncodeSupported,
   Av1UnsupportedError,
   encodeAv1Mkv,
-  planAv1Budget,
-  rgbaToI420,
+  rgbaToI444,
 } from "../src/av1-encode";
 
 const FIXTURE = fileURLToPath(new URL("../../../testdata/av1/av1-opus.mkv", import.meta.url));
@@ -44,7 +44,10 @@ function realKeyframe(): Uint8Array {
 
 class FakeVideoEncoder {
   static configs: any[] = [];
+  static probes: any[] = [];
+  static encodes: any[] = [];
   static async isConfigSupported(config: any) {
+    FakeVideoEncoder.probes.push(config);
     return { supported: String(config.codec).startsWith("av01") };
   }
   encodeQueueSize = 0;
@@ -58,7 +61,8 @@ class FakeVideoEncoder {
     this.config = config;
     FakeVideoEncoder.configs.push(config);
   }
-  encode(_frame: any, opts?: { keyFrame?: boolean }) {
+  encode(frame: any, opts?: any) {
+    FakeVideoEncoder.encodes.push({ opts, frame: frame.init });
     const keyframe = opts?.keyFrame === true;
     const data = keyframe ? this.key : new Uint8Array([0x32, 0x01, 0x00, 0x00]);
     const index = this.index++;
@@ -77,8 +81,11 @@ class FakeVideoEncoder {
 }
 
 class FakeFrame {
+  static formats: string[] = [];
   closed = false;
-  constructor(public data: Uint8Array, public init: any) {}
+  constructor(public data: Uint8Array, public init: any) {
+    FakeFrame.formats.push(init.format);
+  }
   close() {
     this.closed = true;
   }
@@ -187,52 +194,31 @@ function source(frames = 30, withAudio = true) {
 
 describe("av1CodecForSize", () => {
   it("rounds the level up by picture size", () => {
-    expect(av1CodecForSize(320, 240)).toBe("av01.0.01M.08");
-    expect(av1CodecForSize(640, 480)).toBe("av01.0.05M.08");
-    expect(av1CodecForSize(1280, 720)).toBe("av01.0.08M.08");
-    expect(av1CodecForSize(1920, 1080)).toBe("av01.0.09M.08");
-    expect(av1CodecForSize(3840, 2160)).toBe("av01.0.13M.08");
+    expect(av1CodecForSize(320, 240)).toBe("av01.1.01M.08");
+    expect(av1CodecForSize(640, 480)).toBe("av01.1.05M.08");
+    expect(av1CodecForSize(1280, 720)).toBe("av01.1.08M.08");
+    expect(av1CodecForSize(1920, 1080)).toBe("av01.1.09M.08");
+    expect(av1CodecForSize(3840, 2160)).toBe("av01.1.13M.08");
   });
 });
 
-describe("planAv1Budget", () => {
-  it("spends the budget on video after the Opus track", () => {
-    // 60 s, 200 MiB → ~27.9 Mbps total, clamped to the 12 Mbps ceiling.
-    const short = planAv1Budget(200 * 1024 * 1024, 60);
-    expect(short.audioBitrate).toBe(128_000);
-    expect(short.videoBitrate).toBe(12_000_000);
-    expect(short.fits).toBe(true);
-
-    // 30 min, 200 MiB → ~0.9 Mbps, comfortably inside the clamp.
-    const long = planAv1Budget(200 * 1024 * 1024, 1800);
-    expect(long.videoBitrate).toBe(Math.round((200 * 1024 * 1024 * 8) / 1800 - 128_000));
-    expect(long.fits).toBe(true);
-  });
-
-  it("reports when the budget cannot be met at all", () => {
-    const impossible = planAv1Budget(20 * 1024 * 1024, 3600); // 20 MiB for an hour
-    expect(impossible.videoBitrate).toBe(150_000);
-    expect(impossible.fits).toBe(false);
-  });
-});
-
-describe("rgbaToI420", () => {
-  it("produces 4:2:0 planes with BT.601 limited-range values", () => {
-    const black = rgbaToI420(new Uint8Array(4 * 4 * 4), 4, 4);
-    expect(black.length).toBe(16 + 2 * 4);
+describe("rgbaToI444", () => {
+  it("produces 4:4:4 planes with BT.601 limited-range values", () => {
+    const black = rgbaToI444(new Uint8Array(4 * 4 * 4), 4, 4);
+    expect(black.length).toBe(3 * 16);
     expect(black[0]).toBe(16); // Y
     expect(black[16]).toBe(128); // U
-    expect(black[20]).toBe(128); // V
+    expect(black[32]).toBe(128); // V
 
-    const white = rgbaToI420(new Uint8Array(4 * 4 * 4).fill(255), 4, 4);
+    const white = rgbaToI444(new Uint8Array(4 * 4 * 4).fill(255), 4, 4);
     expect(white[0]).toBe(235);
     expect(white[16]).toBe(128);
-    expect(white[20]).toBe(128);
+    expect(white[32]).toBe(128);
   });
 
-  it("pads odd dimensions into whole chroma samples", () => {
-    const out = rgbaToI420(new Uint8Array(5 * 3 * 4), 5, 3);
-    expect(out.length).toBe(5 * 3 + 2 * 3 * 2);
+  it("keeps odd dimensions at full chroma resolution", () => {
+    const out = rgbaToI444(new Uint8Array(5 * 3 * 4), 5, 3);
+    expect(out.length).toBe(5 * 3 * 3);
   });
 });
 
@@ -241,18 +227,23 @@ describe("av1EncodeSupported", () => {
     expect(await av1EncodeSupported({})).toBe(false);
   });
 
-  it("is true when both encoders accept the configuration", async () => {
+  it("probes High-profile 4:4:4 at quantizer mode", async () => {
+    FakeVideoEncoder.probes = [];
+    FakeFrame.formats = [];
     expect(await av1EncodeSupported(fakeEnv())).toBe(true);
+    expect(FakeVideoEncoder.probes[0].codec).toBe("av01.1.01M.08");
+    expect(FakeVideoEncoder.probes[0].bitrateMode).toBe("quantizer");
+    expect(FakeFrame.formats).toEqual(["I444"]);
   });
 });
 
 describe("encodeAv1Mkv", () => {
   it("muxes the encoded chunks into a file the demuxer reads", async () => {
     FakeVideoEncoder.configs = [];
+    FakeVideoEncoder.encodes = [];
     const result = await encodeAv1Mkv({
       source: source(),
       frameCount: 30,
-      budgetBytes: 200 * 1024 * 1024,
       env: fakeEnv(),
     });
 
@@ -261,8 +252,15 @@ describe("encodeAv1Mkv", () => {
     expect(result.height).toBe(240);
     expect(result.durationMs).toBe(3000);
 
-    // The encoder was configured for a real AV1 level at this size.
-    expect(FakeVideoEncoder.configs[0].codec).toBe("av01.0.01M.08");
+    // The encoder was configured for 4:4:4 at a real AV1 level, and every
+    // frame carries the quantizer instead of a bitrate target.
+    expect(FakeVideoEncoder.configs[0].codec).toBe("av01.1.01M.08");
+    expect(FakeVideoEncoder.configs[0].bitrateMode).toBe("quantizer");
+    expect(FakeVideoEncoder.configs[0].bitrate).toBeUndefined();
+    expect(result.quantizer).toBe(AV1_QUANTIZER);
+    expect(FakeVideoEncoder.encodes[0].frame.format).toBe("I444");
+    expect(FakeVideoEncoder.encodes[0].frame.codedWidth).toBe(320);
+    expect(FakeVideoEncoder.encodes[0].opts.av1.quantizer).toBe(AV1_QUANTIZER);
 
     const header = parseMkvHeader(result.bytes, result.bytes.length);
     expect(header.docType).toBe("matroska");
@@ -296,7 +294,6 @@ describe("encodeAv1Mkv", () => {
     const result = await encodeAv1Mkv({
       source: source(10, false),
       frameCount: 10,
-      budgetBytes: 10 * 1024 * 1024,
       env: fakeEnv(),
     });
     expect(result.hasAudio).toBe(false);
@@ -311,7 +308,7 @@ describe("encodeAv1Mkv", () => {
       }
     } };
     await expect(
-      encodeAv1Mkv({ source: source(), frameCount: 30, budgetBytes: 1e9, env }),
+      encodeAv1Mkv({ source: source(), frameCount: 30, env }),
     ).rejects.toBeInstanceOf(Av1UnsupportedError);
   });
 });
