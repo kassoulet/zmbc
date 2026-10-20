@@ -36,6 +36,7 @@ import {
 } from "zmbc-web-player-shared/display-controls";
 import { Renderer } from "zmbc-web-player-shared/renderer";
 import { Av1MkvPlayer, type Av1PlayerStatus } from "zmbc-web-player-shared/av1-mkv-player";
+import { formatLatencyStats } from "zmbc-web-player-shared/details-overlay";
 import { escapeHtml } from "zmbc-web-player-shared/dom";
 import { isCrtEnabled } from "./features";
 
@@ -104,6 +105,16 @@ function detailRow(label: string, value: string): string {
   );
 }
 
+type DetailsTab = "video" | "stream" | "performance" | "cache" | "memory";
+
+const DETAILS_TABS: [DetailsTab, string][] = [
+  ["video", "Video"],
+  ["stream", "Stream"],
+  ["performance", "Performance"],
+  ["cache", "Cache"],
+  ["memory", "Memory"],
+];
+
 /**
  * Mount the AV1 player into `root` and return its teardown.
  *
@@ -137,6 +148,7 @@ export function renderAv1Player(container: HTMLElement, url: string): Av1View {
   let fallbackReason: string | null = null;
   let detailsVisible = false;
   let lastDetailsRender = 0;
+  let activeDetailsTab: DetailsTab = "video";
 
   const renderer = new Renderer(canvas);
   const player = new Av1MkvPlayer(renderer, {
@@ -159,56 +171,126 @@ export function renderAv1Player(container: HTMLElement, url: string): Av1View {
 
   /** Build the F1 overlay from what the engine actually did: the container's
    *  codecs and geometry, the seek index it found, and the bytes the bounded
-   *  range fetches consumed. */
+   *  range fetches consumed. Tabs mirror the `.zmbc` overlay's, with the
+   *  fields this engine actually has. */
   const renderDetails = (): void => {
     if (!detailsVisible || destroyed) return;
     lastDetailsRender = performance.now();
-    const rows: string[] = [];
+
     if (fallbackReason) {
-      rows.push(detailRow("Playback", "Native &lt;video&gt; (WebCodecs unavailable)"));
-      rows.push(detailRow("Reason", escapeHtml(fallbackReason)));
-    } else if (readyStatus) {
-      const s = readyStatus;
-      rows.push(detailRow("Container", "Matroska (AV1 + Opus)"));
-      rows.push(detailRow("Video codec", `AV1 · ${escapeHtml(s.codec)}`));
-      rows.push(detailRow("Resolution", `${s.width} × ${s.height}`));
-      rows.push(detailRow("Duration", formatTime(s.durationSecs)));
-      rows.push(
+      detailsOverlay.innerHTML =
+        `      <div class="details-section">\n` +
+        `        <div class="details-section-title">AV1</div>\n` +
+        detailRow("Playback", "Native &lt;video&gt; (WebCodecs unavailable)") +
+        detailRow("Reason", escapeHtml(fallbackReason)) +
+        `      </div>\n`;
+      return;
+    }
+    if (!readyStatus) {
+      detailsOverlay.innerHTML =
+        `      <div class="details-section">\n` +
+        `        <div class="details-section-title">AV1</div>\n` +
+        detailRow("Status", "Loading…") +
+        `      </div>\n`;
+      return;
+    }
+
+    const s = readyStatus;
+    const times = player.frameTimes;
+    const meanFrameMs =
+      times.length > 0 ? times.reduce((a, b) => a + b, 0) / times.length : null;
+    const upload = player.uploadTiming;
+    const mem = (performance as any).memory;
+
+    const panels: Record<DetailsTab, string[]> = {
+      video: [
+        detailRow("Container", "Matroska (AV1 + Opus)"),
+        detailRow("Video codec", `AV1 · ${escapeHtml(s.codec)}`),
+        detailRow("Resolution", `${s.width} × ${s.height}`),
+        detailRow("Duration", formatTime(s.durationSecs)),
+        s.frameDurationMs
+          ? detailRow("Frame interval", `${s.frameDurationMs.toFixed(2)} ms`)
+          : "",
         detailRow(
           "Audio",
           s.audio
             ? `Opus · ${s.audio.channels}ch · ${s.audio.sampleRate} Hz`
             : "None",
         ),
-      );
-      rows.push(
+      ],
+      stream: [
+        detailRow("Mode", "Bounded range requests"),
         detailRow(
-          "Decode",
-          s.hasAudio ? "WebCodecs (video + Opus)" : "WebCodecs (video)",
+          "Decoder",
+          s.hasAudio
+            ? "WebCodecs VideoDecoder + AudioDecoder"
+            : "WebCodecs VideoDecoder",
         ),
-      );
-      rows.push(
         detailRow(
           "Seek index",
           player.indexedKeyframes > 0
             ? `${player.indexedKeyframes} keyframes (Cues)`
             : "no Cues — walking clusters",
         ),
-      );
-      rows.push(
+        detailRow("Requests", String(player.requestCount)),
+        detailRow("Fetched", formatBytes(player.bytesFetched)),
+        detailRow("Head read", formatBytes(s.headBytes)),
+      ],
+      performance: [
+        detailRow("Frame render", formatLatencyStats(times)),
         detailRow(
-          "Fetched",
-          `${formatBytes(player.bytesFetched)} · ${player.requestCount} requests`,
+          "Upload · draw",
+          `${upload.uploadMs.toFixed(2)} ms · ${upload.drawMs.toFixed(2)} ms`,
         ),
-      );
-      rows.push(detailRow("Head read", formatBytes(s.headBytes)));
-    } else {
-      rows.push(detailRow("Status", "Loading…"));
-    }
+        detailRow(
+          "Frame budget",
+          s.frameDurationMs && meanFrameMs !== null
+            ? `${((meanFrameMs / s.frameDurationMs) * 100).toFixed(0)}% of ` +
+              `${s.frameDurationMs.toFixed(2)} ms`
+            : "—",
+        ),
+        detailRow(
+          "Position",
+          `${formatTime(player.currentTimeSecs)} / ${formatTime(s.durationSecs)}`,
+        ),
+        detailRow("State", player.isPlaying ? "playing" : "paused"),
+      ],
+      cache: [
+        detailRow("Decoded frames", String(player.bufferedFrameCount)),
+        detailRow("Pending decodes", String(player.pendingDecodeCount)),
+        detailRow("Keyframes walked", String(player.walkedKeyframeCount)),
+        detailRow("Cues entries", String(player.indexedKeyframes)),
+        detailRow("RGBA buffer", formatBytes(player.rgbaBytes)),
+        detailRow("Fetched", formatBytes(player.bytesFetched)),
+      ],
+      memory: [
+        detailRow("JS heap used", mem ? formatBytes(mem.usedJSHeapSize) : "—"),
+        detailRow("JS heap total", mem ? formatBytes(mem.totalJSHeapSize) : "—"),
+        detailRow("JS heap limit", mem ? formatBytes(mem.jsHeapSizeLimit) : "—"),
+        detailRow("Frame buffer", formatBytes(player.rgbaBytes)),
+        detailRow(
+          "Decoded frames",
+          `${player.bufferedFrameCount} ` +
+            `(~${formatBytes(player.bufferedFrameCount * s.width * s.height * 4)})`,
+        ),
+      ],
+    };
+
+    const tabBar = DETAILS_TABS.map(
+      ([tab, label]) =>
+        `<button class="details-tab${activeDetailsTab === tab ? " active" : ""}" ` +
+        `data-tab="${tab}">${label}</button>`,
+    ).join("");
+    const tabPanels = DETAILS_TABS.map(
+      ([tab]) =>
+        `<div class="details-tab-panel${activeDetailsTab === tab ? " active" : ""}" ` +
+        `data-tab="${tab}">${panels[tab].join("")}</div>`,
+    ).join("");
+
     detailsOverlay.innerHTML =
-      `      <div class="details-section">\n` +
-      `        <div class="details-section-title">AV1</div>\n` +
-      rows.join("") +
+      `      <div class="details-tabs">\n` +
+      `        <div class="details-tab-bar">${tabBar}</div>\n` +
+      tabPanels +
       `      </div>\n`;
   };
 
@@ -224,6 +306,17 @@ export function renderAv1Player(container: HTMLElement, url: string): Av1View {
     toggleDetails();
   };
   document.addEventListener("keydown", onDetailsKeydown);
+
+  // Delegated: `renderDetails` rebuilds the panel markup, so per-button
+  // listeners would be thrown away on the next refresh. `pointerdown` rather
+  // than `click` so a refresh between press and release cannot eat the click.
+  detailsOverlay.addEventListener("pointerdown", (event) => {
+    const target = (event.target as HTMLElement).closest<HTMLElement>(".details-tab");
+    const tab = target?.dataset.tab as DetailsTab | undefined;
+    if (!tab) return;
+    activeDetailsTab = tab;
+    renderDetails();
+  });
 
   const display = new DisplayControls({
     renderer,

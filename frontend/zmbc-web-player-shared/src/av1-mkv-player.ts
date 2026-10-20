@@ -120,6 +120,8 @@ export type Av1PlayerStatus =
        *  browser has no `AudioDecoder` (`hasAudio` is false then) — it is what
        *  the file declares, which is what the details overlay reports. */
       audio?: { channels: number; sampleRate: number };
+      /** `DefaultDuration` from the video track, when the muxer wrote one. */
+      frameDurationMs?: number;
       /** What the head read cost, for the fetch accounting. */
       headBytes: number;
     }
@@ -335,6 +337,8 @@ export class Av1MkvPlayer {
 
   private drainWaiters: (() => void)[] = [];
   private rgba: Uint8Array | null = null;
+  /** Rolling per-frame render cost (VideoFrame copy + texture upload), ms. */
+  private readonly _frameTimes: number[] = [];
   /** Size of the frame in `rgba`, so {@link redraw} can re-upload it. */
   private lastFrameSize: { width: number; height: number } | null = null;
   /** Set once a `copyTo` format conversion has proven unusable here. */
@@ -453,6 +457,9 @@ export class Av1MkvPlayer {
         hasAudio: this.opus !== null,
         audio: header.audio
           ? { channels: header.audio.channels, sampleRate: header.audio.sampleRateHz }
+          : undefined,
+        frameDurationMs: header.video?.defaultDurationNs
+          ? header.video.defaultDurationNs / 1e6
           : undefined,
         headBytes: this.source.bytesFetched,
       };
@@ -872,7 +879,10 @@ export class Av1MkvPlayer {
   /** Upload one frame and record it as the current position. */
   private commit(frame: Av1VideoFrameLike): void {
     try {
+      const t0 = performance.now();
       this.draw(frame);
+      this._frameTimes.push(performance.now() - t0);
+      if (this._frameTimes.length > 120) this._frameTimes.shift();
       this.presentedMs = frame.timestamp / 1000;
       this.callbacks.onTime?.(this.presentedMs / 1000);
     } catch (e) {
@@ -952,6 +962,36 @@ export class Av1MkvPlayer {
 
   get requestCount(): number {
     return this.source?.requests ?? 0;
+  }
+
+  /** Rolling frame-render cost (VideoFrame copy + texture upload), ms. */
+  get frameTimes(): readonly number[] {
+    return this._frameTimes;
+  }
+
+  /** Decoded frames waiting to be presented — the read-ahead buffer depth. */
+  get bufferedFrameCount(): number {
+    return this.frames.length;
+  }
+
+  /** Chunks submitted to the decoder but not yet output. */
+  get pendingDecodeCount(): number {
+    return this.pendingDecodes;
+  }
+
+  /** Keyframes found while walking clusters (the in-memory seek index). */
+  get walkedKeyframeCount(): number {
+    return this.keys.size;
+  }
+
+  /** Last `Renderer.uploadFrame` cost, for the performance tab. */
+  get uploadTiming(): { uploadMs: number; drawMs: number } {
+    return this.renderer.timing;
+  }
+
+  /** Size of the RGBA frame buffer reused for every upload. */
+  get rgbaBytes(): number {
+    return this.rgba?.length ?? 0;
   }
 
   get error(): string | null {

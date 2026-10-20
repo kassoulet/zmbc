@@ -180,6 +180,15 @@ test.describe("AV1 rendition in /player", () => {
     await expect(page.locator("#details-overlay")).toContainText("Matroska (AV1 + Opus)");
     await expect(page.locator("#details-overlay")).toContainText("av01.0.00M.08");
     await expect(page.locator("#details-overlay")).toContainText("320 × 240");
+    // The other tabs read from the live engine, not placeholders.
+    await page.click('.details-tab[data-tab="stream"]');
+    await expect(page.locator("#details-overlay")).toContainText("Bounded range requests");
+    await page.click('.details-tab[data-tab="performance"]');
+    await expect(page.locator("#details-overlay")).toContainText("Frame render");
+    await page.click('.details-tab[data-tab="cache"]');
+    await expect(page.locator("#details-overlay")).toContainText("Decoded frames");
+    await page.click('.details-tab[data-tab="memory"]');
+    await expect(page.locator("#details-overlay")).toContainText("JS heap used");
     await page.keyboard.press("F1");
     await expect(page.locator("#details-overlay")).toBeHidden();
 

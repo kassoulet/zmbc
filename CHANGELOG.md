@@ -73,8 +73,9 @@ written by an older release may need to be re-encoded.
   fullscreen and audio path as a `.zmbc`. Browsers with no WebCodecs AV1
   (Safari on devices without an AV1 hardware decoder) get a native `<video>`
   fallback with a note saying so. No server-side change: a `.zmbc` URL behaves
-  exactly as before. F1 opens a details overlay with the container, the derived
-  AV1 codec string, geometry, audio track, seek index and bytes fetched.
+  exactly as before. F1 opens a details overlay with Video, Stream,
+  Performance, Cache and Memory tabs: the derived AV1 codec string, geometry,
+  audio track, seek index, frame render cost, buffer depth and bytes fetched.
 - `zmbc-inspect thumbgrid` renders the same grid + card poster for an **AV1 +
   Opus Matroska** rendition as for a `.zmbc` (one 160×120 cell per AV1
   keyframe, fixed 8 columns, ≤ 64 cells, `--poster` for the 320×240 card). The
