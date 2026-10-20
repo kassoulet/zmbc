@@ -36,12 +36,14 @@ import {
 } from "zmbc-web-player-shared/display-controls";
 import { Renderer } from "zmbc-web-player-shared/renderer";
 import { Av1MkvPlayer, type Av1PlayerStatus } from "zmbc-web-player-shared/av1-mkv-player";
+import { escapeHtml } from "zmbc-web-player-shared/dom";
 import { isCrtEnabled } from "./features";
 
 const AV1_PLAYER_HTML = `
   <div id="viewport">
     <canvas id="canvas" tabindex="0" role="button" aria-label="Play video"></canvas>
     <video id="av1-fallback" controls playsinline hidden></video>
+    <div id="details-overlay" class="details-overlay" style="display:none"></div>
   </div>
   <div id="controls">
     <div id="control-bar">
@@ -86,6 +88,22 @@ function formatTime(seconds: number): string {
   return `${mins}:${secs.toString().padStart(2, "0")}`;
 }
 
+function formatBytes(bytes: number): string {
+  if (bytes < 1024) return `${bytes} B`;
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(0)} KB`;
+  return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+}
+
+/** One row in the F1 details overlay (same markup as the shared overlay). */
+function detailRow(label: string, value: string): string {
+  return (
+    `        <div class="details-row">\n` +
+    `          <span class="details-label">${label}</span>\n` +
+    `          <span class="details-value">${value}</span>\n` +
+    `        </div>\n`
+  );
+}
+
 /**
  * Mount the AV1 player into `root` and return its teardown.
  *
@@ -107,11 +125,18 @@ export function renderAv1Player(container: HTMLElement, url: string): Av1View {
   const volume = document.getElementById("s-volume") as HTMLInputElement;
   const volumeLabel = document.getElementById("s-volume-label") as HTMLElement;
   const btnFullscreen = document.getElementById("btn-fullscreen") as HTMLButtonElement;
+  const detailsOverlay = document.getElementById("details-overlay") as HTMLElement;
 
   let destroyed = false;
   let durationSecs = 0;
   /** True while the user drags the scrubber, so `onTime` does not fight them. */
   let scrubbing = false;
+  /** Latest ready status, for the F1 overlay. Null until the head is read. */
+  let readyStatus: Extract<Av1PlayerStatus, { kind: "ready" }> | null = null;
+  /** Why `<video>` took over, when it did; the overlay reports the handover. */
+  let fallbackReason: string | null = null;
+  let detailsVisible = false;
+  let lastDetailsRender = 0;
 
   const renderer = new Renderer(canvas);
   const player = new Av1MkvPlayer(renderer, {
@@ -120,6 +145,9 @@ export function renderAv1Player(container: HTMLElement, url: string): Av1View {
       if (destroyed || scrubbing) return;
       scrubber.value = String(Math.round(seconds * 1000));
       frameInfo.textContent = `${formatTime(seconds)} / ${formatTime(durationSecs)}`;
+      // The fetch counters are live; refresh them a few times a second rather
+      // than rebuilding the markup on every presented frame.
+      if (detailsVisible && performance.now() - lastDetailsRender > 250) renderDetails();
     },
     onEnded: () => {
       btnPlay.textContent = "▶ Play";
@@ -128,6 +156,74 @@ export function renderAv1Player(container: HTMLElement, url: string): Av1View {
       statusText.textContent = message;
     },
   });
+
+  /** Build the F1 overlay from what the engine actually did: the container's
+   *  codecs and geometry, the seek index it found, and the bytes the bounded
+   *  range fetches consumed. */
+  const renderDetails = (): void => {
+    if (!detailsVisible || destroyed) return;
+    lastDetailsRender = performance.now();
+    const rows: string[] = [];
+    if (fallbackReason) {
+      rows.push(detailRow("Playback", "Native &lt;video&gt; (WebCodecs unavailable)"));
+      rows.push(detailRow("Reason", escapeHtml(fallbackReason)));
+    } else if (readyStatus) {
+      const s = readyStatus;
+      rows.push(detailRow("Container", "Matroska (AV1 + Opus)"));
+      rows.push(detailRow("Video codec", `AV1 · ${escapeHtml(s.codec)}`));
+      rows.push(detailRow("Resolution", `${s.width} × ${s.height}`));
+      rows.push(detailRow("Duration", formatTime(s.durationSecs)));
+      rows.push(
+        detailRow(
+          "Audio",
+          s.audio
+            ? `Opus · ${s.audio.channels}ch · ${s.audio.sampleRate} Hz`
+            : "None",
+        ),
+      );
+      rows.push(
+        detailRow(
+          "Decode",
+          s.hasAudio ? "WebCodecs (video + Opus)" : "WebCodecs (video)",
+        ),
+      );
+      rows.push(
+        detailRow(
+          "Seek index",
+          player.indexedKeyframes > 0
+            ? `${player.indexedKeyframes} keyframes (Cues)`
+            : "no Cues — walking clusters",
+        ),
+      );
+      rows.push(
+        detailRow(
+          "Fetched",
+          `${formatBytes(player.bytesFetched)} · ${player.requestCount} requests`,
+        ),
+      );
+      rows.push(detailRow("Head read", formatBytes(s.headBytes)));
+    } else {
+      rows.push(detailRow("Status", "Loading…"));
+    }
+    detailsOverlay.innerHTML =
+      `      <div class="details-section">\n` +
+      `        <div class="details-section-title">AV1</div>\n` +
+      rows.join("") +
+      `      </div>\n`;
+  };
+
+  const toggleDetails = (): void => {
+    detailsVisible = !detailsVisible;
+    detailsOverlay.style.display = detailsVisible ? "block" : "none";
+    if (detailsVisible) renderDetails();
+  };
+
+  const onDetailsKeydown = (event: KeyboardEvent): void => {
+    if (event.key !== "F1") return;
+    event.preventDefault();
+    toggleDetails();
+  };
+  document.addEventListener("keydown", onDetailsKeydown);
 
   const display = new DisplayControls({
     renderer,
@@ -166,17 +262,25 @@ export function renderAv1Player(container: HTMLElement, url: string): Av1View {
   const applyStatus = (status: Av1PlayerStatus): void => {
     if (destroyed) return;
     if (status.kind === "loading") {
+      readyStatus = null;
+      fallbackReason = null;
       setStatusText("Loading…");
+      renderDetails();
       return;
     }
     if (status.kind === "fallback") {
+      readyStatus = null;
+      fallbackReason = status.reason;
       useFallbackVideo(status.reason);
+      renderDetails();
       return;
     }
     if (status.kind === "error") {
       setStatusText(status.message);
       return;
     }
+    readyStatus = status;
+    fallbackReason = null;
     durationSecs = status.durationSecs;
     scrubber.max = String(Math.max(1, Math.round(durationSecs * 1000)));
     resInfo.textContent =
@@ -185,8 +289,9 @@ export function renderAv1Player(container: HTMLElement, url: string): Av1View {
     frameInfo.textContent = `0:00 / ${formatTime(durationSecs)}`;
     setStatusText(
       `AV1 in WebCodecs · ${status.width}×${status.height} · ` +
-        `${formatTime(durationSecs)} · head ${status.headBytes} B`,
+        `${formatTime(durationSecs)} · head ${status.headBytes} B · F1 for details`,
     );
+    renderDetails();
   };
 
   const togglePlay = (): void => {
@@ -265,6 +370,7 @@ export function renderAv1Player(container: HTMLElement, url: string): Av1View {
       cleanedUp = true;
       destroyed = true;
       window.removeEventListener("resize", onResize);
+      document.removeEventListener("keydown", onDetailsKeydown);
       player.destroy();
       display.destroy();
       video.pause();

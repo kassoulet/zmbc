@@ -116,6 +116,10 @@ export type Av1PlayerStatus =
       height: number;
       durationSecs: number;
       hasAudio: boolean;
+      /** The container's audio track, when it has one. Present even if this
+       *  browser has no `AudioDecoder` (`hasAudio` is false then) — it is what
+       *  the file declares, which is what the details overlay reports. */
+      audio?: { channels: number; sampleRate: number };
       /** What the head read cost, for the fetch accounting. */
       headBytes: number;
     }
@@ -447,6 +451,9 @@ export class Av1MkvPlayer {
         height: header.video!.height,
         durationSecs: this.durationSecs,
         hasAudio: this.opus !== null,
+        audio: header.audio
+          ? { channels: header.audio.channels, sampleRate: header.audio.sampleRateHz }
+          : undefined,
         headBytes: this.source.bytesFetched,
       };
       this.callbacks.onStatus?.(ready);

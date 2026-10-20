@@ -173,6 +173,16 @@ test.describe("AV1 rendition in /player", () => {
     await expect(page.locator("#res-info")).toContainText("Opus");
     await expect(page.locator("#av1-fallback")).toBeHidden();
 
+    // F1 opens the details overlay with the rendition's own facts, read from
+    // the Matroska head rather than assumed from the URL.
+    await page.keyboard.press("F1");
+    await expect(page.locator("#details-overlay")).toBeVisible();
+    await expect(page.locator("#details-overlay")).toContainText("Matroska (AV1 + Opus)");
+    await expect(page.locator("#details-overlay")).toContainText("av01.0.00M.08");
+    await expect(page.locator("#details-overlay")).toContainText("320 × 240");
+    await page.keyboard.press("F1");
+    await expect(page.locator("#details-overlay")).toBeHidden();
+
     // The controls this view shares with the `.zmbc` player are wired to the
     // template it renders. `check-element-ids.sh` skips this file (its template
     // is not `const TEMPLATE`), so the browser is where that gets checked: an
