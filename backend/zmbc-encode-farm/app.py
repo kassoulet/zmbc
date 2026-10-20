@@ -1662,7 +1662,7 @@ async def worker_loop(state: AppState, config: dict, worker_id: str, task_type: 
         state.log_event(filename, task_type, "started")
 
         input_dir = Path(config["incoming_dir"]) if config.get("incoming_dir") else data_dir_path / "incoming"
-        input_path = str(input_dir / filename)
+        input_path = str(input_dir / filename.lstrip("/"))
         # The command templates are shell scripts (`avi-to-mkv.sh {input}`),
         # so the filename lands inside a shell string — quote it or a file
         # named `x; rm -rf ~ .avi` would execute.
@@ -2208,7 +2208,7 @@ async def concat_worker_loop(
         # Build list of source AVI input paths from incoming dir
         input_paths = []
         for m in group.member_files:
-            avi_path = incoming_dir / m
+            avi_path = incoming_dir / m.lstrip("/")
             if avi_path.exists():
                 input_paths.append(str(avi_path))
 
@@ -2481,7 +2481,7 @@ async def mkv_concat_worker_loop(
         # Build list of source AVI input paths from incoming dir
         input_paths = []
         for m in group.member_files:
-            avi_path = incoming_dir / m
+            avi_path = incoming_dir / m.lstrip("/")
             if avi_path.exists():
                 input_paths.append(str(avi_path))
 
@@ -2709,7 +2709,7 @@ async def av1_concat_worker_loop(
         # Build list of source AVI input paths from incoming dir
         input_paths = []
         for m in group.member_files:
-            avi_path = incoming_dir / m
+            avi_path = incoming_dir / m.lstrip("/")
             if avi_path.exists():
                 input_paths.append(str(avi_path))
 
@@ -3316,7 +3316,7 @@ def create_app(state: AppState, config: dict) -> FastAPI:
             config.get("incoming_dir") or Path(config["data_dir"]) / "incoming"
         ).resolve()
         try:
-            src = (incoming_dir / filename).resolve()
+            src = (incoming_dir / filename.lstrip("/")).resolve()
             if src.is_relative_to(incoming_dir) and src.is_file():
                 src.unlink()
         except (OSError, ValueError):
