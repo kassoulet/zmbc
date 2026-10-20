@@ -197,13 +197,52 @@ class TestObjectPolicy(unittest.TestCase):
             "groups": ["My Group", "Other Group"],
             "platforms": ["DOS", "Windows"],
             "type": "64k",
+            "release_date": "2026-10-18",
+            "release_party": "Revision",
         })
         self.assertEqual(dict(got_valid), {
             "title": "My Demo",
             "author": "My Group",
             "platform": "DOS",
             "type": "64k",
+            "release_date": "2026-10-18",
+            "release_party": "Revision",
         })
+
+    def test_sidecar_snake_case_keys_mapping(self):
+        # Verify snake_case keys from TypeScript/studio updates are normalized for manifest
+        got = relay._sidecar_manifest_fields({
+            "title": "Demo Title",
+            "type_": "demo",
+            "release_date": "2026-10-18",
+            "release_party": "Revision 2026",
+            "rank_status": "official",
+        })
+        self.assertEqual(got, {
+            "title": "Demo Title",
+            "type": "demo",
+            "releaseDate": "2026-10-18",
+            "releaseParty": "Revision 2026",
+            "rankStatus": "official",
+        })
+
+    def test_sidecar_control_character_sanitization(self):
+        # Verify control characters are stripped from metadata string fields
+        got = relay._sidecar_manifest_fields({
+            "title": "Demo\r\nTitle\x00",
+            "group": "Group\tName",
+            "description": "Multi\nline\r\nok\x00",
+        })
+        self.assertEqual(got, {
+            "title": "DemoTitle",
+            "group": "GroupName",
+            "description": "Multi\nline\r\nok",
+        })
+
+        const = relay._sidecar_const_fields({
+            "title": "Header\r\nInjection\x00",
+        })
+        self.assertEqual(const, [("title", "HeaderInjection")])
 
     def test_oversized_upload_is_refused_from_content_length(self):
         async def run():

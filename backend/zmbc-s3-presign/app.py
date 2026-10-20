@@ -426,7 +426,8 @@ def _sidecar_const_fields(sidecar: dict) -> list[tuple[str, str]]:
         if isinstance(value, (str, int, float)) and not isinstance(value, bool):
             if isinstance(value, float) and not math.isfinite(value):
                 return
-            s = str(value).strip()
+            # Strip control characters (\0, CR, LF, etc.) to prevent control injection
+            s = re.sub(r"[\x00-\x1f\x7f-\x9f]", "", str(value)).strip()
             if s and s.lower() not in ("nan", "inf", "-inf"):
                 fields.append((key, s))
 
@@ -449,10 +450,10 @@ def _sidecar_const_fields(sidecar: dict) -> list[tuple[str, str]]:
     # Prefer the full `platforms` list; fall back to the legacy single
     # `platform` field (META stores the primary platform).
     add("platform", first_string(sidecar.get("platforms")) or first_string(sidecar.get("platform")))
-    add("type", sidecar.get("type"))
+    add("type", sidecar.get("type") if sidecar.get("type") is not None else sidecar.get("type_"))
     add("pouet_id", sidecar.get("pouet_id"))
-    add("release_date", sidecar.get("releaseDate"))
-    add("release_party", sidecar.get("releaseParty"))
+    add("release_date", sidecar.get("releaseDate") if sidecar.get("releaseDate") is not None else sidecar.get("release_date"))
+    add("release_party", sidecar.get("releaseParty") if sidecar.get("releaseParty") is not None else sidecar.get("release_party"))
     add("compo", sidecar.get("compo"))
     add("ranked", sidecar.get("ranked"))
     add("popularity", sidecar.get("popularity"))
@@ -753,9 +754,17 @@ async def _update_manifest_in_s3_locked(
 
 _SIDECAR_MANIFEST_FIELDS = (
     "title", "description", "tags", "group", "groups", "pouet_id",
-    "platform", "platforms", "type", "releaseDate", "releaseParty",
-    "compo", "ranked", "rankStatus", "popularity", "visibility", "uploader",
+    "platform", "platforms", "type", "type_", "releaseDate", "release_date",
+    "releaseParty", "release_party", "compo", "ranked", "rankStatus", "rank_status",
+    "popularity", "visibility", "uploader",
 )
+
+_SIDECAR_KEY_MAP = {
+    "type_": "type",
+    "release_date": "releaseDate",
+    "release_party": "releaseParty",
+    "rank_status": "rankStatus",
+}
 
 
 _SIDECAR_LIST_FIELDS = {"tags", "groups", "platforms"}
@@ -777,7 +786,7 @@ def _sidecar_field_value(field: str, value):
     if field in _SIDECAR_LIST_FIELDS:
         if not isinstance(value, list):
             return None
-        items = [v.strip()[:200] for v in value if isinstance(v, str) and v.strip()]
+        items = [re.sub(r"[\x00-\x1f\x7f-\x9f]", "", v).strip()[:200] for v in value if isinstance(v, str) and re.sub(r"[\x00-\x1f\x7f-\x9f]", "", v).strip()]
         return items[:_SIDECAR_MAX_LIST] or None
     if field in _SIDECAR_INT_FIELDS:
         if isinstance(value, bool):
@@ -801,7 +810,10 @@ def _sidecar_field_value(field: str, value):
     if field == "visibility":
         return value if value in _SIDECAR_VISIBILITY else None
     if isinstance(value, str):
-        v = value.strip()
+        if field == "description":
+            v = re.sub(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f]", "", value).strip()
+        else:
+            v = re.sub(r"[\x00-\x1f\x7f-\x9f]", "", value).strip()
         return v[:_SIDECAR_MAX_STR] or None
     return None
 
@@ -821,9 +833,12 @@ def _sidecar_manifest_fields(sidecar: dict) -> dict:
         value = sidecar.get(field)
         if value is None:
             continue
-        clean = _sidecar_field_value(field, value)
+        target_field = _SIDECAR_KEY_MAP.get(field, field)
+        if target_field in out:
+            continue
+        clean = _sidecar_field_value(target_field, value)
         if clean is not None:
-            out[field] = clean
+            out[target_field] = clean
     return out
 
 
