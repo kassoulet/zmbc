@@ -23,6 +23,9 @@ interface AdminVideo {
   size: number;
   frame_count: number | null;
   gop_count: number | null;
+  width: number | null;
+  height: number | null;
+  duration_ms: number | null;
   owner_id: string | null;
   created_at: number;
   moderated: boolean;
@@ -226,6 +229,8 @@ async function loadVideos(container: HTMLElement): Promise<void> {
             <th>Key</th>
             <th>Status</th>
             <th>Size</th>
+            <th>Resolution</th>
+            <th>Duration</th>
             <th>Frames</th>
             <th>GOPs</th>
             <th>Owner</th>
@@ -241,6 +246,8 @@ async function loadVideos(container: HTMLElement): Promise<void> {
               <td><code>${escapeHtml(v.object_key)}</code></td>
               <td><span class="admin-badge badge-status-${escapeHtml(v.status)}">${escapeHtml(v.status)}</span></td>
               <td>${formatBytes(v.size)}</td>
+              <td>${v.width && v.height ? `${v.width}×${v.height}` : "—"}</td>
+              <td>${formatDuration(v.duration_ms)}</td>
               <td>${v.frame_count ?? "—"}</td>
               <td>${v.gop_count ?? "—"}</td>
               <td><code>${escapeHtml(v.owner_id || "—")}</code></td>
@@ -383,6 +390,16 @@ async function deleteVideo(key: string): Promise<void> {
   await apiFetch(`${base}/api/admin/videos/${encodeURIComponent(key)}`, {
     method: "DELETE",
   });
+}
+
+function formatDuration(ms: number | null): string {
+  if (ms == null || !Number.isFinite(ms) || ms <= 0) return "—";
+  const total = Math.round(ms / 1000);
+  const h = Math.floor(total / 3600);
+  const m = Math.floor((total % 3600) / 60);
+  const s = total % 60;
+  const mm = h > 0 ? String(m).padStart(2, "0") : String(m);
+  return h > 0 ? `${h}:${mm}:${String(s).padStart(2, "0")}` : `${mm}:${String(s).padStart(2, "0")}`;
 }
 
 function formatBytes(bytes: number): string {

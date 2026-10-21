@@ -47,7 +47,10 @@ CREATE TABLE IF NOT EXISTS catalog (
     owner_id         TEXT REFERENCES users(user_id),  -- User who uploaded/owns this video
     hidden           INTEGER NOT NULL DEFAULT 0,  -- admin visibility ceiling: 1 = max unlisted, 2 = private; owners cannot change it
     short_id         TEXT,  -- base62 random ID for /watch?v=SHORT_ID URLs (migration 0006); unique via idx_catalog_short_id
-    media_type       TEXT NOT NULL DEFAULT 'zmbc'  -- container/media kind: 'zmbc' (default), 'av1_mkv' (AV1 + Opus Matroska rendition; catalogued once it carries a thumbgrid)
+    media_type       TEXT NOT NULL DEFAULT 'zmbc',  -- container/media kind: 'zmbc' (default), 'av1_mkv' (AV1 + Opus Matroska rendition; catalogued once it carries a thumbgrid)
+    width            INTEGER,  -- video pixel width (migration 0011); NULL when unknown
+    height           INTEGER,  -- video pixel height (migration 0011); NULL when unknown
+    duration_ms      INTEGER   -- video duration in milliseconds (migration 0011); NULL when unknown
 );
 
 -- No index on media_type: it is a low-cardinality filter the public view

@@ -559,6 +559,7 @@ describe('AV1 rendition', () => {
     // gop_count comes from the client here (a display hint), clamped.
     expect(insert?.params).toContain(7);
     expect(insert?.params).toContain(0); // frame_count unknown for WebCodecs
+    expect(insert?.params.slice(-3)).toEqual([320, 240, 1000]); // geometry from the container
     expect(d1.executed.some((s) => SQL.catalogMetaInsert.test(s.sql))).toBe(true);
     expect(d1.executed.find((s) => SQL.pendingConsume.test(s.sql))?.params).toEqual([key]);
   });
@@ -776,7 +777,8 @@ describe('upload-complete object handling', () => {
     expect(insert.sql).toContain('media_type');
     expect(insert.sql).toContain("'zmbc'");
     // A literal, not a bind: the client cannot choose it.
-    expect(insert.params).toHaveLength(9);
+    expect(insert.params).toHaveLength(12);
+    expect(insert.params.slice(-3)).toEqual([320, 200, 6000]);
   });
 
   it('derives the thumbnail key from the granted key, not the request', async () => {

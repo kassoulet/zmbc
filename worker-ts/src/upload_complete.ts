@@ -462,12 +462,14 @@ async function completeAv1Upload(
   const catalogSql = `
     INSERT INTO catalog
         (object_key, status, size, etag, last_modified, first_seen,
-         frame_count, gop_count, moderated, created_at, updated_at, catalog_version, owner_id, short_id, media_type)
-     VALUES (?1, 'done', ?2, ?3, ?4, ?4, ?5, ?6, 0, ?7, ?7, 1, ?8, ?9, 'av1_mkv')
+         frame_count, gop_count, moderated, created_at, updated_at, catalog_version, owner_id, short_id, media_type,
+         width, height, duration_ms)
+     VALUES (?1, 'done', ?2, ?3, ?4, ?4, ?5, ?6, 0, ?7, ?7, 1, ?8, ?9, 'av1_mkv', ?10, ?11, ?12)
      ON CONFLICT(object_key) DO UPDATE SET
          status = 'done', size = excluded.size, etag = excluded.etag,
          last_modified = excluded.last_modified,
          frame_count = excluded.frame_count, gop_count = excluded.gop_count,
+         width = excluded.width, height = excluded.height, duration_ms = excluded.duration_ms,
          moderated = 0, updated_at = excluded.updated_at,
          catalog_version = catalog_version + 1`;
   const catalogBind = [
@@ -480,6 +482,9 @@ async function completeAv1Upload(
     now,
     userId,
     shortId,
+    checked.width,
+    checked.height,
+    checked.durationMs,
   ];
 
   try {
@@ -679,12 +684,14 @@ export async function uploadComplete(req: Request, env: Env): Promise<Response> 
   const catalogSql = `
     INSERT INTO catalog
         (object_key, status, size, etag, last_modified, first_seen,
-         frame_count, gop_count, moderated, created_at, updated_at, catalog_version, owner_id, short_id, media_type)
-     VALUES (?1, 'done', ?2, ?3, ?4, ?4, ?5, ?6, 0, ?7, ?7, 1, ?8, ?9, 'zmbc')
+         frame_count, gop_count, moderated, created_at, updated_at, catalog_version, owner_id, short_id, media_type,
+         width, height, duration_ms)
+     VALUES (?1, 'done', ?2, ?3, ?4, ?4, ?5, ?6, 0, ?7, ?7, 1, ?8, ?9, 'zmbc', ?10, ?11, ?12)
      ON CONFLICT(object_key) DO UPDATE SET
          status = 'done', size = excluded.size, etag = excluded.etag,
          last_modified = excluded.last_modified,
          frame_count = excluded.frame_count, gop_count = excluded.gop_count,
+         width = excluded.width, height = excluded.height, duration_ms = excluded.duration_ms,
          moderated = 0, updated_at = excluded.updated_at,
          catalog_version = catalog_version + 1`;
   const catalogBind = [
@@ -697,6 +704,9 @@ export async function uploadComplete(req: Request, env: Env): Promise<Response> 
     now,
     userId,
     shortId,
+    parsed.width,
+    parsed.height,
+    duration,
   ];
 
   // Catalog + meta + grant consumption in ONE atomic batch: a

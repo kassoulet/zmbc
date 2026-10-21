@@ -128,6 +128,7 @@ export async function listVideos(req: Request, env: Env): Promise<Response> {
   const rows = await env.ZMBC_D1
     .prepare(
       `SELECT c.object_key, c.status, c.size, c.frame_count, c.gop_count, c.owner_id,
+              c.width, c.height, c.duration_ms,
               c.moderated, c.created_at, m.title, m.visibility
        FROM catalog c
        LEFT JOIN catalog_meta m ON m.object_key = c.object_key
@@ -142,6 +143,9 @@ export async function listVideos(req: Request, env: Env): Promise<Response> {
     size: Number(row.size || 0),
     frame_count: row.frame_count != null ? Number(row.frame_count) : undefined,
     gop_count: row.gop_count != null ? Number(row.gop_count) : undefined,
+    width: row.width != null ? Number(row.width) : undefined,
+    height: row.height != null ? Number(row.height) : undefined,
+    duration_ms: row.duration_ms != null ? Number(row.duration_ms) : undefined,
     owner_id: String(row.owner_id || ''),
     moderated: Number(row.moderated) === 1,
     created_at: Number(row.created_at || 0),

@@ -67,6 +67,8 @@ written by an older release may need to be re-encoded.
 
 ### Added
 
+- The player's `#/admin` video table shows each video's **resolution and
+  duration** alongside its file size and frame count.
 - The upload portal can produce the **AV1 + Opus Matroska** rendition in the
   browser. When an AVI's `.zmbc` comes out over the served-size budget
   (`ZMBC_AV1_BUDGET_BYTES`, default 200 MiB), the page does not stop at the
