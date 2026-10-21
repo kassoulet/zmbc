@@ -293,6 +293,13 @@ function devWindowInjection(): Plugin {
     const value = process.env[key];
     if (value) assigns.push(`window.${key} = ${JSON.stringify(value)};`);
   }
+  // Same-origin API in dev: the Vite proxy below forwards /api to the local
+  // Worker, so the session cookie is first-party even when the page is opened
+  // through a different host alias than PUBLIC_HOST (e.g. localhost instead
+  // of the LAN name). An explicit ZMBC_API_BASE_URL still wins.
+  if (process.env.ZMBC_API_PROXY_TARGET && !process.env.ZMBC_API_BASE_URL) {
+    assigns.push(`window.ZMBC_API_BASE_URL = window.location.origin;`);
+  }
   if (assigns.length === 0) return { name: "zmbc-dev-config" };
   return {
     name: "zmbc-dev-config",
@@ -452,6 +459,14 @@ export default defineConfig({
       interval: 1000,
     },
     proxy: {
+      // The Worker API is same-origin in dev. up.sh exports the target; a
+      // standalone `npm run dev` talks to wrangler's default port. Keeping
+      // the API on the page's origin makes the session cookie first-party
+      // (SameSite=Strict) whichever host alias the page was opened through.
+      "/api": {
+        target: process.env.ZMBC_API_PROXY_TARGET || "http://localhost:8787",
+        changeOrigin: true,
+      },
       // Catalog manifest comes from the S3 bucket key that nginx also serves
       // in prod/staging (`{OBJECT_KEY_PREFIX}manifest.json`, maintained by the
       // presign relay on upload). The farm's own /manifest.json endpoint only
