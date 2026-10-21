@@ -147,7 +147,9 @@ async function encodeAndPostAv1(
 
     let thumbgridBytes: Uint8Array | null = null;
     let posterBytes: Uint8Array | null = null;
+    let gridMs = 0;
     if (gridBuilder) {
+      const gridStart = performance.now();
       try {
         const grid = gridBuilder.finish();
         thumbgridBytes = grid.thumbgridBytes ?? null;
@@ -155,6 +157,7 @@ async function encodeAndPostAv1(
       } catch (e: any) {
         console.warn("[encode-worker] AV1 thumbgrid compose failed (non-fatal):", e?.message ?? e);
       }
+      gridMs = performance.now() - gridStart;
       gridBuilder.free?.();
     }
 
@@ -162,7 +165,7 @@ async function encodeAndPostAv1(
       `[encode-worker] AV1 ${forced ? "rendition" : "rendition (over budget)"} encoded: ` +
         `${(av1.bytes.length / 1024 / 1024).toFixed(1)} MB ` +
         `(${av1.width}×${av1.height}, ${av1.durationMs} ms, q${av1.quantizer}, ` +
-        `${gopCount} keyframes${thumbgridBytes ? ", grid captured" : ""})`,
+        `${gopCount} keyframes${thumbgridBytes ? `, grid ${gridMs.toFixed(0)}ms` : ""})`,
     );
     // On the budget path the oversized .zmbc is dropped: the rendition is
     // what gets uploaded. On the forced path there is no .zmbc at all.

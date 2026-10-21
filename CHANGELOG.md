@@ -31,6 +31,13 @@ written by an older release may need to be re-encoded.
   instead of 8-bit 4:2:0 against a bitrate target: single-pixel chroma in pixel
   art survives, and quality no longer falls as a capture gets longer. 10-bit
   AV1 encode is still unavailable in Chrome's WebCodecs encoder.
+- The browser's AVIF thumbgrid encode runs at speed 8 instead of 4 (quality
+  95 unchanged): a long capture's contact sheet now takes seconds, not a
+  minute, and no longer pins a core after the video pass.
+- Firefox's WebCodecs AV1 encoder is slower and lower-fidelity than Chrome's
+  (it ignores quantizer mode and undershoots the bitrate ceiling), so the
+  pre-encode note recommends Chrome/Chromium where visually lossless AV1
+  matters. The encoder still gets a 2.5-bits-per-pixel target as a fallback.
 - The browser AV1 encoder spreads video encoding across Web Workers (one
   `VideoEncoder` per worker, one whole GOP per assignment, up to four workers;
   the count is cores minus two, so the upload page's encode worker and the page
@@ -138,6 +145,10 @@ written by an older release may need to be re-encoded.
 
 ### Fixed
 
+- Sidecar uploads (`-thumbgrid.avif` / `.thumb.avif`) no longer reach the
+  server-side grid generator: it asserted on the missing video temp file and
+  returned 500 for every sidecar, which left browser-encoded AV1 renditions
+  uncatalogued.
 - Signing in on a staging/preview Pages deployment no longer answers
   `{"error":"origin verification failed"}`: the Pages Functions copy of the
   origin check rejects an `Origin` it did not enumerate, while the SPA and the

@@ -1149,10 +1149,14 @@ function updateAv1Note(show: boolean): void {
   if (!note) return;
   note.hidden = !show;
   if (!show) return;
+  const firefoxHint = /firefox/i.test(navigator.userAgent)
+    ? ` <strong>Firefox's AV1 encoder is slower and lower-fidelity; use
+       Chrome/Chromium for visually lossless AV1.</strong>`
+    : "";
   note.innerHTML = state.av1EncodeSupported
     ? `<strong>HQ AV1 + Opus.</strong> This capture's video bitrate is above the
        lossless <code>.zmbc</code> threshold, where <code>.zmbc</code> is
-       sub-optimal — it will be encoded as AV1 + Opus MKV instead.`
+       sub-optimal — it will be encoded as AV1 + Opus MKV instead.${firefoxHint}`
     : `<strong>Cannot transcode here.</strong> This capture's video bitrate is
        above the lossless <code>.zmbc</code> threshold, so it must ship as AV1 +
        Opus MKV — but this browser cannot encode AV1 and there is no server-side

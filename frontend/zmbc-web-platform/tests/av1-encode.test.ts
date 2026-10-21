@@ -401,10 +401,11 @@ describe("encodeAv1Mkv", () => {
     expect(result.durationMs).toBe(3000);
 
     // The encoder was configured for 4:4:4 at a real AV1 level, and every
-    // frame carries the quantizer instead of a bitrate target.
+    // frame carries the quantizer. The bitrate is the Firefox fallback for
+    // encoders that ignore quantizer mode; Chrome ignores it.
     expect(FakeVideoEncoder.configs[0].codec).toBe("av01.1.01M.08");
     expect(FakeVideoEncoder.configs[0].bitrateMode).toBe("quantizer");
-    expect(FakeVideoEncoder.configs[0].bitrate).toBeUndefined();
+    expect(FakeVideoEncoder.configs[0].bitrate).toBe(4_000_000);
     expect(result.quantizer).toBe(AV1_QUANTIZER);
     expect(FakeVideoEncoder.encodes[0].frame.format).toBe("I444");
     expect(FakeVideoEncoder.encodes[0].frame.codedWidth).toBe(320);

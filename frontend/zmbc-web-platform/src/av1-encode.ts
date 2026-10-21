@@ -31,6 +31,10 @@
  * profile keeps single-pixel chroma; WebCodecs exposes no 10-bit AV1 encode
  * in Chrome, so 8-bit 4:4:4 is the highest-fidelity portable mode here.
  * Firefox's AV1 encoder only does 4:2:0, so the profile falls back there.
+ * It also ignores quantizer mode and would default to a low bitrate; the
+ * config carries a 2.5-bits-per-pixel fallback target that Chrome ignores
+ * in quantizer mode and Firefox uses as a ceiling. Firefox's encoder still
+ * undershoots Chrome's q8 output, so use Chrome when fidelity matters.
  */
 import {
   buildAv1CodecPrivate,
@@ -54,6 +58,7 @@ import {
   rgbaToI444,
   type Av1PixelFormat,
 } from "./av1-frame";
+import { dbg } from "./debug";
 
 export { rgbaToI420, rgbaToI444 };
 
@@ -116,7 +121,9 @@ export function av1GopCount(
  */
 export function av1WorkerCount(): number {
   const cores = (globalThis as any).navigator?.hardwareConcurrency ?? 2;
-  return Math.max(1, Math.min(4, Math.floor(cores) - 2));
+  const count = Math.max(1, Math.min(4, Math.floor(cores) - 2));
+  dbg(`[av1] hardwareConcurrency=${cores} -> ${count} encode worker(s)`);
+  return count;
 }
 
 /** One coded AV1 frame, as WebCodecs hands it back. */
@@ -265,6 +272,7 @@ interface Av1VideoConfig {
     framerate: number;
     latencyMode: "quality";
     bitrateMode: "quantizer";
+    bitrate: number;
   };
   pixelFormat: Av1PixelFormat;
 }
@@ -287,6 +295,14 @@ async function pickAv1VideoConfig(
     { profile: 0 as const, pixelFormat: "I420" as const, width: evenWidth, height: evenHeight },
   ];
   for (const candidate of candidates) {
+    // Firefox ignores `bitrateMode: "quantizer"` and falls back to a low
+    // default bitrate, but honors `bitrate` even in that mode. Chrome ignores
+    // `bitrate` in quantizer mode. 2.5 bits per pixel per frame matches the q8
+    // output on real captures (~12 Mbps at 320×200/70 fps), clamped so tiny
+    // test sources still get a usable target and huge ones cannot balloon.
+    const bitrate = Math.round(
+      Math.max(4_000_000, Math.min(40_000_000, candidate.width * candidate.height * framerate * 2.5)),
+    );
     const config = {
       codec: av1CodecForSize(candidate.width, candidate.height, candidate.profile),
       width: candidate.width,
@@ -294,6 +310,7 @@ async function pickAv1VideoConfig(
       framerate,
       latencyMode: "quality" as const,
       bitrateMode: "quantizer" as const,
+      bitrate,
     };
     try {
       if ((await videoEncoder.isConfigSupported(config))?.supported) {
@@ -413,14 +430,20 @@ class Av1WorkerPool {
     let pool: Av1WorkerPool;
     try {
       pool = new Av1WorkerPool(count, config, pixelFormat, frameCount, onProgress);
-    } catch {
+    } catch (error) {
       // No module workers, or a CSP that blocks them.
+      console.warn("[av1] cannot create encode workers; using one thread:", error);
       return null;
     }
     if (!(await pool.waitReady())) {
+      const reason = pool.error === null ? "" : `: ${String(pool.error)}`;
+      console.warn(
+        `[av1] parallel encode unavailable (${pool.live.length}/${count} workers ready${reason}); using one thread`,
+      );
       pool.close();
       return null;
     }
+    dbg(`[av1] parallel encode with ${pool.live.length} worker(s)`);
     return pool;
   }
 
@@ -475,6 +498,11 @@ class Av1WorkerPool {
     this.throwIfFailed();
   }
 
+  /** Workers that completed the handshake (≥2 when the pool is in use). */
+  get workerCount(): number {
+    return this.live.length;
+  }
+
   close(): void {
     for (const slot of this.slots) this.markDead(slot);
   }
@@ -524,6 +552,7 @@ class Av1WorkerPool {
       this.fail(reason);
       return;
     }
+    console.warn("[av1] encode worker failed during startup:", reason);
     this.markDead(slot);
     this.maybeFinishStart();
   }
@@ -691,10 +720,16 @@ export async function encodeAv1Mkv(options: EncodeAv1Options): Promise<Av1MkvRes
     }
   }
 
+  let decodeMs = 0;
+  let feedMs = 0;
+  let keyMs = 0;
+  let audioMs = 0;
   try {
     let index = 0;
     for (;;) {
+      const decodeStart = performance.now();
       const frame = source.nextFrame();
+      decodeMs += performance.now() - decodeStart;
       if (!frame) break;
       const frameIndex = frame.index ?? index;
       index++;
@@ -705,12 +740,14 @@ export async function encodeAv1Mkv(options: EncodeAv1Options): Promise<Av1MkvRes
       // transferred to a worker — the grid is built from the source RGBA,
       // not a second pass.
       if (isKeyframe && options.onKeyframe) {
+        const keyStart = performance.now();
         options.onKeyframe(
           Math.floor(frameIndex / keyframeEvery),
           frame.rgba,
           source.width,
           source.height,
         );
+        keyMs += performance.now() - keyStart;
       }
 
       // 4:2:0 needs even coded dimensions; 4:4:4 uses the source size.
@@ -719,6 +756,7 @@ export async function encodeAv1Mkv(options: EncodeAv1Options): Promise<Av1MkvRes
         : padRgba(frame.rgba, source.width, source.height, width, height);
 
       if (pool) {
+        const feedStart = performance.now();
         await pool.encode(
           rgba,
           Math.round(frame.ptsUs),
@@ -726,6 +764,7 @@ export async function encodeAv1Mkv(options: EncodeAv1Options): Promise<Av1MkvRes
           isKeyframe,
           Math.floor(frameIndex / keyframeEvery),
         );
+        feedMs += performance.now() - feedStart;
       } else {
         const planes = pixelFormat === "I444"
           ? rgbaToI444(rgba, width, height)
@@ -745,6 +784,7 @@ export async function encodeAv1Mkv(options: EncodeAv1Options): Promise<Av1MkvRes
       }
 
       if (audioEncoder) {
+        const audioStart = performance.now();
         const pcm = resampler
           ? resampler.process(toInt16(frame.pcm))
           : toInt16(frame.pcm);
@@ -763,6 +803,7 @@ export async function encodeAv1Mkv(options: EncodeAv1Options): Promise<Av1MkvRes
           audioTimestampUs += (frames * 1e6) / OPUS_SAMPLE_RATE;
           audioSamples += frames;
         }
+        audioMs += performance.now() - audioStart;
       }
 
       if (videoError) throw new Error(`AV1 video encode failed: ${message(videoError)}`);
@@ -834,6 +875,17 @@ export async function encodeAv1Mkv(options: EncodeAv1Options): Promise<Av1MkvRes
   options.onProgress?.({ phase: "mux", fraction: 0.5 });
   const bytes = writer.finish(Math.max(durationUs, 0));
   options.onProgress?.({ phase: "mux", fraction: 1 });
+
+  dbg(
+    `[av1] parent timing: decode ${decodeMs.toFixed(0)}ms, feed ${feedMs.toFixed(0)}ms, ` +
+      `keyframe-capture ${keyMs.toFixed(0)}ms, audio ${audioMs.toFixed(0)}ms`,
+  );
+
+  dbg(
+    pool
+      ? `[av1] video encoded with ${pool.workerCount} parallel worker(s)`
+      : "[av1] video encoded on the calling thread (1 worker)",
+  );
 
   return {
     bytes,

@@ -51,8 +51,10 @@ const MAX_CELLS: u32 = 64;
 /// high quality keeps the small capture thumbnails artefact-free
 /// at 2× DPI while staying a fraction of the PNG size.
 const AVIF_QUALITY: f32 = 95.0;
-/// AVIF encode speed (0–10, lower = slower/better). Same as the CLI.
-const AVIF_SPEED: u8 = 4;
+/// AVIF encode speed (0–10, lower = slower/better). The CLI keeps 4; the
+/// browser grid runs on the upload thread after the encode, so it uses 8 to
+/// keep a multi-minute contact sheet from pinning one core at 100%.
+const AVIF_SPEED: u8 = 8;
 
 /// Sampling stride over the source's GOPs: 1 (every GOP) up to 64 GOPs,
 /// then ceil(gop_count / 64) — for 65–128 GOPs that is exactly “one of

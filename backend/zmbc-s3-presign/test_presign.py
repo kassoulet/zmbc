@@ -136,6 +136,19 @@ class TestObjectPolicy(unittest.TestCase):
         _upload(stub, P + "victim.thumb.avif", b"avif", grant=grant)
         self.assertEqual(stub.puts[-1][1], "image/avif")
 
+    def test_a_sidecar_upload_skips_server_grid_generation(self):
+        # Regression: the server-side grid renderer ran for sidecars too and
+        # asserted on the video-only temp file, returning 500 for every AVIF.
+        stub = StubS3(existing=[P + "victim.mkv"])
+        grant = relay._make_grant(P + "victim.mkv")
+        old_validate, old_grid = relay.VALIDATE_UPLOADS, relay.GENERATE_THUMBGRID
+        relay.VALIDATE_UPLOADS = relay.GENERATE_THUMBGRID = True
+        try:
+            _upload(stub, P + "victim-thumbgrid.avif", b"avif", grant=grant)
+        finally:
+            relay.VALIDATE_UPLOADS, relay.GENERATE_THUMBGRID = old_validate, old_grid
+        self.assertEqual(stub.puts[-1][0], P + "victim-thumbgrid.avif")
+
     def test_expired_or_forged_grants_fail(self):
         key = P + "v.zmbc"
         old = relay._make_grant(key, now=0)

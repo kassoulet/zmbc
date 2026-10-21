@@ -1346,9 +1346,9 @@ async def upload_file(
         # Both formats: a browser-produced `.mkv` normally stages its in-pass
         # grid, but a direct upload has none. The grid is the signal that
         # catalog-sync lists the rendition, so render it when it is missing.
-        if GENERATE_THUMBGRID and VALIDATE_UPLOADS:
-            # tmp_path is guaranteed set here: every video upload is spooled
-            # to it, independently of this block's gate.
+        if is_video and GENERATE_THUMBGRID and VALIDATE_UPLOADS:
+            # Only video payloads are spooled; a sidecar (grid/poster/meta) has
+            # no temp file and must not reach the server-side grid renderer.
             assert tmp_path is not None
             avif_bytes = await asyncio.to_thread(generate_thumbgrid, tmp_path)
             if avif_bytes is not None:
