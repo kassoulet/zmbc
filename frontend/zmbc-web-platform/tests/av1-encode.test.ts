@@ -19,8 +19,10 @@ import {
   AV1_QUANTIZER,
   av1CodecForSize,
   av1EncodeSupported,
+  av1WorkerCount,
   Av1UnsupportedError,
   encodeAv1Mkv,
+  rgbaToI420,
   rgbaToI444,
 } from "../src/av1-encode";
 
@@ -161,6 +163,87 @@ function fakeEnv() {
   };
 }
 
+/**
+ * In-process stand-in for `av1-encode-worker.ts`: emits the same `ready`,
+ * `chunk`, `ack` and `done` messages, tagging each chunk with its GOP and
+ * intra-GOP index, but delivers them late and in a different order across
+ * workers. The muxer must still produce a stream in source order.
+ */
+class FakeEncodeWorker {
+  static instances: FakeEncodeWorker[] = [];
+  /** Instances at or after this ordinal report that they cannot encode. */
+  static failFrom = Number.POSITIVE_INFINITY;
+  onmessage: ((event: { data: any }) => void) | null = null;
+  onerror: ((event: { message: string }) => void) | null = null;
+  terminated = false;
+  private readonly delay: number;
+  private readonly seq = new Map<number, number>();
+  private pending = 0;
+  private flushPosted = false;
+  private done = false;
+
+  constructor() {
+    const ordinal = FakeEncodeWorker.instances.length;
+    this.delay = (ordinal % 2) * 5;
+    FakeEncodeWorker.instances.push(this);
+  }
+
+  postMessage(msg: any): void {
+    if (msg.type === "start") {
+      const ordinal = FakeEncodeWorker.instances.indexOf(this);
+      setTimeout(() => {
+        this.emit(
+          ordinal >= FakeEncodeWorker.failFrom
+            ? { type: "error", message: "this worker cannot encode AV1" }
+            : { type: "ready" },
+        );
+      }, 0);
+      return;
+    }
+    if (msg.type === "frame") {
+      const gop = msg.gopIndex as number;
+      const seq = this.seq.get(gop) ?? 0;
+      this.seq.set(gop, seq + 1);
+      this.pending++;
+      setTimeout(() => {
+        const data = msg.keyFrame
+          ? realKeyframe()
+          : new Uint8Array([0x32, 0x01, 0x00, 0x00]);
+        this.emit({
+          type: "chunk",
+          data,
+          timestampUs: msg.timestampUs,
+          keyframe: msg.keyFrame,
+          gop,
+          seq,
+        });
+        this.emit({ type: "ack" });
+        if (--this.pending === 0) this.finish();
+      }, this.delay);
+      return;
+    }
+    if (msg.type === "flush") {
+      this.flushPosted = true;
+      this.finish();
+    }
+  }
+
+  terminate(): void {
+    this.terminated = true;
+  }
+
+  private finish(): void {
+    if (this.done || !this.flushPosted || this.pending > 0) return;
+    this.done = true;
+    this.emit({ type: "done" });
+  }
+
+  private emit(data: any): void {
+    if (this.terminated) return;
+    this.onmessage?.({ data });
+  }
+}
+
 /** 30 frames at 10 fps, 320×240, stereo 48 kHz. */
 function source(frames = 30, withAudio = true) {
   let index = 0;
@@ -199,6 +282,35 @@ describe("av1CodecForSize", () => {
     expect(av1CodecForSize(1280, 720)).toBe("av01.1.08M.08");
     expect(av1CodecForSize(1920, 1080)).toBe("av01.1.09M.08");
     expect(av1CodecForSize(3840, 2160)).toBe("av01.1.13M.08");
+    expect(av1CodecForSize(320, 240, 0)).toBe("av01.0.01M.08");
+  });
+});
+
+describe("av1WorkerCount", () => {
+  const withCores = (cores: number, run: () => void) => {
+    const nav = globalThis.navigator;
+    Object.defineProperty(globalThis, "navigator", {
+      value: { hardwareConcurrency: cores },
+      configurable: true,
+    });
+    try {
+      run();
+    } finally {
+      Object.defineProperty(globalThis, "navigator", { value: nav, configurable: true });
+    }
+  };
+
+  it("leaves a core for the page and one for the decoder and Opus encoder", () => {
+    withCores(12, () => expect(av1WorkerCount()).toBe(4)); // capped at 4
+    withCores(6, () => expect(av1WorkerCount()).toBe(4));
+    withCores(5, () => expect(av1WorkerCount()).toBe(3));
+    withCores(4, () => expect(av1WorkerCount()).toBe(2));
+  });
+
+  it("never drops below one worker", () => {
+    withCores(3, () => expect(av1WorkerCount()).toBe(1));
+    withCores(2, () => expect(av1WorkerCount()).toBe(1));
+    withCores(1, () => expect(av1WorkerCount()).toBe(1));
   });
 });
 
@@ -222,9 +334,45 @@ describe("rgbaToI444", () => {
   });
 });
 
+describe("rgbaToI420", () => {
+  it("subsamples chroma over 2×2 blocks with BT.601 values", () => {
+    const black = rgbaToI420(new Uint8Array(4 * 4 * 4), 4, 4);
+    expect(black.length).toBe(16 + 2 * 4);
+    expect(black[0]).toBe(16); // Y
+    expect(black[16]).toBe(128); // U
+    expect(black[20]).toBe(128); // V
+
+    const white = rgbaToI420(new Uint8Array(4 * 4 * 4).fill(255), 4, 4);
+    expect(white[0]).toBe(235);
+    expect(white[16]).toBe(128);
+    expect(white[20]).toBe(128);
+  });
+});
+
 describe("av1EncodeSupported", () => {
   it("is false without WebCodecs", async () => {
     expect(await av1EncodeSupported({})).toBe(false);
+  });
+
+  it("falls back to Main-profile 4:2:0 when 4:4:4 is unsupported", async () => {
+    FakeFrame.formats = [];
+    FakeVideoEncoder.configs = [];
+    FakeVideoEncoder.encodes = [];
+    const env = {
+      ...fakeEnv(),
+      VideoEncoder: class extends FakeVideoEncoder {
+        static async isConfigSupported(config: any) {
+          return { supported: String(config.codec).startsWith("av01.0") };
+        }
+      },
+    };
+    expect(await av1EncodeSupported(env)).toBe(true);
+    expect(FakeFrame.formats).toEqual(["I420"]);
+
+    const result = await encodeAv1Mkv({ source: source(), frameCount: 30, env });
+    expect(FakeVideoEncoder.configs[0].codec).toBe("av01.0.01M.08");
+    expect(FakeVideoEncoder.encodes[0].frame.format).toBe("I420");
+    expect(result.width).toBe(320);
   });
 
   it("probes High-profile 4:4:4 at quantizer mode", async () => {
@@ -288,6 +436,120 @@ describe("encodeAv1Mkv", () => {
     expect(video.length).toBe(30);
     // Two seconds at 10 fps → keyframes on frames 0 and 20.
     expect(video.filter((s) => s.keyframe).length).toBe(2);
+  });
+
+  it("muxes chunks from parallel workers in source order", async () => {
+    FakeEncodeWorker.instances = [];
+    FakeEncodeWorker.failFrom = Number.POSITIVE_INFINITY;
+    FakeVideoEncoder.configs = [];
+    const previousWorker = (globalThis as any).Worker;
+    (globalThis as any).Worker = FakeEncodeWorker;
+    try {
+      // 60 frames / keyframe every 20 → 3 GOPs on 2 workers: worker 0 gets
+      // GOPs 0 and 2, so its chunks are not contiguous.
+      const result = await encodeAv1Mkv({
+        source: source(60),
+        frameCount: 60,
+        parallelism: 2,
+        env: fakeEnv(),
+      });
+
+      // No VideoEncoder was built on this thread: the workers did the work.
+      expect(FakeVideoEncoder.configs).toEqual([]);
+      expect(FakeEncodeWorker.instances.length).toBe(2);
+
+      const header = parseMkvHeader(result.bytes, result.bytes.length);
+      const video = demuxAll(result.bytes, header).filter((s) => s.trackNumber === 1);
+      expect(video.length).toBe(60);
+      // Worker 0 emitted GOP 0 and GOP 2; concatenating per worker would put
+      // GOP 2 before GOP 1. The muxer restores source order regardless.
+      const timestamps = video.map((s) => s.timestampNs);
+      expect(timestamps).toEqual([...timestamps].sort((a, b) => a - b));
+      expect(video.filter((s) => s.keyframe).length).toBe(3);
+    } finally {
+      (globalThis as any).Worker = previousWorker;
+    }
+  });
+
+  it("encodes on this thread when the workers cannot start", async () => {
+    // No `VideoEncoder` in a worker is the Safari-without-hardware case, and a
+    // hardware encoder that refuses a second instance looks the same to us:
+    // every worker drops out during the handshake, before a frame is consumed.
+    FakeEncodeWorker.instances = [];
+    FakeEncodeWorker.failFrom = 0;
+    FakeVideoEncoder.configs = [];
+    const previousWorker = (globalThis as any).Worker;
+    (globalThis as any).Worker = FakeEncodeWorker;
+    try {
+      const result = await encodeAv1Mkv({
+        source: source(80),
+        frameCount: 80,
+        parallelism: 4,
+        env: fakeEnv(),
+      });
+
+      expect(FakeEncodeWorker.instances.length).toBe(4);
+      expect(FakeEncodeWorker.instances.every((w) => w.terminated)).toBe(true);
+      // The fallback is the single on-thread encoder, not a failed upload.
+      expect(FakeVideoEncoder.configs.length).toBe(1);
+      const header = parseMkvHeader(result.bytes, result.bytes.length);
+      const video = demuxAll(result.bytes, header).filter((s) => s.trackNumber === 1);
+      expect(video.length).toBe(80);
+    } finally {
+      (globalThis as any).Worker = previousWorker;
+      FakeEncodeWorker.failFrom = Number.POSITIVE_INFINITY;
+    }
+  });
+
+  it("keeps the workers that did start when one cannot", async () => {
+    // Three requested, the third has no encoder: two encode, so the pool is
+    // still worth more than the single-thread fallback.
+    FakeEncodeWorker.instances = [];
+    FakeEncodeWorker.failFrom = 2;
+    FakeVideoEncoder.configs = [];
+    const previousWorker = (globalThis as any).Worker;
+    (globalThis as any).Worker = FakeEncodeWorker;
+    try {
+      const result = await encodeAv1Mkv({
+        source: source(60),
+        frameCount: 60,
+        parallelism: 3,
+        env: fakeEnv(),
+      });
+
+      expect(FakeEncodeWorker.instances.length).toBe(3);
+      expect(FakeEncodeWorker.instances[2].terminated).toBe(true);
+      // Two live workers, so no encoder on this thread and no GOP lost.
+      expect(FakeVideoEncoder.configs).toEqual([]);
+      const header = parseMkvHeader(result.bytes, result.bytes.length);
+      const video = demuxAll(result.bytes, header).filter((s) => s.trackNumber === 1);
+      expect(video.length).toBe(60);
+      expect(video.filter((s) => s.keyframe).length).toBe(3);
+    } finally {
+      (globalThis as any).Worker = previousWorker;
+      FakeEncodeWorker.failFrom = Number.POSITIVE_INFINITY;
+    }
+  });
+
+  it("encodes single-threaded when the source has one GOP", async () => {
+    FakeEncodeWorker.instances = [];
+    FakeVideoEncoder.configs = [];
+    const previousWorker = (globalThis as any).Worker;
+    (globalThis as any).Worker = FakeEncodeWorker;
+    try {
+      // 20 frames, a keyframe every 20: one GOP, so a pool would have nothing
+      // to hand to a second worker.
+      await encodeAv1Mkv({
+        source: source(20),
+        frameCount: 20,
+        parallelism: 4,
+        env: fakeEnv(),
+      });
+      expect(FakeEncodeWorker.instances.length).toBe(0);
+      expect(FakeVideoEncoder.configs.length).toBe(1);
+    } finally {
+      (globalThis as any).Worker = previousWorker;
+    }
   });
 
   it("writes no audio track for a silent AVI", async () => {

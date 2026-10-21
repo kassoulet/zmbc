@@ -31,6 +31,15 @@ written by an older release may need to be re-encoded.
   instead of 8-bit 4:2:0 against a bitrate target: single-pixel chroma in pixel
   art survives, and quality no longer falls as a capture gets longer. 10-bit
   AV1 encode is still unavailable in Chrome's WebCodecs encoder.
+- The browser AV1 encoder spreads video encoding across Web Workers (one
+  `VideoEncoder` per worker, one whole GOP per assignment, up to four workers;
+  the count is cores minus two, so the upload page's encode worker and the page
+  itself keep a core), so the upload page uses the machine's cores instead of a
+  single thread. Chunks
+  are muxed back in timestamp order, so the file is the same stream; if fewer
+  than two workers can create an encoder (no worker-side WebCodecs, a hardware
+  encoder that allows only one instance), the single-threaded encoder runs
+  instead, before any frame is read.
 - The upload page's AVI pre-transcode status is a checklist: the container type
   and each codec get a green ✓ when accepted, or a red ✗ on the item that made
   the file ineligible (with the parsed details still shown).

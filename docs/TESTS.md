@@ -111,12 +111,16 @@ inputs intercept the request and serve the committed fixtures in
 range-request path is exercised end to end.
 
 `av1-encode.spec.ts` runs the upload page's over-budget AV1 rendition end to
-end in Chromium: a ZMBV + PCM AVI (`tests/fixtures/zmbv-pcm.avi`) is
-transcoded with the budget forced to 1 KiB (`ZMBC_AV1_BUDGET_BYTES`), so the worker encodes
-AV1 + Opus with the browser's own WebCodecs encoders and muxes Matroska. The
-bytes that reach the mocked object store are demuxed with the player's own
-`mkv-demux` — tracks, `av1C`/`OpusHead`, timestamps, keyframes and the `Cues`
-index — so the assertion is on the delivered file, not the status line. It
+end in Chromium: a four-second ZMBV + PCM AVI (`tests/fixtures/zmbv-pcm.avi`,
+two GOPs) is transcoded with the budget forced to 1 KiB (`ZMBC_AV1_BUDGET_BYTES`),
+so the page's encode worker encodes AV1 — one worker per GOP — and Opus with
+the browser's own WebCodecs encoders and muxes Matroska. The facts that the per-GOP
+workers were spawned and their chunks were muxed back into source order are both
+asserted, so this spec covers the pooled path, not just the single-threaded
+fallback. The bytes that reach the mocked object store are demuxed with the
+player's own `mkv-demux` — tracks, `av1C`/`OpusHead`, timestamps, keyframes and
+the `Cues` index — so the assertion is on the delivered file, not the status
+line. It
 needs a browser with AV1 *encode* (Chromium); the page feature-detects, so a
 browser without one never takes this path. The same artifact passes
 `zmbc-inspect container` and the Worker's `checkAv1Matroska`, which is the

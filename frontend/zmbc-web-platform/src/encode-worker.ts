@@ -34,6 +34,7 @@ import { preencodeAviOpus } from "./opus-encode";
 import {
   av1EncodeSupported,
   av1GopCount,
+  av1WorkerCount,
   encodeAv1Mkv,
   type Av1FrameSource,
 } from "./av1-encode";
@@ -127,6 +128,7 @@ async function encodeAndPostAv1(
       source,
       frameCount,
       opusBitrateKbps: data.opusBitrate,
+      parallelism: av1WorkerCount(),
       onKeyframe: gridBuilder
         ? (gopIndex, rgba, w, h) => {
             try {

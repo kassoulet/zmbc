@@ -4,14 +4,16 @@
  *   drop a ZMBV + PCM `.avi`
  *   → wasm encodes the `.zmbc`
  *   → the `.zmbc` is over the size budget
- *   → the worker encodes AV1 + Opus with WebCodecs and muxes Matroska
+ *   → the encode worker encodes AV1 + Opus with WebCodecs — AV1 split across
+ *     one worker per GOP — and muxes Matroska
  *   → the `.mkv` uploads through the Worker presign + upload-complete path
  *
- * The budget is forced to 1 KiB so a 2-second fixture trips it; without that
+ * The budget is forced to 1 KiB so a 4-second fixture trips it; without that
  * the whole path is unreachable from a test (and from most real captures).
- * The bytes that reach the object store are then read back and demuxed, so
- * the assertion is on the file a user would actually download — not on the
- * status line.
+ * Four seconds is two 2-second GOPs, so this also exercises the upload page's
+ * parallel encoder rather than only its single-threaded fallback. The bytes
+ * that reach the object store are then read back and demuxed, so the assertion
+ * is on the file a user would actually download — not on the status line.
  *
  * Run: `npx playwright test tests/av1-encode.spec.ts`
  */
@@ -91,9 +93,15 @@ test("an over-budget AVI becomes an AV1 + Opus MKV and uploads", async ({ page }
   });
 
   const calls: string[] = [];
+  /** Requests for the per-GOP encoder script — one per pool worker. */
+  const av1Workers: string[] = [];
   let uploaded: Uint8Array | null = null;
   const avif: Uint8Array[] = [];
   const KEY = "lowres-stream/u/user_x/abc-zmbv-pcm.mkv";
+
+  page.on("request", (req) => {
+    if (req.url().includes("av1-encode-worker")) av1Workers.push(req.url());
+  });
 
   await page.route("https://api.example/**", async (route) => {
     const req = route.request();
@@ -186,7 +194,7 @@ test("an over-budget AVI becomes an AV1 + Opus MKV and uploads", async ({ page }
   expect(header.audio?.codecId).toBe("A_OPUS");
   expect(header.audio?.channels).toBe(2);
   expect(header.durationNs).not.toBeNull();
-  expect(Math.round(header.durationNs! / 1e6)).toBe(2000);
+  expect(Math.round(header.durationNs! / 1e6)).toBe(4000);
 
   // Real codec describes: an av1C record from the encoded sequence header and
   // an OpusHead with the encoder's lookahead. The webapp asks for 4:4:4, so the
@@ -203,13 +211,23 @@ test("an over-budget AVI becomes an AV1 + Opus MKV and uploads", async ({ page }
   const samples = demuxAll(bytes, header);
   const video = samples.filter((s) => s.trackNumber === header.video!.trackNumber);
   const audio = samples.filter((s) => s.trackNumber === header.audio!.trackNumber);
-  expect(video.length).toBe(20); // the AVI's 20 frames at 10 fps
-  expect(video[0].keyframe).toBe(true);
+  expect(video.length).toBe(40); // the AVI's 40 frames at 10 fps
+
+  // Two 2-second GOPs encoded on two workers, muxed back into source order:
+  // the frames arrive in time order and each worker's stream starts exactly on
+  // a keyframe, which is the only thing that makes the split legal.
+  const timestamps = video.map((s) => s.timestampNs);
+  expect(timestamps).toEqual([...timestamps].sort((a, b) => a - b));
   expect(video[0].timestampNs).toBe(0);
-  expect(video[video.length - 1].timestampNs).toBe(1900 * 1e6);
-  // 2 s of Opus: 100 packets of 20 ms, give or take the encoder's lookahead.
-  expect(audio.length).toBeGreaterThanOrEqual(95);
-  expect(audio.length).toBeLessThanOrEqual(105);
+  expect(video[video.length - 1].timestampNs).toBe(3900 * 1e6);
+  expect(video.flatMap((s, i) => (s.keyframe ? [i] : []))).toEqual([0, 20]);
+
+  // The upload page's encode worker asked for one per-GOP encoder per GOP.
+  expect(av1Workers.length).toBe(2);
+
+  // 4 s of Opus: 200 packets of 20 ms, give or take the encoder's lookahead.
+  expect(audio.length).toBeGreaterThanOrEqual(195);
+  expect(audio.length).toBeLessThanOrEqual(205);
 
   // A seek index, which is the whole reason the player can jump cheaply.
   expect(header.cuesOffset).not.toBeNull();

@@ -20,11 +20,17 @@
  * browser today, so `av1EncodeSupported()` gates the feature and the page
  * keeps its `.zmbc` path everywhere else.
  *
+ * Video can run on a pool of workers (`parallelism`): each owns a
+ * `VideoEncoder` and takes whole GOPs, and since every GOP starts on a
+ * keyframe no worker references another's frames. Audio stays on the calling
+ * thread, which then muxes the timestamp-ordered chunks into one stream.
+ *
  * Quality is constant-quantizer, not bitrate: every frame asks for
  * `AV1_QUANTIZER` (8), and the encoder is free to spend whatever the content
  * needs. The budget only decides *when* this rendition is used. 4:4:4 High
  * profile keeps single-pixel chroma; WebCodecs exposes no 10-bit AV1 encode
  * in Chrome, so 8-bit 4:4:4 is the highest-fidelity portable mode here.
+ * Firefox's AV1 encoder only does 4:2:0, so the profile falls back there.
  */
 import {
   buildAv1CodecPrivate,
@@ -42,6 +48,14 @@ import {
   opusPreSkipFromDescription,
   Resampler,
 } from "./opus-encode";
+import {
+  padRgba,
+  rgbaToI420,
+  rgbaToI444,
+  type Av1PixelFormat,
+} from "./av1-frame";
+
+export { rgbaToI420, rgbaToI444 };
 
 /** Opus bitrate written into the rendition (matches the `.zmbc` default). */
 export const AV1_OPUS_BITRATE_KBPS = 128;
@@ -89,6 +103,48 @@ export function av1GopCount(
   if (!Number.isFinite(frameCount) || frameCount <= 0) return 0;
   return Math.ceil(frameCount / av1KeyframeEvery(fpsNum, fpsDen, keyframeIntervalSecs));
 }
+
+/**
+ * Default number of AV1 video encode workers for the upload page.
+ *
+ * This is called from the page's own encode worker (`encode-worker.ts`), not
+ * from the page's main thread: the calling thread is already decoding the AVI
+ * and encoding Opus, and the page still has to paint progress and stay
+ * responsive, so two cores are spoken for before the pool starts. The cap of
+ * 4 is because a hardware AV1 encoder does not scale across instances — more
+ * workers only add frame copies and memory.
+ */
+export function av1WorkerCount(): number {
+  const cores = (globalThis as any).navigator?.hardwareConcurrency ?? 2;
+  return Math.max(1, Math.min(4, Math.floor(cores) - 2));
+}
+
+/** One coded AV1 frame, as WebCodecs hands it back. */
+interface Av1VideoChunk {
+  data: Uint8Array;
+  timestampUs: number;
+  keyframe: boolean;
+}
+
+/** A chunk from a pool worker, tagged with where it belongs in the stream. */
+interface PooledChunk extends Av1VideoChunk {
+  gop: number;
+  seq: number;
+}
+
+/**
+ * Frames a worker may hold before the decoder waits for it: enough to keep
+ * the encoder busy across the parent's `postMessage` turns, small enough that
+ * a long capture does not accumulate RGBA frames (a 1080p frame is 8 MB).
+ */
+const FRAMES_PER_WORKER = 4;
+
+/**
+ * How long a worker gets to create and configure its encoder. A cold hardware
+ * encoder can take a second; past this it is treated as unavailable rather
+ * than hanging the upload.
+ */
+const WORKER_READY_TIMEOUT_MS = 15_000;
 
 /** One decoded AVI frame plus the PCM that belongs to its timeline span. */
 export interface Av1Frame {
@@ -155,20 +211,16 @@ export async function av1EncodeSupported(env?: Partial<Av1CodecEnv>): Promise<bo
   const e = codecEnv(env);
   if (!e.VideoEncoder || !e.VideoFrame || !e.AudioEncoder || !e.AudioData) return false;
   try {
-    const video = await e.VideoEncoder.isConfigSupported({
-      codec: av1CodecForSize(320, 240),
-      width: 320,
-      height: 240,
-      framerate: 30,
-      latencyMode: "quality",
-      bitrateMode: "quantizer",
-    });
-    if (video?.supported !== true) return false;
-    // The encoder must also accept the 4:4:4 frames the pipeline feeds it.
-    const probe = new e.VideoFrame(new Uint8Array(320 * 240 * 3), {
-      format: "I444",
-      codedWidth: 320,
-      codedHeight: 240,
+    const picked = await pickAv1VideoConfig(e.VideoEncoder, 320, 240, 30);
+    if (!picked) return false;
+    const { width, height } = picked.config;
+    // The encoder must also accept the pixel format the pipeline feeds it.
+    const chroma = ((width + 1) >> 1) * ((height + 1) >> 1);
+    const bytes = picked.pixelFormat === "I444" ? width * height * 3 : width * height + 2 * chroma;
+    const probe = new e.VideoFrame(new Uint8Array(bytes), {
+      format: picked.pixelFormat,
+      codedWidth: width,
+      codedHeight: height,
       timestamp: 0,
     });
     probe.close?.();
@@ -185,46 +237,73 @@ export async function av1EncodeSupported(env?: Partial<Av1CodecEnv>): Promise<bo
 }
 
 /**
- * The AV1 High-profile (4:4:4) codec string for a rendition of this size.
+ * The AV1 codec string for a rendition of this size.
  *
  * Levels bound sample rate and picture size; a level under the stream's is a
  * configuration a decoder may refuse, so this rounds up. The muxed `av1C`
  * carries the *encoder's* actual level (read back from the sequence header),
  * so this value only has to be permissive enough to encode.
+ *
+ * Profile 1 (High) is 4:4:4 and keeps single-pixel chroma; profile 0 (Main)
+ * is 4:2:0 and is the fallback for Firefox's encoder.
  */
-export function av1CodecForSize(width: number, height: number): string {
+export function av1CodecForSize(width: number, height: number, profile: 0 | 1 = 1): string {
   const pixels = width * height;
   let level = 13; // 5.1 — larger than any capture the platform serves
   if (pixels <= 320 * 240) level = 1; // 2.1
   else if (pixels <= 640 * 480) level = 5; // 3.1
   else if (pixels <= 1280 * 720) level = 8; // 4.0
   else if (pixels <= 1920 * 1080) level = 9; // 4.1
-  // Profile 1 (High) is 4:4:4. Pixel art keeps single-pixel chroma instead
-  // of having it averaged away by 4:2:0.
-  return `av01.1.${String(level).padStart(2, "0")}M.08`;
+  return `av01.${profile}.${String(level).padStart(2, "0")}M.08`;
+}
+
+interface Av1VideoConfig {
+  config: {
+    codec: string;
+    width: number;
+    height: number;
+    framerate: number;
+    latencyMode: "quality";
+    bitrateMode: "quantizer";
+  };
+  pixelFormat: Av1PixelFormat;
 }
 
 /**
- * RGBA → planar I444 (BT.601 limited range, 4:4:4), the format the AV1
- * encoder is configured for.
- *
- * WebCodecs can take an RGBA `VideoFrame`, but what the encoder does with it
- * is implementation-defined; feeding I444 keeps the muxed `av1C`'s chroma
- * flags (4:4:4, 8-bit) true by construction.
+ * Pick the best encoder configuration this browser supports: 4:4:4 High
+ * first, then 4:2:0 Main. 4:2:0 needs even coded dimensions, so its config
+ * pads odd captures by one pixel.
  */
-export function rgbaToI444(rgba: Uint8Array, width: number, height: number): Uint8Array {
-  const planeSize = width * height;
-  const out = new Uint8Array(planeSize * 3);
-  for (let i = 0; i < planeSize; i++) {
-    const at = i * 4;
-    const r = rgba[at];
-    const g = rgba[at + 1];
-    const b = rgba[at + 2];
-    out[i] = ((66 * r + 129 * g + 25 * b + 128) >> 8) + 16;
-    out[planeSize + i] = ((-38 * r - 74 * g + 112 * b + 128) >> 8) + 128;
-    out[planeSize * 2 + i] = ((112 * r - 94 * g - 18 * b + 128) >> 8) + 128;
+async function pickAv1VideoConfig(
+  videoEncoder: any,
+  sourceWidth: number,
+  sourceHeight: number,
+  framerate: number,
+): Promise<Av1VideoConfig | null> {
+  const evenWidth = sourceWidth + (sourceWidth & 1);
+  const evenHeight = sourceHeight + (sourceHeight & 1);
+  const candidates = [
+    { profile: 1 as const, pixelFormat: "I444" as const, width: sourceWidth, height: sourceHeight },
+    { profile: 0 as const, pixelFormat: "I420" as const, width: evenWidth, height: evenHeight },
+  ];
+  for (const candidate of candidates) {
+    const config = {
+      codec: av1CodecForSize(candidate.width, candidate.height, candidate.profile),
+      width: candidate.width,
+      height: candidate.height,
+      framerate,
+      latencyMode: "quality" as const,
+      bitrateMode: "quantizer" as const,
+    };
+    try {
+      if ((await videoEncoder.isConfigSupported(config))?.supported) {
+        return { config, pixelFormat: candidate.pixelFormat };
+      }
+    } catch {
+      // Try the next profile.
+    }
   }
-  return out;
+  return null;
 }
 
 export interface EncodeAv1Options {
@@ -241,7 +320,247 @@ export interface EncodeAv1Options {
    * ordinals are `frameIndex / keyframeEvery`, matching `av1GopCount`.
    */
   onKeyframe?: (gopIndex: number, rgba: Uint8Array, width: number, height: number) => void;
+  /**
+   * Video encode workers to run in parallel. Each takes whole GOPs, so its
+   * encoder never references another worker's frames. 1 (default) encodes on
+   * the calling thread.
+   */
+  parallelism?: number;
   env?: Partial<Av1CodecEnv>;
+}
+
+/** One worker and the bookkeeping the pool keeps for it. */
+interface PoolSlot {
+  worker: Worker;
+  /** The worker created and configured its encoder. */
+  ready: boolean;
+  /** Dropped (handshake failure, timeout, or closed). */
+  dead: boolean;
+  /** Chunks it emitted, in its own decode order. */
+  chunks: PooledChunk[];
+  /** Frames posted but not yet queued into its encoder. */
+  inFlight: number;
+  /** Parents waiting for `inFlight` to drop. */
+  waiters: Array<() => void>;
+}
+
+/**
+ * A pool of AV1 encode workers, each owning one WebCodecs `VideoEncoder`.
+ *
+ * GOPs are handed out round-robin, so workers encode concurrently while the
+ * single decoder feeds them in source order. Every GOP starts on a keyframe:
+ * no worker's stream references another's frames. Each returned chunk carries
+ * its GOP and intra-GOP emission index, which restores the single-encoder
+ * order (and preserves any reordering the encoder itself did).
+ *
+ * Frame buffers are transferred, not copied, and each worker holds at most
+ * `FRAMES_PER_WORKER` of them, so a multi-hundred-megabyte capture cannot
+ * pile up RGBA frames in memory.
+ *
+ * A worker is only trusted once it has created and configured its encoder:
+ * `start()` waits for that handshake and returns null when fewer than two
+ * workers come up. That is the single-encoder fallback — a browser without a
+ * worker-safe `VideoEncoder`, a CSP that blocks module workers, and a
+ * hardware AV1 encoder that refuses a second instance all land there, before
+ * a single frame has been consumed.
+ */
+class Av1WorkerPool {
+  private readonly slots: PoolSlot[] = [];
+  /** Slots that completed the handshake; GOP → slot is modulo its length. */
+  private live: PoolSlot[] = [];
+  private error: unknown = null;
+  private chunkCount = 0;
+  private started = false;
+  private done = 0;
+  private flushed: (() => void) | null = null;
+  private settleStart: (() => void) | null = null;
+  private startTimer: ReturnType<typeof setTimeout> | null = null;
+
+  private constructor(
+    count: number,
+    config: any,
+    pixelFormat: Av1PixelFormat,
+    private readonly frameCount: number,
+    private readonly onProgress?: (progress: Av1EncodeProgress) => void,
+  ) {
+    for (let index = 0; index < count; index++) {
+      const worker = new Worker(new URL("./av1-encode-worker.ts", import.meta.url), {
+        type: "module",
+      });
+      const slot: PoolSlot = { worker, ready: false, dead: false, chunks: [], inFlight: 0, waiters: [] };
+      worker.onmessage = (event: MessageEvent) => this.handle(slot, event.data);
+      worker.onerror = (event: ErrorEvent) => {
+        this.slotFailed(slot, event.message || "AV1 encode worker failed");
+      };
+      this.slots.push(slot);
+      worker.postMessage({ type: "start", config, pixelFormat, quantizer: AV1_QUANTIZER });
+    }
+  }
+
+  /**
+   * Build the pool and wait for every worker's encoder to be configured.
+   * `null` means "encode on the calling thread": no workers, workers that
+   * never came up, or fewer than two of them.
+   */
+  static async start(
+    count: number,
+    config: any,
+    pixelFormat: Av1PixelFormat,
+    frameCount: number,
+    onProgress?: (progress: Av1EncodeProgress) => void,
+  ): Promise<Av1WorkerPool | null> {
+    if (count < 2) return null;
+    let pool: Av1WorkerPool;
+    try {
+      pool = new Av1WorkerPool(count, config, pixelFormat, frameCount, onProgress);
+    } catch {
+      // No module workers, or a CSP that blocks them.
+      return null;
+    }
+    if (!(await pool.waitReady())) {
+      pool.close();
+      return null;
+    }
+    return pool;
+  }
+
+  private async waitReady(): Promise<boolean> {
+    if (!this.slots.every((slot) => slot.ready || slot.dead)) {
+      await new Promise<void>((resolve) => {
+        this.settleStart = resolve;
+        this.startTimer = setTimeout(() => {
+          for (const slot of this.slots) if (!slot.ready) this.markDead(slot);
+          this.finishStart();
+        }, WORKER_READY_TIMEOUT_MS);
+      });
+    }
+    this.live = this.slots.filter((slot) => slot.ready && !slot.dead);
+    this.started = true;
+    return this.live.length >= 2 && !this.error;
+  }
+
+  async encode(
+    rgba: Uint8Array,
+    timestampUs: number,
+    durationUs: number,
+    keyFrame: boolean,
+    gopIndex: number,
+  ): Promise<void> {
+    const slot = this.live[gopIndex % this.live.length];
+    while (slot.inFlight >= FRAMES_PER_WORKER && !this.error && !slot.dead) {
+      await new Promise<void>((resolve) => slot.waiters.push(resolve));
+    }
+    this.throwIfFailed();
+    slot.inFlight++;
+    slot.worker.postMessage(
+      { type: "frame", rgba, timestampUs, durationUs, keyFrame, gopIndex },
+      [rgba.buffer as ArrayBuffer],
+    );
+  }
+
+  /** The whole stream: GOP order, then each GOP's own emission order. */
+  orderedChunks(): Av1VideoChunk[] {
+    return this.live
+      .flatMap((slot) => slot.chunks)
+      .sort((a, b) => a.gop - b.gop || a.seq - b.seq);
+  }
+
+  async flush(): Promise<void> {
+    this.throwIfFailed();
+    if (this.live.length === 0) return;
+    await new Promise<void>((resolve) => {
+      this.flushed = resolve;
+      for (const slot of this.live) slot.worker.postMessage({ type: "flush" });
+    });
+    this.throwIfFailed();
+  }
+
+  close(): void {
+    for (const slot of this.slots) this.markDead(slot);
+  }
+
+  private handle(slot: PoolSlot, msg: any): void {
+    switch (msg?.type) {
+      case "ready":
+        slot.ready = true;
+        this.maybeFinishStart();
+        return;
+      case "chunk":
+        if (slot.dead) return;
+        slot.chunks.push({
+          data: msg.data,
+          timestampUs: msg.timestampUs,
+          keyframe: msg.keyframe,
+          gop: msg.gop,
+          seq: msg.seq,
+        });
+        if (++this.chunkCount % 8 === 0) {
+          this.onProgress?.({
+            phase: "video",
+            fraction: Math.min(1, this.chunkCount / this.frameCount),
+          });
+        }
+        return;
+      case "ack":
+        if (slot.inFlight > 0) slot.inFlight--;
+        slot.waiters.shift()?.();
+        return;
+      case "done":
+        if (++this.done >= this.live.length) this.flushed?.();
+        return;
+      case "error":
+        this.slotFailed(slot, msg.message);
+        return;
+    }
+  }
+
+  /**
+   * A worker that cannot encode. During the handshake it is dropped and the
+   * pool carries on with the rest; once encoding has started its chunks are
+   * missing from the stream, so the whole encode fails.
+   */
+  private slotFailed(slot: PoolSlot, reason: unknown): void {
+    if (this.started) {
+      this.fail(reason);
+      return;
+    }
+    this.markDead(slot);
+    this.maybeFinishStart();
+  }
+
+  private markDead(slot: PoolSlot): void {
+    if (slot.dead) return;
+    slot.dead = true;
+    slot.worker.terminate();
+    while (slot.waiters.length) slot.waiters.pop()?.();
+  }
+
+  private maybeFinishStart(): void {
+    if (this.slots.every((slot) => slot.ready || slot.dead)) this.finishStart();
+  }
+
+  private finishStart(): void {
+    if (!this.settleStart) return;
+    const resolve = this.settleStart;
+    this.settleStart = null;
+    if (this.startTimer !== null) {
+      clearTimeout(this.startTimer);
+      this.startTimer = null;
+    }
+    resolve();
+  }
+
+  private fail(reason: unknown): void {
+    if (!this.error) this.error = reason;
+    this.flushed?.();
+    for (const slot of this.slots) {
+      while (slot.waiters.length) slot.waiters.pop()?.();
+    }
+  }
+
+  private throwIfFailed(): void {
+    if (this.error) throw new Error(`AV1 video encode failed: ${message(this.error)}`);
+  }
 }
 
 /**
@@ -256,9 +575,6 @@ export interface EncodeAv1Options {
 export async function encodeAv1Mkv(options: EncodeAv1Options): Promise<Av1MkvResult> {
   const env = codecEnv(options.env);
   const source = options.source;
-  // 4:4:4 has no chroma subsampling, so odd dimensions need no padding.
-  const width = source.width;
-  const height = source.height;
   // Refuse nonsense metadata explicitly rather than letting the config fail
   // with a message that tells nobody what actually went wrong.
   if (!Number.isFinite(source.fpsNum) || source.fpsNum <= 0 || !Number.isFinite(source.fpsDen) || source.fpsDen <= 0) {
@@ -282,45 +598,61 @@ export async function encodeAv1Mkv(options: EncodeAv1Options): Promise<Av1MkvRes
   }
 
   // ── Video ────────────────────────────────────────────────────────────────
-  const videoChunks: Array<{ data: Uint8Array; timestampUs: number; keyframe: boolean }> = [];
+  const videoChunks: Av1VideoChunk[] = [];
   let videoError: unknown = null;
-  const videoEncoder = new env.VideoEncoder({
-    output: (chunk: any) => {
-      const data = new Uint8Array(chunk.byteLength);
-      chunk.copyTo(data);
-      videoChunks.push({
-        data,
-        timestampUs: Number(chunk.timestamp),
-        keyframe: chunk.type === "key",
-      });
-    },
-    error: (error: unknown) => {
-      videoError = error;
-    },
-  });
+  let videoEncoder: any = null;
 
-  const config = {
-    codec: av1CodecForSize(width, height),
-    width,
-    height,
-    framerate: fpsNum / fpsDen,
-    latencyMode: "quality" as const,
-    bitrateMode: "quantizer" as const,
-  };
-  try {
-    const support = await env.VideoEncoder.isConfigSupported(config);
-    if (!support?.supported) {
-      throw new Av1UnsupportedError(
-        `this browser cannot encode ${config.codec} at ${width}×${height}`,
-      );
-    }
-  } catch (e) {
-    videoEncoder.close?.();
-    throw e instanceof Av1UnsupportedError
-      ? e
-      : new Av1UnsupportedError(`AV1 encoder configuration failed: ${message(e)}`);
+  const picked = await pickAv1VideoConfig(
+    env.VideoEncoder,
+    source.width,
+    source.height,
+    fpsNum / fpsDen,
+  );
+  if (!picked) {
+    throw new Av1UnsupportedError(
+      `this browser cannot encode AV1 at ${source.width}×${source.height}`,
+    );
   }
-  videoEncoder.configure(config);
+  const { config, pixelFormat } = picked;
+  const { width, height } = config;
+
+  let pool: Av1WorkerPool | null = null;
+  const parallelism = Math.max(
+    1,
+    Math.min(
+      Math.floor(options.parallelism ?? 1),
+      Math.ceil(options.frameCount / keyframeEvery),
+    ),
+  );
+  if (parallelism > 1 && typeof Worker !== "undefined") {
+    // Joins workers that report they cannot encode (no `VideoEncoder` in a
+    // worker, a hardware encoder with a single instance, a blocked module
+    // worker) *before* any frame is consumed, so the fallback loses nothing.
+    pool = await Av1WorkerPool.start(
+      parallelism,
+      config,
+      pixelFormat,
+      options.frameCount,
+      options.onProgress,
+    );
+  }
+  if (!pool) {
+    videoEncoder = new env.VideoEncoder({
+      output: (chunk: any) => {
+        const data = new Uint8Array(chunk.byteLength);
+        chunk.copyTo(data);
+        videoChunks.push({
+          data,
+          timestampUs: Number(chunk.timestamp),
+          keyframe: chunk.type === "key",
+        });
+      },
+      error: (error: unknown) => {
+        videoError = error;
+      },
+    });
+    videoEncoder.configure(config);
+  }
 
   // ── Audio (collected in the same pass, fed to its own encoder) ───────────
   // Capture the source's own facts before the loop: `free()` at the end of the
@@ -367,23 +699,11 @@ export async function encodeAv1Mkv(options: EncodeAv1Options): Promise<Av1MkvRes
       const frameIndex = frame.index ?? index;
       index++;
 
-      const i444 = rgbaToI444(frame.rgba, width, height);
-      const videoFrame = new env.VideoFrame(i444, {
-        format: "I444",
-        codedWidth: width,
-        codedHeight: height,
-        timestamp: Math.round(frame.ptsUs),
-        duration: Math.round(frameDurationUs),
-      });
       const isKeyframe = frameIndex % keyframeEvery === 0;
-      videoEncoder.encode(videoFrame, {
-        keyFrame: isKeyframe,
-        av1: { quantizer: AV1_QUANTIZER },
-      });
-      videoFrame.close();
 
-      // Hand the keyframe to the thumbgrid capture — the grid is built from
-      // the source RGBA, not a second pass.
+      // Hand the keyframe to the thumbgrid capture before its buffer is
+      // transferred to a worker — the grid is built from the source RGBA,
+      // not a second pass.
       if (isKeyframe && options.onKeyframe) {
         options.onKeyframe(
           Math.floor(frameIndex / keyframeEvery),
@@ -391,6 +711,37 @@ export async function encodeAv1Mkv(options: EncodeAv1Options): Promise<Av1MkvRes
           source.width,
           source.height,
         );
+      }
+
+      // 4:2:0 needs even coded dimensions; 4:4:4 uses the source size.
+      const rgba = width === source.width && height === source.height
+        ? frame.rgba
+        : padRgba(frame.rgba, source.width, source.height, width, height);
+
+      if (pool) {
+        await pool.encode(
+          rgba,
+          Math.round(frame.ptsUs),
+          Math.round(frameDurationUs),
+          isKeyframe,
+          Math.floor(frameIndex / keyframeEvery),
+        );
+      } else {
+        const planes = pixelFormat === "I444"
+          ? rgbaToI444(rgba, width, height)
+          : rgbaToI420(rgba, width, height);
+        const videoFrame = new env.VideoFrame(planes, {
+          format: pixelFormat,
+          codedWidth: width,
+          codedHeight: height,
+          timestamp: Math.round(frame.ptsUs),
+          duration: Math.round(frameDurationUs),
+        });
+        videoEncoder.encode(videoFrame, {
+          keyFrame: isKeyframe,
+          av1: { quantizer: AV1_QUANTIZER },
+        });
+        videoFrame.close();
       }
 
       if (audioEncoder) {
@@ -416,16 +767,21 @@ export async function encodeAv1Mkv(options: EncodeAv1Options): Promise<Av1MkvRes
 
       if (videoError) throw new Error(`AV1 video encode failed: ${message(videoError)}`);
       if (audioError) throw new Error(`Opus encode failed: ${message(audioError)}`);
-      // Let the encoders drain so the UI thread is not flooded with frames.
-      // A macrotask, not a microtask: the encoder's output callbacks are
-      // tasks, so yielding only microtasks would spin here forever.
-      while (videoEncoder.encodeQueueSize > 8) await yieldToEventLoop();
-      if (options.frameCount > 0 && index % 15 === 0) {
-        options.onProgress?.({ phase: "video", fraction: Math.min(1, index / options.frameCount) });
+      // With a pool the workers report progress as they emit chunks; on this
+      // thread there is no such signal, so report what has been fed in.
+      if (!pool) {
+        // Let the encoder drain so the UI thread is not flooded with frames.
+        // A macrotask, not a microtask: the encoder's output callbacks are
+        // tasks, so yielding only microtasks would spin here forever.
+        while (videoEncoder.encodeQueueSize > 8) await yieldToEventLoop();
+        if (options.frameCount > 0 && index % 15 === 0) {
+          options.onProgress?.({ phase: "video", fraction: Math.min(1, index / options.frameCount) });
+        }
       }
     }
 
-    await videoEncoder.flush();
+    if (pool) await pool.flush();
+    else await videoEncoder.flush();
     if (audioEncoder) {
       await audioEncoder.flush();
       // The Opus encoder may hold a final partial packet; `flush()` emits it.
@@ -433,13 +789,18 @@ export async function encodeAv1Mkv(options: EncodeAv1Options): Promise<Av1MkvRes
     if (videoError) throw new Error(`AV1 video encode failed: ${message(videoError)}`);
     if (audioError) throw new Error(`Opus encode failed: ${message(audioError)}`);
   } finally {
-    videoEncoder.close?.();
+    videoEncoder?.close?.();
+    pool?.close();
     audioEncoder?.close?.();
     source.free?.();
   }
 
-  if (videoChunks.length === 0) throw new Error("AV1 encode produced no frames");
-  const keyChunk = videoChunks.find((chunk) => chunk.keyframe);
+  // Workers emit their own ranges in decode order; concatenating the ranges
+  // in worker order restores the single-encoder order.
+  const outputChunks = pool ? pool.orderedChunks() : videoChunks;
+
+  if (outputChunks.length === 0) throw new Error("AV1 encode produced no frames");
+  const keyChunk = outputChunks.find((chunk) => chunk.keyframe);
   const sequenceHeader = keyChunk ? extractAv1SequenceHeaderObu(keyChunk.data) : null;
   const codecInfo: Av1CodecInfo | null = keyChunk ? parseAv1Obus(keyChunk.data) : null;
   if (!codecInfo) {
@@ -464,7 +825,7 @@ export async function encodeAv1Mkv(options: EncodeAv1Options): Promise<Av1MkvRes
         }
       : undefined,
   });
-  for (const chunk of videoChunks) {
+  for (const chunk of outputChunks) {
     writer.addVideoChunk(chunk.data, chunk.timestampUs, chunk.keyframe);
   }
   for (const chunk of audioChunks) {

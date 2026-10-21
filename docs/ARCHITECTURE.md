@@ -333,7 +333,12 @@ domain. Routes:
   when an AVI transcodes to a `.zmbc` over the served-size budget
   (`ZMBC_AV1_BUDGET_BYTES`, default 200 MiB): the wasm encoder's
   `AviFrameSource` hands out RGBA frames plus their per-frame PCM, WebCodecs
-  `VideoEncoder`/`AudioEncoder` encode AV1 and Opus in the worker, and
+  `AudioEncoder` encodes Opus in the encode worker while a pool of
+  `VideoEncoder` workers encodes whole AV1 GOPs in parallel (one worker per GOP,
+  sized to the machine's cores minus two — the encode worker itself and the
+  page — capped at four; chunks are muxed back in timestamp order; a browser
+  that cannot give two workers an encoder falls back to the single-threaded
+  encoder), and
   `zmbc-web-player-shared/src/mkv-writer.ts` muxes the file (SeekHead, Info,
   Tracks, keyframe-aligned Clusters, Cues). Video is 8-bit 4:4:4 High profile
   at quantizer 8 (`AV1_QUANTIZER`), so single-pixel pixel-art chroma survives;
