@@ -15,9 +15,9 @@
 // integrity checks, which are asserted against an independent bitwise oracle.
 //
 // The AV1 half checks the mirrored boundary: an `.mkv` is always validated
-// (`checkAv1Matroska`) and published; it is catalogued only when the browser
-// staged its in-pass thumbgrid, and a grid-less `.mkv` must produce no row
-// and no batch — a card with no thumbnails is worse than no card.
+// (`checkAv1Matroska`), published and catalogued — with its in-pass thumbgrid
+// when the browser staged one, without otherwise. What a user uploads, they
+// can watch and find in browse.
 
 import { describe, it, expect, beforeEach } from 'vitest';
 import { uploadComplete, makeMediaId, MEDIA_CACHE_CONTROL } from '../upload_complete';
@@ -482,17 +482,16 @@ describe('validation reads the file, not the request', () => {
   });
 });
 
-// ── AV1 `.mkv` rendition (checked and stored, never catalogued) ────────────
+// ── AV1 `.mkv` rendition (checked, stored and catalogued) ──────────────────
 //
-// The phase-A contract: an accepted rendition is published as
-// `video/x-matroska`, its grant is consumed, and it stops there — no catalog
-// row, no catalog_meta row, no thumbgrid, no manifest entry, so browse cannot
-// offer a card that does not play.
+// An accepted rendition is published as `video/x-matroska`, its grant is
+// consumed and it gets a catalog row + meta row in one batch, so browse lists
+// it and the watch page plays it — thumbgrid or not.
 
 describe('AV1 rendition', () => {
   const key = keyFor(USER_A, 'clip', 'a1b2c3', '.mkv');
 
-  it('publishes a valid AV1 + Opus MKV without cataloguing it', async () => {
+  it('publishes and catalogues a valid AV1 + Opus MKV that has no thumbgrid', async () => {
     const { env, d1, bucket } = setup({
       routes: happyRoutes(),
       objects: objectsFor(key, buildMkv()),
@@ -507,7 +506,7 @@ describe('AV1 rendition', () => {
     expect(json).toMatchObject({
       key,
       validated: true,
-      catalogued: false,
+      catalogued: true,
       container: 'matroska',
       video_codec: 'V_AV1',
       audio_codec: 'A_OPUS',
@@ -521,14 +520,17 @@ describe('AV1 rendition', () => {
       httpMetadata: { contentType: 'video/x-matroska', cacheControl: MEDIA_CACHE_CONTROL },
     });
     expect(bucket.objects.has(stagingKey(key, 'lowres-stream/'))).toBe(false);
+    // No grid was staged, so none is published and the card has no thumbnail.
+    expect(puts.has(key.replace(/\.mkv$/, '-thumbgrid.avif'))).toBe(false);
 
-    // The grant is consumed …
-    const consume = d1.executed.find((s) => SQL.pendingConsume.test(s.sql));
-    expect(consume?.params).toEqual([key]);
-    // … and nothing else is written: no batch, no catalog row, no meta row.
-    expect(d1.batches).toEqual([]);
-    expect(d1.executed.some((s) => SQL.catalogInsert.test(s.sql))).toBe(false);
-    expect(d1.executed.some((s) => SQL.catalogMetaInsert.test(s.sql))).toBe(false);
+    // One atomic batch: catalog row + meta row + grant consumption.
+    expect(d1.batches).toHaveLength(1);
+    expect(d1.batches[0]).toHaveLength(3);
+    const insert = d1.executed.find((s) => SQL.catalogInsert.test(s.sql));
+    expect(insert?.sql).toContain("'av1_mkv'");
+    expect(insert?.params.slice(-3)).toEqual([320, 240, 1000]);
+    expect(d1.executed.some((s) => SQL.catalogMetaInsert.test(s.sql))).toBe(true);
+    expect(d1.executed.find((s) => SQL.pendingConsume.test(s.sql))?.params).toEqual([key]);
   });
 
   it('catalogues a rendition that staged its in-pass thumbgrid', async () => {
@@ -565,9 +567,8 @@ describe('AV1 rendition', () => {
   });
 
   it('runs the ownership and duplicate-content guards for a rendition', async () => {
-    // A publication that can have a row must obey the same takeover/duplicate
-    // rules as `.zmbc` — including when no grid is staged (the queries run
-    // before the grid is read).
+    // A rendition's row obeys the same takeover/duplicate rules as `.zmbc`
+    // (the queries run before anything is published).
     const { env, d1 } = setup({ routes: happyRoutes(), objects: objectsFor(key, buildMkv()) });
     const { res } = await complete(env, { key, title: 'rendition' });
     expect(res.status).toBe(200);
@@ -575,17 +576,21 @@ describe('AV1 rendition', () => {
     expect(d1.executed.some((s) => SQL.catalogDuplicate.test(s.sql))).toBe(true);
   });
 
-  it('renders the uploader request fields inert', async () => {
+  it('lets the uploader choose visibility but not the thumbnail', async () => {
     const { env, d1 } = setup({ routes: happyRoutes(), objects: objectsFor(key, buildMkv()) });
-    await complete(env, {
+    const { res } = await complete(env, {
       key,
       title: 'rendition',
       visibility: 'private',
-      thumbnail_gop: 5,
       tags: ['x'],
     });
-    // No meta row at all: the request's metadata has nowhere to land.
-    expect(d1.executed.some((s) => SQL.catalogMetaInsert.test(s.sql))).toBe(false);
+    expect(res.status).toBe(200);
+    const meta = d1.executed.find((s) => SQL.catalogMetaInsert.test(s.sql));
+    expect(meta).toBeTruthy();
+    expect(meta!.params).toContain('private');
+    // The thumbnail column is the published grid's key, never request text.
+    expect(meta!.params).not.toContain('x-thumbnail');
+    expect(meta!.params).toContain('');
   });
 
   it('rejects an MKV whose video track is not AV1, and deletes the upload', async () => {

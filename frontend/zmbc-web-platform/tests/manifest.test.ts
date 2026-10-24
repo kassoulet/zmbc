@@ -11,7 +11,7 @@
 
 import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
 
-import { loadManifest, resetManifestCache, entryPlatforms, entryGroups, entryId, titleSlug, loadEntryById } from "../src/manifest";
+import { invalidateCatalog, loadManifest, resetManifestCache, entryPlatforms, entryGroups, entryId, titleSlug, loadEntryById } from "../src/manifest";
 
 // ── fetch stub ───────────────────────────────────────────────────────
 
@@ -335,6 +335,38 @@ describe("loadManifest (Worker catalog)", () => {
     const [entry] = (await loadManifest()).entries;
     expect(entry.url).toBe("https://media.example/lowres-stream/u/user_a/x.zmbc");
     expect(entry.thumbnail).toBe("https://media.example/lowres-stream/u/user_a/x-thumbgrid.avif");
+  });
+
+  it("shows a just-uploaded video: invalidateCatalog refetches past every cache, once", async () => {
+    (window as any).ZMBC_API_BASE_URL = "https://api.example";
+    const body = (n: number) => ({
+      total: n,
+      limit: 5000,
+      catalog_version: n,
+      entries: Array.from({ length: n }, (_, i) => ({
+        object_key: `v${i}.zmbc`, title: `v${i}`, visibility: "public",
+      })),
+    });
+    const bodies = [body(1), body(2), body(2)];
+    const urls: string[] = [];
+    vi.stubGlobal("fetch", vi.fn(async (url: string) => {
+      urls.push(url);
+      return { ok: true, status: 200, json: async () => bodies.shift() };
+    }));
+
+    expect((await loadManifest()).entries).toHaveLength(1);
+    // Memoized: the browse page re-entered after an upload would still see 1.
+    expect((await loadManifest()).entries).toHaveLength(1);
+    expect(urls).toHaveLength(1);
+
+    invalidateCatalog();
+    expect((await loadManifest()).entries).toHaveLength(2);
+    expect(urls[1]).toMatch(/\?all=1&fresh=\d+$/);
+
+    // One-shot: later loads are ordinary cacheable ones again.
+    resetManifestCache();
+    await loadManifest();
+    expect(urls[2]).toBe("https://api.example/api/catalog?all=1");
   });
 
   it("maps the catalog's `type` field (not `type_`)", async () => {

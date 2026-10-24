@@ -13,6 +13,13 @@ written by an older release may need to be re-encoded.
 
 ### Added
 
+- Every accepted upload is catalogued, including an AV1 `.mkv` with no
+  thumbgrid (it gets a plain card): what you upload, you can find in browse and
+  watch.
+- A video you just uploaded now shows up in the browse page right away: the
+  page forgets its cached catalog after a successful upload, and the catalog
+  API accepts `?fresh=` to skip its ~30 s edge cache and refresh it.
+
 - **Parallel wasm AV1 on Firefox.** The upload page's wasm rav1e encoder now
   runs one GOP per worker, and the player's wasm dav1d decoder spreads GOPs
   over up to four workers (frames still present in order); the colour

@@ -139,7 +139,7 @@ async function runOverBudgetUpload(page: Page, wasmAv1: boolean) {
       return route.fulfill({
         status: 200,
         contentType: "application/json",
-        body: JSON.stringify({ key: KEY, width: 320, height: 240, duration_ms: 2000, catalogued: false }),
+        body: JSON.stringify({ key: KEY, width: 320, height: 240, duration_ms: 2000, catalogued: true }),
       });
     }
     return route.fulfill({ status: 404, body: "" });

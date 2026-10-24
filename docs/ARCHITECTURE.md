@@ -847,10 +847,10 @@ agree on what a GOP looks like:
   during its WebCodecs encode: `av1-encode.ts` reports each sampled
   keyframe through `onKeyframe`, `ThumbgridBuilder` composes the grid +
   poster from those frames (same geometry, same cell resampler), and
-  the sidecars are uploaded beside the `.mkv` — a rendition whose grid
-  is present is catalogued and listed. The relay renders a grid when none
-  was staged, so a direct upload is listed too; only the Worker path (no
-  ffmpeg) keeps a grid-less `.mkv` stored but unlisted.
+  the sidecars are uploaded beside the `.mkv`. Every accepted upload is
+  catalogued and listed: the relay renders a grid when none was staged, and
+  the Worker path (no ffmpeg) lists a grid-less `.mkv` with a plain card
+  until a grid is rendered.
 - **Inspection** (`zmbc-inspect thumbgrid`) — the same fixed-geometry
   AVIF for any existing `.zmbc` or AV1 `.mkv` (used for upload moderation;
   the presign relay renders it at upload time).

@@ -140,7 +140,11 @@ export async function getCatalog(req: Request, env: Env): Promise<Response> {
   const url = new URL(req.url);
   const cache = typeof caches !== 'undefined' ? (caches as unknown as { default: Cache }).default : undefined;
   const cacheKey = new Request(cacheKeyUrl(url), { method: 'GET' });
-  const hit = await cache?.match(cacheKey);
+  // `?fresh=` (sent by a page that just changed the catalog, e.g. an upload)
+  // skips the read but not the write, so the recomputed listing replaces the
+  // stale edge entry. It is not in CACHE_PARAMS, so it cannot fork the cache,
+  // and a miss still passes the rate limit below.
+  const hit = url.searchParams.has('fresh') ? undefined : await cache?.match(cacheKey);
   // Mutable copy: CORS is added later.
   if (hit) return conditional(req, hit.headers.get('ETag'), new Response(hit.body, hit));
 

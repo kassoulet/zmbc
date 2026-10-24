@@ -2,9 +2,10 @@
 //
 // `.zmbc` uploads are validated (header + ZIDX + CRC) and catalogued. An AV1
 // `.mkv` rendition is validated with a bounded Matroska walk and catalogued
-// too when the browser staged the in-pass thumbgrid it captured while
-// encoding (`completeAv1Upload`); a `.mkv` with no grid is stored only, so it
-// cannot appear in browse as a card with no thumbnails.
+// too (`completeAv1Upload`): whatever a user uploads and we accept, they can
+// watch and find in browse. The in-pass thumbgrid the browser captured while
+// encoding is published beside it when staged; without one the card has no
+// thumbnail until catalog-sync renders a grid.
 //
 // Called after the browser completes the direct-to-R2 presigned PUT. This is
 // the security boundary between "bytes in a bucket" and "public catalog row".
@@ -65,10 +66,10 @@ interface UploadCompleteResponse {
   thumbnail: string;
 }
 
-/** An AV1 rendition's answer. `catalogued: true` once a thumbgrid was staged
- *  (the rendition then has a `catalog` / `catalog_meta` row and a manifest
- *  entry); `false` for a plain `.mkv` with no grid, which is stored and
- *  playable-by-bytes but has no row to card. */
+/** An AV1 rendition's answer. Every accepted rendition is catalogued (a
+ *  `catalog` / `catalog_meta` row, so it is listed in browse and watchable),
+ *  with or without a thumbgrid; `catalogued` stays in the response for
+ *  clients that predate that rule and is always `true`. */
 export interface Av1CompleteResponse {
   key: string;
   validated: boolean;
@@ -357,7 +358,7 @@ async function completeAv1Upload(
   const key = body.key;
 
   // Grid/poster the browser staged beside the `.mkv` (absent for a plain
-  // `.mkv` — nothing to catalogue).
+  // `.mkv`, which is catalogued without a thumbnail).
   const finalGrid = `${key.replace(/\.mkv$/, '')}-thumbgrid.avif`;
   const stagedGrid = stagingKey(finalGrid, prefix);
   const finalPoster = posterKey(key);
@@ -385,8 +386,8 @@ async function completeAv1Upload(
     return reject(422, { error: 'invalid .mkv', reason: checked });
   }
 
-  // Ownership / duplicate guard — only meaningful once a rendition can have a
-  // row (a re-upload of a catalogued rendition hits the same rules as .zmbc).
+  // Ownership / duplicate guard — a re-upload of a catalogued rendition hits
+  // the same rules as .zmbc.
   const existing = await db
     .prepare('SELECT owner_id FROM catalog WHERE object_key = ?1')
     .bind(key)
@@ -427,31 +428,6 @@ async function completeAv1Upload(
     await bucket.put(finalPoster, await r2Body(poster), {
       httpMetadata: { contentType: 'image/avif', cacheControl: MEDIA_CACHE_CONTROL },
     });
-  }
-
-  // No grid → nothing to card: consume the grant, drop staging, stay out of
-  // the catalog (the object is still playable by direct URL).
-  if (!thumbnail) {
-    try {
-      await db.prepare('UPDATE pending_uploads SET consumed = 1 WHERE key = ?1').bind(key).run();
-    } catch (e) {
-      console.error('upload-complete grant update failed', key, e);
-      await Promise.allSettled([bucket.delete(key), bucket.delete(staged), bucket.delete(finalPoster)]);
-      return jsonResponse(500, { error: 'grant write failed' });
-    }
-    await Promise.allSettled([bucket.delete(staged), bucket.delete(stagedGrid), bucket.delete(stagedPoster)]);
-    const response: Av1CompleteResponse = {
-      key,
-      validated: true,
-      catalogued: false,
-      container: 'matroska',
-      video_codec: 'V_AV1',
-      audio_codec: 'A_OPUS',
-      width: checked.width,
-      height: checked.height,
-      duration_ms: checked.durationMs,
-    };
-    return jsonResponse(200, response);
   }
 
   const visibility =

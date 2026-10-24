@@ -40,6 +40,7 @@ import {
 } from "zmbc-web-player-shared/gop-stats";
 import { metaEntriesFromPayload, withMetaChunk } from "zmbc-web-player-shared/meta-stamp";
 import { dbg } from "./debug";
+import { invalidateCatalog } from "./manifest";
 
 // Build-time values injected by Vite's `define` (same as media-base.ts)
 declare const __ZMBC_MEDIA_BASE_URL__: string;
@@ -86,10 +87,10 @@ const AV1_MIN_VIDEO_BITRATE_BPS = 2_000_000;
 /**
  * What `upload-complete` reports back for an AV1 `.mkv` rendition.
  *
- * Catalogued when the browser also staged its in-pass thumbgrid: the Worker
- * then writes the `av1_mkv` catalog row and `catalogued: true` means the page
- * may link to watch/studio. A `.mkv` uploaded with no grid sidecar stays
- * validated-and-stored only (`catalogued: false`).
+ * Every accepted rendition is catalogued: the Worker writes the `av1_mkv`
+ * catalog row, so it is listed in browse and the page may link to
+ * watch/studio. The in-pass thumbgrid, when the browser staged one, is its
+ * thumbnail; without one the card shows none until a grid is rendered.
  */
 interface Av1RenditionInfo {
   width: number;
@@ -147,12 +148,11 @@ interface UploadState {
   /** Grant returned by the relay for the `.zmbc` just uploaded; required
    *  to replace that video's thumbgrid (the relay refuses it otherwise). */
   uploadGrant: string;
-  /** Set once an AV1 `.mkv` rendition has been accepted. `catalogued` is true
-   *  when its in-pass thumbgrid was staged (see `showResult`). */
+  /** Set once an AV1 `.mkv` rendition has been accepted (and catalogued). */
   mkvInfo: Av1RenditionInfo | null;
   /** Keyframe count of a browser-encoded AV1 rendition — the `gop_count`
    *  stamped on its catalog row so the watch view sizes the thumbgrid. 0 for
-   *  `.zmbc` (the container header carries it) and for `.mkv` with no grid. */
+   *  `.zmbc` (the container header carries it) and for a dropped-in `.mkv`. */
   gopCount: number;
   worker: Worker | null;
   /** Compression mode: 0 = zlib, 1 = zstd. */
@@ -564,14 +564,14 @@ const TEMPLATE = `
 
     <div id="upload-status" class="upload-status">Ready</div>
 
-    <!-- An AV1 .mkv is checked + stored by the server. A rendition encoded here
-         also carries its in-pass thumbgrid and is catalogued; a dropped-in
-         .mkv with no grid is stored only. Copy in handleMkvFile / showResult. -->
+    <!-- An AV1 .mkv is checked, stored and catalogued by the server. A rendition
+         encoded here also carries its in-pass thumbgrid as the card thumbnail.
+         Copy in handleMkvFile / showResult. -->
     <div id="upload-mkv-note" class="upload-mkv-note" hidden>
       <strong>AV1 + Opus MKV.</strong> The server checks the container, the video
-      codec and the audio track before storing it. A browser-encoded rendition
-      ships its own thumbnails and appears in the library; a file without them
-      is stored and confirmed but kept out of the catalog.
+      codec and the audio track before storing it, and the video then appears in
+      the library. A browser-encoded rendition ships its own thumbnails; a file
+      without them is listed with a plain card.
     </div>
 
     <!-- Media-type selection: a source above the .zmbc bitrate threshold is
@@ -1033,9 +1033,8 @@ async function handleFile(file: File): Promise<void> {
  * walk in the Worker), and the upload body streams straight off the `File`.
  *
  * A `.mkv` dropped here has no thumbgrid (only a browser-encoded rendition
- * carries its in-pass grid — see `finishAv1Encode`), so it uploads
- * stored-and-checked, uncatalogued. A rendition produced by this page does
- * ship a grid and does get catalogued.
+ * carries its in-pass grid — see `finishAv1Encode`), so its card has no
+ * thumbnail; it is catalogued like any other upload.
  */
 async function handleMkvFile(file: File): Promise<void> {
   state.fileType = "mkv";
@@ -2113,8 +2112,8 @@ function finishAv1Encode(
   state.mkvInfo = null;
   // The encoder captured the grid from the keyframes it was already handed
   // (no second pass, no `.zmbc`), so the rendition ships its own AVIF grid +
-  // poster and can be catalogued — the grid's presence is the signal.
-  // Best-effort: a missing grid leaves the `.mkv` stored-but-uncatalogued.
+  // poster for the browse card. Best-effort: without a grid the rendition is
+  // still catalogued, just with no thumbnail.
   state.gopCount = gopCount;
   state.thumbgridAvif =
     thumbgridBytes && thumbgridBytes.length > 0
@@ -2319,9 +2318,8 @@ async function uploadMkvViaWorker(api: string): Promise<void> {
   });
 
   // Stage the grid (+ poster) against the still-pending `.mkv` key. The
-  // presence of `<stem>-thumbgrid.avif` is what makes upload-complete
-  // catalog the rendition — best-effort, a failure here just leaves it
-  // stored-but-uncatalogued.
+  // presence of `<stem>-thumbgrid.avif` gives the card its thumbnail —
+  // best-effort, a failure here just leaves it without one.
   updateProgress(0.88, "Uploading thumbnails…");
   if (state.thumbgridAvif) {
     try {
@@ -2367,13 +2365,11 @@ async function uploadMkvViaWorker(api: string): Promise<void> {
     },
   );
   state.mkvInfo = result;
-  // Catalogued → the watch/studio links are live; otherwise it was stored only.
-  state.mediaUrl = result.catalogued ? resolveLinkUrl(`/${grant.key}`) : null;
+  // Catalogued → the watch/studio links are live.
+  state.mediaUrl = resolveLinkUrl(`/${grant.key}`);
   updateProgress(1.0, "Done!");
   showNotification(
-    result.catalogued
-      ? `✅ AV1 rendition uploaded — ${file.name} is in the catalog`
-      : `✅ AV1 rendition accepted — ${file.name} checked and stored`,
+    `✅ AV1 rendition uploaded — ${file.name} is in the catalog`,
   );
 }
 
@@ -2497,7 +2493,7 @@ async function uploadToS3(): Promise<void> {
   // the relay's (no server-side render to wait for) or the relay still has
   // to render its own.
   // An AV1 `.mkv` has no client-side grid to render (the page never decodes
-  // it) and gets no sidecars: the relay stores it validated and uncatalogued,
+  // it) and gets no sidecars: the relay stores it validated and catalogues it,
   // so nothing here may attach a grid or a `.meta.json` to it.
   const isMkv = state.fileType === "mkv";
   const clientThumbgrid: Promise<Blob | null> = isMkv
@@ -2772,11 +2768,12 @@ async function uploadToS3(): Promise<void> {
   // the higher-quality client grid wins. Best-effort: the server's grid
   // stands if this fails or no grid was generated (no-AVIF browsers).
   if (isMkv) {
-    // The in-pass grid/poster ride next to the `.mkv` — catalog-sync catalogs a
-    // rendition once `<stem>-thumbgrid.avif` exists (and the poster drives the
-    // browse card). Nothing here touches the Matroska body. Best-effort.
+    // The in-pass grid/poster ride next to the `.mkv` — catalog-sync catalogs
+    // the rendition either way (rendering a grid when none was staged) and the
+    // poster drives the browse card. Nothing here touches the Matroska body.
+    // Best-effort.
     const stem = sanitizeFilename(state.file!.name).replace(/\.mkv$/i, "");
-    const catalogued = !!state.thumbgridAvif;
+    const catalogued = true;
     if (state.thumbgridAvif) {
       try {
         await uploadSidecarPresigned(
@@ -2898,6 +2895,9 @@ function updateProgress(pct: number, text: string): void {
 // ── Result Display ─────────────────────────────────────────────────────
 
 function showResult(success: boolean): void {
+  // A catalogued upload must show up in browse now, not when the cached
+  // listing expires.
+  if (success) invalidateCatalog();
   const progressSection = document.getElementById("upload-progress-section")!;
   const resultSection = document.getElementById("upload-result-section")!;
   const resultCard = document.getElementById("upload-result-card")!;
@@ -2915,22 +2915,17 @@ function showResult(success: boolean): void {
       const info = state.mkvInfo;
       const dimensions = info && info.width ? `${info.width}×${info.height}` : "its declared geometry";
       const seconds = info && info.duration_ms ? `, ${(info.duration_ms / 1000).toFixed(1)}s` : "";
-      const catalogued = info?.catalogued === true;
       resultCard.className = "upload-result-card success";
       resultIcon.textContent = "✓";
       resultIcon.className = "upload-result-icon success";
-      resultTitle.textContent = catalogued ? "AV1 rendition uploaded!" : "AV1 rendition accepted";
-      resultDetail.innerHTML = catalogued
-        ? `${escapeHtml(state.file?.name || "")} (AV1 video + Opus audio, ${dimensions}${seconds}) ` +
-          `is in the catalog.`
-        : `${escapeHtml(state.file?.name || "")} was checked (AV1 video + Opus audio, ` +
-          `${dimensions}${seconds}) and stored on the media server, but its thumbgrid was not ` +
-          `captured — an AV1 rendition is only catalogued with a grid, so it is not in the library.`;
+      resultTitle.textContent = "AV1 rendition uploaded!";
+      resultDetail.innerHTML =
+        `${escapeHtml(state.file?.name || "")} (AV1 video + Opus audio, ${dimensions}${seconds}) ` +
+        `is in the catalog.`;
       resultActions.hidden = false;
       errorActions.hidden = true;
-      // Only a catalogued rendition has a watch page / metadata form.
-      document.getElementById("upload-open-watch")!.hidden = !catalogued;
-      document.getElementById("upload-open-studio")!.hidden = !catalogued;
+      document.getElementById("upload-open-watch")!.hidden = false;
+      document.getElementById("upload-open-studio")!.hidden = false;
     } else if (success) {
       resultCard.className = "upload-result-card success";
       resultIcon.textContent = "✓";

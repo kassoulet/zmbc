@@ -122,4 +122,32 @@ describe('catalog reads', () => {
     expect(w.sql).toHaveLength(2);
     expect([...store.keys()]).toEqual(['https://api.lowres.stream/api/catalog?all=1&featured=false']);
   });
+
+  it('`?fresh=` skips the edge read but refreshes the entry, without forking the key', async () => {
+    const store = new Map<string, Response>();
+    vi.stubGlobal('caches', {
+      default: {
+        match: async (r: Request) => store.get(r.url)?.clone(),
+        put: async (r: Request, res: Response) => void store.set(r.url, res),
+      },
+    });
+    const w = world(ROWS);
+    await w.get('?all=1');
+    expect(w.sql).toHaveLength(2);
+    // A new upload lands; the cached listing is now stale.
+    w.db.exec("INSERT INTO catalog (object_key, status, last_modified, media_type) VALUES ('new.zmbc', 'done', '2026-04-01', 'zmbc')");
+    w.db.exec("INSERT INTO catalog_meta (object_key, id, title, visibility) VALUES ('new.zmbc', 'n-0004', 'n-0004', 'public')");
+    const stale = await w.get('?all=1');
+    expect(w.sql).toHaveLength(2); // still the cache
+    expect(((await stale.json()) as any).entries.map((e: any) => e.object_key)).not.toContain('new.zmbc');
+
+    const fresh = await w.get('?all=1&fresh=123');
+    expect(w.sql).toHaveLength(4); // recomputed
+    expect(((await fresh.json()) as any).entries.map((e: any) => e.object_key)).toContain('new.zmbc');
+    // The recomputed listing replaced the stale entry for everyone.
+    const after = await w.get('?all=1');
+    expect(w.sql).toHaveLength(4);
+    expect(((await after.json()) as any).entries.map((e: any) => e.object_key)).toContain('new.zmbc');
+    expect([...store.keys()]).toEqual(['https://api.lowres.stream/api/catalog?all=1']);
+  });
 });

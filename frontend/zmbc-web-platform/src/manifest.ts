@@ -126,7 +126,7 @@ export interface ManifestEntry {
   uploadedAt?: string;
   /** Container/media kind of the object: `"zmbc"` (the lossless ZMBV
    *  container; absent means the same) or `"av1_mkv"` (an AV1 + Opus
-   *  Matroska rendition, stored uncatalogued until it can play). Mirrors the
+   *  Matroska rendition). Mirrors the
    *  catalog's `media_type` column (D1 migration 0009). */
   mediaType?: "zmbc" | "av1_mkv";
 }
@@ -357,7 +357,11 @@ async function fetchWorkerCatalog(): Promise<Manifest> {
   // like fetchManifest does, or a same-origin SPA fallback (HTML) is fetched.
   const base = mediaBase() || window.location.origin;
   
-  let url = `${catalogUrl}?all=1`;
+  // `fresh` is not part of the Worker's cache key: it makes the Worker skip
+  // its edge-cache read (and refresh the entry), while the unique value gives
+  // the browser's HTTP cache a URL it has never seen.
+  let url = `${catalogUrl}?all=1${_catalogStale ? `&fresh=${Date.now()}` : ""}`;
+  _catalogStale = false;
   do {
     const resp = await fetch(url, { signal: AbortSignal.timeout(TIMEOUT_CATALOG) });
     traceFetch({ kind: "catalog", url, status: resp.status });
@@ -432,6 +436,21 @@ const _manifestCache = new Map<string, Promise<Manifest>>();
 /** Drop the memoized fetches. Exported for tests. */
 export function resetManifestCache(): void {
   _manifestCache.clear();
+  _catalogStale = false;
+}
+
+/** Set by {@link invalidateCatalog}: the next Worker catalog fetch bypasses the
+ *  browser and edge caches (both hold a listing for ~30 s). */
+let _catalogStale = false;
+
+/**
+ * The catalog changed under this page (an upload was just catalogued): forget
+ * the memoized listing and make the next load read through every cache, so
+ * browse shows the new video immediately instead of after the cache expires.
+ */
+export function invalidateCatalog(): void {
+  _manifestCache.clear();
+  _catalogStale = true;
 }
 
 /**

@@ -133,7 +133,7 @@ test("several AVIs become one AV1 MKV with each file's own size", async ({ page 
       });
     }
     if (path === "/api/auth/me") return json({ id: "user_x", name: "Tester", email: "t@x.test", admin: false });
-    if (path === "/api/upload-complete") return json({ key: KEY, width: 320, height: 240, duration_ms: 5000, catalogued: false });
+    if (path === "/api/upload-complete") return json({ key: KEY, width: 320, height: 240, duration_ms: 5000, catalogued: true });
     return route.fulfill({ status: 404, body: "" });
   });
   await page.route("https://r2.example/**", async (route) => {
