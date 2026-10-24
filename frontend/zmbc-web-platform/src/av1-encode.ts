@@ -1012,7 +1012,10 @@ export async function encodeAv1Mkv(options: EncodeAv1Options): Promise<Av1MkvRes
           Math.round(frameUs),
           isKeyframe,
           gopIndex,
-          modeChanged ? { config: mode.config, pixelFormat: mode.pixelFormat } : undefined,
+          // Every keyframe carries its mode, not just a change: GOPs go round-robin,
+          // so the worker taking this one may last have encoded another size. A
+          // worker reconfigures only when the size really differs.
+          isKeyframe ? { config: mode.config, pixelFormat: mode.pixelFormat } : undefined,
         );
         feedMs += performance.now() - feedStart;
       } else if (wasmAv1) {

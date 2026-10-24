@@ -20,17 +20,6 @@
  *                          renders a notice, the Studio nav link, the
  *                          card ✏️ edit button and the watch-header Edit
  *                          link are all hidden.
- *   ZMBC_DISABLE_WORKER_UPLOAD — send uploads through the presigned-POST
- *                          relay (`ZMBC_S3_UPLOAD_URL`) instead of the
- *                          Worker's presign-upload/upload-complete pair.
- *                          Meaningful only where both are configured: the
- *                          Worker path is the production one, while the
- *                          relay is the self-hosted/local store an
- *                          operator controls directly. Needed by local dev
- *                          stacks, where the Worker has no R2 credentials
- *                          and writes to a local binding instead of the
- *                          media store the player reads.
- *
  *   ZMBC_LANDING          — opt-IN landing mode: the default `#/` route
  *                          renders the ZMBC presentation page (hero +
  *                          embedded web player + in-browser encoder)
@@ -61,7 +50,6 @@ declare global {
     ZMBC_DISABLE_CRT?: string;
     ZMBC_DISABLE_UPLOAD?: string;
     ZMBC_DISABLE_STUDIO?: string;
-    ZMBC_DISABLE_WORKER_UPLOAD?: string;
     ZMBC_LANDING?: string;
   }
 }
@@ -73,7 +61,6 @@ declare global {
 declare const __ZMBC_DISABLE_CRT__: string;
 declare const __ZMBC_DISABLE_UPLOAD__: string;
 declare const __ZMBC_DISABLE_STUDIO__: string;
-declare const __ZMBC_DISABLE_WORKER_UPLOAD__: string;
 declare const __ZMBC_LANDING__: string;
 
 /** Runtime `window` value if set, otherwise the build-time default. */
@@ -105,17 +92,6 @@ export function isStudioEnabled(): boolean {
   const buildTime =
     typeof __ZMBC_DISABLE_STUDIO__ === "string" ? __ZMBC_DISABLE_STUDIO__ : "";
   return !isTruthy(setting(window.ZMBC_DISABLE_STUDIO, buildTime));
-}
-
-/** Whether the upload portal sends to the Worker API. False routes uploads
- *  through the presigned-POST relay instead (`ZMBC_S3_UPLOAD_URL`), which is
- *  what a local dev stack needs: the Worker's presign-upload has no R2
- *  credentials locally and `upload-complete` reads a local binding, not the
- *  media store the player streams from. */
-export function isWorkerUploadEnabled(): boolean {
-  const buildTime =
-    typeof __ZMBC_DISABLE_WORKER_UPLOAD__ === "string" ? __ZMBC_DISABLE_WORKER_UPLOAD__ : "";
-  return !isTruthy(setting(window.ZMBC_DISABLE_WORKER_UPLOAD, buildTime));
 }
 
 /** Whether the ZMBC landing mode is active (GitHub Pages presentation

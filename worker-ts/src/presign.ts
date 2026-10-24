@@ -21,6 +21,7 @@
 // an AV1 `.mkv`); thumbgrids and card posters (`kind: 'poster'`) are
 // requested with their own presign call (image/avif).
 
+import { devStorageEnabled, devUploadUrl } from './dev_storage';
 import { Env, jsonResponse, sanitizeStem, randomHex, stagingKey, MAX_THUMBGRID_BYTES, MAX_POSTER_BYTES, posterKey, checkUploadRateLimit, PRESIGN_TTL_SECS, COMPLETE_WINDOW_SECS, MAX_UPLOAD_BYTES, MIN_FILE_SIZE, VIDEO_KINDS, videoExtension } from './utils';
 import { authenticate, verifyCSRF } from './auth';
 
@@ -273,22 +274,28 @@ async function grant(
   stem?: string,
   extension: keyof typeof VIDEO_KINDS = '.zmbc'
 ): Promise<PresignResponse> {
-  const secretKey = env.R2_SECRET_ACCESS_KEY || '';
-  const accessKey = env.R2_ACCESS_KEY_ID || '';
-  if (!secretKey || !accessKey) {
-    // Fail closed — never sign with empty credentials.
-    throw new Error('R2 credentials not configured');
-  }
-  const region = env.R2_REGION || 'auto';
-  const endpoint = env.R2_ENDPOINT || '';
-  const endpointHost = endpoint ? new URL(endpoint).host : `${bucket}.r2.cloudflarestorage.com`;
-
   // The grant (and the client's handle) is the FINAL key; the URL writes
   // its staging twin.
-  const url = await presignPut(
-    secretKey, accessKey, region, endpointHost, bucket,
-    stagingKey(key, env.R2_PREFIX || 'lowres-stream/'), PRESIGN_TTL_SECS, contentLength, contentType
-  );
+  const staged = stagingKey(key, env.R2_PREFIX || 'lowres-stream/');
+  let url: string;
+  if (devStorageEnabled(env)) {
+    // Local dev: the Worker itself takes the PUT (see dev_storage.ts).
+    url = devUploadUrl(staged);
+  } else {
+    const secretKey = env.R2_SECRET_ACCESS_KEY || '';
+    const accessKey = env.R2_ACCESS_KEY_ID || '';
+    if (!secretKey || !accessKey) {
+      // Fail closed — never sign with empty credentials.
+      throw new Error('R2 credentials not configured');
+    }
+    const region = env.R2_REGION || 'auto';
+    const endpoint = env.R2_ENDPOINT || '';
+    const endpointHost = endpoint ? new URL(endpoint).host : `${bucket}.r2.cloudflarestorage.com`;
+    url = await presignPut(
+      secretKey, accessKey, region, endpointHost, bucket,
+      staged, PRESIGN_TTL_SECS, contentLength, contentType
+    );
+  }
 
   // Record the grant upload-complete will require.
   const expiresAt = Math.floor(Date.now() / 1000) + PRESIGN_TTL_SECS + COMPLETE_WINDOW_SECS;

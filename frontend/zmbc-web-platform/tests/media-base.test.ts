@@ -14,7 +14,6 @@ import { describe, it, expect, afterEach } from "vitest";
 
 import {
   linkBase,
-  MANIFEST_PATH,
   mediaBase,
   resolveLinkUrl,
   resolveMediaUrl,
@@ -51,15 +50,6 @@ describe("mediaBase", () => {
 });
 
 // ═══════════════════════════════════════════════════════════════════
-describe("MANIFEST_PATH", () => {
-  it("is the catalog object key under the media prefix", () => {
-    // The manifest is a bucket object just like the media, so it lives at
-    // the same key the catalog pipeline writes ({S3_OBJECT_KEY_PREFIX}
-    // manifest.json). Fixed const — every deployment reads the same key.
-    expect(MANIFEST_PATH).toBe("lowres-stream/manifest.json");
-  });
-});
-
 // ═══════════════════════════════════════════════════════════════════
 describe("resolveMediaUrl", () => {
   it("passes paths through unchanged when no base is set", () => {

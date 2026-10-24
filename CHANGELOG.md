@@ -11,6 +11,25 @@ written by an older release may need to be re-encoded.
 
 ## [Unreleased]
 
+### Changed
+
+- **The database is the catalog; `manifest.json` is gone.** Browse, watch and
+  studio always read `GET /api/catalog` (the Worker's D1). The static-manifest
+  fallback, its dev proxy, the bundled `public/manifest.json` and its schema are
+  removed, and a video is listed the moment its row is written.
+- **Uploads always go through the Worker** (presign → PUT → `upload-complete`),
+  which writes that row, so an uploaded video appears in browse. The presigned-POST
+  relay path and `ZMBC_DISABLE_WORKER_UPLOAD` are removed. For local development
+  the Worker takes the PUT itself (`PUT /api/dev-upload`) and serves the media
+  from its own storage when `ENVIRONMENT=development` and no R2 credentials are
+  set (`worker-ts/src/dev_storage.ts`); production is unchanged.
+
+### Fixed
+
+- Multi-file AV1 uploads encoded with parallel workers could encode a later GOP
+  of a smaller file at the previous file's size: every keyframe now carries its
+  video mode to the worker.
+
 ### Added
 
 - **New look, bigger picture ("Signal").** The watch page and the players now

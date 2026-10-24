@@ -1,42 +1,16 @@
 /**
- * Manifest format for the browse-and-watch player.
+ * The catalog the browse-and-watch player reads.
  *
- * A manifest is a JSON file listing available `.zmbc` captures. Each entry
- * can carry either a direct `.zmbc` URL or a relative path that will be
- * resolved against the manifest's own URL.
- *
- * ## Manifest schema (version 1)
- *
- * ```json
- * {
- *   "$schema": "./manifest.schema.json",
- *   "version": 1,
- *   "baseUrl": "https://media.example.com/",
- *   "entries": [
- *     {
- *       "url": "captures/demo.zmbc",
- *       "title": "Demo Title",
- *       "description": "Optional short description",
- *       "thumbnail": "captures/demo-thumb.png",
- *       "tags": ["demoscene", "dos"],
- *       "width": 320,
- *       "height": 200,
- *       "frameCount": 1234,
- *       "gopCount": 32,
- *       "framerateNum": 5012,
- *       "framerateDen": 100,
- *       "pixelFormat": 32,
- *       "compression": 0,
- *       "audioCodec": 1
- *     }
- *   ]
- * }
- * ```
+ * The catalog is the database: `GET /api/catalog` (the Worker's D1 `catalog` +
+ * `catalog_meta` tables). Nothing reads a `manifest.json` object any more, so
+ * a video is listed the moment its row is written (upload-complete) and never
+ * waits for a file to be regenerated. `loadManifest()` maps those rows to
+ * `ManifestEntry` objects (the shape browse/watch/studio consume).
  */
 
 import { TIMEOUT_CATALOG } from "zmbc-web-player-shared/timeouts";
 import { traceFetch } from "zmbc-web-player-shared/fetch-trace";
-import { mediaBase, MANIFEST_PATH, join, apiBase } from "./media-base";
+import { mediaBase, join, apiBase } from "./media-base";
 
 /** Current manifest wire version. */
 export const MANIFEST_VERSION = 1;
@@ -206,18 +180,18 @@ export function entryId(entry: ManifestEntry): string {
 }
 
 /**
- * Find a catalog entry by its video id. With a Worker API, asks it for that
- * one id first (a deep link no longer waits for the whole catalog);
- * otherwise, or when the server has no such persisted id, scans the
- * (memoized) manifest, matching the persisted `id` or the deterministic
- * `entryId()` derivation so legacy entries without ids still resolve.
+ * Find a catalog entry by its video id. Asks the API for that one id first (a
+ * deep link no longer waits for the whole catalog); when the server has no
+ * such persisted id, scans the (memoized) catalog, matching the persisted `id`
+ * or the deterministic `entryId()` derivation so legacy entries without ids
+ * still resolve.
  *
  * @throws If the manifest cannot be fetched (same as `loadManifest`).
  */
 export async function loadEntryById(
   id: string,
 ): Promise<ManifestEntry | undefined> {
-  if (apiBase()) {
+  {
     try {
       const url = `${resolveApiBase()}/api/catalog?id=${encodeURIComponent(id)}&limit=1`;
       const resp = await fetch(url, { signal: AbortSignal.timeout(TIMEOUT_CATALOG) });
@@ -295,11 +269,6 @@ function resolveApiBase(): string {
   return base || "";
 }
 
-/** Whether a Worker API is available (explicit or same-origin). */
-function hasApi(): boolean {
-  return apiBase() !== undefined || true; // Same-origin API is always available
-}
-
 /** A Worker catalog row as a manifest entry; object keys are bucket-relative,
  *  resolved against `base` (the media base). */
 function toManifestEntry(entry: WorkerCatalogEntry, base: string): ManifestEntry {
@@ -339,9 +308,9 @@ function toManifestEntry(entry: WorkerCatalogEntry, base: string): ManifestEntry
 const MAX_CATALOG_PAGES = 100;
 
 /**
- * Load catalog from Worker API: ONE `?all=1` request (edge-cached and
+ * Load the catalog from the API: ONE `?all=1` request (edge-cached and
  * ETag'd by the Worker). A response that fills the server's cap is followed
- * by limit/offset pages. Replaces the static manifest.json in production.
+ * by limit/offset pages.
  */
 async function fetchWorkerCatalog(): Promise<Manifest> {
   const apiBase = resolveApiBase();
@@ -400,46 +369,21 @@ async function fetchWorkerCatalog(): Promise<Manifest> {
 }
 
 /**
- * Resolve the URL a manifest call fetches when none is passed: the media
- * base (static host + object store), the server root for /player/
- * deployments, or the same-origin catalog key. Kept separate from
- * `loadManifest` so the memoization cache can key on the resolved URL and
- * every default-URL caller shares a single entry.
+ * The in-flight / settled catalog fetch, shared so concurrent callers
+ * (watch.ts fires _loadSidecar and _loadServerThumbgrid back-to-back at init,
+ * browse→watch navigation follows) cost ONE catalog request per page. A
+ * rejection clears it so a transient network error retries on the next call
+ * (the browse offline page's Retry button re-runs loadManifest).
  */
-function resolveManifestUrl(url?: string): string {
-  if (url !== undefined) return url;
-  const base = mediaBase();
-  if (base) {
-    // Media lives on another origin (static host + object store): the
-    // manifest comes from there — at its object key under the media prefix
-    // (the catalog's bucket object, lowres-stream/manifest.json) — never
-    // from the bundled public/ copy.
-    return join(base, MANIFEST_PATH);
-  }
-  // When served from a subdirectory (e.g., /player/), resolve manifest from
-  // the server root so the farm's manifest endpoint is always found.
-  // If we're at /player/something, use root; otherwise use relative.
-  const isSubdir = window.location.pathname.startsWith("/player");
-  return isSubdir ? `/${MANIFEST_PATH}` : `./${MANIFEST_PATH}`;
-}
+let _catalog: Promise<Manifest> | null = null;
 
-/**
- * Manifest fetches keyed by resolved URL — the in-flight promise is cached
- * so concurrent callers (watch.ts fires _loadSidecar and
- * _loadServerThumbgrid back-to-back at init, browse→watch navigation
- * follows) share ONE catalog fetch per page. Rejections delete their entry
- * so a transient network error retries on the next call (the browse offline
- * page's Retry button re-runs loadManifest).
- */
-const _manifestCache = new Map<string, Promise<Manifest>>();
-
-/** Drop the memoized fetches. Exported for tests. */
+/** Drop the memoized fetch. Exported for tests. */
 export function resetManifestCache(): void {
-  _manifestCache.clear();
+  _catalog = null;
   _catalogStale = false;
 }
 
-/** Set by {@link invalidateCatalog}: the next Worker catalog fetch bypasses the
+/** Set by {@link invalidateCatalog}: the next catalog fetch bypasses the
  *  browser and edge caches (both hold a listing for ~30 s). */
 let _catalogStale = false;
 
@@ -449,113 +393,23 @@ let _catalogStale = false;
  * browse shows the new video immediately instead of after the cache expires.
  */
 export function invalidateCatalog(): void {
-  _manifestCache.clear();
+  _catalog = null;
   _catalogStale = true;
 }
 
 /**
- * Load a manifest JSON file.
+ * Load the catalog from the database-backed API (memoized for the page's
+ * lifetime until {@link invalidateCatalog}).
  *
- * Memoized per resolved URL for the page lifetime: concurrent and sequential
- * callers on the same page all share the first fetch (or its result).
- *
- * Two catalog sources, picked by configuration (docs/DOWNSTREAM.md §2.2):
- *
- *   - `ZMBC_API_BASE_URL` set → the Worker catalog API (D1-backed).
- *   - unset → the static `manifest.json` object on the media base — the
- *     read-only site, and how local dev reads the RustFS catalog through the
- *     vite dev proxy. Not a fallback for an API error: a failure to read
- *     EITHER source surfaces as an error (browse's offline page), never as a
- *     silent switch to the other.
- *
- * @param url Manifest URL. Defaults to the media base (see `./media-base`) —
- *            i.e. `./lowres-stream/manifest.json` for same-origin
- *            deployments. Ignored when the API is configured (the catalog
- *            then comes from the API, which owns the entries).
- * @throws If the manifest cannot be fetched or its version is unsupported.
+ * @throws If the catalog cannot be fetched.
  */
-export async function loadManifest(url?: string): Promise<Manifest> {
-  const resolved = resolveManifestUrl(url);
-  const cached = _manifestCache.get(resolved);
-  if (cached) return cached;
-
-  const pending = (apiBase()
-    ? fetchWorkerCatalog()
-    : fetchManifest(resolved)
-  ).catch((err) => {
-    // Failures must not stick — the next call retries. The browse offline
-    // page's Retry button depends on this.
-    _manifestCache.delete(resolved);
+export async function loadManifest(): Promise<Manifest> {
+  if (_catalog) return _catalog;
+  const pending = fetchWorkerCatalog().catch((err) => {
+    // Failures must not stick — the next call retries.
+    if (_catalog === pending) _catalog = null;
     throw err;
   });
-
-  // Store the promise BEFORE awaiting so a second concurrent call shares
-  // this in-flight fetch instead of starting its own.
-  _manifestCache.set(resolved, pending);
+  _catalog = pending;
   return pending;
-}
-
-/**
- * Fetch + parse + validate the static catalog object (`{prefix}manifest.json`
- * on the media base). Entries are resolved against the manifest's own URL, so
- * a manifest written by catalog-sync (relative `lowres-stream/*.zmbc` keys)
- * works whatever origin it is read from.
- */
-async function fetchManifest(resolved: string): Promise<Manifest> {
-  const resp = await fetch(resolved, { signal: AbortSignal.timeout(TIMEOUT_CATALOG) });
-  traceFetch({ kind: "manifest", url: resolved, status: resp.status });
-  if (!resp.ok) {
-    throw new Error(`Failed to load manifest: HTTP ${resp.status}`);
-  }
-
-  const data = (await resp.json()) as Partial<Manifest>;
-
-  if (data.version !== MANIFEST_VERSION) {
-    throw new Error(
-      `Unsupported manifest version: ${data.version}. Expected ${MANIFEST_VERSION}.`
-    );
-  }
-
-  if (!Array.isArray(data.entries)) {
-    throw new Error("Manifest is missing the 'entries' array.");
-  }
-
-  const manifestUrl = new URL(resolved, window.location.href).href;
-  const base = data.baseUrl
-    ? new URL(data.baseUrl, manifestUrl).href
-    : manifestUrl;
-
-  /** Strip the origin for same-origin URLs so hash parameters stay clean. */
-  function toRelative(url: string): string {
-    try {
-      const parsed = new URL(url);
-      if (parsed.origin === window.location.origin) {
-        return parsed.pathname + parsed.search + parsed.hash;
-      }
-    } catch { /* keep as-is */ }
-    return url;
-  }
-
-  const entries = data.entries.map((entry, idx) => {
-    if (!entry || typeof entry.url !== "string" || typeof entry.title !== "string") {
-      throw new Error(`Manifest entry ${idx} is missing required fields (url, title).`);
-    }
-    return {
-      ...entry,
-      url: toRelative(new URL(entry.url, base).href),
-      thumbnail: entry.thumbnail ? toRelative(new URL(entry.thumbnail, base).href) : undefined,
-    };
-  });
-
-  // Propagate title/description so browse.ts applyHeader() can override the
-  // styled h1 logo / tagline when a fork supplies them (manifest.schema.json
-  // documents them as "Optional title/description shown on the browse landing
-  // page").
-  return {
-    version: MANIFEST_VERSION,
-    baseUrl: base,
-    entries,
-    title: data.title,
-    description: data.description,
-  };
 }

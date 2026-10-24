@@ -113,7 +113,6 @@ test("several AVIs become one AV1 MKV with each file's own size", async ({ page 
       Object.defineProperty(window as any, name, { value, writable: false, configurable: false });
     fixed("ZMBC_API_BASE_URL", "https://api.example");
     fixed("ZMBC_AV1_BUDGET_BYTES", 1024); // any .zmbc is over it → AV1 rendition
-    fixed("ZMBC_DISABLE_WORKER_UPLOAD", "0");
     sessionStorage.setItem(
       "zmbc-mock-user",
       JSON.stringify({ id: "user_x", name: "Tester", username: "t@x.test", email: "t@x.test", avatar: "👤" }),
@@ -156,7 +155,7 @@ test("several AVIs become one AV1 MKV with each file's own size", async ({ page 
   await expect(page.locator("#upload-start-btn")).toBeEnabled({ timeout: 15_000 });
   await page.locator("#upload-start-btn").click();
   await expect(page.locator("#upload-result-card")).toBeVisible({ timeout: 60_000 });
-  await expect(page.locator("#upload-result-title")).toContainText(/AV1 rendition accepted|Upload complete/i, {
+  await expect(page.locator("#upload-result-title")).toContainText(/AV1 rendition uploaded|Upload complete/i, {
     timeout: 60_000,
   });
   expect(uploaded).not.toBeNull();

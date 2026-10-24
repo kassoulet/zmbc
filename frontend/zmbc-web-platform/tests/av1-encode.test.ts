@@ -691,6 +691,57 @@ describe("encodeAv1Mkv", () => {
     expect(result.durationMs).toBe(1250);
   });
 
+  it("tells the pool worker each GOP's video mode, not only the first of a new size", async () => {
+    // GOPs go round-robin, so the worker that takes a later GOP of the small
+    // file may last have encoded the large one: every keyframe must carry its mode.
+    FakeEncodeWorker.instances = [];
+    FakeEncodeWorker.failFrom = Number.POSITIVE_INFINITY;
+    const frames: any[] = [];
+    class SpyWorker extends FakeEncodeWorker {
+      postMessage(msg: any): void {
+        if (msg.type === "frame") frames.push(msg);
+        super.postMessage(msg);
+      }
+    }
+    const previousWorker = (globalThis as any).Worker;
+    (globalThis as any).Worker = SpyWorker;
+    try {
+      // 20 frames @320×240, then 40 frames @160×120 (two GOPs at 10 fps / 2 s).
+      const modes = [
+        { w: 320, h: 240, n: 20 },
+        { w: 160, h: 120, n: 40 },
+      ];
+      const queue = modes.flatMap((m) => Array.from({ length: m.n }, (_, i) => ({ m, i })));
+      let at = 0;
+      const multi = {
+        ...source(),
+        hasAudio: false,
+        nextFrame() {
+          const item = queue[at];
+          if (!item) return null;
+          return {
+            rgba: new Uint8Array(item.m.w * item.m.h * 4),
+            pcm: new Uint8Array(0),
+            ptsUs: at * 100_000,
+            index: at++,
+            keyframe: false,
+            width: item.m.w,
+            height: item.m.h,
+            durationUs: 100_000,
+            segmentStart: item.i === 0,
+          };
+        },
+      };
+      await encodeAv1Mkv({ source: multi, frameCount: 60, parallelism: 2, env: fakeEnv() });
+
+      const keys = frames.filter((f) => f.keyFrame);
+      expect(keys.map((f) => f.gopIndex)).toEqual([0, 1, 2]);
+      expect(keys.map((f) => `${f.config?.width}x${f.config?.height}`)).toEqual(["320x240", "160x120", "160x120"]);
+    } finally {
+      (globalThis as any).Worker = previousWorker;
+    }
+  });
+
   it("writes no audio track for a silent AVI", async () => {
     const result = await encodeAv1Mkv({
       source: source(10, false),

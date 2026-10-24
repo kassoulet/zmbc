@@ -200,7 +200,7 @@ hosts in production; in development they can all run locally:
 |---|---|---|
 | **farm** | `farm.local` | Optional batch encode pipeline + Pouët auto-discovery |
 | **web-player** | `lowres.stream` | Static SPA: browse grid, watch page, in-browser encoder, standalone player, studio, upload portal |
-| **media** | `media.lowres.stream` | S3-compatible object store for `.zmbc`, `.meta.json`, thumbnails, `manifest.json` |
+| **media** | `media.lowres.stream` | S3-compatible object store for `.zmbc`, `.meta.json`, thumbnails |
 | **API** | `api.lowres.stream` | One Cloudflare Worker (`worker-ts`, §4.5): email/password auth + JWT, presigned upload `PUT` (`/api/presign-upload`), upload validation + catalog write-through, catalog reads, admin, daily operator report |
 | **db** | Cloudflare D1 | Serverless SQLite: users, catalog (source of truth), pending uploads, tombstones, rate limits, operator reports |
 
@@ -228,7 +228,7 @@ catalog · admin · daily report"]
 users · catalog · uploads
 rate limits · reports"]
     MEDIA["Media bucket
-.zmbc · thumbgrids · manifest.json"]
+.zmbc · thumbgrids"]
     FARM["Encode farm (optional)
 .zmbc + .meta.json"]
 
@@ -255,7 +255,7 @@ either way, and the choice is expressed entirely by whether
 `frontend/zmbc-web-platform/src/media-base.ts`).
 
 1. **Reverse proxy** — nginx or Caddy serves the SPA and proxies
-   `/manifest.json` and `/lowres-stream/*` to the store. Media is same-origin,
+   `/lowres-stream/*` to the store. Media is same-origin,
    so no CORS is involved and media paths stay relative. This is what
    `examples/self-host/prod/` builds, and what the Vite dev server emulates.
 
@@ -308,7 +308,7 @@ from `https://lowres.stream`; downstream operators can deploy it at any
 domain. Routes:
 - `#/` — browse grid, reads the catalog
 - `#/watch?url=...` or `#/watch?id=...` — playback page with WASM decoder
-  + WebGL renderer (id is the stable catalog id from `manifest.json`;
+  + WebGL renderer (id is the stable catalog id from the catalog API;
   `?url=` remains for direct links)
 - `#/encode` — in-browser AVI→ZMBC encoder (Web Worker)
 - `#/studio?url=...` or `#/studio?id=...` — metadata editing (see §4.3)

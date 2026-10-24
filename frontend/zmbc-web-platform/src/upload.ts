@@ -28,7 +28,6 @@ import {
   type TranscodeSettings,
 } from "./transcode-config";
 import { webCodecsOpusEncodeSupported } from "./opus-encode";
-import { isWorkerUploadEnabled } from "./features";
 import { pixelFormatLabel, audioLabel } from "zmbc-web-player-shared/format-helpers";
 import encoderInit, { probe_avi_details, type AviMetadata } from "zmbc-encoder-wasm";
 import { PouetSearch, type PouetCandidate, type RankStatus } from "zmbc-web-player-shared/pouet";
@@ -136,8 +135,8 @@ interface UploadState {
    *  `<stem>-thumbgrid.avif` so the studio has thumbnails the moment the
    *  upload lands. Rendered inside the encode worker for transcodes, or in
    *  a one-off worker in parallel with the .zmbc POST for direct uploads.
-   *  Null when rendering failed or was skipped (the relay's server-side
-   *  grid then stands). */
+   *  Null when rendering failed or was skipped (the card then has no
+   *  grid until one is rendered). */
   thumbgridAvif: Blob | null;
   /** 320×240 browse-card poster (`<stem>.thumb.avif`), rendered
    *  by the same worker call as `thumbgridAvif`. Null when not rendered. */
@@ -145,9 +144,6 @@ interface UploadState {
   /** Blob URL of `thumbgridAvif` kept alive for the on-page transcode
    *  preview (revoked on reset / route teardown). */
   thumbgridPreviewUrl: string | null;
-  /** Grant returned by the relay for the `.zmbc` just uploaded; required
-   *  to replace that video's thumbgrid (the relay refuses it otherwise). */
-  uploadGrant: string;
   /** Set once an AV1 `.mkv` rendition has been accepted (and catalogued). */
   mkvInfo: Av1RenditionInfo | null;
   /** Keyframe count of a browser-encoded AV1 rendition — the `gop_count`
@@ -215,7 +211,6 @@ const DEFAULT_STATE: UploadState = {
   thumbgridAvif: null,
   posterAvif: null,
   thumbgridPreviewUrl: null,
-  uploadGrant: "",
   mkvInfo: null,
   gopCount: 0,
   worker: null,
@@ -1029,7 +1024,7 @@ async function handleFile(file: File): Promise<void> {
  * or too noisy for the lossless `.zmbc` budget.
  *
  * Nothing is read in the browser: the container, codec and geometry checks
- * belong to the server (`zmbc-inspect container` on the relay, a bounded EBML
+ * belong to the server (a bounded EBML
  * walk in the Worker), and the upload body streams straight off the `File`.
  *
  * A `.mkv` dropped here has no thumbgrid (only a browser-encoded rendition
@@ -2024,7 +2019,7 @@ function finishAviTranscode(
   // contact sheet (Rust ravif — no canvas-AVIF dependency) before posting
   // the result, so the upload ships it alongside the .zmbc and the studio
   // (metadata page) has thumbnails the moment it loads — no server-side
-  // wait. Best-effort: a missing grid leaves the relay's grid canonical.
+  // wait. Best-effort: a missing grid leaves the card without a thumbnail until one is rendered.
   if (thumbgridBytes && thumbgridBytes.length > 0) {
     state.thumbgridAvif = new Blob([thumbgridBytes as BlobPart], { type: "image/avif" });
   }
@@ -2188,12 +2183,10 @@ async function startUpload(): Promise<void> {
   // a second copy under a new key. "Upload another" resets the page.
   if (!state.file || state.uploading || state.result === "done") return;
 
-  // Require a session for a Worker upload. The local-dev relay (no API base)
-  // has its own token and never sees the user's session, and without
-  // a Worker there is no server to sign in against (and no client-side
-  // token to fake one with either).
+  // An upload is an account action: the Worker authorises the presign and
+  // owns the catalog row.
   const uploadContent = document.getElementById("upload-content")!;
-  if (apiBase() && !(await requireAuth(uploadContent, "upload videos"))) return;
+  if (!(await requireAuth(uploadContent, "upload videos"))) return;
 
   state.uploading = true;
   state.progress = 0;
@@ -2212,14 +2205,11 @@ async function startUpload(): Promise<void> {
   resultSection.hidden = true;
 
   try {
-    // Prod: the Worker is the only API — presign, direct R2 PUT,
-    // upload-complete. The presigned-POST relay is the local dev stack; a
-    // deployment that has both can pin the relay with
-    // ZMBC_DISABLE_WORKER_UPLOAD (the local dev platform does, because the
-    // Worker's R2 binding and credentials do not exist there).
-    const api = apiBase();
-    if (api && isWorkerUploadEnabled()) await uploadViaWorker(api);
-    else await uploadToS3();
+    // The Worker is the only API, in production and in local dev (which
+    // serves its own storage, see worker-ts/src/dev_storage.ts): presign,
+    // PUT, upload-complete. upload-complete writes the catalog row, which is
+    // what makes the video appear in browse.
+    await uploadViaWorker(apiBase());
 
     state.result = "done";
     showResult(true);
@@ -2250,7 +2240,7 @@ async function workerPost<T>(url: string, body: unknown): Promise<T> {
   });
   const data = await resp.json().catch(() => ({}));
   if (!resp.ok) {
-    throw new Error(`${new URL(url).pathname} failed (HTTP ${resp.status}): ${data.error || ""}`);
+    throw new Error(`${new URL(url, location.href).pathname} failed (HTTP ${resp.status}): ${data.error || ""}`);
   }
   return data as T;
 }
@@ -2450,403 +2440,6 @@ async function uploadViaWorker(api: string): Promise<void> {
   showNotification(`✅ Uploaded — ${state.file!.name} sent to media server`);
 }
 
-/**
- * Authorization header for a presigned-POST request, when the target is the
- * relay and the deployment configured a token.
- *
- * The relay (`backend/zmbc-s3-presign`) authenticates its write routes with
- * `Authorization: Bearer <PRESIGN_API_TOKEN>`, so without this the browser's
- * POST came back `401 missing bearer token`. The token is read from the
- * runtime config and only ever sent to the relay's own origin: a request
- * that goes straight to S3 (a deployment whose relay hands out a real
- * presigned POST) must stay signature-clean — an extra Authorization header
- * breaks the policy — and the token is not S3's business either.
- */
-function relayAuthHeaders(target: string): Record<string, string> {
-  const token = s3UploadToken();
-  if (!token) return {};
-  const relay = uploadEndpoint();
-  if (!relay) return {};
-  try {
-    if (new URL(target, location.href).origin !== new URL(relay, location.href).origin) {
-      return {};
-    }
-  } catch {
-    return {};
-  }
-  return { Authorization: `Bearer ${token}` };
-}
-
-async function uploadToS3(): Promise<void> {
-  const uploadUrl = uploadEndpoint();
-  if (!uploadUrl) {
-    throw new Error("S3 upload URL not configured (ZMBC_S3_UPLOAD_URL)");
-  }
-
-  // Render the client thumbgrid in parallel with the upload for DIRECT
-  // `.zmbc` uploads — the transcode flow already rendered it, so
-  // `state.thumbgridAvif` short-circuits. Best-effort: any failure leaves
-  // the relay's server-side grid as the canonical one. The promise is also
-  // consumed by the progress band below: while it is pending, the 50–90%
-  // band shows the client grid render (which really is running), and once
-  // it settles the band reflects whether the client grid will overwrite
-  // the relay's (no server-side render to wait for) or the relay still has
-  // to render its own.
-  // An AV1 `.mkv` has no client-side grid to render (the page never decodes
-  // it) and gets no sidecars: the relay stores it validated and catalogues it,
-  // so nothing here may attach a grid or a `.meta.json` to it.
-  const isMkv = state.fileType === "mkv";
-  const clientThumbgrid: Promise<Blob | null> = isMkv
-    ? Promise.resolve(null)
-    : state.thumbgridAvif
-      ? (dbg(
-          `[upload] Thumbgrid: already rendered during the transcode (${(state.thumbgridAvif.size / 1024).toFixed(0)} KB AVIF) — uploading it alongside the .zmbc; the relay skips its own render`,
-        ),
-        Promise.resolve(state.thumbgridAvif))
-      : renderThumbgridForUpload().catch(() => null);
-
-  // Stamp the "META" chunk from the metadata form into the .zmbc body.
-  // `withMetaChunk` is lazy Blob composition (head parse + tail scan + Blob
-  // slice) — a multi-GB file is never materialised, so the streaming upload
-  // guarantee holds. With an empty form (no entries) the original bytes go
-  // up unchanged; the .meta.json sidecar is still uploaded afterwards for
-  // sidecar consumers (uploadMetaSidecar below).
-  // A `.mkv` goes up byte-for-byte: `withMetaChunk` rewrites a `.zmbc`'s own
-  // chunk layout, which would corrupt a Matroska file.
-  const body = isMkv
-    ? state.file!
-    : await withMetaChunk(state.file!, metaEntriesFromPayload(buildMetaPayload()));
-
-  const fileName = state.file!.name;
-  const fileSize = body.size;
-  const fileSizeMB = (fileSize / 1024 / 1024).toFixed(1);
-  dbg(`[upload] S3 upload: "${fileName}" (${fileSizeMB} MB) to ${uploadUrl}`);
-
-  updateProgress(0.05, "Requesting upload token…");
-
-  // 1. Fetch presigned POST details
-  let presignedUrl: string;
-  let presignedFields: Record<string, string> = {};
-
-  try {
-    // The dev relay authenticates with its own PRESIGN_API_TOKEN, never the
-    // user's session: no credentials go to it, and no user session leaks into
-    // the relay. The token itself is a deployment value (runtime config),
-    // attached only when this endpoint IS the relay — see relayAuthHeaders.
-    dbg("[upload] Requesting presigned POST token…");
-    const resp = await fetch(uploadUrl, {
-      method: "POST",
-      headers: { "Content-Type": "application/json", ...relayAuthHeaders(uploadUrl) },
-      body: JSON.stringify({
-        filename: sanitizeFilename(fileName),
-        fileSize,
-        contentType: getUploadHeaders(fileName).contentType,
-        cacheControl: getUploadHeaders(fileName).cacheControl,
-      }),
-      signal: AbortSignal.timeout(TIMEOUT_S3_PRESIGNED),
-    });
-
-    if (!resp.ok) {
-      const text = await resp.text().catch(() => "");
-      dbg(`[upload] Presign failed: HTTP ${resp.status}, response: ${text}`);
-      throw new Error(`Presigned POST request failed (HTTP ${resp.status}): ${text}`);
-    }
-
-    const data = await resp.json();
-    presignedUrl = data.url || data.presigned_url || uploadUrl;
-    presignedFields = data.fields || {};
-    dbg("[upload] Presigned token received");
-  } catch (e: any) {
-    if (e.name === "TimeoutError") {
-      console.error("[upload] Presigned request timed out");
-      throw new Error("Presigned POST request timed out. Is the server running?");
-    }
-    console.error("[upload] Presigned request failed:", e.message);
-    throw e;
-  }
-
-  const kindLabel = isMkv ? "AV1 MKV" : ".zmbc";
-  updateProgress(0.05, `Uploading ${kindLabel}…`);
-  dbg("[upload] Starting XHR upload…");
-
-  // 2. Upload via XMLHttpRequest for progress tracking
-  //
-  // Progress bands (out of 100%):
-  //   .zmbc upload      0–50%   (XHR body upload — real, byte-driven)
-  //   AVIF generation  50–90%   (server-side thumbgrid render inside the
-  //                              .zmbc POST — see below)
-  //   thumbgrid upload 90–92%   (the CLIENT-rendered q95 grid — from the
-  //                              transcode step, or rendered in parallel
-  //                              with the .zmbc POST for direct uploads —
-  //                              overwrites the relay's lower-quality grid)
-  //   metadata upload  92–100%  (the .meta.json sidecar)
-  const formData = new FormData();
-
-  // Add presigned fields (the server includes the policy, signature, etc.)
-  for (const [key, value] of Object.entries(presignedFields)) {
-    formData.append(key, value);
-  }
-
-  // Add Content-Type and Cache-Control as S3 object metadata (form fields).
-  // These are passed as part of the POST so S3 sets them as HTTP headers
-  // on the stored object — critical for CDN caching behaviour.
-  const { contentType, cacheControl } = getUploadHeaders(fileName);
-  formData.append("Content-Type", contentType);
-  formData.append("Cache-Control", cacheControl);
-
-  // The file must be the last field for S3-compatible presigned POST.
-  // `body` is the original File (or a lazy Blob composition with the META
-  // chunk appended), so XHR streams it from disk — a multi-gigabyte upload
-  // never becomes a multi-gigabyte allocation.
-  formData.append("file", body, fileName);
-
-  await new Promise<void>((resolve, reject) => {
-    const xhr = new XMLHttpRequest();
-    xhr.open("POST", presignedUrl, true);
-    // The relay's `/upload` route is bearer-gated too; a real S3 presigned POST
-    // keeps its own signature (no header added — see relayAuthHeaders).
-    for (const [name, value] of Object.entries(relayAuthHeaders(presignedUrl))) {
-      xhr.setRequestHeader(name, value);
-    }
-
-    let lastLoggedPct = -1;
-    let avifRampTimer: ReturnType<typeof setInterval> | null = null;
-    // True once the request settles (load/error/timeout) — guards the ramp
-    // against the (browser-dependent) event-ordering case where the response
-    // settles before `upload.onload` fires, which would otherwise leak a
-    // timer nothing ever clears.
-    let settled = false;
-
-    xhr.upload.onprogress = (e) => {
-      if (e.lengthComputable) {
-        // The .zmbc body upload occupies the 0–50% band.
-        const pct = 0.05 + (e.loaded / e.total) * 0.45; // 5%–50%
-        updateProgress(pct, `Uploading ${kindLabel}… ${Math.round(pct * 100)}%`);
-        // Log at ~12% / 24% / 36% / 48% milestones
-        const milestone = Math.round(pct * 100);
-        if (milestone >= lastLoggedPct + 12) {
-          lastLoggedPct = milestone - (milestone % 12);
-          dbg(`[upload] Upload progress: ${lastLoggedPct}% (${(e.loaded / 1024 / 1024).toFixed(1)} MB / ${(e.total / 1024 / 1024).toFixed(1)} MB)`);
-        }
-      }
-    };
-
-    // Once the body is fully sent, the relay validates the .zmbc, transfers
-    // it to S3 and (when the client is not shipping its own grid) renders
-    // the thumbgrid AVIF BEFORE responding. The client cannot observe that
-    // byte-for-byte, so fill the 50–90% band from signals we DO have:
-    //   - While the client thumbgrid render (started above, in parallel) is
-    //     still pending, that render is the real work in flight — an ease-out
-    //     ramp labelled for it.
-    //   - Once it settles WITH a grid, nothing grid-related is left to wait
-    //     for (the client grid will overwrite the relay's `<stem>-thumbgrid
-    //     .avif` after the POST) — the band rests at 90% with a plain
-    //     "Finishing upload…" label, no fake thumbnail progress.
-    //   - Once it settles WITHOUT a grid (too large / no AVIF support), the
-    //     relay falls back to its own server-side render — ramp again, now
-    //     labelled for the server work (the legacy behaviour).
-    //   - No client render was started at all (transcode path pre-rendered
-    //     or direct-upload already resolved before the XHR): same "finishing"
-    //     rest state as the with-grid case.
-    const startBandRamp = (label: string) => {
-      if (settled || avifRampTimer) return;
-      const t0 = performance.now();
-      const AVIF_BAND_MS = 15_000;
-      avifRampTimer = setInterval(() => {
-        // Self-terminate if the page was torn down (route change) while the
-        // response was pending — the progress section's elements are gone
-        // and updateProgress would throw on its non-null assertions.
-        if (!document.getElementById("upload-progress-fill")) {
-          clearInterval(avifRampTimer!);
-          avifRampTimer = null;
-          return;
-        }
-        const f = Math.min(1, (performance.now() - t0) / AVIF_BAND_MS);
-        const eased = 1 - Math.pow(1 - f, 2); // ease-out
-        const pct = 0.5 + 0.4 * eased; // 50%–90%
-        updateProgress(pct, `${label}… ${Math.round(pct * 100)}%`);
-      }, 200);
-    };
-    xhr.upload.onload = () => {
-      dbg("[upload] Body fully sent — filling the 50–90% band from the client thumbgrid state");
-      // While the client render (started in parallel above) is still
-      // pending, that render IS the work in flight — ramp under its own
-      // label. The `.then` below arbitrates when it settles: WITH a grid
-      // the band rests at 90% (the client grid will overwrite the relay's
-      // `<stem>-thumbgrid.avif` right after the POST — nothing left to
-      // wait for); WITHOUT one the relay's server-side render takes over
-      // the band with the legacy label. An already-resolved promise (the
-      // transcode path, or a fast direct-upload render) settles in a
-      // microtask right after this handler returns, so the ramp is cleared
-      // before its first 200 ms tick — no visible flash of the wrong
-      // label. The immediate ramp also guarantees the band keeps moving
-      // even if the promise never settles (every path resolves today, but
-      // the band must not freeze if that ever regresses); xhr.onload /
-      // onerror / ontimeout clear it when the response arrives.
-      startBandRamp("Rendering thumbnails");
-      clientThumbgrid.then((grid) => {
-        if (settled) return;
-        if (avifRampTimer) {
-          clearInterval(avifRampTimer);
-          avifRampTimer = null;
-        }
-        if (grid) {
-          dbg(`[upload] Client thumbgrid ready (${(grid.size / 1024).toFixed(0)} KB) — no server-side AVIF wait; the grid uploads right after the POST`);
-          updateProgress(0.9, "Finishing upload…");
-        } else {
-          dbg("[upload] No client thumbgrid — the relay renders the AVIF grid server-side before responding");
-          startBandRamp("Generating thumbnails (AVIF)");
-        }
-      });
-    };
-
-    xhr.onload = () => {
-      settled = true;
-      if (avifRampTimer) {
-        clearInterval(avifRampTimer);
-        avifRampTimer = null;
-      }
-      if (xhr.status >= 200 && xhr.status < 300) {
-        // Response received ⇒ the relay finished validation + S3 (+ its own
-        // thumbgrid render when the client had none) — snap the band to its
-        // end (90%) and hand over to the thumbgrid/metadata steps.
-        dbg("[upload] XHR upload complete — relay accepted the .zmbc");
-        try {
-          const res = JSON.parse(xhr.responseText);
-          state.uploadGrant = typeof res.grant === "string" ? res.grant : "";
-        } catch {
-          state.uploadGrant = "";
-        }
-        updateProgress(0.9, "Upload complete — uploading thumbnails…");
-        resolve();
-      } else {
-        let msg = `Upload failed (HTTP ${xhr.status})`;
-        try {
-          const body = JSON.parse(xhr.responseText);
-          // FastAPI errors carry `detail` (e.g. 409 "a video with this name
-          // already exists").
-          if (body.message) msg = body.message;
-          else if (typeof body.detail === "string") msg = body.detail;
-        } catch {}
-        console.error("[upload] Upload HTTP error:", xhr.status, msg);
-        reject(new Error(msg));
-      }
-    };
-
-    xhr.onerror = () => {
-      settled = true;
-      if (avifRampTimer) {
-        clearInterval(avifRampTimer);
-        avifRampTimer = null;
-      }
-      console.error("[upload] XHR network error");
-      reject(new Error("Network error during upload"));
-    };
-    xhr.ontimeout = () => {
-      settled = true;
-      if (avifRampTimer) {
-        clearInterval(avifRampTimer);
-        avifRampTimer = null;
-      }
-      console.error("[upload] XHR upload timed out");
-      reject(new Error("Upload timed out"));
-    };
-    xhr.timeout = 600000; // 10 min
-
-    xhr.send(formData);
-  });
-
-  // Compute the media URL from the backend's returned objectKey
-  // (single source of truth — backend sanitizes the filename for S3)
-  const objectKey = presignedFields["key"] || `lowres-stream/${sanitizeFilename(state.file!.name)}`;
-  state.mediaUrl = resolveLinkUrl(`/${objectKey}`);
-  dbg("[upload] Media URL:", state.mediaUrl);
-
-  // Upload the client-generated thumbgrid (from the transcode step, or
-  // rendered in parallel above for direct uploads) over the relay's — same
-  // `<stem>-thumbgrid.avif` key the relay writes during the .zmbc POST, so
-  // the higher-quality client grid wins. Best-effort: the server's grid
-  // stands if this fails or no grid was generated (no-AVIF browsers).
-  if (isMkv) {
-    // The in-pass grid/poster ride next to the `.mkv` — catalog-sync catalogs
-    // the rendition either way (rendering a grid when none was staged) and the
-    // poster drives the browse card. Nothing here touches the Matroska body.
-    // Best-effort.
-    const stem = sanitizeFilename(state.file!.name).replace(/\.mkv$/i, "");
-    const catalogued = true;
-    if (state.thumbgridAvif) {
-      try {
-        await uploadSidecarPresigned(
-          `${stem}-thumbgrid.avif`,
-          state.thumbgridAvif,
-          "image/avif",
-          "public, max-age=31536000, immutable",
-          state.uploadGrant,
-        );
-      } catch (e: any) {
-        console.warn("[upload] AV1 thumbgrid upload failed (non-fatal):", e.message);
-      }
-    }
-    if (state.posterAvif) {
-      try {
-        await uploadSidecarPresigned(
-          `${stem}.thumb.avif`,
-          state.posterAvif,
-          "image/avif",
-          "public, max-age=31536000, immutable",
-          state.uploadGrant,
-        );
-      } catch (e: any) {
-        console.warn("[upload] AV1 poster upload failed (non-fatal):", e.message);
-      }
-    }
-    state.mkvInfo = { width: 0, height: 0, duration_ms: 0, catalogued };
-    updateProgress(1.0, "Done!");
-    showNotification(
-      catalogued
-        ? `✅ AV1 rendition uploaded — ${state.file!.name} is in the catalog`
-        : `✅ AV1 rendition accepted — ${state.file!.name} checked and stored`,
-    );
-    return;
-  }
-
-  updateProgress(0.92, "Uploading thumbnails…");
-  const clientGrid = await clientThumbgrid;
-  if (clientGrid) {
-    dbg(
-      `[upload] Uploading the client thumbgrid over the relay's (${(clientGrid.size / 1024).toFixed(0)} KB AVIF → <stem>-thumbgrid.avif)`,
-    );
-    try {
-      await uploadSidecarPresigned(
-        sanitizeFilename(state.file?.name || "video.zmbc").replace(/\.zmbc$/i, "-thumbgrid.avif"),
-        clientGrid,
-        "image/avif",
-        "public, max-age=31536000, immutable",
-        state.uploadGrant,
-      );
-      dbg("[upload] Client thumbgrid uploaded");
-    } catch (thumbErr: any) {
-      console.warn("[upload] Thumbgrid upload failed (non-fatal):", thumbErr.message);
-    }
-  } else {
-    dbg("[upload] No client thumbgrid to upload (server grid stands)");
-  }
-
-  // Upload .meta.json after the .zmbc + thumbgrid succeed — the
-  // 92–100% band.
-  updateProgress(0.95, "Uploading metadata…");
-  try {
-    await uploadMetaSidecar();
-    dbg("[upload] .meta.json uploaded");
-  } catch (metaErr: any) {
-    console.warn("[upload] .meta.json upload failed (non-fatal):", metaErr.message);
-  }
-
-  updateProgress(1.0, "Done!");
-
-  // Show a temporary toast notification
-  showNotification(`✅ Uploaded — ${state.file!.name} sent to media server`);
-}
 
 // ── Toast Notification ────────────────────────────────────────────────
 
@@ -3150,88 +2743,11 @@ function buildMetaPayload(): Record<string, unknown> {
   return payload;
 }
 
-/** Upload a small sidecar blob to S3 via the presign relay (the same
- *  presigned-POST contract as the .zmbc upload). Throws on failure. */
-async function uploadSidecarPresigned(
-  filename: string,
-  blob: Blob,
-  contentType: string,
-  cacheControl: string,
-  grant = "",
-): Promise<void> {
-  const uploadUrl = uploadEndpoint();
-  if (!uploadUrl) {
-    throw new Error("S3 upload URL not configured");
-  }
-
-  // 1. Fetch presigned POST details
-  const resp = await fetch(uploadUrl, {
-    method: "POST",
-    headers: { "Content-Type": "application/json", ...relayAuthHeaders(uploadUrl) },
-    body: JSON.stringify({
-      filename,
-      fileSize: blob.size,
-      contentType,
-      cacheControl,
-    }),
-    signal: AbortSignal.timeout(TIMEOUT_S3_PRESIGNED),
-  });
-
-  if (!resp.ok) {
-    const text = await resp.text().catch(() => "");
-    throw new Error(`Presigned POST for ${filename} failed (HTTP ${resp.status}): ${text}`);
-  }
-
-  const data = await resp.json();
-  const presignedUrl = data.url || data.presigned_url || uploadUrl;
-  const presignedFields: Record<string, string> = data.fields || {};
-
-  // 2. Upload via XHR
-  const formData = new FormData();
-  for (const [key, value] of Object.entries(presignedFields)) {
-    formData.append(key, value);
-  }
-  formData.append("Content-Type", contentType);
-  formData.append("Cache-Control", cacheControl);
-  if (grant) formData.append("grant", grant);
-  formData.append("file", blob, filename);
-
-  await new Promise<void>((resolve, reject) => {
-    const xhr = new XMLHttpRequest();
-    xhr.open("POST", presignedUrl, true);
-    for (const [name, value] of Object.entries(relayAuthHeaders(presignedUrl))) {
-      xhr.setRequestHeader(name, value);
-    }
-    xhr.onload = () => {
-      if (xhr.status >= 200 && xhr.status < 300) resolve();
-      else reject(new Error(`${filename} upload failed (HTTP ${xhr.status})`));
-    };
-    xhr.onerror = () => reject(new Error("Network error during upload"));
-    xhr.ontimeout = () => reject(new Error("Upload timed out"));
-    xhr.timeout = 30000;
-    xhr.send(formData);
-  });
-}
-
-/** Upload .meta.json sidecar to S3 alongside the .zmbc file. */
-async function uploadMetaSidecar(): Promise<void> {
-  const payload = buildMetaPayload();
-  const json = JSON.stringify(payload, null, 2);
-  const blob = new Blob([json], { type: "application/json" });
-  const metaFilename = sanitizeFilename(state.file?.name || "video.zmbc").replace(/\.zmbc$/i, ".meta.json");
-  await uploadSidecarPresigned(
-    metaFilename,
-    blob,
-    "application/json",
-    "public, max-age=86400, stale-while-revalidate=3600",
-  );
-}
-
 /** Files above this size skip client-side thumbgrid rendering for DIRECT
  *  `.zmbc` uploads — the whole file would have to be read into memory (and
  *  then into wasm) to decode its sampled keyframes, which the upload page
  *  otherwise deliberately avoids for multi-GB files (it streams the upload
- *  body and reads only an 8 MiB head). The relay's server-side grid stands
+ *  body and reads only an 8 MiB head). No grid is staged
  *  in that case. Realistic captures are far under this. */
 const DIRECT_THUMBGRID_MAX_BYTES = 1024 * 1024 * 1024; // 1 GiB
 
@@ -3244,8 +2760,8 @@ const DIRECT_THUMBGRID_MAX_BYTES = 1024 * 1024 * 1024; // 1 GiB
  * `uploadToS3`).
  *
  * Returns the AVIF blob, or null when the file is too large, generation
- * fails, or the page is torn down — the relay's server-side grid then
- * stays canonical.
+ * fails, or the page is torn down — the card then has no grid until one is
+ * rendered.
  */
 async function renderThumbgridForUpload(): Promise<Blob | null> {
   const file = state.file;
@@ -3529,7 +3045,7 @@ function sanitizeFilename(name: string): string {
 
   // Reject hidden files or empty names
   if (!safe || safe.startsWith(".")) return "uploaded_file.zmbc";
-  // The relay accepts letters, digits, `.`, `_`, `-` only (starting with a
+  // The Worker accepts letters, digits, `.`, `_`, `-` only (starting with a
   // letter or digit, ≤ 160 chars): map everything else to `_` so
   // "Second Reality.zmbc" uploads as "Second_Reality.zmbc" instead of being
   // refused — and so the `.zmbc`, `-thumbgrid.avif` and `.meta.json` keys,

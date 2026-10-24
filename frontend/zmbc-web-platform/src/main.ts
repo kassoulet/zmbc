@@ -2,7 +2,7 @@
  * Entry point for the browse-and-watch web player.
  *
  * The app uses a tiny hash router. The default route renders the browse
- * grid from `manifest.json`; `#/watch?url=...` opens the player for a
+ * grid from the catalog API; `#/watch?url=...` opens the player for a
  * single capture. `#/watch?id=...` (or `#/studio?id=...`) opens by the
  * entry's stable video id, resolving through the catalog manifest.
  */

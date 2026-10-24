@@ -79,15 +79,6 @@ async function runOverBudgetUpload(page: Page, wasmAv1: boolean) {
       writable: false,
       configurable: false,
     });
-    // A local dev stack (up.sh) sets `ZMBC_DISABLE_WORKER_UPLOAD=1`, which
-    // would route this through the presigned-POST relay instead of the Worker
-    // contract under test. "0" (not "") because the accessor treats an empty
-    // runtime value as absent and falls back to the build-time default.
-    Object.defineProperty(window as any, "ZMBC_DISABLE_WORKER_UPLOAD", {
-      value: "0",
-      writable: false,
-      configurable: false,
-    });
   });
   await page.addInitScript(() => {
     sessionStorage.setItem(
@@ -177,7 +168,7 @@ async function runOverBudgetUpload(page: Page, wasmAv1: boolean) {
   await page.locator("#upload-start-btn").click();
   await expect(page.locator("#upload-result-card")).toBeVisible({ timeout: 60_000 });
   // The MKV path reports the acceptance it got from `upload-complete`.
-  await expect(page.locator("#upload-result-title")).toContainText(/AV1 rendition accepted|Upload complete/i);
+  await expect(page.locator("#upload-result-title")).toContainText(/AV1 rendition uploaded|Upload complete/i);
 
   // The rendition went up as Matroska, and the Worker accepted it. The
   // in-pass grid + card poster went up beside it as AVIF (that is what makes

@@ -18,7 +18,6 @@ import {
   isLandingMode,
   isStudioEnabled,
   isUploadEnabled,
-  isWorkerUploadEnabled,
 } from "../src/features";
 
 /** Clear every runtime global so each test starts from the enabled default. */
@@ -26,7 +25,6 @@ afterEach(() => {
   delete window.ZMBC_DISABLE_CRT;
   delete window.ZMBC_DISABLE_UPLOAD;
   delete window.ZMBC_DISABLE_STUDIO;
-  delete window.ZMBC_DISABLE_WORKER_UPLOAD;
   delete window.ZMBC_LANDING;
 });
 
@@ -124,33 +122,6 @@ describe("ZMBC_LANDING (landing mode — GitHub Pages)", () => {
 
 // ═══════════════════════════════════════════════════════════════════
 // ═══════════════════════════════════════════════════════════════════
-describe("ZMBC_DISABLE_WORKER_UPLOAD (upload transport)", () => {
-  it("sends uploads to the Worker by default", () => {
-    expect(isWorkerUploadEnabled()).toBe(true);
-  });
-
-  it("accepts the full truthy vocabulary", () => {
-    for (const v of ["1", "true", "TRUE", "yes", "on", " true "]) {
-      window.ZMBC_DISABLE_WORKER_UPLOAD = v;
-      expect(isWorkerUploadEnabled()).toBe(false);
-    }
-  });
-
-  it("stays on for falsy or unknown values", () => {
-    for (const v of ["", "0", "false", "maybe", "off"]) {
-      window.ZMBC_DISABLE_WORKER_UPLOAD = v;
-      expect(isWorkerUploadEnabled()).toBe(true);
-    }
-  });
-
-  it("does not disable the upload portal itself", () => {
-    // The flag only picks the transport; `#/upload` stays reachable.
-    window.ZMBC_DISABLE_WORKER_UPLOAD = "1";
-    expect(isUploadEnabled()).toBe(true);
-    expect(isWorkerUploadEnabled()).toBe(false);
-  });
-});
-
 // ═══════════════════════════════════════════════════════════════════
 describe("independent flag handling", () => {
   it("can disable several features at once", () => {

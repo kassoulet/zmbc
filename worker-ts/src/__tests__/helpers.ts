@@ -446,8 +446,16 @@ export class FakeR2 {
   readonly reads: string[] = [];
 
   /** Sync so test setup can seed objects; the Worker awaits it like R2's. */
-  put(key: string, body: Uint8Array | ArrayBuffer, etagOrOpts: string | object = 'etag-1'): { httpEtag: string } {
+  put(
+    key: string,
+    body: Uint8Array | ArrayBuffer | ReadableStream,
+    etagOrOpts: string | object = 'etag-1'
+  ): { httpEtag: string } | Promise<{ httpEtag: string }> {
     const etag = typeof etagOrOpts === 'string' ? etagOrOpts : `etag-copy-${key}`;
+    // A streamed body (a request passed straight through) is read before it is stored.
+    if (body instanceof ReadableStream) {
+      return new Response(body).arrayBuffer().then((buf) => this.put(key, buf, etagOrOpts) as { httpEtag: string });
+    }
     this.objects.set(key, { body: body instanceof Uint8Array ? body : new Uint8Array(body), etag });
     return { httpEtag: etag };
   }

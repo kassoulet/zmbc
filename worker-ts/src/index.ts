@@ -15,6 +15,7 @@ import { Env } from './utils';
 import { getCatalog } from './catalog';
 import { presignUpload } from './presign';
 import { uploadComplete } from './upload_complete';
+import { devMedia, devUpload } from './dev_storage';
 import { updateMetadata } from './update_metadata';
 import { register, login, logout, me } from './login';
 import {
@@ -78,6 +79,8 @@ app.get('/api/auth/me', async (c) => me(c.req.raw, c.env));
 // Upload endpoints (session-gated)
 app.post('/api/presign-upload', async (c) => presignUpload(c.req.raw, c.env));
 app.post('/api/upload-complete', async (c) => uploadComplete(c.req.raw, c.env));
+// Local-dev object storage (404 unless ENVIRONMENT=development without R2 credentials).
+app.put('/api/dev-upload', async (c) => devUpload(c.req.raw, c.env));
 app.patch('/api/catalog/:key', async (c) => updateMetadata(c.req.raw, c.env, c.req.param()));
 
 // Legacy processing endpoint — admin-gated stub. The real pipeline is
@@ -106,6 +109,9 @@ app.post('/api/admin/backfill', async (c) => backfillShortIds(c.req.raw, c.env))
 
 // Public: resolve short ID to full video URL
 app.get('/api/resolve', async (c) => resolveShortId(c.req.raw, c.env));
+
+// Local-dev media (the SPA's `/lowres-stream/…` URLs); 404 anywhere else.
+app.get('/*', async (c) => devMedia(c.req.raw, c.env));
 
 export default {
   fetch: app.fetch,

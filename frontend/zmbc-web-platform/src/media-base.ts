@@ -4,7 +4,7 @@
  * The SPA can be served two ways, and both must keep working:
  *
  *   1. **Behind a reverse proxy** (nginx, Caddy, the Vite dev server) that
- *      forwards `/manifest.json` and `/lowres-stream/*` to the object store.
+ *      forwards `/lowres-stream/*` to the object store.
  *      Media is same-origin, the media base is empty, and every path stays
  *      relative. This is the default.
  *
@@ -96,18 +96,6 @@ export function mediaBase(): string {
     typeof __ZMBC_MEDIA_BASE_URL__ === "string" ? __ZMBC_MEDIA_BASE_URL__ : "";
   return normalise(setting(window.ZMBC_MEDIA_BASE_URL, buildTime));
 }
-
-/**
- * Object key of the catalog manifest on the media store, resolved against
- * {@link mediaBase} (or the same origin when no media base is set).
- *
- * A fixed property of the deployment: the manifest is a bucket object just
- * like the media, so it lives under the same object-key prefix the catalog
- * pipeline writes (`{S3_OBJECT_KEY_PREFIX}manifest.json`). Kept as a const
- * because every deployment reads the same key — there is nothing to
- * configure.
- */
-export const MANIFEST_PATH = "lowres-stream/manifest.json";
 
 /** Bucket object key of a media URL: its path from the `lowres-stream/`
  *  prefix on, so per-user keys (`lowres-stream/u/<user>/…`) survive. */

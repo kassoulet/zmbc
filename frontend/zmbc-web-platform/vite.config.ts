@@ -252,10 +252,6 @@ function generateHeadersFile(): Plugin {
 /*.zmbc
   Cache-Control: public, max-age=31536000, immutable
 
-# The catalog must revalidate, or a newly published video would not appear
-# until caches expire.
-/manifest.json
-  Cache-Control: no-cache
 `;
       fs.writeFileSync(path.join(outDir, "_headers"), headers);
     },
@@ -268,11 +264,10 @@ function devWindowInjection(): Plugin {
   // src/media-base.ts reads these `window.ZMBC_*` globals instead. Only vars
   // that are actually set are injected.
   //
-  // ZMBC_API_BASE_URL is optional by design: unset (the default) leaves the
-  // SPA in read-only mode, reading the RustFS `manifest.json` the proxy below
-  // serves, while set (e.g. http://localhost:8787 for a local `wrangler dev`)
-  // points auth + admin at that API — which then also owns the catalog
-  // (see `loadManifest` in src/manifest.ts).
+  // ZMBC_API_BASE_URL is optional: unset, the API is same-origin (the proxy
+  // below forwards /api to the Worker); set (e.g. http://localhost:8787 for a
+  // local `wrangler dev`), the SPA talks to that origin instead. Either way the
+  // Worker's database is the catalog (see `loadManifest` in src/manifest.ts).
   //
   // ZMBC_S3_UPLOAD_TOKEN is the one key here that a BUILT bundle must never
   // carry (a shared secret served to the public is exactly what the relay's
@@ -288,7 +283,6 @@ function devWindowInjection(): Plugin {
     "ZMBC_CDN_BASE_URL",
     "ZMBC_API_BASE_URL",
     "ZMBC_TURNSTILE_SITE_KEY",
-    "ZMBC_DISABLE_WORKER_UPLOAD",
   ] as const) {
     const value = process.env[key];
     if (value) assigns.push(`window.${key} = ${JSON.stringify(value)};`);
@@ -327,7 +321,6 @@ function buildWindowInjection(): Plugin {
     "ZMBC_CDN_BASE_URL",
     "ZMBC_API_BASE_URL",
     "ZMBC_TURNSTILE_SITE_KEY",
-    "ZMBC_DISABLE_WORKER_UPLOAD",
   ] as const) {
     const value = process.env[key];
     if (value) assigns.push(`window.${key} = ${JSON.stringify(value)};`);
@@ -428,8 +421,6 @@ export default defineConfig({
       JSON.stringify(process.env.ZMBC_DISABLE_UPLOAD || ""),
     __ZMBC_DISABLE_STUDIO__:
       JSON.stringify(process.env.ZMBC_DISABLE_STUDIO || ""),
-    __ZMBC_DISABLE_WORKER_UPLOAD__:
-      JSON.stringify(process.env.ZMBC_DISABLE_WORKER_UPLOAD || ""),
     // Landing mode (opt-IN): set to a truthy value to make the default `#/`
     // route render the ZMBC presentation page instead of the browse gallery
     // (GitHub Pages site). Read through src/features.ts isLandingMode().
@@ -473,32 +464,13 @@ export default defineConfig({
         target: process.env.ZMBC_API_PROXY_TARGET || "http://localhost:8787",
         changeOrigin: true,
       },
-      // Catalog manifest comes from the S3 bucket key that nginx also serves
-      // in prod/staging (`{OBJECT_KEY_PREFIX}manifest.json`, maintained by the
-      // presign relay on upload). The farm's own /manifest.json endpoint only
-      // lists videos on its LOCAL disk, so it would hide S3-uploaded catalog
-      // entries — keep dev and prod reading the same key.
-      "/manifest.json": {
-        target: "http://localhost:9000",
-        changeOrigin: true,
-        rewrite: (path) =>
-          path.replace(
-            /^\/manifest\.json/,
-            `/${MEDIA_BUCKET}/${OBJECT_KEY_PREFIX}manifest.json`,
-          ),
-      },
-      // Media files (.zmbc, thumbnails, metadata) go through RustFS (S3).
-      // Rewrite /{prefix}/* → /{MEDIA_BUCKET}/{prefix}/* so the request hits
-      // the correct S3 bucket in the local RustFS instance.
-      // The prefix is configurable via OBJECT_KEY_PREFIX (default "lowres-stream/").
+      // Media (.zmbc, .mkv, thumbnails) is served by the dev Worker from its own
+      // storage (worker-ts/src/dev_storage.ts) — the same store uploads land
+      // in, so a video uploaded here is playable here. The prefix is
+      // configurable via OBJECT_KEY_PREFIX (default "lowres-stream/").
       [`/${OBJECT_KEY_PREFIX.replace(/\/$/, "")}`]: {
-        target: "http://localhost:9000",
+        target: process.env.ZMBC_API_PROXY_TARGET || "http://localhost:8787",
         changeOrigin: true,
-        rewrite: (path) =>
-          path.replace(
-            new RegExp(`^/${OBJECT_KEY_PREFIX.replace(/\/$/, "")}`),
-            `/${MEDIA_BUCKET}/${OBJECT_KEY_PREFIX.replace(/\/$/, "")}`,
-          ),
       },
       "/data": {
         target: "http://localhost:9000",

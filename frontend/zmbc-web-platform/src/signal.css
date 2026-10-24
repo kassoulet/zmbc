@@ -19,7 +19,7 @@
   --accent-hover: #1f47e0;
   --font-sans: 'Space Grotesk', system-ui, -apple-system, 'Segoe UI', sans-serif;
   --font-mono: 'JetBrains Mono', ui-monospace, 'SFMono-Regular', Menlo, monospace;
-  --font-pixel: 'Space Grotesk', system-ui, sans-serif;
+  --font-pixel: 'Bitcount Grid Double', 'Courier New', monospace;
   /* The chrome that floats over video is always dark, in either theme. */
   --signal-ink: #f2f2ee;
   --signal-ink-dim: rgba(242, 242, 238, 0.72);
@@ -51,14 +51,14 @@ textarea {
   font-family: inherit;
 }
 
-/* The 3D pixel wordmark gives way to a plain one. */
+/* The wordmark keeps its pixel face; the 3D extrusion gives way to flat ink. */
 .logo-3d,
 .logo-3d:hover,
 .watch-header .logo-3d:hover,
 .studio-header .logo-3d:hover {
-  font-family: var(--font-sans);
+  font-family: var(--font-pixel);
   font-weight: 700;
-  letter-spacing: -0.02em;
+  letter-spacing: 3px;
   color: var(--text);
   text-shadow: none;
   animation: none;
@@ -156,9 +156,10 @@ textarea {
 }
 
 #watch-app #watch-title {
-  font-size: 22px;
+  font-family: var(--font-pixel);
+  font-size: 26px;
   font-weight: 700;
-  letter-spacing: -0.01em;
+  letter-spacing: 0.02em;
   color: var(--signal-ink);
   max-width: 46vw;
 }
@@ -445,7 +446,7 @@ textarea {
   }
 
   #watch-app #watch-title {
-    font-size: 18px;
+    font-size: 20px;
   }
 
   #watch-app .frame-info,

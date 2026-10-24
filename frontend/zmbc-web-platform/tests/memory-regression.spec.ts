@@ -18,6 +18,7 @@
  *   npx playwright test tests/memory-regression.spec.ts
  */
 
+import { mockCatalog } from "./helpers/catalog-api";
 import { test, expect } from "@playwright/test";
 import { createHmac } from "crypto";
 import { existsSync, readFileSync, writeFileSync } from "fs";
@@ -163,13 +164,7 @@ async function serveZmbcWithRangeSupport(
 test.describe("browse page memory", () => {
   test("idle browse page stays under memory threshold", async ({ page }) => {
     // Intercept manifest to return empty — deterministic baseline.
-    await page.route("**/manifest.json", async (route) => {
-      await route.fulfill({
-        status: 200,
-        contentType: "application/json",
-        body: JSON.stringify({ version: 1, entries: [] }),
-      });
-    });
+    await mockCatalog(page, []);
 
     await page.goto("/");
     await page.waitForLoadState("networkidle");

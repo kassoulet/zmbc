@@ -1,7 +1,7 @@
 /**
  * Browse view — landing page that lists available captures as cards.
  *
- * Draws from `manifest.json` entries served by the CMS.
+ * Draws from the catalog API entries (the Worker database).
  *
  * Features: text search, category filters (platform, type, group, uploader,
  * party, year), active filter chips, result count.
