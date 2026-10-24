@@ -198,8 +198,29 @@ export async function updateVideoVisibility(req: Request, env: Env, params: Reco
   return jsonResponse(200, { ok: true });
 }
 
-/// Delete a video (admin moderation): catalog row (meta cascades), R2
-/// objects, and a tombstone.
+/** Move a video's objects under `<prefix>trash/`, preserving the relative
+ *  key so a per-user upload stays in its user folder
+ *  (`lowres-stream/u/<id>/x.zmbc` → `lowres-stream/trash/u/<id>/x.zmbc`).
+ *  R2 bindings have no server-side move, so stream the body across; a large
+ *  video is never buffered whole. */
+function trashKey(key: string, prefix: string): string {
+  const rel = key.startsWith(prefix) ? key.slice(prefix.length) : key;
+  return `${prefix}trash/${rel.replace(/^\/+/, '')}`;
+}
+
+async function moveToTrash(bucket: Env['ZMBC_BUCKET'], key: string, dest: string): Promise<boolean> {
+  const object = await bucket.get(key);
+  if (!object) return false;
+  await bucket.put(dest, object.body, {
+    httpMetadata: object.httpMetadata,
+    customMetadata: object.customMetadata,
+  });
+  await bucket.delete(key);
+  return true;
+}
+
+/// Delete a video (admin moderation): move its objects to the trash prefix,
+/// then remove the catalog row (meta cascades) and write a tombstone.
 export async function deleteVideo(req: Request, env: Env, params: Record<string, string>): Promise<Response> {
   const admin = await requireAdmin(env, req);
   if (!admin) return deny();
@@ -217,6 +238,25 @@ export async function deleteVideo(req: Request, env: Env, params: Record<string,
 
   const db = env.ZMBC_D1;
   const bucket = env.ZMBC_BUCKET;
+  const prefix = env.R2_PREFIX || 'lowres-stream/';
+
+  // A video and its sidecars share a stem, for both `.zmbc` and `.mkv`.
+  const stem = key.replace(/\.(zmbc|mkv)$/, '');
+  const objects = [key, ...SIDECARS.map((s) => stem + s)];
+
+  // Move first: if the bucket write fails the video is still catalogued and
+  // the delete can be retried. A missing object is already gone — not a
+  // failure.
+  const trashed: string[] = [];
+  try {
+    for (const k of objects) {
+      const dest = trashKey(k, prefix);
+      if (await moveToTrash(bucket, k, dest)) trashed.push(dest);
+    }
+  } catch (e) {
+    console.error('trash move failed', key, e);
+    return jsonResponse(502, { error: 'could not move video to trash' });
+  }
 
   // Delete the CATALOG row — meta cascades via FK. Deleting meta only
   // (the old behaviour) left the catalog row alive and publicly listed.
@@ -230,12 +270,7 @@ export async function deleteVideo(req: Request, env: Env, params: Record<string,
     return jsonResponse(500, { error: 'delete failed' });
   }
 
-  // Remove the objects so a re-upload cannot resurrect the
-  // content under an existing grant; failures are non-fatal (logged shape).
-  const stem = key.endsWith('.zmbc') ? key.slice(0, -'.zmbc'.length) : key;
-  await Promise.allSettled([key, ...SIDECARS.map((s) => stem + s)].map((k) => bucket.delete(k)));
-
-  return jsonResponse(200, { ok: true });
+  return jsonResponse(200, { ok: true, trashed });
 }
 
 /// Platform statistics

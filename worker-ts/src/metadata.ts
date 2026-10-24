@@ -10,12 +10,13 @@ const MAX_BODY_BYTES = 64 * 1024;
 const LIST_MAX_ITEMS = 32;
 const LIST_ITEM_MAX = 64;
 
-/** Text fields and their max length. Only `description` may hold newlines
- *  and tabs; control characters anywhere else (CR/LF in a title would land
- *  in the digest mail) are refused. */
+/** Text fields and their max length. Only `description` and `notes` may hold
+ *  newlines and tabs; control characters anywhere else (CR/LF in a title
+ *  would land in the digest mail) are refused. */
 const TEXT: Record<string, number> = {
   title: 200,
   description: 5000,
+  notes: 5000,
   type_: 64,
   release_date: 32,
   release_party: 200,
@@ -31,7 +32,8 @@ export function metadataError(body: Record<string, unknown>): string | null {
   for (const [field, max] of Object.entries(TEXT)) {
     const v = body[field];
     if (v === undefined || v === null) continue;
-    const controls = field === 'description' ? /[^\P{Cc}\t\n\r]/u : /\p{Cc}/u;
+    const multiline = field === 'description' || field === 'notes';
+    const controls = multiline ? /[^\P{Cc}\t\n\r]/u : /\p{Cc}/u;
     if (typeof v !== 'string' || v.length > max || controls.test(v)) return `invalid ${field}`;
   }
   for (const field of LISTS) {

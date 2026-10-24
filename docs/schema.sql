@@ -83,7 +83,8 @@ CREATE TABLE IF NOT EXISTS catalog_meta (
     thumbnail_gop      INTEGER,
     thumbnail_keyframe INTEGER,
     thumbnail          TEXT,
-    catalog_version    INTEGER
+    catalog_version    INTEGER,
+    notes              TEXT
 );
 
 -- Indexes for common query patterns
@@ -172,6 +173,7 @@ SELECT
     c.short_id as short_id,
     m.title,
     m.description,
+    m.notes,
     m.tags,
     m.group_name,
     m.groups,

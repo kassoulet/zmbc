@@ -278,9 +278,13 @@ async function loadVideos(container: HTMLElement): Promise<void> {
 
     containerEl.querySelectorAll(".admin-btn-delete-video").forEach((btn) => {
       btn.addEventListener("click", async () => {
-        if (!confirm("Delete this video permanently?")) return;
+        if (!confirm("Move this video to the trash? It will disappear from the catalog.")) return;
         const key = btn.getAttribute("data-key");
-        await deleteVideo(key!);
+        try {
+          await deleteVideo(key!);
+        } catch (err: any) {
+          alert(`Delete failed: ${err.message}`);
+        }
         await loadVideos(container);
       });
     });
@@ -386,10 +390,14 @@ async function updateVideoVisibility(key: string, visibility: string): Promise<v
 
 async function deleteVideo(key: string): Promise<void> {
   const base = apiBase();
-  if (!base) return;
-  await apiFetch(`${base}/api/admin/videos/${encodeURIComponent(key)}`, {
+  if (!base) throw new Error("API base not configured");
+  const response = await apiFetch(`${base}/api/admin/videos/${encodeURIComponent(key)}`, {
     method: "DELETE",
   });
+  if (!response.ok) {
+    const data = await response.json().catch(() => ({}));
+    throw new Error(data.error || `HTTP ${response.status}`);
+  }
 }
 
 function formatDuration(ms: number | null): string {

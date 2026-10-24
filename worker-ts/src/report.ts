@@ -72,7 +72,7 @@ export function registeredKeys(
   const keys = new Set<string>([`${prefix}manifest.json`, ...inflight, ...inflight.map((k) => stagingKey(k, prefix))]);
   for (const key of catalogKeys) {
     keys.add(key);
-    const stem = key.replace(/\.zmbc$/, '');
+    const stem = key.replace(/\.(zmbc|mkv)$/, '');
     for (const suffix of SIDECARS) keys.add(stem + suffix);
   }
   for (const t of thumbnails) if (t) keys.add(t);
@@ -174,7 +174,10 @@ export async function buildReport(env: Env, nowSecs: number): Promise<Report> {
     prefix
   );
   const present = new Set(objects.map((o) => o.key));
-  const orphans = objects.filter((o) => !registered.has(o.key));
+  // Moderation deletes move objects to `trash/`, which is deliberately not
+  // catalogued: don't page the operator about every recoverable deletion.
+  const trash = `${prefix}trash/`;
+  const orphans = objects.filter((o) => !registered.has(o.key) && !o.key.startsWith(trash));
   const missing = rows.filter((r) => r.status !== 'removed' && !present.has(r.object_key)).map((r) => r.object_key);
   // Digest lists are bounded by the register/upload limits; the sweep lists
   // are not (anyone can plant objects through a grant), so cap and clip them.

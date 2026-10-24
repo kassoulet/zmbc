@@ -23,6 +23,13 @@ describe('registeredKeys', () => {
     }
     expect(keys.has(`${P}u/ua1/zzzzzz-stray.zmbc`)).toBe(false);
   });
+
+  it('uses the same stem for an AV1 .mkv sidecar', () => {
+    const mkv = `${P}u/ua1/abc123-demo.mkv`;
+    const keys = registeredKeys([mkv], [], [], P);
+    expect(keys.has(`${P}u/ua1/abc123-demo-thumbgrid.avif`)).toBe(true);
+    expect(keys.has(`${P}u/ua1/abc123-demo.thumb.avif`)).toBe(true);
+  });
 });
 
 /** A report world: these bucket objects, one catalogued video, no changes
@@ -79,6 +86,15 @@ describe('pruneD1', () => {
 });
 
 describe('buildReport', () => {
+  it('does not report trashed objects as orphans', async () => {
+    const { env } = reportEnv([
+      { key: VIDEO, size: 10 },
+      { key: `${P}trash/u/ua1/abc123-demo.zmbc`, size: 10 },
+    ]);
+    const r = await buildReport(env, 5000);
+    expect(r.orphan_count).toBe(0);
+  });
+
   it('finds orphans across pages, missing objects and what changed since the last run', async () => {
     const pages = [
       { objects: [{ key: VIDEO, size: 10 }, { key: `${P}u/ua1/dead00-lost.zmbc`, size: 7 }], truncated: true, cursor: 'c1' },

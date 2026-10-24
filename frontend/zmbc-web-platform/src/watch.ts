@@ -193,6 +193,7 @@ async function resolveShortIdAndRender(container: HTMLElement, shortId: string, 
           <div id="crt-panel" class="crt-panel" hidden></div>` : ""}
           <button id="fullscreen" class="control-btn" title="Toggle Fullscreen (F)" aria-label="Toggle Fullscreen">⛶</button>
         </div>
+        <div class="watch-notes" id="watch-notes" hidden></div>
         <div class="watch-thumb-grid" id="watch-thumb-grid" style="display:none"
              title="Click a GOP cell to seek"></div>
         <div id="details-overlay" class="details-overlay" style="display:none"></div>
@@ -460,6 +461,7 @@ export function renderWatch(container: HTMLElement, url: string, query?: URLSear
         <div id="crt-panel" class="crt-panel" hidden></div>` : ""}
         <button id="fullscreen" class="control-btn" title="Toggle Fullscreen (F)" aria-label="Toggle Fullscreen">⛶</button>
       </div>
+      <div class="watch-notes" id="watch-notes" hidden></div>
       <div id="details-overlay" class="details-overlay" style="display:none"></div>
     </div>
   `;
@@ -754,6 +756,8 @@ class WatchApp {
     // Pin viewport to the header's max dimensions so multi-res files
     // don't cause the canvas to resize between GOPs of different sizes.
     this.renderer.setViewport(this.header.width, this.header.height);
+    // Each GOP is shown at its own size and aspect (multi-resolution files).
+    this.renderer.followFrameSize = true;
     const fc = this.decoder.frameCount;
     const scrubber = getEl<HTMLInputElement>("scrubber");
     scrubber.max = String(fc > 0 ? fc - 1 : 0);
@@ -861,6 +865,14 @@ class WatchApp {
       if (pouetLink && pouetId > 0) {
         pouetLink.href = `https://www.pouet.net/prod.php?which=${pouetId}`;
         pouetLink.hidden = false;
+      }
+
+      // Free-form notes published with the production (catalog-admin).
+      // textContent, never innerHTML: this is operator-supplied prose.
+      const notesEl = document.getElementById("watch-notes");
+      if (notesEl && typeof meta.notes === "string" && meta.notes.trim()) {
+        notesEl.textContent = meta.notes;
+        notesEl.hidden = false;
       }
 
       // Show subtitle with group/platform description

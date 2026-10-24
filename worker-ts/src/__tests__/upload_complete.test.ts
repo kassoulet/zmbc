@@ -794,15 +794,15 @@ describe('upload-complete object handling', () => {
     });
     expect(json.thumbnail).toBe(`${key.slice(0, -'.zmbc'.length)}-thumbgrid.avif`);
     const meta = d1.batches[0].find((s) => SQL.catalogMetaInsert.test(s.sql));
-    expect(meta?.params[15]).toBe(json.thumbnail);
+    expect(meta?.params[16]).toBe(json.thumbnail);
   });
 
   it('derives the uploader from the token, not the request', async () => {
     const { env, d1 } = setup({ routes: happyRoutes(), objects: objectsFor(key) });
     await complete(env, { key, title: 'x', uploader: 'Admin' });
     const meta = d1.batches[0].find((s) => SQL.catalogMetaInsert.test(s.sql));
-    // ?13 is uploader in the catalog_meta INSERT.
-    expect(meta?.params[12]).toBe('Alice');
+    // ?14 is uploader in the catalog_meta INSERT.
+    expect(meta?.params[13]).toBe('Alice');
   });
 
   it('leaves moderated = 0 on write-through', async () => {
@@ -817,7 +817,7 @@ describe('upload-complete object handling', () => {
     const { env, d1 } = setup({ routes: happyRoutes(), objects: objectsFor(key) });
     await complete(env, { key, title: 'x', visibility: 'nonsense' });
     const meta = d1.batches[0].find((s) => SQL.catalogMetaInsert.test(s.sql));
-    expect(meta?.params[11]).toBe('public');
+    expect(meta?.params[12]).toBe('public');
   });
 
   it('accepts each known visibility verbatim', async () => {
@@ -825,7 +825,7 @@ describe('upload-complete object handling', () => {
       const { env, d1 } = setup({ routes: happyRoutes(), objects: objectsFor(key) });
       await complete(env, { key, title: 'x', visibility });
       const meta = d1.batches[0].find((s) => SQL.catalogMetaInsert.test(s.sql));
-      expect(meta?.params[11], visibility).toBe(visibility);
+      expect(meta?.params[12], visibility).toBe(visibility);
     }
   });
 
@@ -851,7 +851,7 @@ describe('upload-complete publish metadata', () => {
     const { env, d1 } = setup({ routes: happyRoutes(), objects: objectsFor(key) });
     await complete(env, { key, title: 'Second Reality!' });
     const meta = d1.batches[0].find((s) => SQL.catalogMetaInsert.test(s.sql)) as ExecutedStatement;
-    expect(meta.params[16]).toBe('second-reality-1897');
+    expect(meta.params[17]).toBe('second-reality-1897');
     expect(meta.sql).toContain('id = COALESCE(catalog_meta.id, excluded.id)');
   });
 

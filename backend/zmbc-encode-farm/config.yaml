@@ -1,9 +1,9 @@
 scan_interval: 10
 mkv_enabled: false
-mkv_workers: 4
-zmbc_enabled: true
+mkv_workers: 2
+zmbc_enabled: false
 zmbc_workers: 4
-av1_enabled: false
+av1_enabled: true
 av1_workers: 1
 metadata_workers: 1
 concat_workers: 1
@@ -30,12 +30,7 @@ av1_pix_fmt: yuv420p10le
 av1_keyint_seconds: 10
 av1_opus_bitrate: 128k
 av1_half_res: false
-# Relative to THIS directory, which is the farm's working directory (up.sh
-# `cd`s here before starting it, and `data_dir: ./data` is the app's own
-# default) — so the farm runs wherever the checkout lives. These were absolute
-# paths under one machine's mount point (/mnt/data/...), which made the farm
-# fail to start with `mkdir: Permission denied` anywhere else.
-data_dir: ./data
-incoming_dir: ./incoming
+data_dir: ./backend/zmbc-encode-farm/data
+incoming_dir: ./backend/zmbc-encode-farm/incoming
 skip_existing: true
 av1_force_integer_zoom: auto

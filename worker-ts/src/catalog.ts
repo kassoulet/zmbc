@@ -55,6 +55,7 @@ interface CatalogEntry {
   id?: string;
   title: string;
   description?: string;
+  notes?: string;
   tags?: string[];
   group_name?: string;
   groups?: string[];
@@ -264,6 +265,7 @@ export async function getCatalog(req: Request, env: Env): Promise<Response> {
     id: row.id ? String(row.id) : undefined,
     title: String(row.title || ''),
     description: row.description ? String(row.description) : undefined,
+    notes: row.notes ? String(row.notes) : undefined,
     tags: parseJSONArray(row.tags as string | null),
     group_name: row.group_name ? String(row.group_name) : undefined,
     groups: parseJSONArray(row.groups as string | null),

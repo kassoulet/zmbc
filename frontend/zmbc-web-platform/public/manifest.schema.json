@@ -51,6 +51,10 @@
             "type": "string",
             "description": "Optional short description."
           },
+          "notes": {
+            "type": "string",
+            "description": "Optional free-form text about the production, shown on the watch page. May span multiple lines."
+          },
           "thumbnail": {
             "type": "string",
             "description": "Optional URL or relative path to a thumbnail image (the fixed 8-column thumbgrid AVIF)."

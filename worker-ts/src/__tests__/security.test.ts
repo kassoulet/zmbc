@@ -270,7 +270,34 @@ describe('moderation delete', () => {
     const env = makeEnv({ d1, bucket });
     const token = await generateJWT(env, USER_A, 'a@x.test', 'Alice', true);
     expect((await deleteVideo(bearer(token, { method: 'DELETE' }), env, { key: KEY })).status).toBe(200);
-    expect([...bucket.objects.keys()]).toEqual([keys[4]]);
+    const trash = (k: string) => k.replace(`${P}u/`, `${P}trash/u/`);
+    expect([...bucket.objects.keys()].sort()).toEqual(
+      [keys[4], ...keys.slice(0, 4).map(trash)].sort()
+    );
+  });
+
+  it('moves an AV1 rendition and its sidecars to the trash', async () => {
+    const mkv = `${P}u/${USER_A}/a1b2c3-clip.mkv`;
+    const stem = mkv.slice(0, -'.mkv'.length);
+    const bucket = new FakeR2();
+    for (const k of [mkv, `${stem}-thumbgrid.avif`, `${stem}.thumb.avif`]) {
+      bucket.put(k, new Uint8Array(1));
+    }
+    const d1 = new FakeD1({
+      routes: [
+        { match: /SELECT admin, token_version FROM users/, rows: [{ admin: 1, token_version: 0 }] },
+        { match: /INSERT OR REPLACE INTO moderation_tombstones/, rows: [] },
+        { match: /DELETE FROM catalog/, rows: [] },
+      ],
+    });
+    const env = makeEnv({ d1, bucket });
+    const token = await generateJWT(env, USER_A, 'a@x.test', 'Alice', true);
+    expect((await deleteVideo(bearer(token, { method: 'DELETE' }), env, { key: mkv })).status).toBe(200);
+    expect([...bucket.objects.keys()].sort()).toEqual([
+      `${P}trash/u/${USER_A}/a1b2c3-clip-thumbgrid.avif`,
+      `${P}trash/u/${USER_A}/a1b2c3-clip.mkv`,
+      `${P}trash/u/${USER_A}/a1b2c3-clip.thumb.avif`,
+    ]);
   });
 });
 

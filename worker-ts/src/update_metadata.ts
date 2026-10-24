@@ -20,6 +20,7 @@ import { metadataError, readJsonObject } from './metadata';
 interface UpdateMetadataRequest {
   title?: string;
   description?: string;
+  notes?: string;
   tags?: string[];
   group?: string;
   groups?: string[];
@@ -103,6 +104,7 @@ export async function updateMetadata(req: Request, env: Env, params: Record<stri
 
   addField('title', body.title);
   addField('description', body.description);
+  addField('notes', body.notes);
   addField('tags', body.tags);
   addField('group_name', body.group);
   addField('groups', body.groups);

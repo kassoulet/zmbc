@@ -36,6 +36,7 @@ interface UploadCompleteRequest {
   key: string;
   title: string;
   description?: string;
+  notes?: string;
   tags?: string[];
   groups?: string[];
   platforms?: string[];
@@ -274,14 +275,16 @@ async function r2Body(obj: R2ObjectBody): Promise<ReadableStream | ArrayBuffer> 
 /** `catalog_meta` upsert, shared by the `.zmbc` and AV1 paths. */
 const META_UPSERT_SQL = `
     INSERT INTO catalog_meta
-        (object_key, title, description, tags, groups, pouet_id,
+        (object_key, title, description, notes, tags, groups, pouet_id,
          platforms, type, release_date, release_party, compo,
          visibility, uploader, thumbnail_gop, thumbnail_keyframe, thumbnail, catalog_version, id)
-     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, 1, ?17)
+     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, 1, ?18)
      ON CONFLICT(object_key) DO UPDATE SET
          id = COALESCE(catalog_meta.id, excluded.id),
          title = excluded.title,
          description = excluded.description,
+         -- operator-written notes survive a re-upload that carries none
+         notes = COALESCE(NULLIF(excluded.notes, ''), catalog_meta.notes),
          tags = excluded.tags,
          groups = excluded.groups,
          pouet_id = excluded.pouet_id,
@@ -310,6 +313,7 @@ function metaBindValues(
     key,
     body.title,
     String(body.description || ''),
+    String(body.notes || ''),
     jsonStr(body.tags),
     jsonStr(body.groups),
     body.pouet_id ? String(body.pouet_id) : '',

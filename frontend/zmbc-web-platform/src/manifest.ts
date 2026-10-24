@@ -53,6 +53,8 @@ export interface ManifestEntry {
   title: string;
   /** Optional short description. */
   description?: string;
+  /** Optional free-form notes shown on the watch page (may span lines). */
+  notes?: string;
   /** Optional thumbnail URL. */
   thumbnail?: string;
   /** Thumbgrid cell selection: the GOP whose keyframe the browse card shows
@@ -261,6 +263,7 @@ interface WorkerCatalogEntry {
   id?: string;
   title: string;
   description?: string;
+  notes?: string;
   tags?: string[];
   group_name?: string;
   groups?: string[];
@@ -305,6 +308,7 @@ function toManifestEntry(entry: WorkerCatalogEntry, base: string): ManifestEntry
     id: entry.id,
     title: entry.title,
     description: entry.description,
+    notes: entry.notes,
     thumbnail: entry.thumbnail ? join(base, entry.thumbnail) : undefined,
     thumbnailGop: entry.thumbnail_gop,
     thumbnailKeyframe: entry.thumbnail_keyframe,
