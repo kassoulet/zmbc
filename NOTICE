@@ -4,3 +4,11 @@ NOTICE
 The video fixtures under `crates/zmbc-encoder/test-fixtures/` are encodes made
 for this project's test suites. They are **not** covered by the MIT/Apache-2.0
 terms in `LICENSE-MIT` / `LICENSE-APACHE`.
+
+dav1d
+-----
+
+`frontend/zmbc-web-player-shared/src/dav1d/dav1d.wasm` is a build of dav1d 1.5.3
+(Copyright © 2018-2025, VideoLAN and dav1d authors),
+redistributed under the BSD 2-Clause license. See
+https://code.videolan.org/videolan/dav1d/-/blob/master/COPYING

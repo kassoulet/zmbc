@@ -469,6 +469,32 @@ export async function preencodeAviOpus(
   return { json: JSON.stringify(payload), gopCount: gops.length, preSkip };
 }
 
+/**
+ * `preencodeAviOpus` for several AVIs joined into one `.zmbc`: each file's GOP
+ * tables, in order, in one payload. Every file must share the audio layout the
+ * wasm encoder demands (same channels and sample rate), so the first file's
+ * header describes them all.
+ */
+export async function preencodeAviOpusMany(
+  files: Uint8Array[],
+  opts: Omit<OpusPreencodeOptions, "aviBytes">,
+): Promise<{ json: string; gopCount: number; preSkip: number }> {
+  const parts: OpusAudioJson[] = [];
+  for (let i = 0; i < files.length; i++) {
+    const pre = await preencodeAviOpus({
+      ...opts,
+      aviBytes: files[i],
+      onProgress: (f) => opts.onProgress?.((i + f) / files.length),
+    });
+    parts.push(JSON.parse(pre.json) as OpusAudioJson);
+  }
+  const merged: OpusAudioJson = {
+    header: parts[0].header,
+    gops: parts.flatMap((part) => part.gops),
+  };
+  return { json: JSON.stringify(merged), gopCount: merged.gops.length, preSkip: merged.header.preSkip };
+}
+
 /** Encode a throwaway packet and read the pre-skip from the OpusHead the
  *  platform attaches to the first output chunk's decoderConfig. */
 async function probePreSkip(channels: number, opusBitrateKbps = OPUS_BITRATE_KBPS): Promise<number> {

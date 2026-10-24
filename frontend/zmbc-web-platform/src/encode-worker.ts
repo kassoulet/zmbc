@@ -5,6 +5,8 @@
  * Protocol (postMessage):
  *   Main → Worker:  { type: "encode", aviBytes, compressionMode, zstdLevel,
  *                     gopSize, audioCodec? }            — FLAC path (default)
+ *   Main → Worker:  { type: "encode", aviFiles: [...], … } — several AVIs joined
+ *                     in order into one video; each keeps its own resolution
  *   Main → Worker:  { type: "encode", …, audioCodec: 1 } — two-phase Opus:
  *                     phase 1 pre-encodes the audio with WebCodecs
  *                     `AudioEncoder` (libopus can't compile to wasm32) and
@@ -30,7 +32,7 @@
  */
 
 import { dbg } from "./debug";
-import { preencodeAviOpus } from "./opus-encode";
+import { preencodeAviOpus, preencodeAviOpusMany } from "./opus-encode";
 import {
   av1EncodeSupported,
   av1GopCount,
@@ -38,6 +40,7 @@ import {
   encodeAv1Mkv,
   type Av1FrameSource,
 } from "./av1-encode";
+import { ConcatAviSource, concatGopCount, type Av1ConcatMeta } from "./av1-concat-source";
 
 let wasmReady = false;
 let encodeStartTime = 0;
@@ -46,6 +49,9 @@ let gopCount = 0;
 interface EncodeMessage {
   type: "encode";
   aviBytes?: Uint8Array;
+  /** Several AVIs joined, in order, into one video (each keeps its own
+   *  resolution). When present it replaces `aviBytes`. */
+  aviFiles?: Uint8Array[];
   compressionMode?: number;
   zstdLevel?: number;
   gopSize?: number;
@@ -63,11 +69,21 @@ interface EncodeMessage {
   /** Probe-time media-type selection (input video bitrate ≥ 2 Mbps): encode
    *  the HQ AV1 + Opus MKV rendition directly instead of lossless `.zmbc`. */
   preferAv1?: boolean;
+  /** Use the bundled wasm rav1e encoder for AV1 instead of WebCodecs (set on
+   *  Firefox, whose WebCodecs AV1 encoder is very slow). */
+  preferWasmAv1?: boolean;
 }
 
 interface ThumbgridMessage {
   type: "thumbgrid";
   zmbcBytes?: Uint8Array;
+}
+
+/** The input AVIs in order: one for a single drop, several for a joined video. */
+function aviList(data: EncodeMessage): Uint8Array[] {
+  const files = data.aviFiles?.length ? data.aviFiles : data.aviBytes ? [data.aviBytes] : [];
+  if (files.length === 0) throw new Error("encode request missing aviBytes");
+  return files;
 }
 
 /** Lazily initialise (once) and return the encoder wasm module namespace. */
@@ -109,26 +125,58 @@ async function encodeAndPostAv1(
   forced: boolean,
 ): Promise<boolean> {
   try {
-    const meta = mod.probe_avi_details(data.aviBytes!) as any;
-    const frameCount = Number(meta?.frame_count ?? 0);
-    const fpsNum = Number(meta?.fps_num ?? 0);
-    const fpsDen = Number(meta?.fps_den ?? 1);
-    const source = new mod.AviFrameSource(data.aviBytes!) as Av1FrameSource;
+    const files = aviList(data);
+    const metas: Av1ConcatMeta[] = files.map((file) => {
+      const meta = mod.probe_avi_details(file) as any;
+      return {
+        width: Number(meta?.width ?? 0),
+        height: Number(meta?.height ?? 0),
+        fpsNum: Number(meta?.fps_num ?? 0),
+        fpsDen: Number(meta?.fps_den ?? 1),
+        frameCount: Number(meta?.frame_count ?? 0),
+        hasAudio: meta?.has_audio === true,
+        audioSampleRate: Number(meta?.audio_sample_rate ?? 0),
+        audioChannels: Number(meta?.audio_channels ?? 0),
+      };
+    });
+    const frameCount = metas.reduce((total, m) => total + m.frameCount, 0);
+    const { fpsNum, fpsDen } = metas[0];
+    // One file: the wasm source directly. Several: each file keeps its own size
+    // and frame rate, opened one at a time so only one AVI is decoded at once.
+    const source =
+      files.length === 1
+        ? (new mod.AviFrameSource(files[0]) as Av1FrameSource)
+        : new ConcatAviSource(metas, (i) => new mod.AviFrameSource(files[i]) as Av1FrameSource);
 
     // ── In-pass thumbgrid ────────────────────────────────────────────
     // The AV1 encoder is already handed every decoded keyframe; the builder
     // resamples the sampled ones (≤ 64) and composes the AVIF grid + poster
     // at the end, so the rendition needs no second pass and no server-side
     // ffmpeg. Best-effort: a capture failure rides along as null.
-    const gopCount = av1GopCount(frameCount, fpsNum, fpsDen);
+    const gopCount =
+      files.length === 1 ? av1GopCount(frameCount, fpsNum, fpsDen) : concatGopCount(metas);
     const gridBuilder: any = gopCount > 0 ? new mod.ThumbgridBuilder(gopCount, 0) : null;
 
     self.postMessage({ type: "progress", progress: 0, phase: "av1" });
+    const av1Start = performance.now();
     const av1 = await encodeAv1Mkv({
       source,
       frameCount,
       opusBitrateKbps: data.opusBitrate,
       parallelism: av1WorkerCount(),
+      wasmAv1:
+        data.preferWasmAv1 && typeof mod.Av1GopEncoder === "function"
+          ? {
+              create: (width, height, fpsNum, fpsDen, quantizer) => {
+                const gop = new mod.Av1GopEncoder(width, height, fpsNum, fpsDen, quantizer);
+                return {
+                  pushI444: (y, u, v) => gop.push_i444(y, u, v),
+                  finish: () => gop.finish(),
+                  free: () => gop.free(),
+                };
+              },
+            }
+          : undefined,
       onKeyframe: gridBuilder
         ? (gopIndex, rgba, w, h) => {
             try {
@@ -145,6 +193,7 @@ async function encodeAndPostAv1(
       },
     });
 
+    dbg(`[encode-worker] AV1 video+mux took ${(performance.now() - av1Start).toFixed(0)} ms`);
     let thumbgridBytes: Uint8Array | null = null;
     let posterBytes: Uint8Array | null = null;
     let gridMs = 0;
@@ -183,6 +232,7 @@ async function encodeAndPostAv1(
         width: av1.width,
         height: av1.height,
         durationMs: av1.durationMs,
+        chroma420: av1.chroma420,
         budgetBytes,
         forced,
       },
@@ -251,8 +301,11 @@ self.onmessage = async (e: MessageEvent) => {
 
   try {
     const audioCodec = data.audioCodec === 1 ? 1 : 0;
+    const files = aviList(data);
+    const totalBytes = files.reduce((total, file) => total + file.length, 0);
     dbg("[encode-worker] Encode request received", {
-      aviBytes: `${((data.aviBytes?.length || 0) / 1024 / 1024).toFixed(1)} MB`,
+      aviBytes: `${(totalBytes / 1024 / 1024).toFixed(1)} MB`,
+      files: files.length,
       compressionMode: data.compressionMode === 1 ? "zstd" : "zlib",
       zstdLevel: data.zstdLevel,
       gopSize: data.gopSize,
@@ -272,9 +325,12 @@ self.onmessage = async (e: MessageEvent) => {
     // bitrate, so when the browser can encode AV1 the `.zmbc` pass is
     // skipped entirely and this posts `av1Result` (forced = true).
     if (data.preferAv1) {
-      if (await av1EncodeSupported()) {
+      const av1Mod = await encoderModule();
+      const canEncodeAv1 =
+        (data.preferWasmAv1 && typeof av1Mod.Av1GopEncoder === "function") ||
+        (await av1EncodeSupported());
+      if (canEncodeAv1) {
         dbg("[encode-worker] preferAv1: encoding the HQ AV1 rendition directly (no .zmbc pass)");
-        const av1Mod = await encoderModule();
         encodeStartTime = performance.now();
         const done = await encodeAndPostAv1(av1Mod, data, budget, 0, true);
         if (done) return;
@@ -294,20 +350,21 @@ self.onmessage = async (e: MessageEvent) => {
     // codec-1 request still makes progress if the wasm fetch is slow.
     let opusAudioJson: string | null = null;
     if (audioCodec === 1) {
-      const aviBytes = data.aviBytes;
-      if (!aviBytes) throw new Error("encode request missing aviBytes");
       dbg("[encode-worker] Opus phase 1: pre-encoding audio with AudioEncoder…");
-      const pre = await preencodeAviOpus({
-        aviBytes,
+      const preOptions = {
         gopSize: data.gopSize ?? 255,
         audioChannels: data.audioChannels ?? 2,
         audioSampleRate: data.audioSampleRate ?? 44100,
         opusBitrateKbps: data.opusBitrate ?? 128,
-        onProgress: (fraction) => {
+        onProgress: (fraction: number) => {
           self.postMessage({ type: "progress", progress: fraction * 0.5, phase: "audio" });
         },
-      });
-      void pre;
+      };
+      // Several files: every file's GOP tables, in order (same audio layout).
+      const pre =
+        files.length === 1
+          ? await preencodeAviOpus({ ...preOptions, aviBytes: files[0] })
+          : await preencodeAviOpusMany(files, preOptions);
       opusAudioJson = pre.json;
       dbg(
         `[encode-worker] Opus phase 1 done: ${pre.gopCount} GOP table(s), preSkip ${pre.preSkip}`,
@@ -348,8 +405,9 @@ self.onmessage = async (e: MessageEvent) => {
     // browser-pre-encoded packet tables above.
     // Renders the AVIF thumbgrid + poster during the encode pass and returns
     // them alongside the .zmbc, so no second pass over the finished file.
-    const enc = mod.encode_avi_with_audio_codec_quality_and_thumbgrid(
-      data.aviBytes!,
+    // Several files go through the multi-input entry point: one `.zmbc`, each
+    // file's GOPs carrying that file's own resolution.
+    const encodeArgs = [
       data.compressionMode ?? 1,
       data.zstdLevel ?? 19,
       data.gopSize ?? 255,
@@ -358,6 +416,11 @@ self.onmessage = async (e: MessageEvent) => {
       audioCodec,
       opusAudioJson,
       data.flacLevel ?? 5,
+    ] as const;
+    const enc = (
+      files.length === 1
+        ? mod.encode_avi_with_audio_codec_quality_and_thumbgrid(files[0], ...encodeArgs)
+        : mod.encode_avis_with_audio_codec_quality_and_thumbgrid(files, ...encodeArgs)
     ) as {
       zmbcBytes: Uint8Array;
       thumbgridBytes: Uint8Array | null;
@@ -398,7 +461,9 @@ self.onmessage = async (e: MessageEvent) => {
         `[encode-worker] .zmbc is ${(result.length / 1024 / 1024).toFixed(1)} MB, over the ` +
           `${(budget / 1024 / 1024).toFixed(0)} MB budget — switching to the AV1 rendition`,
       );
-      const supported = await av1EncodeSupported();
+      const supported =
+        (data.preferWasmAv1 && typeof mod.Av1GopEncoder === "function") ||
+        (await av1EncodeSupported());
       if (supported) {
         // Posts `av1Result` and returns on success (the oversized .zmbc is
         // dropped — the rendition is what gets uploaded).

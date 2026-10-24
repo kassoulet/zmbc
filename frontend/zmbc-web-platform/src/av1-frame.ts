@@ -9,7 +9,26 @@
 export type Av1PixelFormat = "I444" | "I420";
 
 /**
- * RGBA → planar I444 (BT.601 limited range, 4:4:4), the preferred format.
+ * Colour description the encoder is told about. Pixels are converted with
+ * BT.709 full-range coefficients below, so frames must carry exactly this tag
+ * or players would guess a different matrix/range and shift colours. Full
+ * range keeps all 256 levels per channel (limited range squeezes them into 220).
+ */
+export const AV1_COLOR_SPACE = {
+  primaries: "bt709",
+  transfer: "iec61966-2-1",
+  matrix: "bt709",
+  fullRange: true,
+} as const;
+
+const yOf = (r: number, g: number, b: number) => (54 * r + 183 * g + 19 * b + 128) >> 8;
+// Capped at 255: pure blue (U) / pure red (V) reach 256, which a Uint8Array
+// would wrap to 0 and turn saturated colours into their opposites.
+const uOf = (r: number, g: number, b: number) => Math.min(255, ((-29 * r - 99 * g + 128 * b + 128) >> 8) + 128);
+const vOf = (r: number, g: number, b: number) => Math.min(255, ((128 * r - 116 * g - 12 * b + 128) >> 8) + 128);
+
+/**
+ * RGBA → planar I444 (BT.709 full range, 4:4:4), the preferred format.
  *
  * WebCodecs can take an RGBA `VideoFrame`, but what the encoder does with it
  * is implementation-defined; feeding I444 keeps the muxed `av1C`'s chroma
@@ -23,15 +42,15 @@ export function rgbaToI444(rgba: Uint8Array, width: number, height: number): Uin
     const r = rgba[at];
     const g = rgba[at + 1];
     const b = rgba[at + 2];
-    out[i] = ((66 * r + 129 * g + 25 * b + 128) >> 8) + 16;
-    out[planeSize + i] = ((-38 * r - 74 * g + 112 * b + 128) >> 8) + 128;
-    out[planeSize * 2 + i] = ((112 * r - 94 * g - 18 * b + 128) >> 8) + 128;
+    out[i] = yOf(r, g, b);
+    out[planeSize + i] = uOf(r, g, b);
+    out[planeSize * 2 + i] = vOf(r, g, b);
   }
   return out;
 }
 
 /**
- * RGBA → planar I420 (BT.601 limited range, 4:2:0), the fallback for browsers
+ * RGBA → planar I420 (BT.709 full range, 4:2:0), the fallback for browsers
  * whose AV1 encoder has no 4:4:4 support (Firefox). Dimensions must be even;
  * `padRgba` grows odd captures first.
  */
@@ -49,7 +68,7 @@ export function rgbaToI420(rgba: Uint8Array, width: number, height: number): Uin
       const r = rgba[at];
       const g = rgba[at + 1];
       const b = rgba[at + 2];
-      out[y * width + x] = ((66 * r + 129 * g + 25 * b + 128) >> 8) + 16;
+      out[y * width + x] = yOf(r, g, b);
     }
   }
   for (let cy = 0; cy < chromaHeight; cy++) {
@@ -75,8 +94,8 @@ export function rgbaToI420(rgba: Uint8Array, width: number, height: number): Uin
       g = Math.round(g / n);
       b = Math.round(b / n);
       const index = cy * chromaWidth + cx;
-      out[uPlane + index] = ((-38 * r - 74 * g + 112 * b + 128) >> 8) + 128;
-      out[vPlane + index] = ((112 * r - 94 * g - 18 * b + 128) >> 8) + 128;
+      out[uPlane + index] = uOf(r, g, b);
+      out[vPlane + index] = vOf(r, g, b);
     }
   }
   return out;

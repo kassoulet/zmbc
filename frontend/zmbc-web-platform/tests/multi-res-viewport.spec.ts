@@ -190,6 +190,9 @@ test.describe("multi-resolution viewport", () => {
     // ── 7. Verify canvas dimensions and style haven't changed ──────
     const dimsAfterGop2 = await getCanvasDims(page);
 
+    // The header readout follows the mode on screen (GOP 2 is 16×16).
+    await expect(page.locator("#res-info")).toContainText("16×16");
+
     // This is the core assertion: the canvas must NOT resize when the
     // GOP size changes. The viewport is pinned to the header's max
     // dimensions by `Renderer.setViewport()`.
@@ -200,6 +203,7 @@ test.describe("multi-resolution viewport", () => {
 
     // ── 8. Seek back to frame 0 and verify canvas still unchanged ──
     await seekToFrame(page, 0, TOTAL_FRAMES);
+    await expect(page.locator("#res-info")).toContainText(`${HEADER_WIDTH}×${HEADER_HEIGHT}`);
 
     const dimsAfterReturn = await getCanvasDims(page);
     expect(dimsAfterReturn.width).toBe(dimsAfterGop1.width);

@@ -345,6 +345,19 @@ domain. Routes:
   audio is Opus at 128 kbps. Decode coverage follows the browser: software
   dav1d decodes profile 1, some hardware AV1 decoders do not, and the player
   falls back to a native `<video>` when WebCodecs rejects the profile. AV1
+  Firefox's WebCodecs AV1 *encoder* is slow and 4:2:0-only, so Firefox
+  encodes with the bundled wasm rav1e encoder instead (4:4:4, same quantizer,
+  single-threaded, one `Av1GopEncoder` per GOP). Firefox's WebCodecs
+  *decoder* has no profile 1 either (it accepts `av01.0.*`, rejects
+  `av01.1.*`), so for an 8-bit 4:4:4 stream the player decodes with dav1d
+  compiled to wasm instead (`zmbc-web-player-shared/src/av1-wasm-video.ts`: a
+  `VideoDecoder`-shaped shim over a decode worker, lazy-loaded so browsers that
+  decode natively never download it; built from `wasm-dav1d/` and committed
+  as `src/dav1d/dav1d.{js,wasm}` — rebuild with `npm run build:dav1d` in that
+  package, which needs emsdk). The wasm path is single-threaded, 8-bit 4:4:4
+  only; any other stream still goes to the native `<video>` fallback. The
+  Firefox e2e encode test skips its in-browser decode check because the
+  browser itself cannot decode what it just encoded.
   is encoded in the browser and nowhere else — there is no server-side
   encoder — so a bitrate-selected AV1 source is transcoded only where the
   browser has a WebCodecs AV1 encoder

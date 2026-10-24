@@ -12,10 +12,15 @@
  * bounded GOP span per range request"), and the reason a seek here costs the
  * spans this player chooses.
  *
- * `<video>` is still shipped, as the **fallback**: when WebCodecs is missing or
- * the browser cannot decode the stream's AV1 configuration, `open()` reports
- * `kind: "fallback"` and the caller plays the URL natively. That covers Safari
- * on devices without an AV1 hardware decoder, where no JavaScript can help.
+ * When the browser's WebCodecs cannot decode the stream's configuration but it
+ * is 8-bit 4:4:4 (Firefox has no profile 1), the engine decodes with dav1d in
+ * wasm instead (`Av1PlayerEnv.wasmVideo`, `./av1-wasm-video`), through the same
+ * `VideoDecoder`-shaped surface.
+ *
+ * `<video>` is still shipped, as the last **fallback**: when neither decoder
+ * can take the stream, `open()` reports `kind: "fallback"` and the caller plays
+ * the URL natively. That covers Safari on devices without an AV1 hardware
+ * decoder, where no JavaScript can help.
  *
  * ## Shape
  *
@@ -93,9 +98,13 @@ const ELEMENT_HEADER_BYTES = 64;
  *  this is not an index worth a round trip, and the linear seek still works. */
 const MAX_CUES_BYTES = 2 * 1024 * 1024;
 
-/** Decoded-but-not-shown video frames held before the reader pauses. Bounds
- *  memory: a 1080p RGBA frame is 8 MiB and a `VideoFrame` is comparable. */
+/** Decoded-but-not-shown video frames held before the reader pauses. */
 const MAX_AHEAD_FRAMES = 90;
+/** …and the same read-ahead in bytes, so large frames do not hold hundreds of
+ *  MiB: a 1080p RGBA frame is 8 MiB, a wasm 4:4:4 frame 6 MiB, and 90 of them
+ *  is most of a gigabyte. */
+const MAX_AHEAD_BYTES = 192 * 1024 * 1024;
+const MIN_AHEAD_FRAMES = 8;
 
 /** Opus packets per decode batch (~1 s at 20 ms), the order of magnitude the
  *  `.zmbc` GOP audio path already works in. */
@@ -124,6 +133,8 @@ export type Av1PlayerStatus =
       frameDurationMs?: number;
       /** What the head read cost, for the fetch accounting. */
       headBytes: number;
+      /** Decoded in software by the wasm decoder, not by WebCodecs. */
+      softwareDecode?: boolean;
     }
   /**
    * This browser cannot decode the stream through WebCodecs. The caller should
@@ -182,6 +193,9 @@ export interface Av1WebCodecs {
 export interface Av1PlayerEnv {
   /** `null` when this browser has no WebCodecs video support at all. */
   video: Av1WebCodecs | null;
+  /** Loads the software decoder used when `video` cannot decode the stream
+   *  (8-bit 4:4:4 only). Absent in tests that do not exercise it. */
+  wasmVideo?: (() => Promise<Av1WebCodecs>) | null;
   /** `null` when there is no `AudioDecoder`; audio then plays silent. */
   opus: WebCodecsGlobals | null;
   fetch: typeof fetch;
@@ -211,6 +225,7 @@ export function browserAv1Env(): Av1PlayerEnv {
     opus: hasOpus
       ? { AudioDecoder: g.AudioDecoder!, EncodedAudioChunk: g.EncodedAudioChunk! }
       : null,
+    wasmVideo: async () => (await import("./av1-wasm-video")).loadAv1WasmVideo(),
     fetch: (input, init) => fetch(input, init),
     now: () => performance.now(),
     scheduleFrame: (cb) =>
@@ -292,6 +307,8 @@ export class Av1MkvPlayer {
    *  for a file muxed without one — then seeking stays linear. */
   private cues: MkvCue[] = [];
   private videoDecoder: Av1VideoDecoderLike | null = null;
+  /** The decoder implementation in use: the browser's, or the wasm one. */
+  private video: Av1WebCodecs | null = null;
   /** The config the decoder was last given. `reset()` clears the decoder's
    *  configuration too (WebCodecs: it "resets all state including
    *  configuration"), so a seek has to hand this back before decoding again. */
@@ -393,7 +410,7 @@ export class Av1MkvPlayer {
     try {
       // No AV1 video support at all: nothing to sniff for, and the decision is
       // already made — hand the URL back for a `<video>` element.
-      if (!this.env.video) {
+      if (!this.env.video && !this.env.wasmVideo) {
         return this.report({
           kind: "fallback",
           url,
@@ -426,12 +443,16 @@ export class Av1MkvPlayer {
             "so it cannot be handed to WebCodecs",
         });
       }
-      if (!(await this.videoConfigSupported(codec, header))) {
-        return this.report({
-          kind: "fallback",
-          url,
-          reason: `${codec} is not decodable by this browser`,
-        });
+      this.video = this.env.video;
+      if (!this.video || !(await this.videoConfigSupported(codec, header))) {
+        this.video = await this.loadWasmVideo(codec);
+        if (!this.video) {
+          return this.report({
+            kind: "fallback",
+            url,
+            reason: `${codec} is not decodable by this browser`,
+          });
+        }
       }
 
       this.codec = codec;
@@ -443,10 +464,12 @@ export class Av1MkvPlayer {
       this.cues = await this.loadCues();
       this.configureVideo(codec, header);
       this.configureAudio(header);
-      // Pin the viewport to the stream's own geometry: individual frames are
-      // never a different size here, but the renderer needs it before the first
-      // upload (and the scale/aspect controls work off it).
+      // The track size (the largest mode's) seeds the viewport: the renderer
+      // needs it before the first upload, and the scale/aspect controls work
+      // off it.
       this.renderer.setViewport(header.video!.width, header.video!.height);
+      // Rendition of several video modes: each GOP at its own size and aspect.
+      this.renderer.followFrameSize = true;
 
       const ready: Av1PlayerStatus = {
         kind: "ready",
@@ -462,6 +485,7 @@ export class Av1MkvPlayer {
           ? header.video.defaultDurationNs / 1e6
           : undefined,
         headBytes: this.source.bytesFetched,
+        softwareDecode: this.video !== this.env.video ? true : undefined,
       };
       this.callbacks.onStatus?.(ready);
       void this.pump(this.generation);
@@ -494,6 +518,16 @@ export class Av1MkvPlayer {
    *  the server did not send a `Content-Range`. */
   private fileSize(headBytes: Uint8Array): number {
     return Math.max(this.source?.size ?? 0, headBytes.length);
+  }
+
+  /** The wasm decoder, when the stream is one it can decode; else `null`. */
+  private async loadWasmVideo(codec: string): Promise<Av1WebCodecs | null> {
+    if (!this.env.wasmVideo || !/^av01\.1\.\d+[MH]\.08$/.test(codec)) return null;
+    try {
+      return await this.env.wasmVideo();
+    } catch {
+      return null; // module missing or workers blocked: fall back to `<video>`
+    }
   }
 
   private async videoConfigSupported(codec: string, header: MkvHeader): Promise<boolean> {
@@ -553,7 +587,7 @@ export class Av1MkvPlayer {
   }
 
   private configureVideo(codec: string, header: MkvHeader): void {
-    this.videoDecoder = new this.env.video!.VideoDecoder({
+    this.videoDecoder = new this.video!.VideoDecoder({
       output: (frame) => this.onFrame(frame),
       error: (error) => this.fail(`AV1 decode failed: ${message(error)}`),
     });
@@ -613,7 +647,7 @@ export class Av1MkvPlayer {
     try {
       for (;;) {
         if (this.destroyed || generation !== this.generation) return;
-        if (this.frames.length + this.pendingDecodes >= MAX_AHEAD_FRAMES) {
+        if (this.frames.length + this.pendingDecodes >= this.maxAheadFrames()) {
           await this.waitForDrain();
           continue;
         }
@@ -644,6 +678,15 @@ export class Av1MkvPlayer {
       return;
     }
     if (generation === this.generation && !this.destroyed) await this.finish(generation);
+  }
+
+  /** The read-ahead budget in frames: {@link MAX_AHEAD_FRAMES}, lowered for
+   *  big pictures so the decoded queue stays under {@link MAX_AHEAD_BYTES}. */
+  private maxAheadFrames(): number {
+    const size = this.lastFrameSize ?? this.header?.video;
+    const bytes = size ? size.width * size.height * 4 : 0;
+    if (bytes <= 0) return MAX_AHEAD_FRAMES;
+    return Math.max(MIN_AHEAD_FRAMES, Math.min(MAX_AHEAD_FRAMES, Math.floor(MAX_AHEAD_BYTES / bytes)));
   }
 
   /**
@@ -710,7 +753,7 @@ export class Av1MkvPlayer {
     this.pendingDecodes++;
     try {
       this.videoDecoder.decode(
-        new this.env.video!.EncodedVideoChunk({
+        new this.video!.EncodedVideoChunk({
           type: sample.keyframe ? "key" : "delta",
           timestamp: Math.round(sample.timestampNs / 1000), // µs
           duration: durationNs > 0 ? Math.round(durationNs / 1000) : undefined,

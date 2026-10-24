@@ -87,3 +87,6 @@ scripts/dev/.env
 .env.*
 !*.example
 .dev.vars*
+
+# dav1d wasm build tree (the built dav1d.js/.wasm are committed; see wasm-dav1d/)
+wasm-dav1d/build/

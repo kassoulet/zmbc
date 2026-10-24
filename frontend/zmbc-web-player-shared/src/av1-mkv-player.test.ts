@@ -268,6 +268,8 @@ function makeHarness(
     supported?: boolean;
     audio?: boolean;
     wholeFile?: boolean;
+    /** The software decoder loader; its own log records what it was asked to do. */
+    wasmVideo?: () => Promise<Av1WebCodecs>;
   } = {},
 ): Harness {
   const bytes = bytesFn(name);
@@ -287,6 +289,7 @@ function makeHarness(
 
   const env: Av1PlayerEnv = {
     video: opts.video === false ? null : fakeVideo(videoLog, { supported: opts.supported }),
+    wasmVideo: opts.wasmVideo,
     opus: opts.audio ? fakeOpus() : null,
     fetch: serveRanges(bytes, fetched, { wholeFile: opts.wholeFile }),
     now: () => clock.ms,
@@ -407,6 +410,79 @@ describe("open() — deciding how to play", () => {
     expect(status.kind).toBe("fallback");
     expect(status.kind === "fallback" && status.reason).toContain("av01.0.00M.08");
     harness.player.destroy();
+  });
+
+  describe("software (wasm) decoder", () => {
+    const newLog = (): VideoLog => ({ configured: [], chunks: [], resets: 0, flushes: 0, closed: 0 });
+
+    it("decodes 4:4:4 in software when the browser's decoder rejects the profile", async () => {
+      const wasmLog = newLog();
+      const harness = makeHarness(fixture, "av1-444.mkv", {
+        supported: false,
+        wasmVideo: async () => fakeVideo(wasmLog),
+      });
+      const status = await harness.player.open("https://example.test/a.mkv");
+      expect(status.kind).toBe("ready");
+      expect(status.kind === "ready" && status.softwareDecode).toBe(true);
+      // The wasm decoder was configured and fed; the native one never was.
+      expect(wasmLog.configured).toHaveLength(1);
+      expect(harness.videoLog.configured).toHaveLength(0);
+      harness.player.destroy();
+    });
+
+    it("plays 4:4:4 through the wasm decoder when there is no WebCodecs at all", async () => {
+      const wasmLog = newLog();
+      const harness = makeHarness(fixture, "av1-444.mkv", {
+        video: false,
+        wasmVideo: async () => fakeVideo(wasmLog),
+      });
+      const status = await harness.player.open("https://example.test/a.mkv");
+      expect(status.kind).toBe("ready");
+      await harness.tick(0);
+      expect(wasmLog.chunks.length).toBeGreaterThan(0);
+      harness.player.destroy();
+    });
+
+    it("leaves a stream the browser can decode to the browser", async () => {
+      let loaded = false;
+      const harness = makeHarness(fixture, "av1-444.mkv", {
+        wasmVideo: async () => {
+          loaded = true;
+          return fakeVideo(newLog());
+        },
+      });
+      const status = await harness.player.open("https://example.test/a.mkv");
+      expect(status.kind === "ready" && status.softwareDecode).toBeUndefined();
+      expect(loaded).toBe(false);
+      harness.player.destroy();
+    });
+
+    it("does not offer the wasm decoder a stream it cannot decode (4:2:0)", async () => {
+      let loaded = false;
+      const harness = makeHarness(fixture, "av1-opus.mkv", {
+        supported: false,
+        wasmVideo: async () => {
+          loaded = true;
+          return fakeVideo(newLog());
+        },
+      });
+      const status = await harness.player.open("https://example.test/a.mkv");
+      expect(status.kind).toBe("fallback");
+      expect(loaded).toBe(false);
+      harness.player.destroy();
+    });
+
+    it("falls back to <video> when the wasm decoder cannot be loaded", async () => {
+      const harness = makeHarness(fixture, "av1-444.mkv", {
+        supported: false,
+        wasmVideo: async () => {
+          throw new Error("no module");
+        },
+      });
+      const status = await harness.player.open("https://example.test/a.mkv");
+      expect(status.kind).toBe("fallback");
+      harness.player.destroy();
+    });
   });
 
   it("falls back for a file that is not Matroska at all", async () => {

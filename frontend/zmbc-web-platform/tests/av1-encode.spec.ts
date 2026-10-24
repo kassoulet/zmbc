@@ -17,8 +17,8 @@
  *
  * Run: `npx playwright test tests/av1-encode.spec.ts`
  */
-import { test, expect } from "@playwright/test";
-import { readFileSync } from "node:fs";
+import { test, expect, type Page } from "@playwright/test";
+import { readFileSync, writeFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import {
   CLUSTER_ID,
@@ -59,8 +59,12 @@ function demuxAll(bytes: Uint8Array, header: MkvHeader): MkvSample[] {
   return out;
 }
 
-test("an over-budget AVI becomes an AV1 + Opus MKV and uploads", async ({ page }) => {
+async function runOverBudgetUpload(page: Page, wasmAv1: boolean) {
   test.setTimeout(240_000);
+  if (process.env.DEBUG_AV1) {
+    page.on("console", (m) => console.log("[page]", m.type(), m.text()));
+    page.on("weberror", (e) => console.log("[weberror]", e.error()));
+  }
 
   await page.addInitScript(() => {
     Object.defineProperty(window as any, "ZMBC_API_BASE_URL", {
@@ -186,6 +190,9 @@ test("an over-budget AVI becomes an AV1 + Opus MKV and uploads", async ({ page }
 
   // ── The file itself ────────────────────────────────────────────────────
   const bytes = uploaded!;
+  if (process.env.DUMP_AV1) {
+    writeFileSync(`${process.env.DUMP_AV1}-${wasmAv1 ? "firefox" : "chrome"}.mkv`, bytes);
+  }
   const header = parseMkvHeader(bytes, bytes.length);
   expect(header.docType).toBe("matroska");
   expect(header.video?.codecId).toBe("V_AV1");
@@ -197,8 +204,8 @@ test("an over-budget AVI becomes an AV1 + Opus MKV and uploads", async ({ page }
   expect(Math.round(header.durationNs! / 1e6)).toBe(4000);
 
   // Real codec describes: an av1C record from the encoded sequence header and
-  // an OpusHead with the encoder's lookahead. The webapp asks for 4:4:4, so the
-  // record must describe High profile with no chroma subsampling.
+  // an OpusHead with the encoder's lookahead. Chromium's WebCodecs path asks for
+  // 4:4:4 (High profile); the wasm rav1e path is 4:4:4 too.
   const av1 = parseAv1CodecPrivate(header.video!.codecPrivate);
   expect(av1).not.toBeNull();
   expect(av1!.profile).toBe(1);
@@ -223,7 +230,8 @@ test("an over-budget AVI becomes an AV1 + Opus MKV and uploads", async ({ page }
   expect(video.flatMap((s, i) => (s.keyframe ? [i] : []))).toEqual([0, 20]);
 
   // The upload page's encode worker asked for one per-GOP encoder per GOP.
-  expect(av1Workers.length).toBe(2);
+  // The wasm path runs in-process in the single encode worker, so no pool.
+  expect(av1Workers.length).toBe(wasmAv1 ? 0 : 2);
 
   // 4 s of Opus: 200 packets of 20 ms, give or take the encoder's lookahead.
   expect(audio.length).toBeGreaterThanOrEqual(195);
@@ -261,5 +269,23 @@ test("an over-budget AVI becomes an AV1 + Opus MKV and uploads", async ({ page }
     },
     { codec: av1CodecString(av1!), data: Array.from(video[0].data) },
   );
+  // Firefox's VideoDecoder has no AV1 profile 1 (4:4:4) decode, so there the
+  // stream checks above are the verdict; Chromium must still decode it.
+  if (decoded === "unsupported" && wasmAv1) {
+    test.info().annotations.push({ type: "skipped-check", description: "Firefox cannot decode AV1 4:4:4" });
+    return;
+  }
   expect(decoded).toEqual({ width: 320, height: 240 });
+}
+
+test("an over-budget AVI becomes an AV1 + Opus MKV and uploads", async ({ page }) => {
+  await runOverBudgetUpload(page, false);
+});
+
+test("Firefox encodes the over-budget AVI with the wasm rav1e encoder @matrix", async ({
+  page,
+  browserName,
+}) => {
+  test.skip(browserName !== "firefox", "Firefox-only WASM AV1 path");
+  await runOverBudgetUpload(page, true);
 });

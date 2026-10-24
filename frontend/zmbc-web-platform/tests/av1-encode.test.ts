@@ -315,17 +315,23 @@ describe("av1WorkerCount", () => {
 });
 
 describe("rgbaToI444", () => {
-  it("produces 4:4:4 planes with BT.601 limited-range values", () => {
+  it("produces 4:4:4 planes with BT.709 full-range values", () => {
     const black = rgbaToI444(new Uint8Array(4 * 4 * 4), 4, 4);
     expect(black.length).toBe(3 * 16);
-    expect(black[0]).toBe(16); // Y
+    expect(black[0]).toBe(0); // Y
     expect(black[16]).toBe(128); // U
     expect(black[32]).toBe(128); // V
 
     const white = rgbaToI444(new Uint8Array(4 * 4 * 4).fill(255), 4, 4);
-    expect(white[0]).toBe(235);
+    expect(white[0]).toBe(255);
     expect(white[16]).toBe(128);
     expect(white[32]).toBe(128);
+  });
+
+  it("saturates, not wraps, chroma for pure red and pure blue", () => {
+    const px = (r: number, g: number, b: number) => rgbaToI444(new Uint8Array([r, g, b, 255]), 1, 1);
+    expect(px(255, 0, 0)[2]).toBe(255); // V of red (was 256 → 0)
+    expect(px(0, 0, 255)[1]).toBe(255); // U of blue (was 256 → 0)
   });
 
   it("keeps odd dimensions at full chroma resolution", () => {
@@ -335,15 +341,15 @@ describe("rgbaToI444", () => {
 });
 
 describe("rgbaToI420", () => {
-  it("subsamples chroma over 2×2 blocks with BT.601 values", () => {
+  it("subsamples chroma over 2×2 blocks with BT.709 full-range values", () => {
     const black = rgbaToI420(new Uint8Array(4 * 4 * 4), 4, 4);
     expect(black.length).toBe(16 + 2 * 4);
-    expect(black[0]).toBe(16); // Y
+    expect(black[0]).toBe(0); // Y
     expect(black[16]).toBe(128); // U
     expect(black[20]).toBe(128); // V
 
     const white = rgbaToI420(new Uint8Array(4 * 4 * 4).fill(255), 4, 4);
-    expect(white[0]).toBe(235);
+    expect(white[0]).toBe(255);
     expect(white[16]).toBe(128);
     expect(white[20]).toBe(128);
   });
@@ -405,8 +411,9 @@ describe("encodeAv1Mkv", () => {
     // encoders that ignore quantizer mode; Chrome ignores it.
     expect(FakeVideoEncoder.configs[0].codec).toBe("av01.1.01M.08");
     expect(FakeVideoEncoder.configs[0].bitrateMode).toBe("quantizer");
-    expect(FakeVideoEncoder.configs[0].bitrate).toBe(4_000_000);
+    expect(FakeVideoEncoder.configs[0].bitrate).toBe(4_608_000);
     expect(result.quantizer).toBe(AV1_QUANTIZER);
+    expect(result.chroma420).toBe(false);
     expect(FakeVideoEncoder.encodes[0].frame.format).toBe("I444");
     expect(FakeVideoEncoder.encodes[0].frame.codedWidth).toBe(320);
     expect(FakeVideoEncoder.encodes[0].opts.av1.quantizer).toBe(AV1_QUANTIZER);
@@ -439,6 +446,52 @@ describe("encodeAv1Mkv", () => {
     expect(video.filter((s) => s.keyframe).length).toBe(2);
   });
 
+  it("encodes video with the wasm rav1e factory and no WebCodecs video", async () => {
+    FakeVideoEncoder.configs = [];
+    FakeVideoEncoder.encodes = [];
+    const gops: any[] = [];
+    const wasmAv1 = {
+      create: (width: number, height: number, fpsNum: number, fpsDen: number, quantizer: number) => {
+        const gop = { width, height, fpsNum, fpsDen, quantizer, frames: 0 };
+        gops.push(gop);
+        return {
+          pushI444: () => {
+            const n = gop.frames++;
+            if (n === 0) return [{ data: realKeyframe(), inputFrameno: 0, keyframe: true }];
+            return [];
+          },
+          finish: () => {
+            const out = [];
+            for (let i = 1; i < gop.frames; i++) {
+              out.push({ data: new Uint8Array([0x32, 0x01, 0x00, 0x00]), inputFrameno: i, keyframe: false });
+            }
+            return out;
+          },
+          free() {},
+        };
+      },
+    };
+    // No WebCodecs video encoder at all: this path must not need one.
+    const result = await encodeAv1Mkv({
+      source: source(60),
+      frameCount: 60,
+      wasmAv1,
+      env: { ...fakeEnv(), VideoEncoder: undefined, VideoFrame: undefined },
+    });
+
+    expect(FakeVideoEncoder.configs).toEqual([]);
+    expect(FakeVideoEncoder.encodes).toEqual([]);
+    expect(gops.length).toBe(3);
+    expect(gops[0]).toMatchObject({ width: 320, height: 240, fpsNum: 10, fpsDen: 1, quantizer: AV1_QUANTIZER });
+    expect(result.chroma420).toBe(false);
+
+    const header = parseMkvHeader(result.bytes, result.bytes.length);
+    const video = demuxAll(result.bytes, header).filter((s) => s.trackNumber === header.video!.trackNumber);
+    expect(video.length).toBe(60);
+    expect(video.filter((s) => s.keyframe).length).toBe(3);
+    expect(video.map((s) => s.timestampNs)).toEqual([...video.map((s) => s.timestampNs)].sort((a, b) => a - b));
+  });
+
   it("muxes chunks from parallel workers in source order", async () => {
     FakeEncodeWorker.instances = [];
     FakeEncodeWorker.failFrom = Number.POSITIVE_INFINITY;
@@ -467,6 +520,39 @@ describe("encodeAv1Mkv", () => {
       const timestamps = video.map((s) => s.timestampNs);
       expect(timestamps).toEqual([...timestamps].sort((a, b) => a - b));
       expect(video.filter((s) => s.keyframe).length).toBe(3);
+    } finally {
+      (globalThis as any).Worker = previousWorker;
+    }
+  });
+
+  it("runs the wasm encoder inside the pool workers", async () => {
+    FakeEncodeWorker.instances = [];
+    FakeEncodeWorker.failFrom = Number.POSITIVE_INFINITY;
+    const starts: any[] = [];
+    const previousWorker = (globalThis as any).Worker;
+    class SpyWorker extends FakeEncodeWorker {
+      postMessage(msg: any): void {
+        if (msg.type === "start") starts.push(msg);
+        super.postMessage(msg);
+      }
+    }
+    (globalThis as any).Worker = SpyWorker;
+    try {
+      const created: number[] = [];
+      const result = await encodeAv1Mkv({
+        source: source(60),
+        frameCount: 60,
+        parallelism: 2,
+        // Must stay unused: the workers own the rav1e instances.
+        wasmAv1: { create: () => { created.push(1); throw new Error("main thread encoded"); } },
+        env: fakeEnv(),
+      });
+      expect(created).toEqual([]);
+      expect(starts.length).toBe(2);
+      expect(starts.every((m) => m.wasm === true && m.fpsNum === 10 && m.fpsDen === 1)).toBe(true);
+      const header = parseMkvHeader(result.bytes, result.bytes.length);
+      const video = demuxAll(result.bytes, header).filter((s) => s.trackNumber === 1);
+      expect(video.length).toBe(60);
     } finally {
       (globalThis as any).Worker = previousWorker;
     }
@@ -551,6 +637,58 @@ describe("encodeAv1Mkv", () => {
     } finally {
       (globalThis as any).Worker = previousWorker;
     }
+  });
+
+  it("starts a GOP and reconfigures at each file's video mode", async () => {
+    FakeVideoEncoder.configs = [];
+    FakeVideoEncoder.encodes = [];
+    // File A: 320×240 @ 10 fps ×10; file B: 160×120 @ 20 fps ×5 (own timestamps).
+    const modes = [
+      { w: 320, h: 240, dur: 100_000, n: 10 },
+      { w: 160, h: 120, dur: 50_000, n: 5 },
+    ];
+    const queue = modes.flatMap((m, file) =>
+      Array.from({ length: m.n }, (_, i) => ({ m, file, i })),
+    );
+    let at = 0;
+    let pts = 0;
+    const keys: Array<[number, number, number]> = [];
+    const multi = {
+      ...source(),
+      hasAudio: false,
+      nextFrame() {
+        const item = queue[at];
+        if (!item) return null;
+        const frame = {
+          rgba: new Uint8Array(item.m.w * item.m.h * 4),
+          pcm: new Uint8Array(0),
+          ptsUs: pts,
+          index: at++,
+          keyframe: false,
+          width: item.m.w,
+          height: item.m.h,
+          durationUs: item.m.dur,
+          segmentStart: item.i === 0,
+        };
+        pts += item.m.dur;
+        return frame;
+      },
+    };
+    const result = await encodeAv1Mkv({
+      source: multi,
+      frameCount: 15,
+      env: fakeEnv(),
+      onKeyframe: (gop, _rgba, w, h) => keys.push([gop, w, h]),
+    });
+    expect(keys).toEqual([[0, 320, 240], [1, 160, 120]]);
+    expect(FakeVideoEncoder.configs.map((c) => `${c.width}x${c.height}`)).toEqual(["320x240", "160x120"]);
+    // Level comes from the largest mode for both configs.
+    expect(FakeVideoEncoder.configs[1].codec).toBe(FakeVideoEncoder.configs[0].codec.replace(/\.01M/, ".01M"));
+    expect(FakeVideoEncoder.encodes[10].opts.keyFrame).toBe(true);
+    expect(FakeVideoEncoder.encodes[10].frame.codedWidth).toBe(160);
+    expect(result.width).toBe(320);
+    // 10×100 ms + 5×50 ms
+    expect(result.durationMs).toBe(1250);
   });
 
   it("writes no audio track for a silent AVI", async () => {

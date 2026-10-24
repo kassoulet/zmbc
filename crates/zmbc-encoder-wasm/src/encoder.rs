@@ -12,7 +12,7 @@ use zmbc_core::chunk::write_chunk;
 use zmbc_core::{
     compute_pcm_frame_offsets, cumulative_samples, raw_to_rgba, resample_bilinear, AudioCodec,
     CompressionType, Framerate, GopAudioStream, GopBlock, GopOpusPackets, GopTimeAudio,
-    GopVideoStream, HeaderFlags, PixelFormat, ZmbzEncoder,
+    GopVideoStream, PixelFormat, ZmbzEncoder,
 };
 use zmbv_decoder::Decoder;
 
@@ -355,134 +355,126 @@ pub fn encode_avi_with_opus_captured(
     avi_bytes: &[u8],
     options: &EncodeOptions,
     opus_input: Option<&OpusGopsInput>,
+    progress_callback: Option<&mut dyn FnMut(f64, f64)>,
+    capture_grid: bool,
+) -> Result<(Vec<u8>, CapturedGrid), String> {
+    encode_avis_with_opus_captured(
+        &[avi_bytes],
+        options,
+        opus_input,
+        progress_callback,
+        capture_grid,
+    )
+}
+
+/// One input AVI after the cheap first pass: everything the header and the
+/// streaming pass need to know about it.
+struct InputPlan {
+    w: u16,
+    h: u16,
+    framerate: Framerate,
+    pixel_format: PixelFormat,
+    total_frames: u32,
+    zoom_base: Option<(u16, u16)>,
+    audio_info: Option<avi::AudioInfo>,
+    has_audio: bool,
+    pcm_data: Vec<u8>,
+    pcm_offsets: Vec<(usize, usize)>,
+}
+
+/// Concatenate several ZMBV AVIs into one `.zmbc`, in the order given.
+///
+/// Each input starts its own GOP, so a GOP never spans two video modes: its
+/// block carries the input's own resolution (and pixel format / framerate when
+/// those differ between inputs). The header states the largest resolution and
+/// the first input's pixel format and framerate. Audio is one stream for the
+/// whole file, so every input must have the same audio layout (or none at all).
+/// With one input this is exactly the single-AVI encode.
+///
+/// For Opus, `opus_input.gops` is the concatenation of every input's per-GOP
+/// packet tables, in input order.
+pub fn encode_avis_with_opus_captured(
+    avis: &[&[u8]],
+    options: &EncodeOptions,
+    opus_input: Option<&OpusGopsInput>,
     mut progress_callback: Option<&mut dyn FnMut(f64, f64)>,
     capture_grid: bool,
 ) -> Result<(Vec<u8>, CapturedGrid), String> {
+    if avis.is_empty() {
+        return Err("no input AVI files".into());
+    }
+    let gop_size_usize = options.gop_size.max(1) as usize;
+
     // Initial tick so the bar leaves 0% immediately, before the first pass.
     // Second argument: no GOP has been written yet, so 0.0 kbps.
     if let Some(ref mut cb) = progress_callback {
         cb(0.01, 0.0);
     }
 
-    // ── 1. Parse AVI header ─────────────────────────────────────────────
-    let (mut reader, avi_info, audio_info) = AviReader::open(Cursor::new(avi_bytes))?;
-
-    if !avi::is_zmbv_fourcc(&avi_info.codec_fourcc) {
-        let fourcc_str = std::str::from_utf8(&avi_info.codec_fourcc).unwrap_or("????");
-        return Err(format!(
-            "not a ZMBV-encoded AVI: codec fourcc = '{fourcc_str}' (expected 'ZMBV')"
-        ));
+    // ── 1–5. Per-input analysis ──────────────────────────────────────────
+    let mut plans: Vec<InputPlan> = Vec::with_capacity(avis.len());
+    for (input_idx, avi_bytes) in avis.iter().enumerate() {
+        let label = if avis.len() > 1 {
+            format!("input {}: ", input_idx + 1)
+        } else {
+            String::new()
+        };
+        plans.push(plan_input(avi_bytes, options).map_err(|e| format!("{label}{e}"))?);
     }
+    let first = &plans[0];
 
-    // NOTE: pixel_format is derived from the AVI header's BITMAPINFO
-    // (bit_count + biCompression), which can be WRONG — ffmpeg/DOSBox
-    // often writes 32 bpp in the AVI header even when the ZMBV stream
-    // actually uses 16 bpp or another format. The CORRECT pixel format
-    // comes from the ZMBV keyframe stream's fmt byte, read by the ZMBV
-    // decoder. We parse the AVI header format as a best-effort guess
-    // for early validation, then overwrite it with the actual decoder
-    // format after decoding the first keyframe (below, step 3).
-    // detect_pixel_format returns None for unknown bit_counts so we
-    // never guess — the stream's first keyframe always knows best.
-    let mut pixel_format = avi_info
-        .pixel_format_fmt
-        .and_then(Decoder::fmt_to_pixel_format)
-        .unwrap_or(PixelFormat::Xrgb8888);
-
-    let framerate = Framerate {
-        num: avi_info.fps_num,
-        den: avi_info.fps_den,
-    };
-
-    let w = avi_info.width;
-    let h = avi_info.height;
-
-    // ── 2. First pass: count chunks + collect audio + save first chunk ──
-    // Cheap scan: read chunk headers/lengths without decoding.
-    let mut video_count: u32 = 0;
-    let mut audio_chunks: Vec<Vec<u8>> = Vec::new();
-    let mut first_chunk: Option<Vec<u8>> = None;
-
-    while let Some((tag, payload)) = reader.next_chunk()? {
-        if &tag == b"00dc" || &tag == b"00db" {
-            // Zero-length video chunks are DOSBox "screen unchanged"
-            // markers (the frame is identical to the previous one).
-            // ffmpeg's AVI demuxer drops them entirely, so we must too —
-            // otherwise the ZMBV decoder fails with EmptyFrame and the
-            // transcode aborts (e.g. the-wild-bunch.avi, andropolis.avi).
-            if payload.is_empty() {
-                continue;
-            }
-            video_count += 1;
-            if first_chunk.is_none() {
-                first_chunk = Some(payload);
-            }
-        } else if tag[2..4] == *b"wb" || tag[2..4] == *b"bd" {
-            audio_chunks.push(payload);
+    // Audio is a single stream for the file: layouts must agree.
+    for (i, plan) in plans.iter().enumerate().skip(1) {
+        let (a, b) = (&first.audio_info, &plan.audio_info);
+        let same = first.has_audio == plan.has_audio
+            && match (a, b) {
+                (Some(a), Some(b)) => {
+                    a.sample_rate == b.sample_rate
+                        && a.channels == b.channels
+                        && a.bits_per_sample == b.bits_per_sample
+                }
+                (None, None) => true,
+                _ => !first.has_audio && !plan.has_audio,
+            };
+        if !same {
+            return Err(format!(
+                "input {}: audio layout differs from input 1 (sample rate, channels, or \
+                 presence of audio); every input must match",
+                i + 1
+            ));
         }
     }
 
-    if video_count == 0 {
-        return Err("AVI contains 0 video frames".into());
-    }
-    let total_frames = video_count;
+    let total_frames: u32 = plans.iter().map(|p| p.total_frames).sum();
+    let total_gops: u32 = plans
+        .iter()
+        .map(|p| (p.total_frames as usize).div_ceil(gop_size_usize) as u32)
+        .sum();
+    let framerate = first.framerate;
+    let pixel_format = first.pixel_format;
+    let max_w = plans.iter().map(|p| p.w).max().unwrap_or(first.w);
+    let max_h = plans.iter().map(|p| p.h).max().unwrap_or(first.h);
+    let per_gop_pixel_format = plans.iter().any(|p| p.pixel_format != pixel_format);
+    let per_gop_rate = plans
+        .iter()
+        .any(|p| p.framerate.num != framerate.num || p.framerate.den != framerate.den);
 
-    // ── 3. Decode first keyframe to get real pixel format ──────────────
-    // The AVI header's biBitCount often reports 32 even when the stream
-    // uses 16 bpp (RGB565) or 24 bpp. We must decode the first keyframe
-    // to discover the actual format before writing the .zmbc header.
-    if let Some(ref chunk) = first_chunk {
-        let mut decoder = Decoder::new(w, h);
-        decoder
-            .decode(chunk)
-            .map_err(|e| format!("first frame decode: {e}"))?;
-
-        let actual_fmt = decoder.pixel_format_fmt();
-        pixel_format = Decoder::fmt_to_pixel_format(actual_fmt)
-            .ok_or_else(|| format!("unsupported ZMBV pixel format from stream: {actual_fmt}"))?;
-    }
-
-    // ── 4. Per-GOP integer-zoom candidate ────────────────────────────────
-    // The AVI header dimensions may be a pre-scaled capture (e.g. 640×400
-    // that is actually a 2× scaled 320×200 source). The zoom decision is
-    // NOT made from a probe-time sample — the old approach decoded ~5/6 of
-    // the stream before the first GOP (a frozen progress bar on large
-    // files), and a solid intro could starve the sample entirely. Instead,
-    // when each GOP is sealed during the encode pass, EVERY frame of that
-    // GOP votes (see `seal_gop_zoom`): solid frames abstain, the rest look
-    // for N×N uniform blocks, and the GOP is downscaled nearest-neighbour
-    // only if its content confirms an integer zoom. Exact DOS resolutions
-    // that are also an integer multiple ≥ 2 of a smaller DOS base (e.g.
-    // 640×400 → 320×200) must land on that candidate base; other sizes
-    // (including non-DOS captures like 800×600 → 400×300) are accepted as
-    // long as the base is plausible (`is_plausible_zoom_base`).
-    let src_w = w;
-    let src_h = h;
-    let zoom_base: Option<(u16, u16)> = if is_dos_resolution(src_w, src_h) {
-        detect_zoom(src_w, src_h, true)
-    } else {
-        None
-    };
-
-    // ── 5. Audio processing (if present) ────────────────────────────────
-    // Use the audio chunks collected in the first pass (small, ~5 MB for
-    // typical captures — negligible compared to video frame buffers).
-    //
+    // ── Audio codec decision (shared by all inputs) ──────────────────────
     // The requested output codec comes from `options.audio_codec`: `Flac`
     // (default) is encoded in wasm by `flacenc`; `Opus` consumes the
     // browser-pre-encoded Opus packets from `opus_input`. When the AVI has
     // no audio stream at all, any requested codec is moot — the file encodes
     // with `AudioCodec::None`.
-    let (has_audio, opus_input) = match (&audio_info, audio_chunks.is_empty()) {
-        (Some(_), false) => (true, opus_input),
-        _ => {
-            if options.audio_codec == AudioCodec::Opus && opus_input.is_some() {
-                return Err(
-                    "audio_codec = Opus was requested but the AVI carries no audio stream".into(),
-                );
-            }
-            (false, None)
+    let has_audio = first.has_audio;
+    let opus_input = if has_audio {
+        opus_input
+    } else {
+        if options.audio_codec == AudioCodec::Opus && opus_input.is_some() {
+            return Err(
+                "audio_codec = Opus was requested but the AVI carries no audio stream".into(),
+            );
         }
+        None
     };
     let audio_codec = match (options.audio_codec, has_audio) {
         (AudioCodec::Opus, true) => AudioCodec::Opus,
@@ -491,17 +483,26 @@ pub fn encode_avi_with_opus_captured(
     };
     if audio_codec == AudioCodec::Opus {
         let inp = opus_input.expect("has_audio implies opus_input present for Opus");
-        let expected_gops = (total_frames as usize).div_ceil(options.gop_size.max(1) as usize);
-        if inp.gops.len() != expected_gops {
+        if inp.gops.len() != total_gops as usize {
             return Err(format!(
                 "OpusAudioInput: {} GOP packet table(s) supplied but the pass-1 count \
                  is {} GOP(s) for {total_frames} frames @ gop_size {}",
                 inp.gops.len(),
-                expected_gops,
+                total_gops,
                 options.gop_size,
             ));
         }
-        inp.validate(total_frames, options.gop_size, framerate)?;
+        // Validate each input's slice of the tables against its own framerate.
+        let mut gop_at = 0usize;
+        for plan in &plans {
+            let n = (plan.total_frames as usize).div_ceil(gop_size_usize);
+            let slice = OpusGopsInput {
+                gops: inp.gops[gop_at..gop_at + n].to_vec(),
+                ..inp.clone()
+            };
+            slice.validate(plan.total_frames, options.gop_size, plan.framerate)?;
+            gop_at += n;
+        }
         eprintln!(
             "[encoder-wasm] Opus audio: {} pre-encoded GOP packet table(s), \
              pre_skip {} @ {} Hz from {} Hz",
@@ -512,47 +513,10 @@ pub fn encode_avi_with_opus_captured(
         );
     }
 
-    let gop_audio_params: Option<(u32, u8, u8)> = audio_info
-        .as_ref()
-        .map(|audio| {
-            if audio.bits_per_sample != 16 {
-                return Err(format!(
-                    "unsupported audio bit depth: {} bps; only 16-bit PCM is supported",
-                    audio.bits_per_sample
-                ));
-            }
-            Ok((audio.sample_rate, audio.channels, audio.bits_per_sample))
-        })
-        .transpose()?;
-
-    // Pre-compute PCM data + per-frame offsets once (pure floor math on
-    // sample_rate/framerate — no frame-content dependency). The offsets
-    // are shared across all GOPs and don't need per-GOP recalculation.
-    let (pcm_data, pcm_offsets): (Vec<u8>, Vec<(usize, usize)>) =
-        if let (Some(audio), false) = (&audio_info, audio_chunks.is_empty()) {
-            let pcm = avi::concat_audio_chunks(&audio_chunks);
-            let frame_len = 2 * (audio.channels as usize);
-            if !pcm.len().is_multiple_of(frame_len) {
-                return Err(format!(
-                    "PCM data length {} not aligned to frame size {} ({}ch × 16-bit)",
-                    pcm.len(),
-                    frame_len,
-                    audio.channels,
-                ));
-            }
-            let total_samples = pcm.len() / frame_len;
-            let offsets = compute_pcm_frame_offsets(total_samples, framerate, audio.sample_rate);
-            (pcm, offsets)
-        } else {
-            (Vec::new(), Vec::new())
-        };
-
-    // ── 5. Streaming GOP encode ─────────────────────────────────────────
-    // Second pass: decode frames one at a time, collect raw frames per GOP,
-    // and encode each GOP immediately when full. Only one GOP's worth of
-    // decoded pixel data lives in memory at any moment.
-    let gop_size_usize = options.gop_size.max(1) as usize;
-    let total_gops = (total_frames as usize).div_ceil(gop_size_usize) as u32;
+    // ── Streaming GOP encode ─────────────────────────────────────────────
+    // Frames are decoded one at a time, collected per GOP, and each GOP is
+    // encoded as soon as it is full. Only one GOP's worth of decoded pixel
+    // data lives in memory at any moment.
 
     // In-pass thumbgrid capture. The sampled GOP indices are known up front
     // (total_frames was counted in pass 1), so each sealed GOP's keyframe is
@@ -572,9 +536,17 @@ pub fn encode_avi_with_opus_captured(
         )
     } else {
         (
-            audio_info.as_ref().map(|a| a.channels).unwrap_or(0),
-            audio_info.as_ref().map(|a| a.sample_rate).unwrap_or(0),
-            audio_info.as_ref().map(|a| a.bits_per_sample).unwrap_or(0),
+            first.audio_info.as_ref().map(|a| a.channels).unwrap_or(0),
+            first
+                .audio_info
+                .as_ref()
+                .map(|a| a.sample_rate)
+                .unwrap_or(0),
+            first
+                .audio_info
+                .as_ref()
+                .map(|a| a.bits_per_sample)
+                .unwrap_or(0),
         )
     };
 
@@ -588,30 +560,23 @@ pub fn encode_avi_with_opus_captured(
     // An Opus file ALWAYS carries the per-GOP time-audio block (the
     // raw packet table lives there), so FLAG_PER_GOP_AUDIO is forced —
     // same contract as the native encoder (`time_audio_forced`).
-    let mut header_flags = HeaderFlags::EMPTY;
-    if audio_codec != AudioCodec::None {
-        header_flags = header_flags.with_audio_payload_raw(true);
-    }
-    if audio_codec == AudioCodec::Opus {
-        header_flags = header_flags.with_per_gop_audio(true);
-    }
-    // The per-GOP time-audio block value, carried verbatim on every
-    // GOP when the flag is emitted (Opus forces it). Mirrors the native
-    // encoder — the wire contract is that the block restates the header's
-    // own params (CFR / single-rate only today).
-    let time_audio: Option<GopTimeAudio> =
-        (audio_codec == AudioCodec::Opus).then(|| GopTimeAudio {
-            gop_framerate_num: framerate.num,
-            gop_framerate_den: framerate.den,
+    // The per-GOP time-audio block (framerate + audio params, restated on
+    // every GOP) is forced for Opus and whenever inputs differ in framerate.
+    let per_gop_time = audio_codec == AudioCodec::Opus || per_gop_rate;
+    let time_audio_for = |fr: Framerate| -> Option<GopTimeAudio> {
+        per_gop_time.then(|| GopTimeAudio {
+            gop_framerate_num: fr.num,
+            gop_framerate_den: fr.den,
             gop_audio_codec: u8::from(audio_codec),
             gop_audio_channels: audio_channels,
             gop_audio_sample_rate: audio_sample_rate,
             gop_audio_bits_per_sample: audio_bps,
-        });
+        })
+    };
 
     let header = zmbc_core::header_factory::build_header(
-        src_w,
-        src_h,
+        max_w,
+        max_h,
         pixel_format,
         options.compression,
         audio_codec,
@@ -619,13 +584,13 @@ pub fn encode_avi_with_opus_captured(
         audio_sample_rate,
         framerate,
         total_frames,
-        true, // emit_footer: the at-start ZIDX below is always written
-        audio_codec == AudioCodec::Opus, // per_gop_framerate (travels with the block)
-        audio_codec == AudioCodec::Opus, // per_gop_audio — forces the time-audio block
-        false, // has_per_gop_variants (back-patched below on downscale)
-        false, // has_per_gop_pixel_format (not exercised by this pipeline)
+        true,                 // emit_footer: the at-start ZIDX below is always written
+        per_gop_time,         // per_gop_framerate (travels with the block)
+        per_gop_time,         // per_gop_audio — forces the time-audio block
+        false,                // has_per_gop_variants (back-patched below on downscale / multi-res)
+        per_gop_pixel_format, // every GOP stamped when inputs differ
     );
-    debug_assert_eq!(header.flags, header_flags);
+    let header_flags = header.flags;
     debug_assert_eq!(header.audio_bits_per_sample, audio_bps);
 
     // Wrap header content (32 bytes = 36-byte header minus 4-byte MAGIC)
@@ -645,8 +610,7 @@ pub fn encode_avi_with_opus_captured(
     // when full or on the last frame, so the entry count is exactly
     // ceil(total_frames / gop_size) — the reservation is never padded and
     // the chunk is rewritten in place at its exact size (no tail move).
-    let zidx_content_len =
-        4 + (total_frames as usize).div_ceil(gop_size_usize) * zmbc_core::INDEX_ENTRY_SIZE_AT_START;
+    let zidx_content_len = 4 + (total_gops as usize) * zmbc_core::INDEX_ENTRY_SIZE_AT_START;
     let zidx_content_offset = out.len() + zmbc_core::chunk::CHUNK_HEADER_SIZE;
     {
         let header = zmbc_core::chunk::ChunkHeader {
@@ -678,11 +642,8 @@ pub fn encode_avi_with_opus_captured(
         None
     };
 
-    // Re-open reader for the streaming decode+encode pass.
-    let (mut reader, _, _) = AviReader::open(Cursor::new(avi_bytes))?;
     // Set true when any GOP is downscaled → FLAG_HAS_PER_GOP_VARIANTS.
     let mut any_downscaled = false;
-    let mut zmbv_decoder = Decoder::new(w, h);
     // Opus: one packet table per sealed GOP, consumed in order. The
     // table count was validated against the pass-1 GOP count up front, so
     // the iterator cannot run dry — a miss is an encode bug and fails loudly.
@@ -695,47 +656,211 @@ pub fn encode_avi_with_opus_captured(
         })
         .unwrap_or_else(|| Vec::new().into_iter());
     let mut next_opus_gop = 0usize;
-    let mut gop_frames: Vec<Vec<u8>> = Vec::with_capacity(gop_size_usize);
     let mut gop_offsets: Vec<u32> = Vec::new();
     let mut gop_frame_counts: Vec<u16> = Vec::new();
-    let mut global_frame_idx: usize = 0;
     let mut gop_idx: u32 = 0;
+    for (input_idx, plan) in plans.iter().enumerate() {
+        let (mut reader, _, _) = AviReader::open(Cursor::new(avis[input_idx]))?;
+        let (src_w, src_h, zoom_base) = (plan.w, plan.h, plan.zoom_base);
+        let pixel_format = plan.pixel_format;
+        let framerate = plan.framerate;
+        let pcm_data = plan.pcm_data.as_slice();
+        let pcm_offsets = &plan.pcm_offsets;
+        let gop_audio_params: Option<(u32, u8, u8)> = plan
+            .audio_info
+            .as_ref()
+            .map(|audio| (audio.sample_rate, audio.channels, audio.bits_per_sample));
+        let mut zmbv_decoder = Decoder::new(src_w, src_h);
+        let mut gop_frames: Vec<Vec<u8>> = Vec::with_capacity(gop_size_usize);
+        // Frames of THIS input consumed so far (audio offsets are per input).
+        let mut global_frame_idx: usize = 0;
+        while let Some((tag, payload)) = reader.next_chunk()? {
+            if &tag != b"00dc" && &tag != b"00db" {
+                continue;
+            }
+            // DOSBox writes zero-length video chunks as "screen unchanged"
+            // markers; ffmpeg's demuxer drops them (verified: ffprobe reads
+            // 17367 frames from a 17368-chunk the-wild-bunch.avi). Skipping
+            // keeps the .zmbc frame count aligned with the CLI/ffmpeg path.
+            if payload.is_empty() {
+                continue;
+            }
 
-    while let Some((tag, payload)) = reader.next_chunk()? {
-        if &tag != b"00dc" && &tag != b"00db" {
-            continue;
+            zmbv_decoder
+                .decode(&payload)
+                .map_err(|e| format!("frame {global_frame_idx} decode error: {e}"))?;
+
+            let raw = zmbv_decoder
+                .raw_frame_ref()
+                .ok_or_else(|| {
+                    format!("frame {global_frame_idx}: no raw frame after decode (no keyframe yet)")
+                })?
+                .to_vec();
+            gop_frames.push(raw);
+            global_frame_idx += 1;
+
+            // When GOP is full or this is the last frame, encode and flush.
+            let gop_full = gop_frames.len() >= gop_size_usize;
+            let is_last = global_frame_idx >= plan.total_frames as usize;
+
+            if gop_full || is_last {
+                let gop_frame_count = gop_frames.len() as u16;
+                let frame_end = global_frame_idx;
+                let frame_start = frame_end.saturating_sub(gop_frames.len());
+
+                // Palette: borrow from decoder state (persists across GOPs).
+                let palette_ref = if pixel_format == PixelFormat::Pal8 {
+                    Some(zmbv_decoder.palette_ref())
+                } else {
+                    None
+                };
+                let palette_owned: Option<[u8; 768]> = palette_ref.copied();
+
+                // Per-GOP integer-zoom decision — vote over ALL frames
+                // of this GOP (raw layout, `bpp` bytes per pixel) and downscale
+                // nearest-neighbour when the content confirms the DOS base.
+                let (gop_w, gop_h, sealed_frames) = seal_gop_zoom(
+                    std::mem::take(&mut gop_frames),
+                    src_w,
+                    src_h,
+                    zmbv_decoder.bpp(),
+                    bytes_per_pixel_for_bpp(zmbv_decoder.bpp()),
+                    palette_owned,
+                    zoom_base,
+                );
+                gop_frames = sealed_frames;
+                if gop_w != max_w || gop_h != max_h {
+                    any_downscaled = true;
+                }
+                if gop_w != src_w || gop_h != src_h {
+                    eprintln!(
+                        "[encoder-wasm] GOP {gop_idx} content-detect rescale: {src_w}x{src_h} \
+                     → {gop_w}x{gop_h} ({}× zoom)",
+                        src_w / gop_w
+                    );
+                }
+
+                // In-pass thumbgrid/poster capture from this GOP's keyframe
+                // (post-zoom, so the cell matches what the container stores).
+                if let Some(ref mut cap) = grid_capture {
+                    if let Some(kf) = gop_frames.first() {
+                        let palette = palette_owned.unwrap_or([0u8; 768]);
+                        cap.observe(gop_idx, gop_w, gop_h, zmbv_decoder.bpp(), kf, &palette);
+                    }
+                }
+
+                // Encode video
+                let mut encoder = ZmbzEncoder::new(gop_w, gop_h, pixel_format, options.compression);
+                if options.compression == CompressionType::Zstd {
+                    encoder.set_zstd_level(options.zstd_level);
+                } else {
+                    encoder.set_zlib_level(options.zlib_level);
+                }
+
+                let gop_frames_refs: Vec<&[u8]> = gop_frames.iter().map(|f| f.as_slice()).collect();
+                let gop_video_stream: GopVideoStream = encoder
+                    .encode_gop_atomic_video(&gop_frames_refs, palette_ref)
+                    .map_err(|e| format!("GOP at frame {frame_start}: encode error: {e}"))?;
+
+                // Encode audio for this GOP's frame range.
+                //
+                // Opus path: the browser pre-encoded this GOP's packets;
+                // take the next table in order. The caller's table count was
+                // validated against the pass-1 GOP count up front, so the
+                // iterator cannot run dry here — a miss is an encode bug.
+                //
+                // FLAC path: concat the GOP's PCM slices and run `flacenc` in
+                // wasm, exactly as before.
+                let (gop_audio_stream, gop_opus_packets) = if audio_codec == AudioCodec::Opus {
+                    let (stream, table) = opus_tables.next().ok_or_else(|| {
+                        format!(
+                            "internal error: Opus GOP packet table {next_opus_gop} missing — \
+                             pass-1 GOP count drift"
+                        )
+                    })?;
+                    next_opus_gop += 1;
+                    (stream, Some(table))
+                } else if let Some((sample_rate, channels, _bits)) = gop_audio_params {
+                    if pcm_offsets.is_empty() {
+                        (GopAudioStream::default(), None)
+                    } else {
+                        let slices = slice_audio_for_gop(
+                            pcm_data,
+                            pcm_offsets,
+                            channels,
+                            frame_start,
+                            frame_end,
+                        )?;
+                        (
+                            encode_gop_audio(&slices, sample_rate, channels, options)?,
+                            None,
+                        )
+                    }
+                } else {
+                    (GopAudioStream::default(), None)
+                };
+
+                // Write GOP block to output and track its offset.
+                // Opus GOPs carry the time-audio block + packet table;
+                // FLAC GOPs carry neither (unchanged from the legacy layout).
+                let gop = GopBlock::with_audio(
+                    gop_frame_count,
+                    gop_video_stream,
+                    gop_audio_stream,
+                    gop_w,
+                    gop_h,
+                    zmbc_core::header::PAR_SQUARE,
+                )
+                .with_time_audio(time_audio_for(framerate))
+                .with_per_gop_pixel_format(per_gop_pixel_format.then(|| u8::from(pixel_format)))
+                .with_opus_packets(gop_opus_packets);
+                // Wrap GOP in a GOP\0 chunk.
+                let mut gop_bytes = Vec::new();
+                gop.write(&mut gop_bytes)
+                    .map_err(|e| format!("GOP serialize at {frame_start}: {e}"))?;
+                gop_offsets.push(out.len() as u32);
+                gop_frame_counts.push(gop_frame_count);
+                write_chunk(&mut out, b"GOP\0", &gop_bytes)
+                    .map_err(|e| format!("write GOP chunk at {frame_start}: {e}"))?;
+
+                // Reset for next GOP (seal_gop_zoom consumed the old buffer)
+                gop_frames = Vec::with_capacity(gop_size_usize);
+
+                gop_idx += 1;
+                if let Some(ref mut cb) = progress_callback {
+                    // No probe phase anymore: per-GOP progress spans the whole
+                    // bar, ending at exactly 1.0 on the last GOP.
+                    //
+                    // Second argument: this GOP's compressed bitrate — the just-
+                    // written chunk (out.len() grew by it above) over the GOP's
+                    // media duration at the container framerate. Reported for
+                    // real GOPs only; the initial tick passes 0.0.
+                    let chunk_bytes = out
+                        .len()
+                        .saturating_sub(gop_offsets.last().copied().unwrap_or(0) as usize)
+                        as f64;
+                    let gop_secs = if framerate.num > 0 {
+                        gop_frame_count as f64 * framerate.den as f64 / framerate.num as f64
+                    } else {
+                        0.0
+                    };
+                    let gop_kbps = if gop_secs > 0.0 {
+                        chunk_bytes * 8.0 / gop_secs / 1000.0
+                    } else {
+                        0.0
+                    };
+                    cb(gop_idx as f64 / total_gops as f64, gop_kbps);
+                }
+            }
         }
-        // DOSBox writes zero-length video chunks as "screen unchanged"
-        // markers; ffmpeg's demuxer drops them (verified: ffprobe reads
-        // 17367 frames from a 17368-chunk the-wild-bunch.avi). Skipping
-        // keeps the .zmbc frame count aligned with the CLI/ffmpeg path.
-        if payload.is_empty() {
-            continue;
-        }
 
-        zmbv_decoder
-            .decode(&payload)
-            .map_err(|e| format!("frame {global_frame_idx} decode error: {e}"))?;
-
-        let raw = zmbv_decoder
-            .raw_frame_ref()
-            .ok_or_else(|| {
-                format!("frame {global_frame_idx}: no raw frame after decode (no keyframe yet)")
-            })?
-            .to_vec();
-        gop_frames.push(raw);
-        global_frame_idx += 1;
-
-        // When GOP is full or this is the last frame, encode and flush.
-        let gop_full = gop_frames.len() >= gop_size_usize;
-        let is_last = global_frame_idx >= total_frames as usize;
-
-        if gop_full || is_last {
+        // Safety: flush any trailing partial GOP (shouldn't happen with the last-frame
+        // check above, but guard against edge cases).
+        if !gop_frames.is_empty() {
             let gop_frame_count = gop_frames.len() as u16;
             let frame_end = global_frame_idx;
             let frame_start = frame_end.saturating_sub(gop_frames.len());
 
-            // Palette: borrow from decoder state (persists across GOPs).
             let palette_ref = if pixel_format == PixelFormat::Pal8 {
                 Some(zmbv_decoder.palette_ref())
             } else {
@@ -743,9 +868,7 @@ pub fn encode_avi_with_opus_captured(
             };
             let palette_owned: Option<[u8; 768]> = palette_ref.copied();
 
-            // Per-GOP integer-zoom decision — vote over ALL frames
-            // of this GOP (raw layout, `bpp` bytes per pixel) and downscale
-            // nearest-neighbour when the content confirms the DOS base.
+            // Per-GOP integer-zoom decision (same as the main loop).
             let (gop_w, gop_h, sealed_frames) = seal_gop_zoom(
                 std::mem::take(&mut gop_frames),
                 src_w,
@@ -756,17 +879,18 @@ pub fn encode_avi_with_opus_captured(
                 zoom_base,
             );
             gop_frames = sealed_frames;
-            if gop_w != src_w || gop_h != src_h {
+            if gop_w != max_w || gop_h != max_h {
                 any_downscaled = true;
+            }
+            if gop_w != src_w || gop_h != src_h {
                 eprintln!(
                     "[encoder-wasm] GOP {gop_idx} content-detect rescale: {src_w}x{src_h} \
-                     → {gop_w}x{gop_h} ({}× zoom)",
+                 → {gop_w}x{gop_h} ({}× zoom)",
                     src_w / gop_w
                 );
             }
 
-            // In-pass thumbgrid/poster capture from this GOP's keyframe
-            // (post-zoom, so the cell matches what the container stores).
+            // In-pass thumbgrid/poster capture (same as the main seal site).
             if let Some(ref mut cap) = grid_capture {
                 if let Some(kf) = gop_frames.first() {
                     let palette = palette_owned.unwrap_or([0u8; 768]);
@@ -774,7 +898,6 @@ pub fn encode_avi_with_opus_captured(
                 }
             }
 
-            // Encode video
             let mut encoder = ZmbzEncoder::new(gop_w, gop_h, pixel_format, options.compression);
             if options.compression == CompressionType::Zstd {
                 encoder.set_zstd_level(options.zstd_level);
@@ -783,24 +906,20 @@ pub fn encode_avi_with_opus_captured(
             }
 
             let gop_frames_refs: Vec<&[u8]> = gop_frames.iter().map(|f| f.as_slice()).collect();
-            let gop_video_stream: GopVideoStream = encoder
+            let gop_video_stream = encoder
                 .encode_gop_atomic_video(&gop_frames_refs, palette_ref)
-                .map_err(|e| format!("GOP at frame {frame_start}: encode error: {e}"))?;
+                .map_err(|e| format!("trailing GOP at frame {frame_start}: encode error: {e}"))?;
 
-            // Encode audio for this GOP's frame range.
-            //
-            // Opus path: the browser pre-encoded this GOP's packets;
-            // take the next table in order. The caller's table count was
-            // validated against the pass-1 GOP count up front, so the
-            // iterator cannot run dry here — a miss is an encode bug.
-            //
-            // FLAC path: concat the GOP's PCM slices and run `flacenc` in
-            // wasm, exactly as before.
+            // Same codec split as the main seal site above (Opus = pre-encoded
+            // tables in order; FLAC = wasm flacenc; no audio = default).
+            // Trailing-GOP seal site: this is the last audio table of the file,
+            // so the counter increment is never read — hence the allow.
+            #[allow(unused_assignments)]
             let (gop_audio_stream, gop_opus_packets) = if audio_codec == AudioCodec::Opus {
                 let (stream, table) = opus_tables.next().ok_or_else(|| {
                     format!(
                         "internal error: Opus GOP packet table {next_opus_gop} missing — \
-                             pass-1 GOP count drift"
+                     pass-1 GOP count drift"
                     )
                 })?;
                 next_opus_gop += 1;
@@ -810,8 +929,8 @@ pub fn encode_avi_with_opus_captured(
                     (GopAudioStream::default(), None)
                 } else {
                     let slices = slice_audio_for_gop(
-                        &pcm_data,
-                        &pcm_offsets,
+                        pcm_data,
+                        pcm_offsets,
                         channels,
                         frame_start,
                         frame_end,
@@ -825,9 +944,6 @@ pub fn encode_avi_with_opus_captured(
                 (GopAudioStream::default(), None)
             };
 
-            // Write GOP block to output and track its offset.
-            // Opus GOPs carry the time-audio block + packet table;
-            // FLAC GOPs carry neither (unchanged from the legacy layout).
             let gop = GopBlock::with_audio(
                 gop_frame_count,
                 gop_video_stream,
@@ -836,157 +952,18 @@ pub fn encode_avi_with_opus_captured(
                 gop_h,
                 zmbc_core::header::PAR_SQUARE,
             )
-            .with_time_audio(if audio_codec == AudioCodec::Opus {
-                time_audio
-            } else {
-                None
-            })
+            .with_time_audio(time_audio_for(framerate))
+            .with_per_gop_pixel_format(per_gop_pixel_format.then(|| u8::from(pixel_format)))
             .with_opus_packets(gop_opus_packets);
             // Wrap GOP in a GOP\0 chunk.
             let mut gop_bytes = Vec::new();
             gop.write(&mut gop_bytes)
-                .map_err(|e| format!("GOP serialize at {frame_start}: {e}"))?;
+                .map_err(|e| format!("trailing GOP serialize: {e}"))?;
             gop_offsets.push(out.len() as u32);
             gop_frame_counts.push(gop_frame_count);
             write_chunk(&mut out, b"GOP\0", &gop_bytes)
-                .map_err(|e| format!("write GOP chunk at {frame_start}: {e}"))?;
-
-            // Reset for next GOP (seal_gop_zoom consumed the old buffer)
-            gop_frames = Vec::with_capacity(gop_size_usize);
-
-            gop_idx += 1;
-            if let Some(ref mut cb) = progress_callback {
-                // No probe phase anymore: per-GOP progress spans the whole
-                // bar, ending at exactly 1.0 on the last GOP.
-                //
-                // Second argument: this GOP's compressed bitrate — the just-
-                // written chunk (out.len() grew by it above) over the GOP's
-                // media duration at the container framerate. Reported for
-                // real GOPs only; the initial tick passes 0.0.
-                let chunk_bytes = out
-                    .len()
-                    .saturating_sub(gop_offsets.last().copied().unwrap_or(0) as usize)
-                    as f64;
-                let gop_secs = if framerate.num > 0 {
-                    gop_frame_count as f64 * framerate.den as f64 / framerate.num as f64
-                } else {
-                    0.0
-                };
-                let gop_kbps = if gop_secs > 0.0 {
-                    chunk_bytes * 8.0 / gop_secs / 1000.0
-                } else {
-                    0.0
-                };
-                cb(gop_idx as f64 / total_gops as f64, gop_kbps);
-            }
+                .map_err(|e| format!("write trailing GOP chunk: {e}"))?;
         }
-    }
-
-    // Safety: flush any trailing partial GOP (shouldn't happen with the last-frame
-    // check above, but guard against edge cases).
-    if !gop_frames.is_empty() {
-        let gop_frame_count = gop_frames.len() as u16;
-        let frame_end = global_frame_idx;
-        let frame_start = frame_end.saturating_sub(gop_frames.len());
-
-        let palette_ref = if pixel_format == PixelFormat::Pal8 {
-            Some(zmbv_decoder.palette_ref())
-        } else {
-            None
-        };
-        let palette_owned: Option<[u8; 768]> = palette_ref.copied();
-
-        // Per-GOP integer-zoom decision (same as the main loop).
-        let (gop_w, gop_h, sealed_frames) = seal_gop_zoom(
-            std::mem::take(&mut gop_frames),
-            src_w,
-            src_h,
-            zmbv_decoder.bpp(),
-            bytes_per_pixel_for_bpp(zmbv_decoder.bpp()),
-            palette_owned,
-            zoom_base,
-        );
-        gop_frames = sealed_frames;
-        if gop_w != src_w || gop_h != src_h {
-            any_downscaled = true;
-            eprintln!(
-                "[encoder-wasm] GOP {gop_idx} content-detect rescale: {src_w}x{src_h} \
-                 → {gop_w}x{gop_h} ({}× zoom)",
-                src_w / gop_w
-            );
-        }
-
-        // In-pass thumbgrid/poster capture (same as the main seal site).
-        if let Some(ref mut cap) = grid_capture {
-            if let Some(kf) = gop_frames.first() {
-                let palette = palette_owned.unwrap_or([0u8; 768]);
-                cap.observe(gop_idx, gop_w, gop_h, zmbv_decoder.bpp(), kf, &palette);
-            }
-        }
-
-        let mut encoder = ZmbzEncoder::new(gop_w, gop_h, pixel_format, options.compression);
-        if options.compression == CompressionType::Zstd {
-            encoder.set_zstd_level(options.zstd_level);
-        } else {
-            encoder.set_zlib_level(options.zlib_level);
-        }
-
-        let gop_frames_refs: Vec<&[u8]> = gop_frames.iter().map(|f| f.as_slice()).collect();
-        let gop_video_stream = encoder
-            .encode_gop_atomic_video(&gop_frames_refs, palette_ref)
-            .map_err(|e| format!("trailing GOP at frame {frame_start}: encode error: {e}"))?;
-
-        // Same codec split as the main seal site above (Opus = pre-encoded
-        // tables in order; FLAC = wasm flacenc; no audio = default).
-        // Trailing-GOP seal site: this is the last audio table of the file,
-        // so the counter increment is never read — hence the allow.
-        #[allow(unused_assignments)]
-        let (gop_audio_stream, gop_opus_packets) = if audio_codec == AudioCodec::Opus {
-            let (stream, table) = opus_tables.next().ok_or_else(|| {
-                format!(
-                    "internal error: Opus GOP packet table {next_opus_gop} missing — \
-                     pass-1 GOP count drift"
-                )
-            })?;
-            next_opus_gop += 1;
-            (stream, Some(table))
-        } else if let Some((sample_rate, channels, _bits)) = gop_audio_params {
-            if pcm_offsets.is_empty() {
-                (GopAudioStream::default(), None)
-            } else {
-                let slices =
-                    slice_audio_for_gop(&pcm_data, &pcm_offsets, channels, frame_start, frame_end)?;
-                (
-                    encode_gop_audio(&slices, sample_rate, channels, options)?,
-                    None,
-                )
-            }
-        } else {
-            (GopAudioStream::default(), None)
-        };
-
-        let gop = GopBlock::with_audio(
-            gop_frame_count,
-            gop_video_stream,
-            gop_audio_stream,
-            gop_w,
-            gop_h,
-            zmbc_core::header::PAR_SQUARE,
-        )
-        .with_time_audio(if audio_codec == AudioCodec::Opus {
-            time_audio
-        } else {
-            None
-        })
-        .with_opus_packets(gop_opus_packets);
-        // Wrap GOP in a GOP\0 chunk.
-        let mut gop_bytes = Vec::new();
-        gop.write(&mut gop_bytes)
-            .map_err(|e| format!("trailing GOP serialize: {e}"))?;
-        gop_offsets.push(out.len() as u32);
-        gop_frame_counts.push(gop_frame_count);
-        write_chunk(&mut out, b"GOP\0", &gop_bytes)
-            .map_err(|e| format!("write trailing GOP chunk: {e}"))?;
     }
 
     // Defensive invariant: the reservation above is exactly
@@ -1073,6 +1050,137 @@ pub fn encode_avi_with_opus_captured(
 }
 
 /// Serialize a [`ChunkHeader`] to its 12 canonical bytes.
+/// The cheap first pass over one AVI: validate it, count its frames, find the
+/// real pixel format from the first keyframe, decide the zoom candidate and
+/// slice its PCM per frame.
+fn plan_input(avi_bytes: &[u8], _options: &EncodeOptions) -> Result<InputPlan, String> {
+    let (mut reader, avi_info, audio_info) = AviReader::open(Cursor::new(avi_bytes))?;
+
+    if !avi::is_zmbv_fourcc(&avi_info.codec_fourcc) {
+        let fourcc_str = std::str::from_utf8(&avi_info.codec_fourcc).unwrap_or("????");
+        return Err(format!(
+            "not a ZMBV-encoded AVI: codec fourcc = '{fourcc_str}' (expected 'ZMBV')"
+        ));
+    }
+
+    // NOTE: pixel_format is derived from the AVI header's BITMAPINFO
+    // (bit_count + biCompression), which can be WRONG — ffmpeg/DOSBox
+    // often writes 32 bpp in the AVI header even when the ZMBV stream
+    // actually uses 16 bpp or another format. We parse the AVI header format
+    // as a best-effort guess for early validation, then overwrite it with the
+    // actual decoder format after decoding the first keyframe (below).
+    let mut pixel_format = avi_info
+        .pixel_format_fmt
+        .and_then(Decoder::fmt_to_pixel_format)
+        .unwrap_or(PixelFormat::Xrgb8888);
+
+    let framerate = Framerate {
+        num: avi_info.fps_num,
+        den: avi_info.fps_den,
+    };
+    let w = avi_info.width;
+    let h = avi_info.height;
+
+    // First pass: count chunks + collect audio + save first chunk.
+    // Cheap scan: read chunk headers/lengths without decoding.
+    let mut video_count: u32 = 0;
+    let mut audio_chunks: Vec<Vec<u8>> = Vec::new();
+    let mut first_chunk: Option<Vec<u8>> = None;
+
+    while let Some((tag, payload)) = reader.next_chunk()? {
+        if &tag == b"00dc" || &tag == b"00db" {
+            // Zero-length video chunks are DOSBox "screen unchanged"
+            // markers (the frame is identical to the previous one).
+            // ffmpeg's AVI demuxer drops them entirely, so we must too —
+            // otherwise the ZMBV decoder fails with EmptyFrame and the
+            // transcode aborts (e.g. the-wild-bunch.avi, andropolis.avi).
+            if payload.is_empty() {
+                continue;
+            }
+            video_count += 1;
+            if first_chunk.is_none() {
+                first_chunk = Some(payload);
+            }
+        } else if tag[2..4] == *b"wb" || tag[2..4] == *b"bd" {
+            audio_chunks.push(payload);
+        }
+    }
+
+    if video_count == 0 {
+        return Err("AVI contains 0 video frames".into());
+    }
+
+    // Decode the first keyframe to get the real pixel format (the AVI
+    // header's biBitCount often reports 32 even for 16 bpp / 24 bpp streams).
+    if let Some(ref chunk) = first_chunk {
+        let mut decoder = Decoder::new(w, h);
+        decoder
+            .decode(chunk)
+            .map_err(|e| format!("first frame decode: {e}"))?;
+
+        let actual_fmt = decoder.pixel_format_fmt();
+        pixel_format = Decoder::fmt_to_pixel_format(actual_fmt)
+            .ok_or_else(|| format!("unsupported ZMBV pixel format from stream: {actual_fmt}"))?;
+    }
+
+    // Per-GOP integer-zoom candidate. The AVI header dimensions may be a
+    // pre-scaled capture (e.g. 640×400 that is a 2× scaled 320×200 source).
+    // The zoom decision is made per GOP while sealing (see `seal_gop_zoom`):
+    // every frame votes, solid frames abstain. Exact DOS resolutions that are
+    // also an integer multiple ≥ 2 of a smaller DOS base must land on that
+    // candidate base; other sizes are accepted when the base is plausible.
+    let zoom_base: Option<(u16, u16)> = if is_dos_resolution(w, h) {
+        detect_zoom(w, h, true)
+    } else {
+        None
+    };
+
+    let has_audio = audio_info.is_some() && !audio_chunks.is_empty();
+
+    if let Some(audio) = &audio_info {
+        if audio.bits_per_sample != 16 {
+            return Err(format!(
+                "unsupported audio bit depth: {} bps; only 16-bit PCM is supported",
+                audio.bits_per_sample
+            ));
+        }
+    }
+
+    // Pre-compute PCM data + per-frame offsets once (pure floor math on
+    // sample_rate/framerate — no frame-content dependency).
+    let (pcm_data, pcm_offsets): (Vec<u8>, Vec<(usize, usize)>) =
+        if let (Some(audio), true) = (&audio_info, has_audio) {
+            let pcm = avi::concat_audio_chunks(&audio_chunks);
+            let frame_len = 2 * (audio.channels as usize);
+            if !pcm.len().is_multiple_of(frame_len) {
+                return Err(format!(
+                    "PCM data length {} not aligned to frame size {} ({}ch × 16-bit)",
+                    pcm.len(),
+                    frame_len,
+                    audio.channels,
+                ));
+            }
+            let total_samples = pcm.len() / frame_len;
+            let offsets = compute_pcm_frame_offsets(total_samples, framerate, audio.sample_rate);
+            (pcm, offsets)
+        } else {
+            (Vec::new(), Vec::new())
+        };
+
+    Ok(InputPlan {
+        w,
+        h,
+        framerate,
+        pixel_format,
+        total_frames: video_count,
+        zoom_base,
+        audio_info,
+        has_audio,
+        pcm_data,
+        pcm_offsets,
+    })
+}
+
 fn serialize_chunk_header(h: zmbc_core::chunk::ChunkHeader) -> Result<[u8; 12], String> {
     let mut buf = [0u8; 12];
     buf[..4].copy_from_slice(&h.name);

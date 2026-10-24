@@ -90,6 +90,21 @@ describe("DisplayControls", () => {
     expect(redraw).toHaveBeenCalled();
   });
 
+  it("gives each mode of a multi-mode file its own pixel aspect", () => {
+    const r = stubRenderer();
+    const c = new DisplayControls({ renderer: r, ...dom(), crtEnabled: true, redraw: () => {} });
+    c.setVideo(320, 200, PAR_4_3);
+    // An earlier test may have left the (stored) aspect toggle on "square".
+    if ((r.setPixelAspect as any).mock.lastCall[0] === 1) c.toggleAspect();
+    const par = (r as any).framePixelAspect as (w: number, h: number) => number;
+    expect(par(320, 200)).toBe(1.2); // the header's own size
+    expect(par(640, 400)).toBeCloseTo(1.2); // same 4:3 mode, scaled
+    expect(par(640, 480)).toBe(1); // already 4:3
+    expect(par(640, 350)).toBeCloseTo(1.37, 2); // EGA
+    c.setVideo(320, 200, PAR_SQUARE);
+    expect(par(640, 400)).toBe(1);
+  });
+
   it("hides the toggle and ignores A for square-pixel content", () => {
     const r = stubRenderer();
     const el = dom();

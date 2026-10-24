@@ -11,8 +11,32 @@ written by an older release may need to be re-encoded.
 
 ## [Unreleased]
 
+### Added
+
+- **Parallel wasm AV1 on Firefox.** The upload page's wasm rav1e encoder now
+  runs one GOP per worker, and the player's wasm dav1d decoder spreads GOPs
+  over up to four workers (frames still present in order); the colour
+  conversion moved off the main thread, and the decoded-frame read-ahead is
+  capped in bytes.
+
+- A production can carry optional free-form notes, shown in a scrollable block
+  under the watch player. Notes are plain text (line breaks preserved) and
+  published through the catalog API and manifest like any other metadata.
+- Drop several `.avi` captures on the upload page to join them, in file-name
+  order, into one video. Each file keeps its own resolution (and, for `.zmbc`,
+  pixel format and frame rate): a `.zmbc` stores it per GOP, an AV1 rendition
+  starts a new GOP with a new sequence header at each file. Audio must match
+  across the files. The players follow each GOP's size and aspect instead of
+  stretching a smaller GOP to the largest size. The upload page lists every
+  file's name, size, resolution, frame count, framerate, duration and bitrate,
+  alongside the joined summary.
+
 ### Changed
 
+- The browser AV1 encoder now converts with BT.709 full-range colour and tags
+  the stream (primaries, transfer, matrix, range), so players no longer guess
+  a different matrix and shift colours. Previously encoded AV1 renditions keep
+  their old colour data until re-encoded.
 - The upload portal accepts `.mkv`: an AV1 + Opus MKV uploads as it is
   (nothing is read or transcoded in the browser), and the result card says
   it was checked and stored rather than that it is playable.
@@ -34,6 +58,15 @@ written by an older release may need to be re-encoded.
 - The browser's AVIF thumbgrid encode runs at speed 8 instead of 4 (quality
   95 unchanged): a long capture's contact sheet now takes seconds, not a
   minute, and no longer pins a core after the video pass.
+- Firefox plays 8-bit 4:4:4 AV1 renditions with a bundled dav1d (wasm) decoder,
+  since its WebCodecs decoder rejects AV1 profile 1; the player says so in its
+  status line and details overlay. Other browsers still decode natively.
+- Fixed pure red and pure blue being encoded with wrapped chroma (256 → 0) in
+  the browser AV1 encoder.
+- Firefox encodes AV1 with the bundled wasm rav1e encoder (8-bit 4:4:4, High
+  profile, same constant quantizer as Chrome) instead of its slow, 4:2:0-only
+  WebCodecs encoder. The upload screen and progress bar explain that this is
+  software encoding and will take longer than Chrome/Chromium.
 - Firefox's WebCodecs AV1 encoder is slower and lower-fidelity than Chrome's
   (it ignores quantizer mode and undershoots the bitrate ceiling), so the
   pre-encode note recommends Chrome/Chromium where visually lossless AV1
@@ -145,6 +178,13 @@ written by an older release may need to be re-encoded.
 
 ### Fixed
 
+- Deleting a video from `#/admin` now moves the video and every sidecar to
+  `{OBJECT_KEY_PREFIX}trash/`, keeping the uploader's `u/<user>/` folder, so a
+  mistaken moderation action is recoverable instead of destroying the object.
+  The catalog row and public listing still go away immediately, and a failed
+  bucket move now reports an error instead of silently leaving the video live.
+  Deleting an AV1 `.mkv` rendition also removes its grid and poster (the
+  sidecar stem only stripped `.zmbc`).
 - Sidecar uploads (`-thumbgrid.avif` / `.thumb.avif`) no longer reach the
   server-side grid generator: it asserted on the missing video temp file and
   returned 500 for every sidecar, which left browser-encoded AV1 renditions

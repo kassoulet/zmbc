@@ -3,7 +3,7 @@ import { buildCsp, cspFromEnv } from "./scripts/csp.mjs";
 import path from "path";
 import { execSync } from "child_process";
 import { fileURLToPath } from "url";
-import { defineConfig, type Plugin } from "vite";
+import { defineConfig, searchForWorkspaceRoot, type Plugin } from "vite";
 
 // ── Default site title ──────────────────────────────────────────────────
 // Set a default for VITE_SITE_TITLE so HTML env var replacement (%VITE_SITE_TITLE%)
@@ -445,6 +445,12 @@ export default defineConfig({
     exclude: ["zmbc-decoder-wasm", "zmbc-encoder-wasm", "zmbc-web-player-shared"],
   },
   server: {
+    // The shared player package is a sibling directory. Its worker entry
+    // (`av1-wasm-decoder.worker.ts`) is fetched by URL straight from the
+    // browser, not through the module graph, so Vite would 403 it.
+    fs: {
+      allow: [searchForWorkspaceRoot(process.cwd()), path.resolve(__dirname, "..", "zmbc-web-player-shared")],
+    },
     // Hostnames the dev server answers to, beyond localhost and any IP
     // address (Vite always allows those). Set this to reach the stack by a
     // LAN/mDNS name; comma-separated. Example: ZMBC_DEV_ALLOWED_HOSTS=zen.local

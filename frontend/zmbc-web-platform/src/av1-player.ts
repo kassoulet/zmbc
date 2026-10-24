@@ -178,6 +178,7 @@ export function renderAv1Player(container: HTMLElement, url: string): Av1View {
     lastDetailsRender = performance.now();
 
     if (fallbackReason) {
+      delete detailsOverlay.dataset.tab;
       detailsOverlay.innerHTML =
         `      <div class="details-section">\n` +
         `        <div class="details-section-title">AV1</div>\n` +
@@ -187,6 +188,7 @@ export function renderAv1Player(container: HTMLElement, url: string): Av1View {
       return;
     }
     if (!readyStatus) {
+      delete detailsOverlay.dataset.tab;
       detailsOverlay.innerHTML =
         `      <div class="details-section">\n` +
         `        <div class="details-section-title">AV1</div>\n` +
@@ -222,9 +224,8 @@ export function renderAv1Player(container: HTMLElement, url: string): Av1View {
         detailRow("Mode", "Bounded range requests"),
         detailRow(
           "Decoder",
-          s.hasAudio
-            ? "WebCodecs VideoDecoder + AudioDecoder"
-            : "WebCodecs VideoDecoder",
+          (s.softwareDecode ? "dav1d (wasm, software)" : "WebCodecs VideoDecoder") +
+            (s.hasAudio ? " + AudioDecoder" : ""),
         ),
         detailRow(
           "Seek index",
@@ -287,11 +288,27 @@ export function renderAv1Player(container: HTMLElement, url: string): Av1View {
         `data-tab="${tab}">${panels[tab].join("")}</div>`,
     ).join("");
 
-    detailsOverlay.innerHTML =
+    const html =
       `      <div class="details-tabs">\n` +
       `        <div class="details-tab-bar">${tabBar}</div>\n` +
       tabPanels +
       `      </div>\n`;
+
+    // Rebuilding the markup restarts the panel's fade-in, which at four
+    // refreshes a second reads as flicker. While the structure is unchanged
+    // (same tab, same rows) only the values that differ are written.
+    const next = document.createElement("template");
+    next.innerHTML = html;
+    const cur = detailsOverlay.querySelectorAll(".details-value");
+    const upd = next.content.querySelectorAll(".details-value");
+    if (cur.length === upd.length && cur.length > 0 && detailsOverlay.dataset.tab === activeDetailsTab) {
+      upd.forEach((el, i) => {
+        if (cur[i].innerHTML !== el.innerHTML) cur[i].innerHTML = el.innerHTML;
+      });
+      return;
+    }
+    detailsOverlay.innerHTML = html;
+    detailsOverlay.dataset.tab = activeDetailsTab;
   };
 
   const toggleDetails = (): void => {
@@ -376,12 +393,15 @@ export function renderAv1Player(container: HTMLElement, url: string): Av1View {
     fallbackReason = null;
     durationSecs = status.durationSecs;
     scrubber.max = String(Math.max(1, Math.round(durationSecs * 1000)));
-    resInfo.textContent =
-      `${status.width}×${status.height} · ${status.codec}` +
-      (status.hasAudio ? " · Opus" : " · no audio");
+    const resSuffix = ` · ${status.codec}` + (status.hasAudio ? " · Opus" : " · no audio");
+    resInfo.textContent = `${status.width}×${status.height}${resSuffix}`;
+    // Several video modes in one file: show the mode currently on screen.
+    renderer.onFrameSizeChange = (w, h) => {
+      resInfo.textContent = `${w}×${h}${resSuffix}`;
+    };
     frameInfo.textContent = `0:00 / ${formatTime(durationSecs)}`;
     setStatusText(
-      `AV1 in WebCodecs · ${status.width}×${status.height} · ` +
+      `${status.softwareDecode ? "AV1 in dav1d (wasm)" : "AV1 in WebCodecs"} · ${status.width}×${status.height} · ` +
         `${formatTime(durationSecs)} · head ${status.headBytes} B · F1 for details`,
     );
     renderDetails();

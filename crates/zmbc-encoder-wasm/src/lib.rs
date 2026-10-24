@@ -4,6 +4,7 @@
 //! function that takes raw AVI bytes (from a file picker or drag-drop) and
 //! returns the .zmbc bytes ready for download.
 
+mod av1;
 mod encoder;
 mod frame_source;
 mod thumbgrid;
@@ -68,7 +69,7 @@ pub fn encode_avi(
     metadata_json: Option<String>,
 ) -> Result<Vec<u8>, JsValue> {
     encode_avi_impl(
-        avi_bytes,
+        &[avi_bytes],
         compression_mode,
         zstd_level,
         gop_size,
@@ -99,7 +100,7 @@ pub fn encode_avi_with_progress(
     metadata_json: Option<String>,
 ) -> Result<Vec<u8>, JsValue> {
     encode_avi_impl(
-        avi_bytes,
+        &[avi_bytes],
         compression_mode,
         zstd_level,
         gop_size,
@@ -188,7 +189,7 @@ pub fn encode_avi_with_audio_codec_quality(
     flac_level: u8,
 ) -> Result<Vec<u8>, JsValue> {
     encode_avi_with_audio_codec_quality_inner(
-        avi_bytes,
+        &[avi_bytes],
         compression_mode,
         zstd_level,
         gop_size,
@@ -223,7 +224,45 @@ pub fn encode_avi_with_audio_codec_quality_and_thumbgrid(
     flac_level: u8,
 ) -> Result<JsValue, JsValue> {
     let (zmbc, grid) = encode_avi_with_audio_codec_quality_inner(
-        avi_bytes,
+        &[avi_bytes],
+        compression_mode,
+        zstd_level,
+        gop_size,
+        progress_callback,
+        metadata_json,
+        audio_codec,
+        opus_audio_json,
+        flac_level,
+        true,
+    )?;
+    grid_capture_to_js(zmbc, grid)
+}
+
+/// Like [`encode_avi_with_audio_codec_quality_and_thumbgrid`], but for several
+/// AVIs joined into one `.zmbc` in array order. `avis` is a JS array of
+/// `Uint8Array`. Each input keeps its own resolution (and pixel format /
+/// framerate); see `encoder::encode_avis_with_opus_captured`. For Opus,
+/// `opus_audio_json.gops` is every input's GOP tables concatenated in order.
+#[allow(clippy::too_many_arguments)]
+#[wasm_bindgen]
+pub fn encode_avis_with_audio_codec_quality_and_thumbgrid(
+    avis: js_sys::Array,
+    compression_mode: u8,
+    zstd_level: i32,
+    gop_size: u32,
+    progress_callback: js_sys::Function,
+    metadata_json: Option<String>,
+    audio_codec: u8,
+    opus_audio_json: Option<String>,
+    flac_level: u8,
+) -> Result<JsValue, JsValue> {
+    let owned: Vec<Vec<u8>> = avis
+        .iter()
+        .map(|v| js_sys::Uint8Array::new(&v).to_vec())
+        .collect();
+    let refs: Vec<&[u8]> = owned.iter().map(|v| v.as_slice()).collect();
+    let (zmbc, grid) = encode_avi_with_audio_codec_quality_inner(
+        &refs,
         compression_mode,
         zstd_level,
         gop_size,
@@ -265,7 +304,7 @@ fn set_opt_u8_prop(obj: &js_sys::Object, key: &str, bytes: Option<&[u8]>) -> Res
 /// the encoder to render the in-pass thumbgrid + poster.
 #[allow(clippy::too_many_arguments)]
 fn encode_avi_with_audio_codec_quality_inner(
-    avi_bytes: &[u8],
+    avis: &[&[u8]],
     compression_mode: u8,
     zstd_level: i32,
     gop_size: u32,
@@ -378,7 +417,7 @@ fn encode_avi_with_audio_codec_quality_inner(
     };
 
     encode_avi_impl(
-        avi_bytes,
+        avis,
         compression_mode,
         zstd_level,
         gop_size,
@@ -562,7 +601,7 @@ fn parse_metadata_from_json(json: &str) -> Result<Vec<(String, String)>, JsValue
 
 #[allow(clippy::too_many_arguments)]
 fn encode_avi_impl(
-    avi_bytes: &[u8],
+    avis: &[&[u8]],
     compression_mode: u8,
     zstd_level: i32,
     gop_size: u32,
@@ -624,7 +663,7 @@ fn encode_avi_impl(
     let cb_ref: Option<&mut dyn FnMut(f64, f64)> =
         wrapped_cb.as_mut().map(|f| f as &mut dyn FnMut(f64, f64));
 
-    encoder::encode_avi_with_opus_captured(avi_bytes, &options, opus_input, cb_ref, capture_grid)
+    encoder::encode_avis_with_opus_captured(avis, &options, opus_input, cb_ref, capture_grid)
         .map_err(|e| JsValue::from_str(&e))
 }
 
@@ -981,6 +1020,17 @@ mod tests {
         palette: &[u8; 768],
         frames: &[Vec<u8>],
     ) -> Vec<u8> {
+        build_pal8_avi_at_rate(width, height, palette, frames, 6000)
+    }
+
+    /// Same, at `rate`/100 frames per second (strh rate/scale).
+    fn build_pal8_avi_at_rate(
+        width: u16,
+        height: u16,
+        palette: &[u8; 768],
+        frames: &[Vec<u8>],
+        rate: u32,
+    ) -> Vec<u8> {
         let mut movi_content = Vec::new();
         for pixels in frames {
             let mut logical = Vec::with_capacity(768 + pixels.len());
@@ -999,7 +1049,7 @@ mod tests {
         strh[0..4].copy_from_slice(b"vids");
         strh[4..8].copy_from_slice(b"ZMBV");
         strh[20..24].copy_from_slice(&100u32.to_le_bytes());
-        strh[24..28].copy_from_slice(&6000u32.to_le_bytes());
+        strh[24..28].copy_from_slice(&rate.to_le_bytes());
 
         let mut strf = vec![0u8; 40];
         strf[0..4].copy_from_slice(&40u32.to_le_bytes());
@@ -1800,5 +1850,75 @@ mod tests {
             "must decode at least 1 frame, got {}",
             block.frame_count()
         );
+    }
+
+    /// Two inputs of different size / frame rate become one file: each input
+    /// starts its own GOPs, every GOP carries its own dimensions and frame
+    /// rate, and the header states the largest size and the first rate.
+    #[test]
+    fn test_encode_avis_multi_resolution_concat() {
+        use crate::encoder::{encode_avis_with_opus_captured, EncodeOptions};
+        use zmbc_core::SeekableZmbcReader;
+
+        let pal = gray_palette();
+        let frame = |w: u16, h: u16, v: u8| vec![v; w as usize * h as usize];
+        // 3 frames of 8×8 @ 60 fps; 2 frames of 16×12 @ 30 fps. gop_size 2 →
+        // GOPs: [2, 1] from the first input, [2] from the second.
+        let a = build_pal8_avi_at_rate(
+            8,
+            8,
+            &pal,
+            &[frame(8, 8, 1), frame(8, 8, 2), frame(8, 8, 3)],
+            6000,
+        );
+        let b = build_pal8_avi_at_rate(16, 12, &pal, &[frame(16, 12, 4), frame(16, 12, 5)], 3000);
+        let opts = EncodeOptions {
+            compression: zmbc_core::CompressionType::Zlib,
+            gop_size: 2,
+            ..Default::default()
+        };
+        let (zmbc, _) =
+            encode_avis_with_opus_captured(&[&a, &b], &opts, None, None, false).unwrap();
+
+        let mut reader = SeekableZmbcReader::new(Cursor::new(zmbc)).expect("open");
+        let header = reader.header().clone();
+        assert_eq!((header.width, header.height), (16, 12));
+        assert_eq!(header.frame_count, 5);
+        assert_eq!((header.framerate.num, header.framerate.den), (6000, 100));
+        assert!(header.flags.has_per_gop_variants());
+        assert!(header.flags.has_per_gop_time_audio_block());
+
+        let stats = reader.gop_stats().unwrap();
+        let got: Vec<_> = stats
+            .iter()
+            .map(|g| {
+                (
+                    g.frame_count,
+                    g.gop_width,
+                    g.gop_height,
+                    g.gop_framerate_num,
+                )
+            })
+            .collect();
+        assert_eq!(
+            got,
+            vec![(2, 8, 8, 6000), (1, 8, 8, 6000), (2, 16, 12, 3000)]
+        );
+    }
+
+    #[test]
+    fn test_encode_avis_rejects_bad_input_with_its_number() {
+        use crate::encoder::{encode_avis_with_opus_captured, EncodeOptions};
+        let good = build_minimal_avi();
+        let err = encode_avis_with_opus_captured(
+            &[&good, b"not an avi"],
+            &EncodeOptions::default(),
+            None,
+            None,
+            false,
+        )
+        .err()
+        .unwrap();
+        assert!(err.starts_with("input 2: "), "got: {err}");
     }
 }

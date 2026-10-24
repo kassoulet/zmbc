@@ -147,6 +147,20 @@ export class Renderer {
    *  [`Renderer.setPixelAspect`]. */
   private pixelAspect = 1;
 
+  /** Multi-mode files (GOPs of different sizes): when true the canvas follows
+   *  each frame's own size and keeps that mode's aspect, so a 320×200 GOP and
+   *  a 640×480 GOP are each shown undistorted. Off, the viewport stays pinned
+   *  to [`Renderer.setViewport`] and a smaller frame is stretched to fill it. */
+  followFrameSize = false;
+
+  /** Pixel aspect for a frame of this size, used when `followFrameSize` is on
+   *  and the size changes (a mode's pixels may or may not be square). */
+  framePixelAspect: ((width: number, height: number) => number) | null = null;
+
+  /** Called when `followFrameSize` switches to a frame of another size, so the
+   *  view can show the current mode's resolution. */
+  onFrameSizeChange: ((width: number, height: number) => void) | null = null;
+
   constructor(canvas: HTMLCanvasElement) {
     // Context attributes are a bandwidth decision, not a cosmetic one, on a
     // tiled memory-bound GPU (docs/PERF.md, Pi 4 render path, 3.2):
@@ -350,6 +364,16 @@ export class Renderer {
     if (this.videoW === 0) {
       this.videoW = width;
       this.videoH = height;
+    }
+    // Multi-mode: the picture is shown at its own size and aspect. `draw()`
+    // reconciles the canvas before drawing, so only the memo needs dropping.
+    if (this.followFrameSize && (this.videoW !== width || this.videoH !== height)) {
+      this.videoW = width;
+      this.videoH = height;
+      const par = this.framePixelAspect?.(width, height);
+      if (par !== undefined && Number.isFinite(par) && par > 0) this.pixelAspect = par;
+      this.invalidateFit();
+      this.onFrameSizeChange?.(width, height);
     }
     // Same dimensions as the last upload → overwrite the existing storage
     // instead of respecifying it. `texImage2D` reallocates the texture's

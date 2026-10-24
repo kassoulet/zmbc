@@ -299,6 +299,31 @@ test.describe("AV1 rendition in /player", () => {
     expect(after.length).toBeLessThanOrEqual(6);
   });
 
+  // 4:4:4 (profile 1) is what every rendition we encode uses. Chromium decodes
+  // it natively; Firefox's WebCodecs rejects it, so there the player must switch
+  // to the wasm dav1d decoder instead of handing the file to <video>.
+  test("plays a 4:4:4 rendition, in software where WebCodecs cannot @matrix", async ({
+    page,
+    browserName,
+  }) => {
+    const log: RangeLog = { ranges: [] };
+    await serveRendition(page, RENDITION_PATH, log, { bytes: readFileSync(path.join(AV1_DIR, "av1-444.mkv")) });
+    await page.goto(`/player?url=${RENDITION_PATH}`);
+
+    await expect(page.locator("#res-info")).toContainText("av01.1.");
+    await expect(page.locator("#av1-fallback")).toBeHidden();
+    await expect(page.locator("#status-text")).toContainText(
+      browserName === "firefox" ? "AV1 in dav1d (wasm)" : "AV1 in WebCodecs",
+    );
+
+    const blank = await page.locator("#canvas").screenshot();
+    await page.click("#btn-play");
+    await expect.poll(() => scrubberValue(page), { timeout: 30_000 }).toBeGreaterThan(100);
+
+    // Frames reached the canvas: it no longer matches the blank first paint.
+    expect((await page.locator("#canvas").screenshot()).equals(blank)).toBe(false);
+  });
+
   test("hands the file to <video> when the browser has no WebCodecs video", async ({ page }) => {
     await page.addInitScript(() => {
       // Simulates Safari on a device with no AV1 hardware decoder: `VideoDecoder`

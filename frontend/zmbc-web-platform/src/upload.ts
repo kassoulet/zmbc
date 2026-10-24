@@ -112,6 +112,12 @@ interface UploadState {
   mediaUrl: string | null;
   // ── AVI transcode state ──
   aviMeta: AviMetadata | null;
+  /** Several AVIs dropped together, sorted by name, to be joined into one
+   *  video (each keeps its own resolution). Empty for a single file. `aviMeta`
+   *  then describes the whole (largest size, summed frames). */
+  aviFiles: File[];
+  /** Each joined file's own probe result, parallel to `aviFiles`. */
+  aviMetas: AviMetadata[];
   /** Probe-time media type: the input video bitrate is at/above
    *  `AV1_MIN_VIDEO_BITRATE_BPS`, so the encode worker produces the HQ AV1 +
    *  Opus rendition instead of lossless `.zmbc`. */
@@ -199,6 +205,8 @@ const DEFAULT_STATE: UploadState = {
   resultMessage: "",
   mediaUrl: null,
   aviMeta: null,
+  aviFiles: [],
+  aviMetas: [],
   preferAv1: false,
   av1EncodeSupported: false,
   encoding: false,
@@ -295,9 +303,8 @@ export async function renderUpload(container: HTMLElement): Promise<void> {
     state.worker?.terminate();
     state.worker = null;
     state.encoding = false;
-    // Free the AviMetadata wasm wrapper (wasm-bindgen objects aren't GC'd).
-    state.aviMeta?.free?.();
-    state.aviMeta = null;
+    // Free the AviMetadata wasm wrappers (wasm-bindgen objects aren't GC'd).
+    clearAviMeta();
     if (state.thumbgridPreviewUrl) URL.revokeObjectURL(state.thumbgridPreviewUrl);
     state.thumbgridPreviewUrl = null;
     state.thumbgridAvif = null;
@@ -332,8 +339,7 @@ export async function renderUpload(container: HTMLElement): Promise<void> {
 
   setupDropZone(dropZone, {
     onDrop: (files) => {
-      const file = files?.[0];
-      if (file) handleFile(file);
+      if (files?.length) void handleFiles(Array.from(files));
     },
   });
 
@@ -342,8 +348,7 @@ export async function renderUpload(container: HTMLElement): Promise<void> {
   });
 
   fileInput.addEventListener("change", () => {
-    const file = fileInput.files?.[0];
-    if (file) handleFile(file);
+    if (fileInput.files?.length) void handleFiles(Array.from(fileInput.files));
   });
 
   // Upload button (for .zmbc files)
@@ -440,8 +445,7 @@ export async function renderUpload(container: HTMLElement): Promise<void> {
     state.file = null;
     state.bytes = null;
     state.header = null;
-    state.aviMeta?.free?.();
-    state.aviMeta = null;
+    clearAviMeta();
     state.encodedZmbcBytes = null;
     if (state.thumbgridPreviewUrl) URL.revokeObjectURL(state.thumbgridPreviewUrl);
     state.thumbgridPreviewUrl = null;
@@ -482,7 +486,7 @@ export async function renderUpload(container: HTMLElement): Promise<void> {
   // Open actions
   document.getElementById("upload-open-watch")!.addEventListener("click", () => {
     const url = state.mediaUrl;
-    if (url) navigate(`/watch?url=${encodeURIComponent(url)}`);
+    if (url) navigate(`/player?url=${encodeURIComponent(url)}`);
   });
   document.getElementById("upload-open-studio")!.addEventListener("click", () => {
     const url = state.mediaUrl;
@@ -550,11 +554,11 @@ const TEMPLATE = `
             <path d="M10 38h28" stroke-width="2"/>
           </svg>
         </div>
-        <p class="upload-drop-text">Drop a .zmbc, .avi or .mkv file here</p>
+        <p class="upload-drop-text">Drop a .zmbc, .avi or .mkv file here (or several .avi files to join them)</p>
         <p class="upload-drop-hint">or click to browse</p>
         <p class="upload-drop-types">Supported: .zmbc, .avi &amp; .mkv — <span class="avi-note">AVI files are transcoded to .zmbc; MKV uploads must be AV1 + Opus</span></p>
-        <input type="file" id="upload-file-input" accept=".zmbc,.avi,.mkv" class="file-input"
-               aria-label="Choose a .zmbc, .avi or .mkv file to upload" />
+        <input type="file" id="upload-file-input" accept=".zmbc,.avi,.mkv" multiple class="file-input"
+               aria-label="Choose a .zmbc, .avi or .mkv file to upload, or several .avi files to join" />
       </div>
     </div>
 
@@ -665,6 +669,8 @@ const TEMPLATE = `
         <span class="upload-file-info-name" id="upload-file-name"></span>
         <span class="upload-file-info-size" id="upload-file-size"></span>
       </div>
+      <!-- Per-file probe results when several AVIs are joined. -->
+      <div class="upload-file-list" id="upload-file-list" hidden></div>
       <div class="upload-file-info-grid" id="upload-file-info-grid"></div>
 
       <!-- ── Metadata Editor ── -->
@@ -899,6 +905,44 @@ function uploadBody(): Blob | null {
 
 // ── File Handling ──────────────────────────────────────────────────────
 
+/** Free the wasm probe results (wasm-bindgen objects aren't GC'd). */
+function clearAviMeta(): void {
+  for (const m of state.aviMetas) m.free?.();
+  state.aviMetas = [];
+  state.aviFiles = [];
+  state.aviMeta?.free?.();
+  state.aviMeta = null;
+  updateAviFileList();
+}
+
+/** Natural sort, so `part2.avi` comes before `part10.avi`. */
+function sortByName(files: File[]): File[] {
+  return [...files].sort((a, b) =>
+    a.name.localeCompare(b.name, undefined, { numeric: true, sensitivity: "base" }),
+  );
+}
+
+/** One file as before; several `.avi` files are joined, in name order. */
+async function handleFiles(files: File[]): Promise<void> {
+  if (files.length === 1) {
+    await handleFile(files[0]);
+    return;
+  }
+  const statusEl = document.getElementById("upload-status")!;
+  if (!files.every((f) => f.name.toLowerCase().endsWith(".avi"))) {
+    statusEl.textContent = "Several files can only be joined when they are all .avi captures.";
+    statusEl.className = "upload-status error";
+    return;
+  }
+  const sorted = sortByName(files);
+  state.file = sorted[0];
+  state.result = "idle";
+  state.progress = 0;
+  state.mkvInfo = null;
+  state.gopCount = 0;
+  await handleAviFiles(sorted);
+}
+
 async function handleFile(file: File): Promise<void> {
   const statusEl = document.getElementById("upload-status")!;
 
@@ -917,6 +961,7 @@ async function handleFile(file: File): Promise<void> {
   state.progress = 0;
   state.mkvInfo = null;
   state.gopCount = 0;
+  clearAviMeta();
 
   if (ext === "avi") {
     await handleAviFile(file);
@@ -1023,8 +1068,7 @@ async function handleAviFile(file: File): Promise<void> {
   state.encodeProgress = 0;
   // A rejected drop must not leave the previous file's metadata eligible for
   // transcoding (the drop dispatcher reuses `state.file` for the new file).
-  state.aviMeta?.free?.();
-  state.aviMeta = null;
+  clearAviMeta();
   state.preferAv1 = false;
   state.av1EncodeSupported = false;
   updateAv1Note(false);
@@ -1093,8 +1137,14 @@ async function handleAviFile(file: File): Promise<void> {
     // must be able to make it. Probe lazily so the AV1 code stays out of this
     // page's main bundle; when unsupported, `updateUI` disables Transcode.
     if (state.preferAv1) {
-      const { av1EncodeSupported } = await import("./av1-encode");
-      state.av1EncodeSupported = await av1EncodeSupported();
+      // Firefox uses the bundled wasm rav1e encoder (see the pre-encode note),
+      // so it needs no WebCodecs AV1 encoder.
+      if (isFirefox()) {
+        state.av1EncodeSupported = true;
+      } else {
+        const { av1EncodeSupported } = await import("./av1-encode");
+        state.av1EncodeSupported = await av1EncodeSupported();
+      }
     }
 
     // Probing is done: release the AVI buffer. The user may spend minutes on
@@ -1132,7 +1182,144 @@ async function handleAviFile(file: File): Promise<void> {
   }
 }
 
+/**
+ * Several AVIs joined into one video. Each file is probed on its own (its
+ * bytes are released straight away); the combined metadata the rest of the
+ * page reads has the largest size, the summed frames and the first file's
+ * audio layout, which every file must share.
+ */
+async function handleAviFiles(files: File[]): Promise<void> {
+  state.fileType = "avi";
+  state.encodedZmbcBytes = null;
+  state.encoding = false;
+  state.encodeProgress = 0;
+  clearAviMeta();
+  state.preferAv1 = false;
+  state.av1EncodeSupported = false;
+  updateAv1Note(false);
+
+  const statusEl = document.getElementById("upload-status")!;
+  const fail = (message: string, metas: AviMetadata[] = []) => {
+    metas.forEach((m) => m.free?.());
+    statusEl.textContent = message;
+    statusEl.className = "upload-status error";
+    clearAviMeta();
+    updateAviSettings(false);
+    updateUI();
+  };
+
+  const total = files.reduce((sum, f) => sum + f.size, 0);
+  if (total > AVI_MAX_BYTES) {
+    fail(
+      `These .avi files total ${formatSize(total)} — browser transcoding is limited to 2 GB. ` +
+        `Encode them with the zmbc-encoder CLI instead.`,
+    );
+    return;
+  }
+  if (!state.encoderWasmReady) {
+    fail("Encoder WASM not available. Cannot transcode .avi files.");
+    return;
+  }
+
+  const metas: AviMetadata[] = [];
+  try {
+    for (let i = 0; i < files.length; i++) {
+      statusEl.textContent = `Probing ${files[i].name} (${i + 1}/${files.length})…`;
+      statusEl.className = "upload-status";
+      let meta: AviMetadata | null = null;
+      try {
+        meta = probe_avi_details(new Uint8Array(await files[i].arrayBuffer())) ?? null;
+      } catch {
+        // Not a parseable AVI
+      }
+      if (!meta) {
+        fail(`Could not parse ${files[i].name} as AVI.`, metas);
+        return;
+      }
+      metas.push(meta);
+      if (!meta.is_zmbv) {
+        fail(`${files[i].name} does not contain a ZMBV video stream.`, metas);
+        return;
+      }
+      const first = metas[0];
+      if (
+        meta.has_audio !== first.has_audio ||
+        (meta.has_audio &&
+          (meta.audio_channels !== first.audio_channels ||
+            meta.audio_sample_rate !== first.audio_sample_rate))
+      ) {
+        fail(
+          `${files[i].name} has a different audio layout (channels / sample rate / present or not) ` +
+            `than ${files[0].name}; every joined file must match.`,
+          metas,
+        );
+        return;
+      }
+    }
+  } catch (e: any) {
+    fail(`Error reading AVI: ${e.message}`, metas);
+    return;
+  }
+
+  const first = metas[0];
+  const secondsOf = (m: AviMetadata) => m.frame_count / (m.fps_num / m.fps_den);
+  const seconds = metas.reduce((sum, m) => sum + secondsOf(m), 0);
+  // Copy wasm-bindgen's getters explicitly: they live on the prototype, so
+  // spreading `first` copies none of them (`fps_num`/`fps_den` then read as
+  // `undefined` and the progress line says "NaNs").
+  const combined = {
+    width: Math.max(...metas.map((m) => m.width)),
+    height: Math.max(...metas.map((m) => m.height)),
+    fps_num: first.fps_num,
+    fps_den: first.fps_den,
+    is_zmbv: first.is_zmbv,
+    frame_count: metas.reduce((sum, m) => sum + m.frame_count, 0),
+    has_audio: first.has_audio,
+    audio_channels: first.audio_channels,
+    audio_sample_rate: first.audio_sample_rate,
+    audio_bits_per_sample: first.audio_bits_per_sample,
+    // Duration-weighted, so a short high-bitrate file does not decide alone.
+    video_bitrate_bps:
+      seconds > 0 ? metas.reduce((sum, m) => sum + m.video_bitrate_bps * secondsOf(m), 0) / seconds : 0,
+    free() {},
+  } as unknown as AviMetadata;
+
+  state.aviFiles = files;
+  state.aviMetas = metas;
+  state.aviMeta = combined;
+  state.preferAv1 = combined.video_bitrate_bps >= AV1_MIN_VIDEO_BITRATE_BPS;
+  if (state.preferAv1) {
+    if (isFirefox()) {
+      state.av1EncodeSupported = true;
+    } else {
+      const { av1EncodeSupported } = await import("./av1-encode");
+      state.av1EncodeSupported = await av1EncodeSupported();
+    }
+  }
+
+  updateAviInfo(combined);
+  updateAviSettings(true);
+  updateAv1Note(state.preferAv1);
+  updateUI();
+
+  const sizes = [...new Set(metas.map((m) => `${m.width}×${m.height}`))].join(", ");
+  dbg("[upload] AVIs parsed for joining:", { files: files.map((f) => f.name), sizes });
+  if (state.preferAv1 && !state.av1EncodeSupported) {
+    statusEl.textContent = `${files.length} AVI files parsed — they need AV1, which this browser cannot encode`;
+    statusEl.className = "upload-status error";
+  } else {
+    statusEl.textContent =
+      `${files.length} AVI files will be joined in name order (${sizes}; ` +
+      `${combined.frame_count} frames) — click Transcode to encode`;
+    statusEl.className = "upload-status ready";
+  }
+}
+
 // ── AVI Info Display ───────────────────────────────────────────────────
+
+function isFirefox(): boolean {
+  return /firefox/i.test(navigator.userAgent);
+}
 
 /** Input video bitrate for the media-type rule, e.g. "1.42 Mbps". */
 function formatBitrate(bps: number): string {
@@ -1149,9 +1336,11 @@ function updateAv1Note(show: boolean): void {
   if (!note) return;
   note.hidden = !show;
   if (!show) return;
-  const firefoxHint = /firefox/i.test(navigator.userAgent)
-    ? ` <strong>Firefox's AV1 encoder is slower and lower-fidelity; use
-       Chrome/Chromium for visually lossless AV1.</strong>`
+  const firefoxHint = isFirefox()
+    ? ` <strong>Firefox:</strong> its built-in AV1 encoder only supports 4:2:0,
+       so this uses the bundled WASM rav1e encoder instead. That is pure
+       software encoding on the CPU — much slower than Chrome/Chromium's native
+       encoder, so expect a long wait for a long capture.`
     : "";
   note.innerHTML = state.av1EncodeSupported
     ? `<strong>HQ AV1 + Opus.</strong> This capture's video bitrate is above the
@@ -1164,14 +1353,71 @@ function updateAv1Note(show: boolean): void {
        WebCodecs AV1 encoder.`;
 }
 
+/** Per-file rows when several AVIs are joined: each file's own name, size,
+ *  resolution, frames, framerate, duration and bitrate (the combined grid
+ *  above is only a summary). */
+function updateAviFileList(): void {
+  const listEl = document.getElementById("upload-file-list");
+  if (!listEl) return;
+  const metas = state.aviMetas;
+  if (metas.length < 2) {
+    listEl.hidden = true;
+    listEl.replaceChildren();
+    return;
+  }
+  listEl.hidden = false;
+  const title = document.createElement("div");
+  title.className = "upload-file-list-title";
+  title.textContent = `${metas.length} files — joined in name order`;
+  const rows = metas.map((m, i) => {
+    const file = state.aviFiles[i];
+    const fps = m.fps_den > 0 ? m.fps_num / m.fps_den : 0;
+    const seconds = fps > 0 ? m.frame_count / fps : 0;
+    const mins = Math.floor(seconds / 60);
+    const secs = Math.floor(seconds % 60);
+    const audio = m.has_audio
+      ? `${m.audio_channels === 1 ? "mono" : m.audio_channels === 2 ? "stereo" : `${m.audio_channels}ch`} ${m.audio_sample_rate} Hz`
+      : "no audio";
+
+    const row = document.createElement("div");
+    row.className = "upload-file-row";
+    const head = document.createElement("div");
+    head.className = "upload-file-row-head";
+    const name = document.createElement("span");
+    name.className = "upload-file-row-name";
+    name.textContent = file?.name ?? `File ${i + 1}`;
+    const size = document.createElement("span");
+    size.className = "upload-file-row-size";
+    size.textContent = file ? formatSize(file.size) : "";
+    head.append(name, size);
+    const details = document.createElement("div");
+    details.className = "upload-file-row-details";
+    details.textContent =
+      `${m.width}×${m.height} · ${m.frame_count.toLocaleString()} frames · ` +
+      `${fps.toFixed(4)} fps · ${mins}:${secs.toString().padStart(2, "0")} · ` +
+      `${formatBitrate(m.video_bitrate_bps)} · ${audio}`;
+    row.append(head, details);
+    return row;
+  });
+  listEl.replaceChildren(title, ...rows);
+}
+
 function updateAviInfo(meta: AviMetadata | null): void {
   const infoEl = document.getElementById("upload-file-info")!;
   const nameEl = document.getElementById("upload-file-name")!;
   const sizeEl = document.getElementById("upload-file-size")!;
   const gridEl = document.getElementById("upload-file-info-grid")!;
 
-  nameEl.textContent = state.file?.name || "";
-  sizeEl.textContent = state.file ? formatSize(state.file.size) : "";
+  const joined = state.aviMetas.length > 1;
+  nameEl.textContent = joined
+    ? `${state.aviFiles.length} AVI files joined in name order`
+    : state.file?.name || "";
+  sizeEl.textContent = joined
+    ? `${formatSize(state.aviFiles.reduce((sum, f) => sum + f.size, 0))} total`
+    : state.file
+      ? formatSize(state.file.size)
+      : "";
+  updateAviFileList();
 
   // `ok` drives a ✓ (green) / ✗ (red) marker: the pre-transcode verdict for
   // the container type and each codec. `undefined` rows are plain details.
@@ -1180,8 +1426,13 @@ function updateAviInfo(meta: AviMetadata | null): void {
   ];
 
   if (meta) {
-    const fps = meta.fps_num / meta.fps_den;
-    const duration = meta.frame_count / fps;
+    const fps = meta.fps_den > 0 ? meta.fps_num / meta.fps_den : 0;
+    // Joined files may not share a framerate; their own frame counts/durations
+    // add up to the real length.
+    const duration = (state.aviMetas.length > 0 ? state.aviMetas : [meta]).reduce(
+      (sum, m) => sum + (m.fps_num > 0 && m.fps_den > 0 ? m.frame_count / (m.fps_num / m.fps_den) : 0),
+      0,
+    );
     const mins = Math.floor(duration / 60);
     const secs = Math.floor(duration % 60);
 
@@ -1481,6 +1732,11 @@ function updateFileInfo(): void {
   const nameEl = document.getElementById("upload-file-name")!;
   const sizeEl = document.getElementById("upload-file-size")!;
   const gridEl = document.getElementById("upload-file-info-grid")!;
+  const fileListEl = document.getElementById("upload-file-list");
+  if (fileListEl) {
+    fileListEl.hidden = true;
+    fileListEl.replaceChildren();
+  }
 
   nameEl.textContent = state.file?.name || "";
   sizeEl.textContent = state.file ? formatSize(state.file.size) : "";
@@ -1570,9 +1826,14 @@ async function doTranscode(): Promise<void> {
   progressFill.style.width = "30%";
   progressText.textContent = "Initializing encoder…";
 
-  const fps = meta.fps_num / meta.fps_den;
-  const seconds = meta.frame_count / fps;
-  progressDetail.textContent = `${meta.frame_count.toLocaleString()} frames · ${seconds.toFixed(1)}s · ${meta.width}×${meta.height}`;
+  // Each joined file keeps its own framerate, so sum per-file durations
+  // instead of dividing the combined frame count by the first file's fps.
+  const seconds = (state.aviMetas.length > 1 ? state.aviMetas : [meta]).reduce(
+    (sum, m) => sum + (m.fps_num > 0 && m.fps_den > 0 ? m.frame_count / (m.fps_num / m.fps_den) : 0),
+    0,
+  );
+  const progressDetailBase = `${meta.frame_count.toLocaleString()} frames · ${seconds.toFixed(1)}s · ${meta.width}×${meta.height}`;
+  progressDetail.textContent = progressDetailBase;
 
   dbg(`[upload] [${t()}s] Creating Web Worker…`);
   const worker = new Worker(
@@ -1603,7 +1864,12 @@ async function doTranscode(): Promise<void> {
         progressFill.style.width = `${pct}%`;
         progressPct.textContent = `${pct}%`;
         progressText.textContent =
-          msg.phase === "av1" ? `Encoding AV1… ${pct}%` : `Transcoding… ${pct}%`;
+          msg.phase === "av1"
+            ? `Encoding AV1${isFirefox() ? " (WASM)" : ""}… ${pct}%`
+            : `Transcoding… ${pct}%`;
+        if (msg.phase === "av1" && isFirefox()) {
+          progressDetail.textContent = `${progressDetailBase} · Firefox has no 4:4:4 AV1 encoder, so this runs the bundled WASM rav1e encoder on the CPU — much slower than Chrome/Chromium's native encoder.`;
+        }
         // Log at milestones (every 10% plus first/last)
         if (pct >= _lastLoggedPct + 10 || pct === 0 || pct === 100) {
           _lastLoggedPct = pct - (pct % 10);
@@ -1639,6 +1905,7 @@ async function doTranscode(): Promise<void> {
           Number(msg.budgetBytes ?? 0),
           Number(msg.durationMs ?? 0),
           msg.forced === true,
+          msg.chroma420 === true,
         );
         break;
 
@@ -1667,8 +1934,15 @@ async function doTranscode(): Promise<void> {
 
   // Read the AVI now, straight into the buffer that is handed to the worker.
   let aviBytes: Uint8Array;
+  let aviFiles: Uint8Array[] | undefined;
   try {
-    aviBytes = new Uint8Array(await state.file!.arrayBuffer());
+    if (state.aviFiles.length > 1) {
+      aviFiles = [];
+      for (const f of state.aviFiles) aviFiles.push(new Uint8Array(await f.arrayBuffer()));
+      aviBytes = aviFiles[0];
+    } else {
+      aviBytes = new Uint8Array(await state.file!.arrayBuffer());
+    }
   } catch (e: any) {
     console.error("[upload] Could not read the AVI for transcode:", e?.message ?? e);
     failAviTranscode(`Could not read ${state.file?.name ?? "the file"}: ${e?.message ?? e}`);
@@ -1683,7 +1957,8 @@ async function doTranscode(): Promise<void> {
   worker.postMessage(
     {
       type: "encode",
-      aviBytes,
+      aviBytes: aviFiles ? undefined : aviBytes,
+      aviFiles,
       compressionMode: state.compressionMode,
       zstdLevel: state.zstdLevel,
       gopSize: state.gopSize,
@@ -1698,8 +1973,10 @@ async function doTranscode(): Promise<void> {
       // Probe-time media type: high-bitrate input → HQ AV1 up front, no
       // `.zmbc` pass (encode worker Phase 0).
       preferAv1: state.preferAv1,
+      // Firefox: WebCodecs AV1 is slow; the encode worker uses rav1e wasm.
+      preferWasmAv1: isFirefox(),
     },
-    { transfer: [aviBytes.buffer as ArrayBuffer] },
+    { transfer: (aviFiles ?? [aviBytes]).map((b) => b.buffer as ArrayBuffer) },
   );
 
   dbg(`[upload] [${t()}s] Worker posted — waiting for response…`);
@@ -1815,6 +2092,7 @@ function finishAv1Encode(
   budgetBytes: number,
   durationMs: number,
   forced = false,
+  chroma420 = false,
 ): void {
   state.worker?.terminate();
   state.worker = null;
@@ -1864,6 +2142,13 @@ function finishAv1Encode(
         `bitrate is above the lossless .zmbc threshold, where .zmbc is sub-optimal. Ready to upload.`
       : `This capture's .zmbc would be ${formatSize(zmbcSize)}, over the ${formatSize(budgetBytes)} ` +
         `budget — encoded as AV1 + Opus MKV (${formatSize(mkvBytes.length)}). Ready to upload.`;
+    if (chroma420) {
+      statusEl.textContent +=
+        " Note: this browser only encodes 4:2:0 AV1, which blurs single-pixel colour detail — use Chrome for near-lossless.";
+    }
+    if (isFirefox()) {
+      statusEl.textContent += " Encoded with the bundled WASM AV1 encoder.";
+    }
     statusEl.className = "upload-status ready";
   }
 
@@ -3096,7 +3381,9 @@ function showTranscodeResult(
   if (detailEl) {
     const kbSize = (zmbcBytes.length / 1024).toFixed(0);
     const seconds = state.aviMeta
-      ? (state.aviMeta.frame_count / (state.aviMeta.fps_num / state.aviMeta.fps_den)).toFixed(1)
+      ? (state.aviMetas.length > 1 ? state.aviMetas : [state.aviMeta])
+          .reduce((sum, m) => sum + m.frame_count / (m.fps_num / m.fps_den), 0)
+          .toFixed(1)
       : "?";
     detailEl.textContent = `${zmbcFileName} · ${kbSize} KB · ${seconds}s`;
   }

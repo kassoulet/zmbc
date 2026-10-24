@@ -416,13 +416,20 @@ export class Player {
     // Pin viewport to the header's max dimensions so multi-res files
     // don't cause the canvas to resize between GOPs of different sizes.
     this.renderer.setViewport(this.header.width, this.header.height);
+    // Each GOP is shown at its own size and aspect (multi-resolution files).
+    this.renderer.followFrameSize = true;
     this.display.setVideo(this.header.width, this.header.height, this.header.display_aspect_ratio);
 
     this.currentFrame = 0;
     const fc = this.decoder.frameCount;
     this.scrubber.max = String(fc > 0 ? fc - 1 : 0);
     this.scrubber.value = "0";
-    this.resInfo.textContent = `${this.header.width}×${this.header.height} | ${this.header.framerate_num}/${this.header.framerate_den} Hz (${(this.header.framerate_num / this.header.framerate_den).toFixed(4)} Hz) | ${fc} fr`;
+    const resSuffix = ` | ${this.header.framerate_num}/${this.header.framerate_den} Hz (${(this.header.framerate_num / this.header.framerate_den).toFixed(4)} Hz) | ${fc} fr`;
+    this.resInfo.textContent = `${this.header.width}×${this.header.height}${resSuffix}`;
+    // Multi-resolution files: show the mode currently on screen.
+    this.renderer.onFrameSizeChange = (w, h) => {
+      this.resInfo.textContent = `${w}×${h}${resSuffix}`;
+    };
     this.setStatus("Loaded");
     await this.showFrame(0);
     this.renderer.resize();
