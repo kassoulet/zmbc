@@ -26,6 +26,13 @@ written by an older release may need to be re-encoded.
 
 ### Fixed
 
+- **AV1 encoding is actually parallel now.** GOPs were handed to workers
+  round-robin, but each worker accepted only 4 frames at a time, so the feed
+  stalled on one worker while the others idled (effectively one thread). A
+  worker now takes a whole GOP, within a queued-frame budget of at most 192 MiB
+  (less on devices that report little RAM), and the software (wasm) encoder
+  uses up to 6 workers, never more than one per GiB of device memory.
+
 - Multi-file AV1 uploads encoded with parallel workers could encode a later GOP
   of a smaller file at the previous file's size: every keyframe now carries its
   video mode to the worker.

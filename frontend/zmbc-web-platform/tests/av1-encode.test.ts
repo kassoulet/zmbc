@@ -19,6 +19,7 @@ import {
   AV1_QUANTIZER,
   av1CodecForSize,
   av1EncodeSupported,
+  av1PoolQueueBytes,
   av1WorkerCount,
   Av1UnsupportedError,
   encodeAv1Mkv,
@@ -287,10 +288,10 @@ describe("av1CodecForSize", () => {
 });
 
 describe("av1WorkerCount", () => {
-  const withCores = (cores: number, run: () => void) => {
+  const withCores = (cores: number, run: () => void, deviceMemory?: number) => {
     const nav = globalThis.navigator;
     Object.defineProperty(globalThis, "navigator", {
-      value: { hardwareConcurrency: cores },
+      value: { hardwareConcurrency: cores, deviceMemory },
       configurable: true,
     });
     try {
@@ -311,6 +312,38 @@ describe("av1WorkerCount", () => {
     withCores(3, () => expect(av1WorkerCount()).toBe(1));
     withCores(2, () => expect(av1WorkerCount()).toBe(1));
     withCores(1, () => expect(av1WorkerCount()).toBe(1));
+  });
+});
+
+describe("software encoder workers and memory", () => {
+  const withNav = (nav: object, run: () => void) => {
+    const prev = globalThis.navigator;
+    Object.defineProperty(globalThis, "navigator", { value: nav, configurable: true });
+    try {
+      run();
+    } finally {
+      Object.defineProperty(globalThis, "navigator", { value: prev, configurable: true });
+    }
+  };
+
+  it("lets the software encoder use more workers than a hardware one, up to 6", () => {
+    withNav({ hardwareConcurrency: 16 }, () => {
+      expect(av1WorkerCount(false)).toBe(4);
+      expect(av1WorkerCount(true)).toBe(6);
+    });
+  });
+
+  it("never runs more software workers than the device has GiB of RAM", () => {
+    withNav({ hardwareConcurrency: 16, deviceMemory: 2 }, () => expect(av1WorkerCount(true)).toBe(2));
+    withNav({ hardwareConcurrency: 16, deviceMemory: 8 }, () => expect(av1WorkerCount(true)).toBe(6));
+  });
+
+  it("budgets the queued RGBA by device memory, 192 MiB at most", () => {
+    const MIB = 1024 * 1024;
+    withNav({}, () => expect(av1PoolQueueBytes()).toBe(192 * MIB)); // not exposed (Firefox)
+    withNav({ deviceMemory: 8 }, () => expect(av1PoolQueueBytes()).toBe(192 * MIB));
+    withNav({ deviceMemory: 2 }, () => expect(av1PoolQueueBytes()).toBe(128 * MIB));
+    withNav({ deviceMemory: 0.25 }, () => expect(av1PoolQueueBytes()).toBe(64 * MIB));
   });
 });
 
@@ -737,6 +770,40 @@ describe("encodeAv1Mkv", () => {
       const keys = frames.filter((f) => f.keyFrame);
       expect(keys.map((f) => f.gopIndex)).toEqual([0, 1, 2]);
       expect(keys.map((f) => `${f.config?.width}x${f.config?.height}`)).toEqual(["320x240", "160x120", "160x120"]);
+    } finally {
+      (globalThis as any).Worker = previousWorker;
+    }
+  });
+
+  it("keeps every worker busy: the feed is not held up by one worker's window", async () => {
+    // Workers that acknowledge nothing until flushed. With a window of a few
+    // frames the feed would block on worker 0 after 4 frames and never reach
+    // GOP 1 (and this test would hang); a GOP-sized window feeds both at once.
+    FakeEncodeWorker.instances = [];
+    FakeEncodeWorker.failFrom = Number.POSITIVE_INFINITY;
+    const held = new Map<FakeEncodeWorker, any[]>();
+    const postedBeforeFlush = new Map<FakeEncodeWorker, number>();
+    class HoldingWorker extends FakeEncodeWorker {
+      postMessage(msg: any): void {
+        if (msg.type === "frame") {
+          const list = held.get(this) ?? [];
+          list.push(msg);
+          held.set(this, list);
+          return;
+        }
+        if (msg.type === "flush") {
+          for (const [worker, list] of held) postedBeforeFlush.set(worker, list.length);
+          for (const m of held.get(this) ?? []) super.postMessage(m);
+        }
+        super.postMessage(msg);
+      }
+    }
+    const previousWorker = (globalThis as any).Worker;
+    (globalThis as any).Worker = HoldingWorker;
+    try {
+      // 40 frames at 10 fps, keyframe every 20: two GOPs, one per worker.
+      await encodeAv1Mkv({ source: source(40), frameCount: 40, parallelism: 2, env: fakeEnv() });
+      expect([...postedBeforeFlush.values()].sort()).toEqual([20, 20]);
     } finally {
       (globalThis as any).Worker = previousWorker;
     }

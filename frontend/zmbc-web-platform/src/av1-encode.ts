@@ -127,14 +127,18 @@ export function av1GopCount(
  * This is called from the page's own encode worker (`encode-worker.ts`), not
  * from the page's main thread: the calling thread is already decoding the AVI
  * and encoding Opus, and the page still has to paint progress and stay
- * responsive, so two cores are spoken for before the pool starts. The cap of
- * 4 is because a hardware AV1 encoder does not scale across instances — more
- * workers only add frame copies and memory.
+ * responsive, so two cores are spoken for before the pool starts. A hardware
+ * AV1 encoder does not scale across instances (cap 4: more workers only add
+ * frame copies and memory); the software wasm encoder is one thread per
+ * worker and scales with the cores, so it gets up to 6.
  */
-export function av1WorkerCount(): number {
+export function av1WorkerCount(software = false): number {
   const cores = (globalThis as any).navigator?.hardwareConcurrency ?? 2;
-  const count = Math.max(1, Math.min(4, Math.floor(cores) - 2));
-  dbg(`[av1] hardwareConcurrency=${cores} -> ${count} encode worker(s)`);
+  let count = Math.max(1, Math.min(software ? 6 : 4, Math.floor(cores) - 2));
+  // Each software encoder keeps its own heap: never more than one per GiB of RAM.
+  const gib = Number((globalThis as any).navigator?.deviceMemory);
+  if (software && Number.isFinite(gib) && gib > 0) count = Math.min(count, Math.max(1, Math.floor(gib)));
+  dbg(`[av1] hardwareConcurrency=${cores} -> ${count} ${software ? "software " : ""}encode worker(s)`);
   return count;}
 
 
@@ -155,11 +159,28 @@ interface PooledChunk extends Av1VideoChunk {
 
 
 /**
- * Frames a worker may hold before the decoder waits for it: enough to keep
- * the encoder busy across the parent's `postMessage` turns, small enough that
- * a long capture does not accumulate RGBA frames (a 1080p frame is 8 MB).
+ * The least frames a worker may hold before the decoder waits for it: enough
+ * to keep the encoder busy across the parent's `postMessage` turns.
  */
 const FRAMES_PER_WORKER = 4;
+
+/**
+ * Raw RGBA the pool may have queued across all workers (a 1080p frame is
+ * 8 MB). Within it, a worker takes up to a whole GOP: frames arrive in order
+ * and a GOP goes to one worker, so a window of a few frames would stall the
+ * feed on that worker while the others sat idle — no parallelism at all.
+ *
+ * Kept small on purpose: a browser tab that runs out of memory is killed, and
+ * the encode already holds the decoded source, the encoders' own heaps and the
+ * coded output. 192 MiB, less where the browser says the device has little RAM
+ * (`navigator.deviceMemory`, in GiB, not exposed by Firefox): 64 MiB per GiB.
+ */
+export function av1PoolQueueBytes(): number {
+  const MIB = 1024 * 1024;
+  const gib = Number((globalThis as any).navigator?.deviceMemory);
+  if (!Number.isFinite(gib) || gib <= 0) return 192 * MIB;
+  return Math.max(64, Math.min(192, Math.floor(gib * 64))) * MIB;
+}
 
 /**
  * How long a worker gets to create and configure its encoder. A cold hardware
@@ -466,7 +487,7 @@ interface PoolSlot {
  * order (and preserves any reordering the encoder itself did).
  *
  * Frame buffers are transferred, not copied, and each worker holds at most
- * `FRAMES_PER_WORKER` of them, so a multi-hundred-megabyte capture cannot
+ * a bounded number of them (`av1PoolQueueBytes`), so a multi-hundred-megabyte capture cannot
  * pile up RGBA frames in memory.
  *
  * A worker is only trusted once it has created and configured its encoder:
@@ -586,7 +607,8 @@ class Av1WorkerPool {
 ,
   ): Promise<void> {
     const slot = this.live[gopIndex % this.live.length];
-    while (slot.inFlight >= FRAMES_PER_WORKER && !this.error && !slot.dead) {
+    const window = this.windowFor(rgba.byteLength);
+    while (slot.inFlight >= window && !this.error && !slot.dead) {
       await new Promise<void>((resolve) => slot.waiters.push(resolve));
     }
 
@@ -599,6 +621,15 @@ class Av1WorkerPool {
     );
   }
 
+
+  /** Frames per GOP; set by the driver so a worker can take a whole GOP. */
+  gopFrames = FRAMES_PER_WORKER;
+
+  /** Frames one worker may hold: a whole GOP, within the pool's byte budget. */
+  private windowFor(frameBytes: number): number {
+    const share = av1PoolQueueBytes() / Math.max(1, this.live.length) / Math.max(1, frameBytes);
+    return Math.max(FRAMES_PER_WORKER, Math.min(this.gopFrames, Math.floor(share)));
+  }
 
   /** The whole stream: GOP order, then each GOP's own emission order. */
   orderedChunks(): Av1VideoChunk[] {
@@ -891,6 +922,7 @@ export async function encodeAv1Mkv(options: EncodeAv1Options): Promise<Av1MkvRes
       options.onProgress,
       wasmAv1 ? { fpsNum, fpsDen } : undefined,
     );
+    if (pool) pool.gopFrames = keyframeEvery;
   }
 
   if (!pool && !wasmAv1) {

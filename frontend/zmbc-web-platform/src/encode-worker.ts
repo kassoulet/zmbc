@@ -163,7 +163,7 @@ async function encodeAndPostAv1(
       source,
       frameCount,
       opusBitrateKbps: data.opusBitrate,
-      parallelism: av1WorkerCount(),
+      parallelism: av1WorkerCount(data.preferWasmAv1 === true && typeof mod.Av1GopEncoder === "function"),
       wasmAv1:
         data.preferWasmAv1 && typeof mod.Av1GopEncoder === "function"
           ? {
