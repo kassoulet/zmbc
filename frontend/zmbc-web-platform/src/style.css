@@ -7,8 +7,8 @@
   --border: #c0b8ae;
   --text: #1a1a1a;
   --text-muted: #706860;
-  --accent: #d4943a;
-  --accent-hover: #e0a84c;
+  --accent: var(--accent);
+  --accent-hover: var(--accent-hover);
   --error: #cc4444;
   --backdrop: rgba(0, 0, 0, 0.55);
   --shadow-modal: rgba(0, 0, 0, 0.35);
@@ -24,8 +24,8 @@
   --border: #222222;
   --text: #cccccc;
   --text-muted: #888888;
-  --accent: #d4943a;
-  --accent-hover: #e0a84c;
+  --accent: var(--accent);
+  --accent-hover: var(--accent-hover);
   --backdrop: rgba(0, 0, 0, 0.7);
   --shadow-modal: rgba(0, 0, 0, 0.5);
 }
@@ -60,7 +60,7 @@
 }
 
 .settings-btn.active {
-  box-shadow: 0 0 0 1px rgba(212, 148, 58, 0.15);
+  box-shadow: 0 0 0 1px color-mix(in srgb, var(--accent) 15%, transparent);
 }
 
 .settings-btn-float {
@@ -144,7 +144,7 @@
 
 .settings-popup-close:hover {
   color: var(--accent);
-  background: rgba(212, 148, 58, 0.08);
+  background: color-mix(in srgb, var(--accent) 8%, transparent);
 }
 
 /* ── Menu popup sections ───────────────────────────────────────────── */
@@ -531,8 +531,8 @@ html.colour-rainbow {
   html.colour-rainbow {
     animation: none;
     /* Fall back to static gold when motion is disabled */
-    --accent: #d4943a;
-    --accent-hover: #e0a84c;
+    --accent: var(--accent);
+    --accent-hover: var(--accent-hover);
   }
 }
 
@@ -559,14 +559,14 @@ html.colour-rainbow {
 .nav-link:hover {
   color: var(--accent);
   border-color: var(--accent);
-  background: rgba(212, 148, 58, 0.05);
+  background: color-mix(in srgb, var(--accent) 5%, transparent);
 }
 
 /* Accent variant — makes the Upload link stand out */
 .nav-link-accent {
   color: var(--accent);
-  border-color: rgba(212, 148, 58, 0.3);
-  background: rgba(212, 148, 58, 0.04);
+  border-color: color-mix(in srgb, var(--accent) 30%, transparent);
+  background: color-mix(in srgb, var(--accent) 4%, transparent);
 }
 
 .nav-link-accent:hover {
@@ -680,7 +680,7 @@ html.colour-rainbow {
 .card:focus {
   transform: translateY(-2px);
   border-color: var(--accent);
-  box-shadow: 0 4px 12px rgba(212, 148, 58, 0.15);
+  box-shadow: 0 4px 12px color-mix(in srgb, var(--accent) 15%, transparent);
   outline: none;
 }
 
@@ -800,12 +800,12 @@ html.colour-rainbow {
 .drop-zone-mini:hover {
   border-color: var(--accent);
   color: var(--text);
-  background: rgba(212, 148, 58, 0.04);
+  background: color-mix(in srgb, var(--accent) 4%, transparent);
 }
 
 .drop-zone-mini.drag-active {
   border-color: var(--accent);
-  background: rgba(212, 148, 58, 0.08);
+  background: color-mix(in srgb, var(--accent) 8%, transparent);
   color: var(--accent);
 }
 
@@ -842,8 +842,8 @@ html.colour-rainbow {
 
 .browse-import-status.progress {
   color: var(--accent);
-  background: rgba(212, 148, 58, 0.06);
-  border: 1px solid rgba(212, 148, 58, 0.2);
+  background: color-mix(in srgb, var(--accent) 6%, transparent);
+  border: 1px solid color-mix(in srgb, var(--accent) 20%, transparent);
 }
 
 .browse-import-status.success {
@@ -862,7 +862,7 @@ html.colour-rainbow {
   display: inline-block;
   width: 12px;
   height: 12px;
-  border: 2px solid rgba(212, 148, 58, 0.2);
+  border: 2px solid color-mix(in srgb, var(--accent) 20%, transparent);
   border-top-color: var(--accent);
   border-radius: 50%;
   animation: importSpinner 0.6s linear infinite;
@@ -1001,7 +1001,7 @@ html.colour-rainbow {
 }
 
 .card-edit:hover {
-  background: rgba(212, 148, 58, 0.7);
+  background: color-mix(in srgb, var(--accent) 70%, transparent);
   color: #fff;
   border-color: var(--accent);
 }
@@ -1059,7 +1059,7 @@ html.colour-rainbow {
 .studio-btn-header:hover {
   color: var(--accent);
   border-color: var(--accent);
-  background: rgba(212, 148, 58, 0.05);
+  background: color-mix(in srgb, var(--accent) 5%, transparent);
 }
 
 /* ── Empty / loading / error states ──────────────────────────────────────── */
@@ -1611,15 +1611,16 @@ html.colour-rainbow {
   }
 }
 
-/* ── Fullscreen chrome (labels + controls over the video, auto-hide) ─────
-   Fullscreen targets the whole `#watch-app` (header + controls + video).
-   The header and controls float over the video as translucent overlays —
+/* ── Player chrome (labels + controls over the video, auto-hide) ─────────
+   The whole `#watch-app` (header + controls + video) is the video surface, in
+   and out of fullscreen. The header and controls float over the video — see
+   signal.css for their look. Older note:
    the absolutely-positioned rows drop out of the flex flow, so the viewport
    fills the fullscreen height — and fade out after the mouse goes idle
    (`.chrome-hidden`, toggled by the same mousemove timer as the kbd-hints). */
 
-#watch-app:fullscreen .watch-header,
-#watch-app:fullscreen .controls {
+#watch-app .watch-header,
+#watch-app .controls {
   position: absolute;
   left: 0;
   right: 0;
@@ -1629,23 +1630,23 @@ html.colour-rainbow {
   transition: opacity 0.3s ease;
 }
 
-#watch-app:fullscreen .watch-header {
+#watch-app .watch-header {
   top: 0;
 }
 
-#watch-app:fullscreen .controls {
+#watch-app .controls {
   bottom: 0;
   border-top: none;
 }
 
-#watch-app:fullscreen.chrome-hidden .watch-header,
-#watch-app:fullscreen.chrome-hidden .controls {
+#watch-app.chrome-hidden .watch-header,
+#watch-app.chrome-hidden .controls {
   opacity: 0;
   pointer-events: none;
 }
 
 /* Notes are page chrome, not playback UI: keep them out of fullscreen. */
-#watch-app:fullscreen .watch-notes {
+#watch-app .watch-notes {
   display: none;
 }
 
@@ -1721,7 +1722,7 @@ html.colour-rainbow {
 
 .filter-search-input:focus {
   border-color: var(--accent);
-  box-shadow: 0 0 0 2px rgba(212, 148, 58, 0.12);
+  box-shadow: 0 0 0 2px color-mix(in srgb, var(--accent) 12%, transparent);
 }
 
 .filter-clear-btn {
@@ -1832,7 +1833,7 @@ html.colour-rainbow {
 }
 
 .filter-option:hover {
-  background: rgba(212, 148, 58, 0.08);
+  background: color-mix(in srgb, var(--accent) 8%, transparent);
 }
 
 .filter-option span {
@@ -1861,8 +1862,8 @@ html.colour-rainbow {
   gap: 5px;
   padding: 4px 8px;
   font-size: 11px;
-  background: rgba(212, 148, 58, 0.1);
-  border: 1px solid rgba(212, 148, 58, 0.3);
+  background: color-mix(in srgb, var(--accent) 10%, transparent);
+  border: 1px solid color-mix(in srgb, var(--accent) 30%, transparent);
   border-radius: 4px;
   color: var(--accent);
   animation: fadeSlideIn 0.12s ease;
@@ -2049,8 +2050,8 @@ html.colour-rainbow {
 }
 
 .details-tab.active {
-  color: #d4943a;
-  background: rgba(212, 148, 58, 0.15);
+  color: var(--accent);
+  background: color-mix(in srgb, var(--accent) 15%, transparent);
 }
 
 .details-tab-panel {
@@ -2075,12 +2076,12 @@ html.colour-rainbow {
 }
 
 .details-platform-chip {
-  background: rgba(212, 148, 58, 0.12);
-  border: 1px solid rgba(212, 148, 58, 0.35);
+  background: color-mix(in srgb, var(--accent) 12%, transparent);
+  border: 1px solid color-mix(in srgb, var(--accent) 35%, transparent);
   border-radius: 3px;
   padding: 1px 7px;
   font-size: 10px;
-  color: #d4943a;
+  color: var(--accent);
   white-space: nowrap;
 }
 
@@ -2226,13 +2227,13 @@ html.colour-rainbow {
 
 .drop-zone:hover {
   border-color: var(--accent);
-  background: rgba(212, 148, 58, 0.04);
+  background: color-mix(in srgb, var(--accent) 4%, transparent);
 }
 
 .drop-zone.drag-active {
   border-color: var(--accent);
-  background: rgba(212, 148, 58, 0.08);
-  box-shadow: 0 0 24px rgba(212, 148, 58, 0.12);
+  background: color-mix(in srgb, var(--accent) 8%, transparent);
+  box-shadow: 0 0 24px color-mix(in srgb, var(--accent) 12%, transparent);
   transform: scale(1.01);
 }
 
@@ -2388,7 +2389,7 @@ html.colour-rainbow {
 }
 
 .settings-section:hover {
-  border-color: rgba(212, 148, 58, 0.3);
+  border-color: color-mix(in srgb, var(--accent) 30%, transparent);
 }
 
 .settings-section-header {
@@ -2494,7 +2495,7 @@ html.colour-rainbow {
 }
 
 .toggle-btn:hover {
-  background: rgba(212, 148, 58, 0.06);
+  background: color-mix(in srgb, var(--accent) 6%, transparent);
   color: var(--text);
 }
 
@@ -2594,7 +2595,7 @@ html.colour-rainbow {
 .encode-btn:hover:not(:disabled) {
   background: var(--accent-hover);
   transform: translateY(-1px);
-  box-shadow: 0 6px 20px rgba(212, 148, 58, 0.25);
+  box-shadow: 0 6px 20px color-mix(in srgb, var(--accent) 25%, transparent);
 }
 
 .encode-btn:active:not(:disabled) {
@@ -2731,7 +2732,7 @@ html.colour-rainbow {
 .download-btn:hover {
   background: var(--accent);
   color: #0a0a0a;
-  box-shadow: 0 4px 16px rgba(212, 148, 58, 0.2);
+  box-shadow: 0 4px 16px color-mix(in srgb, var(--accent) 20%, transparent);
 }
 
 .download-icon {
@@ -2789,7 +2790,7 @@ html.colour-rainbow {
 .save-to-collection-btn:hover:not(:disabled) {
   background: var(--accent);
   color: #0a0a0a;
-  box-shadow: 0 4px 16px rgba(212, 148, 58, 0.2);
+  box-shadow: 0 4px 16px color-mix(in srgb, var(--accent) 20%, transparent);
 }
 
 .save-to-collection-btn:disabled {
@@ -3294,7 +3295,7 @@ html.colour-rainbow {
 }
 
 .studio-card:hover {
-  border-color: rgba(212, 148, 58, 0.2);
+  border-color: color-mix(in srgb, var(--accent) 20%, transparent);
 }
 
 .studio-card-header {
@@ -3362,7 +3363,7 @@ html.colour-rainbow {
 
 .studio-input:focus {
   border-color: var(--accent);
-  box-shadow: 0 0 0 2px rgba(212, 148, 58, 0.12);
+  box-shadow: 0 0 0 2px color-mix(in srgb, var(--accent) 12%, transparent);
 }
 
 .studio-input::placeholder {
@@ -3392,7 +3393,7 @@ html.colour-rainbow {
 
 .studio-select:focus {
   border-color: var(--accent);
-  box-shadow: 0 0 0 2px rgba(212, 148, 58, 0.12);
+  box-shadow: 0 0 0 2px color-mix(in srgb, var(--accent) 12%, transparent);
 }
 
 .studio-row {
@@ -3432,7 +3433,7 @@ html.colour-rainbow {
 
 .studio-btn-primary:hover {
   background: var(--accent-hover);
-  box-shadow: 0 2px 8px rgba(212, 148, 58, 0.2);
+  box-shadow: 0 2px 8px color-mix(in srgb, var(--accent) 20%, transparent);
 }
 
 .studio-btn-primary:disabled {
@@ -3641,7 +3642,7 @@ html.colour-rainbow {
   border-radius: 4px;
   border: 1px solid var(--border);
   scrollbar-width: thin;
-  scrollbar-color: rgba(212, 148, 58, 0.5) transparent;
+  scrollbar-color: color-mix(in srgb, var(--accent) 50%, transparent) transparent;
 }
 
 .studio-thumb-grid-scroll::-webkit-scrollbar {
@@ -3649,7 +3650,7 @@ html.colour-rainbow {
 }
 
 .studio-thumb-grid-scroll::-webkit-scrollbar-thumb {
-  background: rgba(212, 148, 58, 0.5);
+  background: color-mix(in srgb, var(--accent) 50%, transparent);
   border-radius: 4px;
 }
 
@@ -3689,7 +3690,7 @@ html.colour-rainbow {
   left: 0;
   box-sizing: border-box;
   border: 2px solid var(--accent);
-  background: rgba(212, 148, 58, 0.12);
+  background: color-mix(in srgb, var(--accent) 12%, transparent);
   box-shadow: inset 0 0 0 1px rgba(0, 0, 0, 0.6);
   pointer-events: none;
 }
@@ -3740,7 +3741,7 @@ html.colour-rainbow {
 
 .thumbnail-option.selected {
   border-color: var(--accent);
-  box-shadow: 0 0 6px rgba(212, 148, 58, 0.3);
+  box-shadow: 0 0 6px color-mix(in srgb, var(--accent) 30%, transparent);
 }
 
 .thumbnail-img {
@@ -3837,7 +3838,7 @@ html.colour-rainbow {
 }
 
 .pouet-candidate:hover {
-  border-color: rgba(212, 148, 58, 0.3);
+  border-color: color-mix(in srgb, var(--accent) 30%, transparent);
 }
 
 .pouet-candidate-header {
@@ -3861,7 +3862,7 @@ html.colour-rainbow {
   margin-left: auto;
   font-size: 10px;
   color: var(--accent);
-  background: rgba(212, 148, 58, 0.08);
+  background: color-mix(in srgb, var(--accent) 8%, transparent);
   padding: 1px 6px;
   border-radius: 3px;
 }
@@ -4255,7 +4256,7 @@ html.colour-rainbow {
 }
 
 .featured-arrow:hover {
-  background: rgba(212, 148, 58, 0.7);
+  background: color-mix(in srgb, var(--accent) 70%, transparent);
   border-color: var(--accent);
   transform: translateY(-50%) scale(1.1);
 }
@@ -4350,13 +4351,13 @@ html.colour-rainbow {
 
 .upload-drop-zone:hover {
   border-color: var(--accent);
-  background: rgba(212, 148, 58, 0.04);
+  background: color-mix(in srgb, var(--accent) 4%, transparent);
 }
 
 .upload-drop-zone.drag-active {
   border-color: var(--accent);
-  background: rgba(212, 148, 58, 0.08);
-  box-shadow: 0 0 24px rgba(212, 148, 58, 0.12);
+  background: color-mix(in srgb, var(--accent) 8%, transparent);
+  box-shadow: 0 0 24px color-mix(in srgb, var(--accent) 12%, transparent);
   transform: scale(1.01);
 }
 
@@ -4369,7 +4370,7 @@ html.colour-rainbow {
 .upload-drop-zone.has-file {
   border-style: solid;
   border-color: var(--accent);
-  background: rgba(212, 148, 58, 0.06);
+  background: color-mix(in srgb, var(--accent) 6%, transparent);
   padding: 24px;
 }
 
@@ -4427,13 +4428,13 @@ html.colour-rainbow {
 .upload-drop-zone:hover .avi-note {
   color: var(--accent);
   opacity: 1;
-  text-shadow: 0 0 8px rgba(212, 148, 58, 0.25);
+  text-shadow: 0 0 8px color-mix(in srgb, var(--accent) 25%, transparent);
 }
 
 .upload-drop-zone.drag-active .avi-note {
   color: var(--accent);
   opacity: 1;
-  text-shadow: 0 0 12px rgba(212, 148, 58, 0.35);
+  text-shadow: 0 0 12px color-mix(in srgb, var(--accent) 35%, transparent);
 }
 
 @media (prefers-reduced-motion: reduce) {
@@ -4709,7 +4710,7 @@ html.colour-rainbow {
 
 .upload-btn-primary:hover:not(:disabled) {
   background: var(--accent-hover);
-  box-shadow: 0 2px 8px rgba(212, 148, 58, 0.2);
+  box-shadow: 0 2px 8px color-mix(in srgb, var(--accent) 20%, transparent);
 }
 
 .upload-btn-primary:disabled {
@@ -4897,7 +4898,7 @@ html.colour-rainbow {
 .upload-transcode-actions .upload-btn-primary:hover {
   background: var(--accent-hover);
   transform: translateY(-1px);
-  box-shadow: 0 4px 16px rgba(212, 148, 58, 0.25);
+  box-shadow: 0 4px 16px color-mix(in srgb, var(--accent) 25%, transparent);
 }
 
 .upload-transcode-actions .upload-btn-secondary {
@@ -4907,7 +4908,7 @@ html.colour-rainbow {
 }
 
 .upload-transcode-actions .upload-btn-secondary:hover {
-  background: rgba(212, 148, 58, 0.08);
+  background: color-mix(in srgb, var(--accent) 8%, transparent);
   transform: translateY(-1px);
 }
 
@@ -5126,7 +5127,7 @@ html.colour-rainbow {
 }
 
 .upload-avi-settings .toggle-btn:hover {
-  background: rgba(212, 148, 58, 0.06);
+  background: color-mix(in srgb, var(--accent) 6%, transparent);
   color: var(--text);
 }
 
@@ -5346,7 +5347,7 @@ html.colour-rainbow {
 
 .visibility-option:hover {
   border-color: var(--accent);
-  background: rgba(212, 148, 58, 0.04);
+  background: color-mix(in srgb, var(--accent) 4%, transparent);
 }
 
 .visibility-option input[type="radio"] {
@@ -5502,7 +5503,7 @@ html.colour-rainbow {
 }
 
 .stress-card:hover {
-  border-color: rgba(212, 148, 58, 0.3);
+  border-color: color-mix(in srgb, var(--accent) 30%, transparent);
 }
 
 .stress-card-header {
@@ -5641,7 +5642,7 @@ html.colour-rainbow {
   inset: 0;
   background: radial-gradient(
     ellipse 80% 50% at 50% 40%,
-    rgba(212, 148, 58, 0.06) 0%,
+    color-mix(in srgb, var(--accent) 6%, transparent) 0%,
     transparent 70%
   );
   pointer-events: none;
@@ -5660,7 +5661,7 @@ html.colour-rainbow {
   width: 320px;
   height: 320px;
   border-radius: 50%;
-  background: radial-gradient(circle, rgba(212, 148, 58, 0.08) 0%, transparent 70%);
+  background: radial-gradient(circle, color-mix(in srgb, var(--accent) 8%, transparent) 0%, transparent 70%);
   animation: aboutPulse 4s ease-in-out infinite;
   pointer-events: none;
 }
@@ -5789,8 +5790,8 @@ html.colour-rainbow {
 
   html.colour-rainbow {
     animation: none;
-    --accent: #d4943a;
-    --accent-hover: #e0a84c;
+    --accent: var(--accent);
+    --accent-hover: var(--accent-hover);
   }
 }
 
@@ -5826,7 +5827,7 @@ html.colour-rainbow {
 }
 
 .about-card:hover {
-  border-color: rgba(212, 148, 58, 0.2);
+  border-color: color-mix(in srgb, var(--accent) 20%, transparent);
 }
 
 .about-card-title {
@@ -5870,7 +5871,7 @@ html.colour-rainbow {
 }
 
 .about-feature:hover {
-  border-color: rgba(212, 148, 58, 0.25);
+  border-color: color-mix(in srgb, var(--accent) 25%, transparent);
   transform: translateX(4px);
 }
 
@@ -5929,7 +5930,7 @@ html.colour-rainbow {
 }
 
 .about-version-row:hover {
-  background: rgba(212, 148, 58, 0.04);
+  background: color-mix(in srgb, var(--accent) 4%, transparent);
 }
 
 .about-version-header {
@@ -5972,7 +5973,7 @@ html.colour-rainbow {
 }
 
 [data-theme="dark"] .about-version-row:hover {
-  background: rgba(212, 148, 58, 0.06);
+  background: color-mix(in srgb, var(--accent) 6%, transparent);
 }
 
 /* Responsive: stack columns vertically on narrow screens */
@@ -6012,7 +6013,7 @@ html.colour-rainbow {
 .about-btn-primary:hover {
   background: var(--accent-hover);
   transform: translateY(-2px);
-  box-shadow: 0 6px 20px rgba(212, 148, 58, 0.25);
+  box-shadow: 0 6px 20px color-mix(in srgb, var(--accent) 25%, transparent);
 }
 
 .about-btn-secondary {
@@ -6035,7 +6036,7 @@ html.colour-rainbow {
   background: var(--accent);
   color: #0a0a0a;
   transform: translateY(-2px);
-  box-shadow: 0 4px 16px rgba(212, 148, 58, 0.2);
+  box-shadow: 0 4px 16px color-mix(in srgb, var(--accent) 20%, transparent);
 }
 
 /* ── Catalog offline page ────────────────────────────────────────────
@@ -6124,7 +6125,7 @@ html.colour-rainbow {
 }
 
 .about-demo:hover {
-  border-color: rgba(212, 148, 58, 0.25);
+  border-color: color-mix(in srgb, var(--accent) 25%, transparent);
 }
 
 .about-demo-header {
@@ -6174,7 +6175,7 @@ html.colour-rainbow {
   image-rendering: pixelated;
   image-rendering: crisp-edges;
   border-radius: 2px;
-  box-shadow: 0 0 20px rgba(212, 148, 58, 0.08);
+  box-shadow: 0 0 20px color-mix(in srgb, var(--accent) 8%, transparent);
   position: relative;
   z-index: 1;
 }
@@ -6296,7 +6297,7 @@ html.colour-rainbow {
   display: inline-block;
   width: 10px;
   height: 10px;
-  border: 2px solid rgba(212, 148, 58, 0.15);
+  border: 2px solid color-mix(in srgb, var(--accent) 15%, transparent);
   border-top-color: var(--accent);
   border-radius: 50%;
   animation: demoSpinner 0.6s linear infinite;
@@ -6645,7 +6646,7 @@ html.colour-rainbow {
 
 .auth-user-card:hover {
   border-color: var(--accent);
-  background: rgba(212, 148, 58, 0.06);
+  background: color-mix(in srgb, var(--accent) 6%, transparent);
   transform: translateX(2px);
 }
 
@@ -6726,7 +6727,7 @@ html.colour-rainbow {
 
 .auth-input:focus {
   border-color: var(--accent);
-  box-shadow: 0 0 0 2px rgba(212, 148, 58, 0.12);
+  box-shadow: 0 0 0 2px color-mix(in srgb, var(--accent) 12%, transparent);
 }
 
 .auth-btn {
@@ -6753,7 +6754,7 @@ html.colour-rainbow {
 
 .auth-btn-primary:hover {
   background: var(--accent-hover);
-  box-shadow: 0 2px 8px rgba(212, 148, 58, 0.2);
+  box-shadow: 0 2px 8px color-mix(in srgb, var(--accent) 20%, transparent);
 }
 
 .auth-btn-primary:disabled {
@@ -7086,7 +7087,7 @@ html.colour-rainbow {
 }
 
 .gop-info-table tbody tr:hover {
-  background: rgba(212, 148, 58, 0.04);
+  background: color-mix(in srgb, var(--accent) 4%, transparent);
 }
 
 .gop-info-table tr.gop-info-changed {
@@ -7112,7 +7113,7 @@ html.colour-rainbow {
 }
 
 [data-theme="dark"] .gop-info-table tbody tr:hover {
-  background: rgba(212, 148, 58, 0.06);
+  background: color-mix(in srgb, var(--accent) 6%, transparent);
 }
 
 /* ════════════════════════════════════════════════════════════════════════
@@ -7319,7 +7320,7 @@ html.colour-rainbow {
 }
 
 .admin-table tbody tr:hover {
-  background: rgba(212, 148, 58, 0.04);
+  background: color-mix(in srgb, var(--accent) 4%, transparent);
 }
 
 .admin-table td:first-child,
@@ -7474,7 +7475,7 @@ html.colour-rainbow {
 
 /* Dark theme tweaks */
 [data-theme="dark"] .admin-table tbody tr:hover {
-  background: rgba(212, 148, 58, 0.06);
+  background: color-mix(in srgb, var(--accent) 6%, transparent);
 }
 
 [data-theme="dark"] .admin-btn-toggle-admin:hover {

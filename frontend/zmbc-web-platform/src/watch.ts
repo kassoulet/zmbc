@@ -6,6 +6,7 @@
  * "Stats for nerds" overlay has been absorbed into details.
  */
 
+import { attachChromeIdle } from "./chrome-idle";
 import { Decoder, HeaderInfo } from "zmbc-web-player-shared/decoder";
 import { resolveFetchPolicy } from "zmbc-web-player-shared/fetch-policy";
 import { Renderer } from "zmbc-web-player-shared/renderer";
@@ -240,6 +241,16 @@ async function resolveShortIdAndRender(container: HTMLElement, shortId: string, 
  *  on the group opens every other production from that group. Only the
  *  competition-result parts (rank, disqualified / n/a / not shown) carry
  *  no href. */
+/** The Signal accent as an `rgba()` string for canvas drawing, which cannot
+ *  resolve CSS variables. */
+function accentRgba(alpha: number): string {
+  const hex = getComputedStyle(document.documentElement).getPropertyValue("--signal-accent").trim();
+  const m = /^#([0-9a-f]{6})$/i.exec(hex);
+  if (!m) return `rgba(95, 139, 255, ${alpha})`;
+  const v = parseInt(m[1], 16);
+  return `rgba(${(v >> 16) & 255}, ${(v >> 8) & 255}, ${v & 255}, ${alpha})`;
+}
+
 export interface SubtitleTag {
   text: string;
   /** Browse URL carrying this tag's filter (#/browse?key=value). */
@@ -578,6 +589,8 @@ class WatchApp {
   private _hintsShow: (() => void) | null = null;
   /** Cancels the kbd-hints idle timer (called from `destroy`). */
   private _hintsIdleTimer: (() => void) | null = null;
+  /** Detaches the chrome idle-fade listeners (called from `destroy`). */
+  private _chromeIdleDetach: (() => void) | null = null;
 
   /** Bound handlers so `destroy()` can detach the window/document listeners. */
   private readonly _onResize = (): void => this.renderer.resize();
@@ -1047,13 +1060,13 @@ class WatchApp {
     let hintsIdleTimer: ReturnType<typeof setTimeout> | null = null;
     const showHints = (): void => {
       hints.classList.remove("hidden");
-      appRoot.classList.remove("chrome-hidden");
       if (hintsIdleTimer !== null) clearTimeout(hintsIdleTimer);
       hintsIdleTimer = setTimeout(() => {
         hints.classList.add("hidden");
-        appRoot.classList.add("chrome-hidden");
       }, 2500);
     };
+    // The header + transport float over the video and fade while it plays.
+    this._chromeIdleDetach = attachChromeIdle(appRoot, () => this.playing);
     showHints();
     document.addEventListener("mousemove", showHints);
     document.addEventListener("fullscreenchange", this._onFullscreenChange);
@@ -1381,7 +1394,7 @@ class WatchApp {
     if (totalBlocks <= 0) return;
 
     // Draw a thin accent bar for each cached GOP block.
-    ctx.fillStyle = "rgba(212, 148, 58, 0.6)";
+    ctx.fillStyle = accentRgba(0.6);
     for (const r of ranges) {
       const x = (r.blockIndex / totalBlocks) * w;
       const bw = Math.max(2, w / totalBlocks);
@@ -1390,7 +1403,7 @@ class WatchApp {
 
     // Highlight the currently-active GOP block.
     const curBlock = this.decoder.currentGopBlock;
-    ctx.fillStyle = "rgba(212, 148, 58, 0.9)";
+    ctx.fillStyle = accentRgba(0.9);
     const cx = (curBlock / totalBlocks) * w;
     const cbw2 = Math.max(2, w / totalBlocks);
     ctx.fillRect(Math.round(cx), 0, Math.round(cbw2), h);
@@ -1493,7 +1506,7 @@ class WatchApp {
       if (i === 0) ctx.moveTo(x, y);
       else ctx.lineTo(x, y);
     }
-    ctx.strokeStyle = "rgba(212, 148, 58, 0.9)";
+    ctx.strokeStyle = accentRgba(0.9);
     ctx.lineWidth = 1.5;
     ctx.stroke();
 
@@ -1516,7 +1529,7 @@ class WatchApp {
     ctx.fillStyle = "rgba(255,255,255,0.7)";
     ctx.fillText("BW (KB/s)", marginLeft + 114, legendY + 6);
     // Decode (orange line)
-    ctx.strokeStyle = "rgba(212, 148, 58, 0.9)";
+    ctx.strokeStyle = accentRgba(0.9);
     ctx.beginPath();
     ctx.moveTo(marginLeft + 185, legendY + 4);
     ctx.lineTo(marginLeft + 205, legendY + 4);
@@ -1535,7 +1548,7 @@ class WatchApp {
     ctx.fillStyle = "rgba(110, 190, 240, 0.8)";
     ctx.fillText(`${maxBW.toFixed(0)}K`, marginLeft - 2, marginTop + plotH * 0.5 + 3);
     // Decode max
-    ctx.fillStyle = "rgba(212, 148, 58, 0.8)";
+    ctx.fillStyle = accentRgba(0.8);
     ctx.fillText(`${maxDecode.toFixed(0)}ms`, marginLeft - 2, marginTop + plotH - 2);
 
     // \u2500\u2500 Current values (latest sample) \u2500\u2500
@@ -1546,7 +1559,7 @@ class WatchApp {
     ctx.fillText(`Cache: ${latest[0]}`, marginLeft + 2, marginTop + plotH + 12);
     ctx.fillStyle = "rgba(110, 190, 240, 0.9)";
     ctx.fillText(`BW: ${latest[1].toFixed(0)} KB/s`, marginLeft + 90, marginTop + plotH + 12);
-    ctx.fillStyle = "rgba(212, 148, 58, 0.9)";
+    ctx.fillStyle = accentRgba(0.9);
     ctx.fillText(`Decode: ${latest[2].toFixed(1)} ms`, marginLeft + 190, marginTop + plotH + 12);
 
     // \u2500\u2500 Time axis label \u2500\u2500
@@ -1641,6 +1654,7 @@ class WatchApp {
     this.display = null;
     if (this._hintsShow) document.removeEventListener("mousemove", this._hintsShow);
     if (this._hintsIdleTimer) this._hintsIdleTimer();
+    this._chromeIdleDetach?.();
     if (this._perfPlotTimer !== null) {
       clearInterval(this._perfPlotTimer);
       this._perfPlotTimer = null;

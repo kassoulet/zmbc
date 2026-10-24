@@ -3,6 +3,7 @@ import "./simple-player.css";
  * ZMBC web player — state machine tying the decoder, renderer, and UI.
  */
 
+import { attachChromeIdle } from "./chrome-idle";
 import { setupDropZone } from "zmbc-web-player-shared/dom-helpers";
 import { Decoder, HeaderInfo } from "zmbc-web-player-shared/decoder";
 import { Renderer } from "zmbc-web-player-shared/renderer";
@@ -39,6 +40,8 @@ export class Player {
   private renderer: Renderer;
   private header: HeaderInfo | null = null;
 
+  /** Detaches the chrome idle-fade listeners (called from `destroy`). */
+  private _chromeIdleDetach: (() => void) | null = null;
   /** Bound resize handler so `destroy()` can detach it. */
   private readonly _onResize = (): void => this.renderer.resize();
   /** Losing window focus must not be an implicit pause command. If the
@@ -195,6 +198,8 @@ export class Player {
     this.decoder = new Decoder(decodeWorker, fetchPolicy);
     this.timeline = new AudioTimeline(this._audioHost());
     const player = this;
+    const appRoot = document.getElementById("app");
+    if (appRoot) this._chromeIdleDetach = attachChromeIdle(appRoot, () => player.playing);
     this._perfConsole = new PerfConsole(
       () => player._perfSnapshot(),
       perfConsoleEnabled(typeof location === "undefined" ? null : new URLSearchParams(location.search)),
@@ -1053,6 +1058,7 @@ export class Player {
     document.removeEventListener("visibilitychange", this._onVisibilityChange);
     document.removeEventListener("fullscreenchange", this._onFullscreenChange);
     this.display.destroy();
+    this._chromeIdleDetach?.();
     if (this._audioTraceCleanup) {
       this._audioTraceCleanup();
       this._audioTraceCleanup = null;

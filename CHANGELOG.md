@@ -13,6 +13,14 @@ written by an older release may need to be re-encoded.
 
 ### Added
 
+- **New look, bigger picture ("Signal").** The watch page and the players now
+  use the whole window for the video: back, title, scrubber (with its
+  thumbnail preview), transport, volume, scale, aspect and CRT float over the
+  picture and fade after 2.5 s idle while playing (they stay up when paused).
+  Notes float with them; the GOP strip is replaced by the scrubber preview.
+  The site gets one neutral ground with a single blue accent, Space Grotesk
+  and JetBrains Mono, in light and dark.
+
 - Every accepted upload is catalogued, including an AV1 `.mkv` with no
   thumbgrid (it gets a plain card): what you upload, you can find in browse and
   watch.

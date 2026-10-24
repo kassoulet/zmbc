@@ -1,4 +1,5 @@
 import "./simple-player.css";
+import { attachChromeIdle } from "./chrome-idle";
 import "./av1-player.css";
 /**
  * `/player?url=…` for an **AV1 + Opus Matroska rendition** — the browser side
@@ -476,6 +477,7 @@ export function renderAv1Player(container: HTMLElement, url: string): Av1View {
   const onResize = (): void => renderer.resize();
   window.addEventListener("resize", onResize);
 
+  const detachChromeIdle = attachChromeIdle(container, () => player.isPlaying);
   let cleanedUp = false;
   const view: Av1View = {
     cleanup(): void {
@@ -484,6 +486,7 @@ export function renderAv1Player(container: HTMLElement, url: string): Av1View {
       destroyed = true;
       window.removeEventListener("resize", onResize);
       document.removeEventListener("keydown", onDetailsKeydown);
+      detachChromeIdle();
       player.destroy();
       display.destroy();
       video.pause();

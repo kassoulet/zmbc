@@ -1,0 +1,529 @@
+/* ── Signal ──────────────────────────────────────────────────────────────
+   The site's visual identity: one neutral ground, one blue, Space Grotesk for
+   words and JetBrains Mono for numbers. Loaded after style.css, so it wins at
+   equal specificity.
+
+   The video is the page. On the watch page and both standalone players the
+   picture fills the window and everything else — back, title, transport,
+   scrubber — floats over it, fading after a moment of idle while playing
+   (chrome-idle.ts adds `.chrome-hidden`). */
+
+:root {
+  --bg: #f2f2ee;
+  --bg-elevated: #e8e8e2;
+  --bg-card: #ffffff;
+  --border: #cfcfc8;
+  --text: #08090b;
+  --text-muted: #55575c;
+  --accent: #2f5bff;
+  --accent-hover: #1f47e0;
+  --font-sans: 'Space Grotesk', system-ui, -apple-system, 'Segoe UI', sans-serif;
+  --font-mono: 'JetBrains Mono', ui-monospace, 'SFMono-Regular', Menlo, monospace;
+  --font-pixel: 'Space Grotesk', system-ui, sans-serif;
+  /* The chrome that floats over video is always dark, in either theme. */
+  --signal-ink: #f2f2ee;
+  --signal-ink-dim: rgba(242, 242, 238, 0.72);
+  --signal-line: rgba(242, 242, 238, 0.35);
+  --signal-glass: rgba(8, 9, 11, 0.55);
+  --signal-accent: #5f8bff;
+}
+
+[data-theme="dark"] {
+  --bg: #08090b;
+  --bg-elevated: #0f1114;
+  --bg-card: #15171b;
+  --border: #272a30;
+  --text: #f2f2ee;
+  --text-muted: #9a9ca3;
+  --accent: #5f8bff;
+  --accent-hover: #86a6ff;
+}
+
+body {
+  font-family: var(--font-sans);
+  font-size: 15px;
+}
+
+button,
+input,
+select,
+textarea {
+  font-family: inherit;
+}
+
+/* The 3D pixel wordmark gives way to a plain one. */
+.logo-3d,
+.logo-3d:hover,
+.watch-header .logo-3d:hover,
+.studio-header .logo-3d:hover {
+  font-family: var(--font-sans);
+  font-weight: 700;
+  letter-spacing: -0.02em;
+  color: var(--text);
+  text-shadow: none;
+  animation: none;
+}
+
+/* ── Watch page: the window is the video ────────────────────────────────── */
+
+#watch-app {
+  position: relative;
+  height: 100vh;
+  background: #000;
+  color: var(--signal-ink);
+  --text: var(--signal-ink);
+  --text-muted: var(--signal-ink-dim);
+  --accent: var(--signal-accent);
+  --bg-card: var(--signal-glass);
+  --bg-elevated: #0f1114;
+  --border: var(--signal-line);
+}
+
+#watch-app .watch-header,
+#watch-app .controls {
+  position: absolute;
+  left: 0;
+  right: 0;
+  z-index: 10;
+  border: 0;
+  /* The gradient strips must not swallow clicks meant for the picture. */
+  pointer-events: none;
+  transition: opacity 0.3s ease;
+}
+
+#watch-app .watch-header > *,
+#watch-app .controls > * {
+  pointer-events: auto;
+}
+
+#watch-app .watch-header {
+  top: 0;
+  align-items: center;
+  gap: 16px;
+  padding: 24px 32px 64px;
+  background: linear-gradient(180deg, rgba(8, 9, 11, 0.72), rgba(8, 9, 11, 0));
+}
+
+#watch-app .controls {
+  bottom: 0;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px 20px;
+  padding: 72px 32px 28px;
+  background: linear-gradient(0deg, rgba(8, 9, 11, 0.85), rgba(8, 9, 11, 0));
+}
+
+#watch-app.chrome-hidden .watch-header,
+#watch-app.chrome-hidden .controls {
+  opacity: 0;
+}
+
+#watch-app.chrome-hidden .watch-header > *,
+#watch-app.chrome-hidden .controls > * {
+  pointer-events: none;
+}
+
+#watch-app.chrome-hidden .viewport canvas {
+  cursor: none;
+}
+
+/* The wordmark lives on browse; here the title is the only label. */
+#watch-app .watch-header .logo-3d {
+  display: none;
+}
+
+#watch-app .back-btn,
+#watch-app .studio-btn-header,
+#watch-app .pouet-link-header {
+  width: 44px;
+  height: 44px;
+  padding: 0;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  background: var(--signal-glass);
+  color: var(--signal-ink);
+  border: 1px solid var(--signal-line);
+  border-radius: 50%;
+  text-decoration: none;
+}
+
+#watch-app .back-btn:hover,
+#watch-app .studio-btn-header:hover,
+#watch-app .pouet-link-header:hover {
+  border-color: var(--signal-accent);
+  color: var(--signal-accent);
+}
+
+#watch-app #watch-title {
+  font-size: 22px;
+  font-weight: 700;
+  letter-spacing: -0.01em;
+  color: var(--signal-ink);
+  max-width: 46vw;
+}
+
+#watch-app .watch-tag {
+  font-family: var(--font-mono);
+  font-size: 11px;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+  color: var(--signal-ink-dim);
+  background: var(--signal-glass);
+  border-color: var(--signal-line);
+  border-radius: 12px;
+}
+
+#watch-app .watch-tag-link {
+  color: var(--signal-ink);
+}
+
+#watch-app .watch-tag-link:hover {
+  background: var(--signal-accent);
+  color: #08090b;
+  border-color: var(--signal-accent);
+}
+
+/* Scrubber: its own full-width row above the buttons. */
+#watch-app .scrubber-wrapper {
+  order: -1;
+  flex: 0 0 100%;
+}
+
+#watch-app .scrubber {
+  height: 22px;
+  accent-color: var(--signal-accent);
+}
+
+#watch-app .scrubber-preview {
+  border: 1px solid var(--signal-line);
+  border-radius: 6px;
+  box-shadow: 0 0 0 1px rgba(8, 9, 11, 0.6), 0 8px 24px rgba(0, 0, 0, 0.5);
+}
+
+#watch-app .scrubber-preview-label {
+  font-family: var(--font-mono);
+  font-size: 12px;
+  background: var(--signal-accent);
+  color: #08090b;
+  font-weight: 700;
+}
+
+/* Transport. */
+#watch-app #play {
+  height: 48px;
+  min-width: 48px;
+  padding: 0 20px;
+  border: 0;
+  border-radius: 24px;
+  background: var(--signal-ink);
+  color: #08090b;
+  font-size: 14px;
+  font-weight: 700;
+}
+
+#watch-app #play:hover {
+  background: #ffffff;
+}
+
+#watch-app .frame-info {
+  font-family: var(--font-mono);
+  font-size: 22px;
+  font-weight: 500;
+  letter-spacing: -0.02em;
+  color: var(--signal-ink);
+  min-width: 0;
+  text-align: left;
+}
+
+#watch-app .volume-label {
+  color: var(--signal-ink);
+}
+
+#watch-app .volume-slider {
+  width: 84px;
+  accent-color: var(--signal-ink);
+}
+
+/* Push the display options to the right edge. */
+#watch-app .volume-slider + * {
+  margin-left: auto;
+}
+
+#watch-app .control-btn,
+#watch-app .control-select {
+  height: 40px;
+  padding: 0 14px;
+  background: var(--signal-glass);
+  color: var(--signal-ink);
+  border: 1px solid var(--signal-line);
+  border-radius: 20px;
+  font-family: var(--font-mono);
+  font-size: 12px;
+  letter-spacing: 0.04em;
+}
+
+#watch-app .control-btn:hover,
+#watch-app .control-select:hover {
+  background: var(--signal-glass);
+  border-color: var(--signal-accent);
+}
+
+#watch-app .control-select option {
+  background: #15171b;
+  color: var(--signal-ink);
+}
+
+#watch-app .crt-panel {
+  background: #0f1114;
+  border-color: var(--signal-line);
+  color: var(--signal-ink);
+}
+
+/* Notes float with the chrome, bottom-left above the transport. */
+#watch-app .watch-notes {
+  display: block;
+  position: absolute;
+  left: 32px;
+  bottom: 150px;
+  z-index: 9;
+  max-width: min(520px, calc(100% - 64px));
+  max-height: 30vh;
+  padding: 12px 16px;
+  background: rgba(8, 9, 11, 0.72);
+  border: 1px solid var(--signal-line);
+  border-radius: 8px;
+  color: var(--signal-ink);
+  transition: opacity 0.3s ease;
+}
+
+#watch-app .watch-notes[hidden] {
+  display: none;
+}
+
+#watch-app.chrome-hidden .watch-notes {
+  opacity: 0;
+  pointer-events: none;
+}
+
+/* The GOP strip is replaced by the scrubber's thumbnail preview. */
+#watch-app .watch-thumb-grid {
+  display: none !important;
+}
+
+#watch-app .kbd-hints {
+  bottom: auto;
+  top: 84px;
+  background: var(--signal-glass);
+  border-color: var(--signal-line);
+  border-radius: 12px;
+  font-family: var(--font-mono);
+}
+
+/* ── Standalone players (#/player, AV1): same idea, ID-based markup ──────── */
+
+#app.simple-player {
+  position: relative;
+  height: 100vh;
+  background: #000;
+}
+
+#app.simple-player #controls {
+  position: absolute;
+  left: 0;
+  right: 0;
+  bottom: 0;
+  z-index: 10;
+  width: auto;
+  padding: 72px 32px 24px;
+  background: linear-gradient(0deg, rgba(8, 9, 11, 0.85), rgba(8, 9, 11, 0));
+  border: 0;
+  color: var(--signal-ink);
+  pointer-events: none;
+  transition: opacity 0.3s ease;
+  --text: var(--signal-ink);
+  --text-muted: var(--signal-ink-dim);
+  --accent: var(--signal-accent);
+  --bg-card: var(--signal-glass);
+  --bg-elevated: #0f1114;
+  --border: var(--signal-line);
+}
+
+#app.simple-player #controls > * {
+  pointer-events: auto;
+}
+
+#app.simple-player.chrome-hidden #controls {
+  opacity: 0;
+}
+
+#app.simple-player.chrome-hidden #controls > * {
+  pointer-events: none;
+}
+
+#app.simple-player.chrome-hidden #viewport {
+  cursor: none;
+}
+
+#app.simple-player #control-bar {
+  align-items: center;
+  gap: 8px 20px;
+  margin-bottom: 4px;
+}
+
+#app.simple-player #scrubber {
+  order: -1;
+  flex: 0 0 100%;
+  height: 22px;
+  accent-color: var(--signal-accent);
+}
+
+#app.simple-player #controls button,
+#app.simple-player #controls select {
+  height: 40px;
+  padding: 0 14px;
+  background: var(--signal-glass);
+  color: var(--signal-ink);
+  border: 1px solid var(--signal-line);
+  border-radius: 20px;
+  font-family: var(--font-mono);
+  font-size: 12px;
+  letter-spacing: 0.04em;
+}
+
+#app.simple-player #controls button:hover {
+  background: var(--signal-glass);
+  border-color: var(--signal-accent);
+}
+
+#app.simple-player #controls #btn-play {
+  height: 48px;
+  padding: 0 20px;
+  border: 0;
+  border-radius: 24px;
+  background: var(--signal-ink);
+  color: #08090b;
+  font-size: 14px;
+  font-weight: 700;
+}
+
+#app.simple-player #frame-info {
+  font-family: var(--font-mono);
+  font-size: 22px;
+  font-weight: 500;
+  letter-spacing: -0.02em;
+  color: var(--signal-ink);
+}
+
+#app.simple-player #res-info,
+#app.simple-player #status-text,
+#app.simple-player .scale-method-label,
+#app.simple-player .crt-label {
+  font-family: var(--font-mono);
+  font-size: 12px;
+  color: var(--signal-ink-dim);
+}
+
+#app.simple-player .scale-method {
+  background: none;
+  border: 0;
+  padding: 0;
+}
+
+#app.simple-player #status {
+  margin: 0;
+}
+
+@media (max-width: 640px) {
+  #watch-app .watch-header {
+    padding: 16px 16px 48px;
+  }
+
+  #watch-app .controls,
+  #app.simple-player #controls {
+    padding: 56px 16px 16px;
+  }
+
+  #watch-app #watch-title {
+    font-size: 18px;
+  }
+
+  #watch-app .frame-info,
+  #app.simple-player #frame-info {
+    font-size: 18px;
+  }
+}
+
+/* The tool page's load row and playlist: glass, not a bottom band. */
+#app.simple-player #load-section {
+  gap: 10px;
+  margin-top: 8px;
+}
+
+#app.simple-player #file-label,
+#app.simple-player #url-input {
+  height: 40px;
+  box-sizing: border-box;
+  display: inline-flex;
+  align-items: center;
+  padding: 0 14px;
+  background: var(--signal-glass);
+  color: var(--signal-ink);
+  border: 1px solid var(--signal-line);
+  border-radius: 20px;
+  font-family: var(--font-mono);
+  font-size: 12px;
+}
+
+#app.simple-player #url-input::placeholder {
+  color: var(--signal-ink-dim);
+}
+
+#app.simple-player #playlist {
+  position: absolute;
+  top: 24px;
+  right: 32px;
+  z-index: 10;
+  width: min(320px, calc(100% - 64px));
+  max-height: 40vh;
+  background: rgba(8, 9, 11, 0.72);
+  border: 1px solid var(--signal-line);
+  border-radius: 8px;
+  overflow: hidden;
+  color: var(--signal-ink);
+  transition: opacity 0.3s ease;
+  --text: var(--signal-ink);
+  --text-muted: var(--signal-ink-dim);
+  --accent: var(--signal-accent);
+  --bg-card: transparent;
+  --bg-elevated: transparent;
+  --border: var(--signal-line);
+}
+
+/* No tracks: no panel. */
+#app.simple-player #playlist:not(:has(.playlist-item)) {
+  display: none;
+}
+
+#app.simple-player.chrome-hidden #playlist {
+  opacity: 0;
+  pointer-events: none;
+}
+
+#app.simple-player #playlist-header {
+  border-color: var(--signal-line);
+  font-family: var(--font-mono);
+}
+
+#app.simple-player .playlist-item {
+  border-color: rgba(242, 242, 238, 0.12);
+}
+
+#app.simple-player .playlist-item:hover {
+  background: rgba(242, 242, 238, 0.08);
+}
+
+#app.simple-player .playlist-item.active {
+  background: color-mix(in srgb, var(--signal-accent) 22%, transparent);
+  color: var(--signal-ink);
+}

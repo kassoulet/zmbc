@@ -8,6 +8,7 @@
  */
 
 import "./style.css";
+import "./signal.css";
 import { router, navigate, beginNavigation } from "./router";
 import { loadEntryById } from "./manifest";
 import { renderBrowse, type BrowseUrlFilters } from "./browse";
