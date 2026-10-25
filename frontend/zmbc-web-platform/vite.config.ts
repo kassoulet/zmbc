@@ -361,6 +361,45 @@ function guardMediaBaseUrl(): Plugin {
   };
 }
 
+// ── Hostnames and proxy rules, shared by `serve` and `preview` ─────────
+//
+// `vite preview` serves the BUILT bundle, which is how the local stack runs
+// the app (up.sh): nothing is watched, so the page only changes when the
+// launcher restarts. The built page needs exactly the same origins as the dev
+// server — `/api` proxied to the local Worker (same-origin, so the session
+// cookie stays first-party) and the media bucket paths — otherwise uploads
+// and playback would work in `npm run dev` and 404 under up.sh.
+const ALLOWED_HOSTS = (process.env.ZMBC_DEV_ALLOWED_HOSTS ?? "")
+  .split(",")
+  .map((h) => h.trim())
+  .filter(Boolean);
+
+const LOCAL_PROXY = {
+  // The Worker API is same-origin. up.sh exports the target; a standalone
+  // `npm run dev` talks to wrangler's default port. Keeping the API on the
+  // page's origin makes the session cookie first-party (SameSite=Strict)
+  // whichever host alias the page was opened through.
+  "/api": {
+    target: process.env.ZMBC_API_PROXY_TARGET || "http://localhost:8787",
+    changeOrigin: true,
+  },
+  // Media (.zmbc, .mkv, thumbnails) is served by the object store the dev
+  // stack runs (RustFS) — the same bucket uploads land in, as in
+  // production where it comes from R2. Path-style, like the /data rule
+  // below: the bucket name goes in front of the object key. The prefix is
+  // configurable via OBJECT_KEY_PREFIX (default "lowres-stream/").
+  [`/${OBJECT_KEY_PREFIX.replace(/\/$/, "")}`]: {
+    target: process.env.ZMBC_MEDIA_PROXY_TARGET || "http://localhost:9000",
+    changeOrigin: true,
+    rewrite: (path: string) => `/${MEDIA_BUCKET}${path}`,
+  },
+  "/data": {
+    target: "http://localhost:9000",
+    changeOrigin: true,
+    rewrite: (path: string) => path.replace(/^\/data/, `/${MEDIA_BUCKET}/data`),
+  },
+};
+
 export default defineConfig({
   define: {
     "import.meta.env.VITE_SITE_TITLE":
@@ -445,41 +484,21 @@ export default defineConfig({
     // Hostnames the dev server answers to, beyond localhost and any IP
     // address (Vite always allows those). Set this to reach the stack by a
     // LAN/mDNS name; comma-separated. Example: ZMBC_DEV_ALLOWED_HOSTS=zen.local
-    allowedHosts: (process.env.ZMBC_DEV_ALLOWED_HOSTS ?? "")
-      .split(",")
-      .map((h) => h.trim())
-      .filter(Boolean),
+    allowedHosts: ALLOWED_HOSTS,
     // Use polling instead of native file watching to avoid ENOSPC
     // (inotify watcher limit) on systems with many watched files.
     watch: {
       usePolling: true,
       interval: 1000,
     },
-    proxy: {
-      // The Worker API is same-origin in dev. up.sh exports the target; a
-      // standalone `npm run dev` talks to wrangler's default port. Keeping
-      // the API on the page's origin makes the session cookie first-party
-      // (SameSite=Strict) whichever host alias the page was opened through.
-      "/api": {
-        target: process.env.ZMBC_API_PROXY_TARGET || "http://localhost:8787",
-        changeOrigin: true,
-      },
-      // Media (.zmbc, .mkv, thumbnails) is served by the object store the dev
-      // stack runs (RustFS) — the same bucket uploads land in, as in
-      // production where it comes from R2. Path-style, like the /data rule
-      // below: the bucket name goes in front of the object key. The prefix is
-      // configurable via OBJECT_KEY_PREFIX (default "lowres-stream/").
-      [`/${OBJECT_KEY_PREFIX.replace(/\/$/, "")}`]: {
-        target: process.env.ZMBC_MEDIA_PROXY_TARGET || "http://localhost:9000",
-        changeOrigin: true,
-        rewrite: (path) => `/${MEDIA_BUCKET}${path}`,
-      },
-      "/data": {
-        target: "http://localhost:9000",
-        changeOrigin: true,
-        rewrite: (path) => path.replace(/^\/data/, `/${MEDIA_BUCKET}/data`),
-      },
-    },
+    proxy: LOCAL_PROXY,
+  },
+  preview: {
+    // The built app, as the local stack serves it: no watcher, no HMR, and the
+    // same origins the dev server proxies so /api and the media bucket keep
+    // working.
+    allowedHosts: ALLOWED_HOSTS,
+    proxy: LOCAL_PROXY,
   },
   resolve: {
     alias: {
