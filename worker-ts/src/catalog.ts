@@ -16,6 +16,7 @@
 // - (visibility is not a parameter: public only; unlisted only with `key`)
 
 import { Env, jsonResponse, getClientIP, checkCatalogRateLimit } from './utils';
+import { isAdminSession } from './auth';
 
 const DEFAULT_LIMIT = 50;
 const MAX_LIMIT = 200;
@@ -101,8 +102,10 @@ function parseOptionalNumber(s: string | null): number | undefined {
 }
 
 /** Edge cache for the public catalog: the response never depends
- *  on the caller (no Authorization, no cookies are read), so a hit costs no
- *  D1 read and no rate-limit token. Edits show up within CACHE_SECS at the
+ *  on the caller — the body is the same for everyone, and a hit costs no D1
+ *  read and no rate-limit token. The one caller-dependent decision is the
+ *  admin exemption from that limiter, which is why it is checked after the
+ *  cache lookup and never changes the cached bytes. Edits show up within CACHE_SECS at the
  *  edge plus CACHE_SECS in the browser. Absent outside the Workers runtime. */
 const CACHE_SECS = 30;
 const CACHE_CONTROL = `public, max-age=${CACHE_SECS}, stale-while-revalidate=${CACHE_SECS}`;
@@ -149,7 +152,12 @@ export async function getCatalog(req: Request, env: Env): Promise<Response> {
   if (hit) return conditional(req, hit.headers.get('ETag'), new Response(hit.body, hit));
 
   const clientIP = getClientIP(req);
-  if (!await checkCatalogRateLimit(clientIP, env)) {
+  // An admin session is exempt (auth.ts `isAdminSession`): the operator must
+  // not be throttled while working. Checked first so an admin spends no
+  // counter, and only after the cache lookup above, so the extra session
+  // read happens on a miss — where this limiter already runs — and never on
+  // the anonymous traffic that has no token to look up.
+  if (!await isAdminSession(env, req) && !await checkCatalogRateLimit(clientIP, env)) {
     return jsonResponse(429, { error: 'rate limit exceeded', retry_after: 60 });
   }
 

@@ -5,7 +5,7 @@
 
 import { Env, jsonResponse, checkLoginRateLimit, checkRegisterRateLimit, recordLoginFailure, getClientIP, randomHex } from './utils';
 import { readJsonObject } from './metadata';
-import { hashPassword, verifyPassword, needsRehash, generateJWT, authenticate, verifyCSRF, sessionCookie, PBKDF2_ITERATIONS } from './auth';
+import { hashPassword, verifyPassword, needsRehash, generateJWT, authenticate, verifyCSRF, sessionCookie, isAdminSession, PBKDF2_ITERATIONS } from './auth';
 
 const MIN_PASSWORD_LENGTH = 8;
 /** RFC 5321 path limit. */
@@ -141,7 +141,9 @@ export async function register(req: Request, env: Env): Promise<Response> {
   // Throttle per network (each account multiplies the upload quotas, and
   // each attempt costs a PBKDF2) — after the captcha, so bots that fail it
   // never write to D1.
-  if (!await checkRegisterRateLimit(getClientIP(req), env)) {
+  // An admin session is exempt (auth.ts `isAdminSession`); an anonymous
+  // visitor, the caller this brake exists for, is still throttled.
+  if (!await isAdminSession(env, req) && !await checkRegisterRateLimit(getClientIP(req), env)) {
     return jsonResponse(429, { error: 'Too many registrations. Try again later.' });
   }
 

@@ -158,7 +158,9 @@ export async function presignUpload(req: Request, env: Env): Promise<Response> {
   //        the encode or the PUT; that probe only reads these counters.
   //        Presign runs before the file body is sent, so even a burst
   //        refusal lands before the transfer, not at upload-complete.
-  if (!await checkUploadRateLimit(userId, env)) {
+  //        An admin (`payload.isAdmin`, read from D1 by `authenticate`) is
+  //        exempt — the quotas exist to bound ordinary accounts.
+  if (!await checkUploadRateLimit(userId, env, payload.isAdmin)) {
     return jsonResponse(429, { error: 'rate limit exceeded', retry_after: 3600 });
   }
 

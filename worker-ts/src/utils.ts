@@ -22,17 +22,6 @@ export interface Env {
   LOGIN_LIMITER?: EdgeLimiter;
   UPLOAD_LIMITER?: EdgeLimiter;
   REGISTER_LIMITER?: EdgeLimiter;
-  /** Edge rate-limit bypass for trusted admins. When set, every
-   *  `*RateLimit` helper in this module returns true for admin callers
-   *  without touching the binding/D1. Configuration (which actor IDs
-   *  count as admin) is global on Env so the bypass is uniform across
-   *  all policies; naming the binding makes the bypass visible in
-   *  wrangler inspect output and keeps it on the same deploy-time
-   *  contract as the per-policy bindings above. Unset = no bypass. */
-  ADMIN_RATE_LIMIT?: EdgeLimiter;
-  /** Test-only: actor ID the ADMIN_RATE_LIMIT bypass in utils.ts treats
-   *  as admin. Present only in tests that exercise the bypass path. */
-  __adminBypassActorId?: string;
   DEV_ORIGIN: string;
   /** Set to "development" to allow localhost origins. */
   ENVIRONMENT?: string;
@@ -77,25 +66,16 @@ export function getClientIP(req: Request): string {
 }
 
 /**
- * Admin rate-limit bypass. The binding name is fixed on Env so this check
- * is uniform across every `*RateLimit` helper below — admin actors pay no
- * edge counter and no D1 write on any policy. The binding itself is never
- * called in the bypass path, so setting it without populating the admin
- * actor set would silently disable rate limiting for everyone; the config
- * contract therefore requires both to agree (see the deploy-time note).
+ * Admin exemption from the per-user limits.
+ *
+ * The flag is the one `authenticate()` reads from `users.admin` on this very
+ * request — never the JWT's `admin` claim, which a demoted admin would still
+ * carry — so a moderator can upload without meeting a quota and loses the
+ * exemption the moment the role does. Only the identity-keyed limits can be
+ * exempted this way; the anonymous ones (catalog, login, register) have no
+ * authenticated caller to check, and deliberately keep applying to everyone
+ * (see their comments).
  */
-async function adminBypass(env: Env): Promise<boolean> {
-  const binding = env.ADMIN_RATE_LIMIT;
-  if (!binding || typeof binding.limit !== 'function') return false;
-  const actor = env.__adminBypassActorId;
-  if (!actor) return false;
-  try {
-    const res = await binding.limit({ key: `admin:${actor}` });
-    return res.success !== false;
-  } catch {
-    return false;
-  }
-}
 
 /**
  * Public catalog limiter: moved OFF D1 onto the Workers Rate Limiting
@@ -109,7 +89,6 @@ async function adminBypass(env: Env): Promise<boolean> {
  * open, so a stable per-user key does not exist for anonymous GETs.
  */
 export async function checkCatalogRateLimit(identifier: string, env: Env): Promise<boolean> {
-  if (await adminBypass(env)) return true;
   const { rateLimit } = await import('./ratelimit');
   return rateLimit(env, `cat:${ipKey(identifier)}`, 60, 60);
 }
@@ -128,9 +107,17 @@ export const UPLOAD_DAILY_LIMIT = 50;
  *
  * This is the ENFORCING check: it spends one unit of each window. The portal's
  * pre-flight (`checkUploadQuota` below) must not call it.
+ *
+ * An admin (`isAdmin`, from `authenticate()`) is exempt: no edge counter is
+ * spent and no `rate_limits` row is written, so an operator re-uploading a
+ * batch never waits out a window.
  */
-export async function checkUploadRateLimit(userId: string, env: Env): Promise<boolean> {
-  if (await adminBypass(env)) return true;
+export async function checkUploadRateLimit(
+  userId: string,
+  env: Env,
+  isAdmin: boolean = false
+): Promise<boolean> {
+  if (isAdmin) return true;
   const { rateLimit } = await import('./ratelimit');
   if (!await rateLimit(env, `up:${userId}`, 6, 60, 'UPLOAD_LIMITER')) {
     return false;
@@ -214,9 +201,16 @@ export interface UploadQuotaState {
  *
  * Advisory by design: a D1 error allows the upload to proceed, because presign
  * is the enforcing check and fails closed there.
+ *
+ * An admin is exempt exactly as in `checkUploadRateLimit`, so the pre-flight
+ * cannot refuse a start the presign would have allowed.
  */
-export async function checkUploadQuota(userId: string, env: Env): Promise<UploadQuotaState> {
-  if (await adminBypass(env)) return { allowed: true, retry_after: 0 };
+export async function checkUploadQuota(
+  userId: string,
+  env: Env,
+  isAdmin: boolean = false
+): Promise<UploadQuotaState> {
+  if (isAdmin) return { allowed: true, retry_after: 0 };
 
   const now = Math.floor(Date.now() / 1000);
   const hourStart = now - (now % 3600);
@@ -263,9 +257,12 @@ export async function checkUploadQuota(userId: string, env: Env): Promise<Upload
  *   attacker elsewhere can no longer lock a victim out;
  * - 200 failures for one email from anywhere locks it (distributed spray).
  * Failures are recorded for unknown emails too, so a lock reveals nothing.
+ *
+ * Deliberately NOT exempt for admins: the caller's identity is only known
+ * after the password verifies, so exempting the admin account would mean
+ * exempting every guess at its password — the one account worth brute-forcing.
  */
 export async function checkLoginRateLimit(ip: string, email: string, env: Env): Promise<boolean> {
-  if (await adminBypass(env)) return true;
   const { rateLimit } = await import('./ratelimit');
   const net = ipKey(ip);
   if (
@@ -306,9 +303,11 @@ export async function recordLoginFailure(ip: string, email: string, env: Env): P
  * Registration limiter: 3/min per network at the edge, 5/hour per
  * network in D1. Bounds account farming (each account multiplies the
  * upload quotas) and the 409-vs-201 email probe rate.
+ *
+ * Not exempt for admins: registering is how an anonymous visitor becomes an
+ * account, so there is no admin identity to check yet.
  */
 export async function checkRegisterRateLimit(ip: string, env: Env): Promise<boolean> {
-  if (await adminBypass(env)) return true;
   const { rateLimit } = await import('./ratelimit');
   const net = ipKey(ip);
   if (!await rateLimit(env, `reg:${net}`, 3, 60, 'REGISTER_LIMITER')) return false;

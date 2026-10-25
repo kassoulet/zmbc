@@ -63,6 +63,19 @@ written by an older release may need to be re-encoded.
 
 ### Changed
 
+- **Rate limits no longer apply to an admin.** An admin — the `users.admin`
+  row read on that very request, never the JWT claim, so a demotion takes
+  effect with the next request — is exempt from the upload quotas
+  (`POST /api/presign-upload` and its `upload-ok` pre-flight: the 6/min burst
+  and the 10/hour + 50/day counters), from the public catalog GET limiter and
+  from the registration limiter. The last two know the caller only when one
+  presents a session, so anonymous traffic pays no extra lookup and its brake
+  is unchanged. **Login stays throttled for every account, admins included**:
+  the role is only known after the password verifies, so exempting it would
+  exempt every guess at the admin password. The retired `ADMIN_RATE_LIMIT`
+  binding is gone from `wrangler.toml` — it keyed its bypass off a test-only
+  actor and so never applied in a deployment.
+
 - **The database is the catalog; `manifest.json` is gone.** Browse, watch and
   studio always read `GET /api/catalog` (the Worker's D1). The static-manifest
   fallback, its dev proxy, the bundled `public/manifest.json` and its schema are
@@ -453,11 +466,11 @@ written by an older release may need to be re-encoded.
 - **API:** login has no timing oracle, usernames cannot mix look-alike
   characters from different scripts, and public endpoints are rate-limited at
   the edge rather than with a database write per request.
-- **API:** trusted admins bypass the edge rate limits (upload, login and
-  registration bursts, and the public catalog GET) through a dedicated
-  `ADMIN_RATE_LIMIT` binding so operator tooling does not trip the same abuse
-  brakes as anonymous clients; the per-policy bindings still govern everyone
-  else unchanged.
+- **API:** rate limits are per policy, so an abusive client trips one brake
+  rather than taking a whole route down. (This release shipped an
+  `ADMIN_RATE_LIMIT` binding meant to exempt admins, but its bypass keyed off a
+  test-only actor and so never applied in production; the real exemption — the
+  database-backed role, on the upload quotas — is in [Unreleased].)
 - **API:** a media-host hardening script adds `nosniff`, forces download of
   non-media types and expires abandoned staged uploads.
 - **Web platform:** a strict Content-Security-Policy on every delivery path,

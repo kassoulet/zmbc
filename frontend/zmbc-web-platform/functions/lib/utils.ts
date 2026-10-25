@@ -87,8 +87,17 @@ export async function checkCatalogRateLimit(identifier: string, env: Env): Promi
  * stay in D1: they are auth-gated (a JWT'd userId, never an anonymous IP),
  * low-volume, and need >60s windows the binding does not offer. D1 writes
  * here are bounded by the edge limiter itself.
+ *
+ * An admin (`isAdmin`, the `users.admin` flag `authenticate()` read on this
+ * request — never the JWT claim) is exempt: no edge counter, no D1 write.
+ * These quotas bound ordinary accounts, not the operator.
  */
-export async function checkUploadRateLimit(userId: string, env: Env): Promise<boolean> {
+export async function checkUploadRateLimit(
+  userId: string,
+  env: Env,
+  isAdmin: boolean = false
+): Promise<boolean> {
+  if (isAdmin) return true;
   const { rateLimit } = await import('./ratelimit');
   if (!await rateLimit(env, `up:${userId}`, 6, 60, 'UPLOAD_LIMITER')) {
     return false;

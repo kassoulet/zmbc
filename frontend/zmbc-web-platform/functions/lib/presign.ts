@@ -150,7 +150,7 @@ export async function presignUpload(req: Request, env: Env): Promise<Response> {
   const userId = payload.sub;
 
   // ── 2. Rate limit (per user) ───────────────────────────────────────
-  if (!await checkUploadRateLimit(userId, env)) {
+  if (!await checkUploadRateLimit(userId, env, payload.isAdmin)) {
     return jsonResponse(429, { error: 'rate limit exceeded', retry_after: 3600 });
   }
 

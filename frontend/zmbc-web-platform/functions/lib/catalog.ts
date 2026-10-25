@@ -16,6 +16,7 @@
 // - (visibility is not a parameter: public only; unlisted only with `key`)
 
 import { Env, jsonResponse, getClientIP, checkCatalogRateLimit } from './utils';
+import { isAdminSession } from './auth';
 
 const DEFAULT_LIMIT = 50;
 const MAX_LIMIT = 200;
@@ -143,7 +144,10 @@ export async function getCatalog(req: Request, env: Env): Promise<Response> {
   if (hit) return conditional(req, hit.headers.get('ETag'), new Response(hit.body, hit));
 
   const clientIP = getClientIP(req);
-  if (!await checkCatalogRateLimit(clientIP, env)) {
+  // An admin session is exempt (auth.ts `isAdminSession`); checked first so
+  // an admin spends no counter, and after the cache lookup so the session
+  // read happens only on a miss and never for anonymous traffic.
+  if (!await isAdminSession(env, req) && !await checkCatalogRateLimit(clientIP, env)) {
     return jsonResponse(429, { error: 'rate limit exceeded', retry_after: 60 });
   }
 

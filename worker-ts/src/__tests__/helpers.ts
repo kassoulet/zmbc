@@ -520,10 +520,6 @@ export interface TestEnvOptions {
   /** Omit to exercise the "R2 credentials not configured" fail-closed path. */
   r2Credentials?: { accessKeyId: string; secretAccessKey: string } | null;
   environment?: string;
-  /** Actor ID treated as admin by the rate-limit bypass (utils.ts
-   *  `adminBypass`). When set (with a real ADMIN_RATE_LIMIT binding),
-   *  calls from that actor bypass every `*RateLimit` helper. */
-  adminBypassActorId?: string;
 }
 
 /**
@@ -558,9 +554,6 @@ export function makeEnv(opts: TestEnvOptions): Env {
     opts.r2Credentials === undefined
       ? { accessKeyId: 'AKIATEST', secretAccessKey: 'testsecret' }
       : opts.r2Credentials;
-  const adminLimiter = opts.adminBypassActorId
-    ? { limit: async (cfg: { key: string }) => ({ success: true }) }
-    : undefined;
   return {
     ZMBC_BUCKET: opts.bucket as unknown as Env['ZMBC_BUCKET'],
     ZMBC_D1: opts.d1 as unknown as Env['ZMBC_D1'],
@@ -577,8 +570,6 @@ export function makeEnv(opts: TestEnvOptions): Env {
     LOGIN_LIMITER: { limit: async () => ({ success: true }) },
     UPLOAD_LIMITER: { limit: async () => ({ success: true }) },
     REGISTER_LIMITER: { limit: async () => ({ success: true }) },
-    ADMIN_RATE_LIMIT: adminLimiter,
-    __adminBypassActorId: opts.adminBypassActorId ?? undefined,
     DEV_ORIGIN: 'http://localhost:5173',
     ENVIRONMENT: opts.environment,
   } as unknown as Env;

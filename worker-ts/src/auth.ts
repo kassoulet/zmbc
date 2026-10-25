@@ -177,6 +177,23 @@ export async function authenticate(
   }
 }
 
+/**
+ * True when the request carries a session whose account is an admin *right
+ * now* — `users.admin`, read by `authenticate()`, never the JWT claim — so a
+ * demoted admin loses the rate-limit exemption with the role.
+ *
+ * Anonymous requests (no cookie, no Bearer) answer false without touching
+ * D1 or the crypto path, which is what lets the public catalog GET call this
+ * for no cost: only the traffic that actually has a session pays a lookup.
+ * Used to exempt admins from the limits in `utils.ts` where the caller of a
+ * route is otherwise anonymous (catalog, registration).
+ */
+export async function isAdminSession(env: Env, req: Request): Promise<boolean> {
+  if (!requestToken(env, req)) return false;
+  const user = await authenticate(env, req);
+  return user?.isAdmin === true;
+}
+
 export async function verifyJWT(env: Env, token: string): Promise<JWTPayload | null> {
   try {
     return await verifyHMAC(env, token);

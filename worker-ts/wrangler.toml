@@ -56,19 +56,9 @@ namespace_id = "1004"
 limit = 3
 period = 60
 
-# Admin bypass binding. The same per-policy bindings above remain in force
-# for non-admin callers; this binding is only checked inside the
-# `*RateLimit` helpers when the caller is an admin actor (see utils.ts
-# `adminBypass`). Unlike the per-policy bindings, the bypass is per-actor
-# (keyed `admin:<userId>`) so the rate plane itself does not become a global
-# free pass — unset the binding to opt a deployment out entirely. Period
-# must be 10 or 60 like the others; the limit value is advisory only.
-[[ratelimits]]
-name = "ADMIN_RATE_LIMIT"
-namespace_id = "1005"
-[ratelimits.simple]
-limit = 1
-period = 60
+# No admin binding: the exemption is the `users.admin` flag `authenticate()`
+# reads on each upload request (utils.ts `checkUploadRateLimit`), so it needs
+# no extra rate-limit namespace and cannot drift from the role it encodes.
 
 # R2: read the uploaded .zmbc + write sheets and layout descriptors
 [[r2_buckets]]
@@ -156,13 +146,6 @@ namespace_id = "1004"
 limit = 3
 period = 60
 
-[[env.production.ratelimits]]
-name = "ADMIN_RATE_LIMIT"
-namespace_id = "1005"
-[env.production.ratelimits.simple]
-limit = 1
-period = 60
-
 [[env.production.r2_buckets]]
 binding = "ZMBC_BUCKET"
 bucket_name = "zmbc-media"
@@ -226,13 +209,6 @@ name = "REGISTER_LIMITER"
 namespace_id = "1004"
 [env.staging.ratelimits.simple]
 limit = 3
-period = 60
-
-[[env.staging.ratelimits]]
-name = "ADMIN_RATE_LIMIT"
-namespace_id = "1005"
-[env.staging.ratelimits.simple]
-limit = 1
 period = 60
 
 [[env.staging.r2_buckets]]

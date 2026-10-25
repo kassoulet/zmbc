@@ -39,7 +39,7 @@ export async function uploadOk(req: Request, env: Env): Promise<Response> {
     return jsonResponse(400, { error: 'unsupported action' });
   }
 
-  const quota = await checkUploadQuota(userId, env);
+  const quota = await checkUploadQuota(userId, env, payload.isAdmin);
   if (!quota.allowed) {
     return jsonResponse(429, {
       error: 'rate limit exceeded',
