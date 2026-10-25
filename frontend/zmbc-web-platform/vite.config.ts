@@ -464,13 +464,15 @@ export default defineConfig({
         target: process.env.ZMBC_API_PROXY_TARGET || "http://localhost:8787",
         changeOrigin: true,
       },
-      // Media (.zmbc, .mkv, thumbnails) is served by the dev Worker from its own
-      // storage (worker-ts/src/dev_storage.ts) — the same store uploads land
-      // in, so a video uploaded here is playable here. The prefix is
+      // Media (.zmbc, .mkv, thumbnails) is served by the object store the dev
+      // stack runs (RustFS) — the same bucket uploads land in, as in
+      // production where it comes from R2. Path-style, like the /data rule
+      // below: the bucket name goes in front of the object key. The prefix is
       // configurable via OBJECT_KEY_PREFIX (default "lowres-stream/").
       [`/${OBJECT_KEY_PREFIX.replace(/\/$/, "")}`]: {
-        target: process.env.ZMBC_API_PROXY_TARGET || "http://localhost:8787",
+        target: process.env.ZMBC_MEDIA_PROXY_TARGET || "http://localhost:9000",
         changeOrigin: true,
+        rewrite: (path) => `/${MEDIA_BUCKET}${path}`,
       },
       "/data": {
         target: "http://localhost:9000",

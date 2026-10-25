@@ -410,17 +410,20 @@ describe('presign request validation', () => {
   });
 
   it('fails closed when R2 credentials are absent', async () => {
+    // No bucket configured: answer a JSON 503 instead of signing a URL with
+    // empty credentials (or crashing into a 500 the page can only report as
+    // "failed").
     const { env } = setup({ credentials: null });
-    await expect(
-      presignUpload(
-        jsonRequest('/api/presign-upload', {
-          token: tokenA,
-          origin: TEST_ORIGIN,
-          body: { filename: 'a.avi', file_size: 4096, content_type: OCTET },
-        }),
-        env
-      )
-    ).rejects.toThrow(/credentials/i);
+    const res = await presignUpload(
+      jsonRequest('/api/presign-upload', {
+        token: tokenA,
+        origin: TEST_ORIGIN,
+        body: { filename: 'a.avi', file_size: 4096, content_type: OCTET },
+      }),
+      env
+    );
+    expect(res.status).toBe(503);
+    expect(((await res.json()) as { error: string }).error).toMatch(/not configured/i);
   });
 });
 

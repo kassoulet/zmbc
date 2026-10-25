@@ -32,6 +32,7 @@ export { stagingKey } from './utils';
 import { authenticate, verifyCSRF } from './auth';
 import { metadataError, readJsonObject } from './metadata';
 import { MKV_SCAN_BYTES, checkAv1Matroska } from './matroska';
+import { copyObject, objectStore } from './s3';
 
 interface UploadCompleteRequest {
   key: string;
@@ -264,15 +265,6 @@ export function makeMediaId(title: string, key: string): string {
  *  old bytes (per-GOP CRC-32C catches a mix), while replays stay free. */
 export const MEDIA_CACHE_CONTROL = 'public, max-age=86400';
 
-/** An R2 object's content as a `put()` body: streamed with its known length
- *  in the Workers runtime (no buffering of a 1 GiB upload), buffered in
- *  tests (no FixedLengthStream there). */
-async function r2Body(obj: R2ObjectBody): Promise<ReadableStream | ArrayBuffer> {
-  return typeof FixedLengthStream !== 'undefined'
-    ? obj.body.pipeThrough(new FixedLengthStream(obj.size))
-    : obj.arrayBuffer();
-}
-
 /** `catalog_meta` upsert, shared by the `.zmbc` and AV1 paths. */
 const META_UPSERT_SQL = `
     INSERT INTO catalog_meta
@@ -354,7 +346,7 @@ async function completeAv1Upload(
   prefix: string
 ): Promise<Response> {
   const db = env.ZMBC_D1;
-  const bucket = env.ZMBC_BUCKET;
+  const bucket = objectStore(env);
   const key = body.key;
 
   // Grid/poster the browser staged beside the `.mkv` (absent for a plain
@@ -405,27 +397,27 @@ async function completeAv1Upload(
     return reject(409, { error: 'already uploaded', key: duplicate.object_key });
   }
 
-  // Publish exactly the bytes the check read (`etagMatches`): a second PUT
-  // after the check fails the precondition instead of slipping through.
-  const full = await bucket.get(staged, { onlyIf: { etagMatches: object.etag } });
-  if (!full || !('body' in full)) {
+  // Publish exactly the bytes the check read (`etagMatch`): a second PUT in
+  // between fails the precondition instead of slipping through.
+  const published = await copyObject(bucket, staged, key, {
+    httpMetadata: { contentType: 'video/x-matroska', cacheControl: MEDIA_CACHE_CONTROL },
+    etagMatch: object.etag,
+  });
+  if (!published) {
     return reject(409, { error: 'upload changed during validation — upload again' });
   }
-  const published = await bucket.put(key, await r2Body(full), {
-    httpMetadata: { contentType: 'video/x-matroska', cacheControl: MEDIA_CACHE_CONTROL },
-  });
 
-  const grid = await bucket.get(stagedGrid);
+  const grid = await bucket.head(stagedGrid);
   let thumbnail = '';
-  if (grid && 'body' in grid && grid.size <= MAX_THUMBGRID_BYTES) {
-    await bucket.put(finalGrid, await r2Body(grid), {
+  if (grid && grid.size <= MAX_THUMBGRID_BYTES) {
+    await copyObject(bucket, stagedGrid, finalGrid, {
       httpMetadata: { contentType: 'image/avif', cacheControl: MEDIA_CACHE_CONTROL },
     });
     thumbnail = finalGrid;
   }
-  const poster = await bucket.get(stagedPoster);
-  if (poster && 'body' in poster && poster.size <= MAX_POSTER_BYTES) {
-    await bucket.put(finalPoster, await r2Body(poster), {
+  const poster = await bucket.head(stagedPoster);
+  if (poster && poster.size <= MAX_POSTER_BYTES) {
+    await copyObject(bucket, stagedPoster, finalPoster, {
       httpMetadata: { contentType: 'image/avif', cacheControl: MEDIA_CACHE_CONTROL },
     });
   }
@@ -533,7 +525,7 @@ export async function uploadComplete(req: Request, env: Env): Promise<Response> 
   }
 
   const db = env.ZMBC_D1;
-  const bucket = env.ZMBC_BUCKET;
+  const bucket = objectStore(env);
 
   // A moderated (deleted) key must never be re-catalogued.
   const tombstoned = await db
@@ -626,28 +618,28 @@ export async function uploadComplete(req: Request, env: Env): Promise<Response> 
     body.visibility && VISIBILITIES.has(body.visibility) ? body.visibility : 'public';
 
   // ── Publish exactly the validated version ──────────────────────────
-  // `etagMatches` pins the copy to the object the parse read; a re-PUT in
-  // between fails the precondition (no body) instead of slipping through.
-  const full = await bucket.get(staged, { onlyIf: { etagMatches: object.etag } });
-  if (!full || !('body' in full)) {
+  // `etagMatch` pins the copy to the object the parse read; a re-PUT in
+  // between fails the precondition instead of slipping through.
+  const published = await copyObject(bucket, staged, body.key, {
+    httpMetadata: { contentType: 'application/octet-stream', cacheControl: MEDIA_CACHE_CONTROL },
+    etagMatch: object.etag,
+  });
+  if (!published) {
     return reject(409, { error: 'upload changed during validation — upload again' });
   }
-  const published = await bucket.put(body.key, await r2Body(full), {
-    httpMetadata: { contentType: 'application/octet-stream', cacheControl: MEDIA_CACHE_CONTROL },
-  });
-  const grid = await bucket.get(stagedGrid);
+  const grid = await bucket.head(stagedGrid);
   let thumbnail = '';
-  if (grid && 'body' in grid && grid.size <= MAX_THUMBGRID_BYTES) {
-    await bucket.put(finalGrid, await r2Body(grid), {
+  if (grid && grid.size <= MAX_THUMBGRID_BYTES) {
+    await copyObject(bucket, stagedGrid, finalGrid, {
       httpMetadata: { contentType: 'image/avif', cacheControl: MEDIA_CACHE_CONTROL },
     });
     thumbnail = finalGrid;
   }
   // The browse-card poster. Optional — browse falls back to the
   // grid when it 404s — and size-capped like the grid.
-  const poster = await bucket.get(stagedPoster);
-  if (poster && 'body' in poster && poster.size <= MAX_POSTER_BYTES) {
-    await bucket.put(finalPoster, await r2Body(poster), {
+  const poster = await bucket.head(stagedPoster);
+  if (poster && poster.size <= MAX_POSTER_BYTES) {
+    await copyObject(bucket, stagedPoster, finalPoster, {
       httpMetadata: { contentType: 'image/avif', cacheControl: MEDIA_CACHE_CONTROL },
     });
   }

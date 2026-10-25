@@ -2205,10 +2205,10 @@ async function startUpload(): Promise<void> {
   resultSection.hidden = true;
 
   try {
-    // The Worker is the only API, in production and in local dev (which
-    // serves its own storage, see worker-ts/src/dev_storage.ts): presign,
-    // PUT, upload-complete. upload-complete writes the catalog row, which is
-    // what makes the video appear in browse.
+    // The Worker is the only API, in production and in local development
+    // (there the presigned PUT targets the dev stack's own bucket, see
+    // worker-ts/src/s3.ts): presign, PUT, upload-complete. upload-complete
+    // writes the catalog row, which is what makes the video appear in browse.
     await uploadViaWorker(apiBase());
 
     state.result = "done";

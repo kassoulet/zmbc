@@ -11,7 +11,9 @@
 //   PUT of any other size or type — previously only `host` was signed and a
 //   1-byte grant could store 5 GiB of text/html on the public media domain.
 // - The URL targets a staging key (utils.stagingKey); upload-complete
-//   copies the validated version to the final key.
+//   copies the validated version to the final key. The bucket is whatever
+//   `R2_ENDPOINT`/`R2_BUCKET_NAME` name: Cloudflare R2 in production, the
+//   dev stack's RustFS locally (see s3.ts).
 // - Every grant is recorded in `pending_uploads`; upload-complete
 //   requires an unexpired matching row, so an upload can only ever be
 //   finalised for the key this endpoint actually granted.
@@ -21,9 +23,9 @@
 // an AV1 `.mkv`); thumbgrids and card posters (`kind: 'poster'`) are
 // requested with their own presign call (image/avif).
 
-import { devStorageEnabled, devUploadUrl } from './dev_storage';
 import { Env, jsonResponse, sanitizeStem, randomHex, stagingKey, MAX_THUMBGRID_BYTES, MAX_POSTER_BYTES, posterKey, checkUploadRateLimit, PRESIGN_TTL_SECS, COMPLETE_WINDOW_SECS, MAX_UPLOAD_BYTES, MIN_FILE_SIZE, VIDEO_KINDS, videoExtension } from './utils';
 import { authenticate, verifyCSRF } from './auth';
+import { amzDates, authorizationHeader, hexEncode, hmacSHA256, sha256Hex, signingKey } from './sigv4';
 
 interface PresignRequest {
   filename?: string;
@@ -52,22 +54,6 @@ const ALLOWED_EXACT_CONTENT_TYPES = [
 ];
 
 
-async function hmacSHA256(key: Uint8Array, data: Uint8Array): Promise<Uint8Array> {
-  const cryptoKey = await crypto.subtle.importKey(
-    'raw',
-    key as unknown as ArrayBuffer,
-    { name: 'HMAC', hash: 'SHA-256' },
-    false,
-    ['sign']
-  );
-  const sig = await crypto.subtle.sign('HMAC', cryptoKey, data as unknown as ArrayBuffer);
-  return new Uint8Array(sig);
-}
-
-function hexEncode(bytes: Uint8Array): string {
-  return Array.from(bytes).map(b => b.toString(16).padStart(2, '0')).join('');
-}
-
 /**
  * Build a SigV4 presigned PUT URL (query-string auth, UNSIGNED-PAYLOAD).
  * Signed headers: `content-length;content-type;host` — the client must
@@ -77,6 +63,7 @@ function hexEncode(bytes: Uint8Array): string {
 const SIGNED_HEADERS = 'content-length;content-type;host';
 
 export async function presignPut(
+  scheme: string,
   secretKey: string,
   accessKey: string,
   region: string,
@@ -87,9 +74,7 @@ export async function presignPut(
   contentLength: number,
   contentType: string
 ): Promise<string> {
-  const now = new Date();
-  const date = now.toISOString().slice(0, 10).replace(/-/g, '');
-  const datetime = now.toISOString().replace(/[-:]/g, '').slice(0, 15) + 'Z';
+  const { datetime, date } = amzDates(new Date());
   const scope = `${date}/${region}/s3/aws4_request`;
 
   const enc = encodeURIComponent;
@@ -118,22 +103,18 @@ export async function presignPut(
     'UNSIGNED-PAYLOAD',
   ].join('\n');
 
-  const te = new TextEncoder();
-  const canonicalHash = await crypto.subtle.digest('SHA-256', te.encode(canonicalRequest));
   const stringToSign = [
     'AWS4-HMAC-SHA256',
     datetime,
     scope,
-    hexEncode(new Uint8Array(canonicalHash)),
+    await sha256Hex(canonicalRequest),
   ].join('\n');
 
-  const kDate = await hmacSHA256(te.encode(`AWS4${secretKey}`), te.encode(date));
-  const kRegion = await hmacSHA256(kDate, te.encode(region));
-  const kService = await hmacSHA256(kRegion, te.encode('s3'));
-  const kSigning = await hmacSHA256(kService, te.encode('aws4_request'));
-  const signature = hexEncode(await hmacSHA256(kSigning, te.encode(stringToSign)));
+  const signature = hexEncode(
+    await hmacSHA256(await signingKey(secretKey, date, region), stringToSign)
+  );
 
-  return `https://${endpointHost}${canonicalUri}?${query}&X-Amz-Signature=${signature}`;
+  return `${scheme}://${endpointHost}${canonicalUri}?${query}&X-Amz-Signature=${signature}`;
 }
 
 function badRequest(error: string, extra: Record<string, unknown> = {}): Response {
@@ -156,12 +137,21 @@ export async function presignUpload(req: Request, env: Env): Promise<Response> {
 
   const userId = payload.sub;
 
-  // ── 2. Rate limit (per user) ───────────────────────────────────────
+  // ── 2. Object storage must be configured (fail closed, never sign with
+  //        empty credentials) ────────────────────────────────────────────
+  if (!env.R2_ACCESS_KEY_ID || !env.R2_SECRET_ACCESS_KEY) {
+    return jsonResponse(503, {
+      error: 'object storage is not configured',
+      detail: 'set R2_ENDPOINT, R2_BUCKET_NAME, R2_ACCESS_KEY_ID and R2_SECRET_ACCESS_KEY',
+    });
+  }
+
+  // ── 3. Rate limit (per user) ───────────────────────────────────────
   if (!await checkUploadRateLimit(userId, env)) {
     return jsonResponse(429, { error: 'rate limit exceeded', retry_after: 3600 });
   }
 
-  // ── 3. Parse and validate request (accepts camelCase or snake_case) ─
+  // ── 4. Parse and validate request (accepts camelCase or snake_case) ─
   let body: PresignRequest;
   try {
     body = await req.json();
@@ -185,7 +175,7 @@ export async function presignUpload(req: Request, env: Env): Promise<Response> {
 
   const isThumbgrid = contentType === 'image/avif';
 
-  // ── 4. Build the object key: per-user namespace ────────────────────
+  // ── 5. Build the object key: per-user namespace ────────────────────
   const prefix = env.R2_PREFIX || 'lowres-stream/';
   // The binding does not expose the bucket name; keep it configurable and
   // default to the deployment's real bucket.
@@ -277,25 +267,20 @@ async function grant(
   // The grant (and the client's handle) is the FINAL key; the URL writes
   // its staging twin.
   const staged = stagingKey(key, env.R2_PREFIX || 'lowres-stream/');
-  let url: string;
-  if (devStorageEnabled(env)) {
-    // Local dev: the Worker itself takes the PUT (see dev_storage.ts).
-    url = devUploadUrl(staged);
-  } else {
-    const secretKey = env.R2_SECRET_ACCESS_KEY || '';
-    const accessKey = env.R2_ACCESS_KEY_ID || '';
-    if (!secretKey || !accessKey) {
-      // Fail closed — never sign with empty credentials.
-      throw new Error('R2 credentials not configured');
-    }
-    const region = env.R2_REGION || 'auto';
-    const endpoint = env.R2_ENDPOINT || '';
-    const endpointHost = endpoint ? new URL(endpoint).host : `${bucket}.r2.cloudflarestorage.com`;
-    url = await presignPut(
-      secretKey, accessKey, region, endpointHost, bucket,
-      staged, PRESIGN_TTL_SECS, contentLength, contentType
-    );
+  const secretKey = env.R2_SECRET_ACCESS_KEY || '';
+  const accessKey = env.R2_ACCESS_KEY_ID || '';
+  if (!secretKey || !accessKey) {
+    // Fail closed — never sign with empty credentials.
+    throw new Error('R2 credentials not configured');
   }
+  const region = env.R2_REGION || 'auto';
+  const endpoint = env.R2_ENDPOINT || '';
+  const endpointHost = endpoint ? new URL(endpoint).host : `${bucket}.r2.cloudflarestorage.com`;
+  const scheme = endpoint.startsWith('http://') ? 'http' : 'https';
+  const url = await presignPut(
+    scheme, secretKey, accessKey, region, endpointHost, bucket,
+    staged, PRESIGN_TTL_SECS, contentLength, contentType
+  );
 
   // Record the grant upload-complete will require.
   const expiresAt = Math.floor(Date.now() / 1000) + PRESIGN_TTL_SECS + COMPLETE_WINDOW_SECS;

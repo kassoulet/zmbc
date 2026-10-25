@@ -15,6 +15,7 @@ import { verifyCSRF } from './auth';
 import { requireAdmin } from './admin_auth';
 import { SIDECARS } from './report';
 import { readJsonObject } from './metadata';
+import { copyObject, objectStore } from './s3';
 
 /** FNV-1a 32-bit hash, returns low 16 bits as 4 hex chars. */
 function fnv1a16(input: string): string {
@@ -209,9 +210,9 @@ function trashKey(key: string, prefix: string): string {
 }
 
 async function moveToTrash(bucket: Env['ZMBC_BUCKET'], key: string, dest: string): Promise<boolean> {
-  const object = await bucket.get(key);
+  const object = await bucket.head(key);
   if (!object) return false;
-  await bucket.put(dest, object.body, {
+  await copyObject(bucket, key, dest, {
     httpMetadata: object.httpMetadata,
     customMetadata: object.customMetadata,
   });
@@ -237,7 +238,7 @@ export async function deleteVideo(req: Request, env: Env, params: Record<string,
   }
 
   const db = env.ZMBC_D1;
-  const bucket = env.ZMBC_BUCKET;
+  const bucket = objectStore(env);
   const prefix = env.R2_PREFIX || 'lowres-stream/';
 
   // A video and its sidecars share a stem, for both `.zmbc` and `.mkv`.

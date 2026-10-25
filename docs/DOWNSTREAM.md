@@ -79,10 +79,17 @@ The database is the catalog: the SPA always reads `GET /api/catalog` (the
 Worker's D1) and never a `manifest.json`. Uploads go through the Worker too
 (`POST /api/presign-upload` → PUT → `/api/upload-complete`, which writes the
 catalog row), so an uploaded video is listed in browse as soon as it is
-accepted. With `ENVIRONMENT=development` and no R2 credentials the Worker takes
-the PUT itself (`PUT /api/dev-upload`) and serves the media from its own local
-storage (`worker-ts/src/dev_storage.ts`); the dev server proxies `/api` and
-`/lowres-stream/*` to it. Production signs a presigned PUT to R2 instead.
+accepted.
+
+Objects live in the bucket in both cases. Production signs the browser's PUT
+against Cloudflare R2 through the bound bucket; local development points the
+same code at an S3-compatible server (`worker-ts/src/s3.ts`) — the dev stack's
+RustFS — so `presign-upload`, `upload-complete`, admin deletes and the staging
+sweep all read and write the bucket catalog-sync mirrors. Give `wrangler dev`
+`ENVIRONMENT=development` plus `R2_ENDPOINT`, `R2_BUCKET_NAME`,
+`R2_ACCESS_KEY_ID` and `R2_SECRET_ACCESS_KEY` (see `lowres-platform/up.sh`);
+without them uploads answer `503`, since there is no local store to fall back
+on. The dev server proxies `/lowres-stream/*` to that bucket for playback.
 
 ---
 

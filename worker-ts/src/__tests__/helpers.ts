@@ -485,6 +485,21 @@ export class FakeR2 {
     };
   }
 
+  /** Metadata only, like R2's head(): no body, and no entry in `reads`. */
+  async head(key: string): Promise<unknown> {
+    const stored = this.objects.get(key);
+    if (!stored) return null;
+    const etag = stored.etag ?? 'etag-1';
+    return {
+      key,
+      size: stored.body.byteLength,
+      etag,
+      httpEtag: etag,
+      httpMetadata: { contentType: 'application/octet-stream' },
+      customMetadata: {},
+    };
+  }
+
   async delete(key: string): Promise<void> {
     this.objects.delete(key);
   }

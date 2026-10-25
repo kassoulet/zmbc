@@ -19,10 +19,15 @@ written by an older release may need to be re-encoded.
   removed, and a video is listed the moment its row is written.
 - **Uploads always go through the Worker** (presign → PUT → `upload-complete`),
   which writes that row, so an uploaded video appears in browse. The presigned-POST
-  relay path and `ZMBC_DISABLE_WORKER_UPLOAD` are removed. For local development
-  the Worker takes the PUT itself (`PUT /api/dev-upload`) and serves the media
-  from its own storage when `ENVIRONMENT=development` and no R2 credentials are
-  set (`worker-ts/src/dev_storage.ts`); production is unchanged.
+  relay path and `ZMBC_DISABLE_WORKER_UPLOAD` are removed.
+- **Local development keeps videos in the bucket too.** The API Worker speaks
+  S3 to the dev stack's own object store (`worker-ts/src/s3.ts`): presign signs
+  the browser's PUT against RustFS, `upload-complete` validates the staged
+  object and publishes it in the bucket, and the dev server serves media from
+  there. A Worker-local storage simulation (and the `PUT /api/dev-upload` route
+  that fed it) is gone, so what the page uploads is what catalog-sync and the
+  bucket show. `POST /api/presign-upload` answers `503` when no bucket is
+  configured instead of failing mid-upload.
 
 ### Fixed
 
