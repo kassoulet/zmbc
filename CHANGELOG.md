@@ -18,7 +18,10 @@ written by an older release may need to be re-encoded.
   delete (with the trashed keys), admin and account actions — readable at
   `GET /api/admin/audit` (admin-only, optional `?key=` and `?limit=`) and in
   the admin panel's new **Activity** tab, which lists who changed what, when,
-  with the fields that changed.
+  with the fields that changed, filterable by action type and by video key.
+  The admin panel also gains a read-only page per video (`#/admin/video?key=`):
+  its catalog facts, a link to every object that shares its stem (media,
+  thumbgrid, poster, `report.json`, `.meta.json`), and that video's own trail.
   Recording is best-effort: a failed row never fails the operation it records,
   and rows older than 180 days are pruned by the daily job. Operators sharing
   the D1 catalog (catalog-sync in prod) append their own entries with the same
@@ -28,10 +31,11 @@ written by an older release may need to be re-encoded.
 
 - **Uploads show a time remaining and land with an encoding report.** The
   upload page's progress line estimates what is left of the encode and of the
-  upload, and every upload stages a `<stem>.report.json` beside the video: the
-  source capture(s) and their probe results, the codecs and compression
+  upload, and every upload stages a  `<stem>.report.json` beside the video: the source capture(s) and their probe
+  results, the codecs and compression
   settings used, and one entry per GOP (offset, size, frames, duration,
-  bitrate, share of the file) with a summary. The Worker publishes it with the
+  bitrate, share of the file) with a summary. The studio's Video Info card
+  links to it for a `.zmbc` it can see. The Worker publishes it with the
   video (`POST /api/presign-upload` with `kind: "report"`, capped at 4 MiB) and
   never reads it back for catalog fields.
 

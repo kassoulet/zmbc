@@ -4,7 +4,7 @@
 
 import { escapeHtml } from "zmbc-web-player-shared/dom";
 import { apiFetch, getCurrentUser, requireAuth } from "./auth";
-import { apiBase } from "./media-base";
+import { apiBase, resolveMediaUrl, resolveLinkUrl } from "./media-base";
 import { navigate } from "./router";
 
 // Types
@@ -159,6 +159,163 @@ export function renderAdmin(container: HTMLElement): void {
   });
 }
 
+/**
+ * One video, admin-only: the catalog row, every object that shares its stem,
+ * and its own slice of the trail. Route: `#/admin/video?key=<object key>`.
+ *
+ * Read-only — moderation stays in the Videos tab, where the row is in context.
+ */
+export function renderAdminVideo(container: HTMLElement, key: string): void {
+  (container as any).__adminVideoCleanup = () => {};
+
+  requireAuth(container, "access admin panel").then(async (allowed) => {
+    if (!allowed) return;
+
+    const user = await getCurrentUser();
+    if (!user || !user.id) return;
+    if (!(await checkAdminStatus(user.id))) {
+      navigate("/");
+      return;
+    }
+
+    container.innerHTML = `
+      <div class="admin-page">
+        <div class="admin-topbar">
+          <a href="/admin" class="back-btn" aria-label="Back to the admin panel">←</a>
+          <div id="admin-auth-btn"></div>
+          <div id="settings-slot"></div>
+        </div>
+        <div class="admin-body">
+          <h1 class="admin-title" id="admin-video-title">Video</h1>
+          <p class="admin-note"><code id="admin-video-key"></code></p>
+          <div id="admin-video-body"><p class="admin-loading">Loading the video…</p></div>
+          <h2 class="admin-section-title">Activity for this video</h2>
+          <div id="admin-video-audit"><p class="admin-loading">Loading activity…</p></div>
+        </div>
+      </div>
+    `;
+
+    const { renderAuthButton } = await import("./auth");
+    const authBtnContainer = document.getElementById("admin-auth-btn");
+    if (authBtnContainer) renderAuthButton(authBtnContainer);
+
+    keyDisplay().textContent = key || "(no key)";
+    await loadAdminVideo(container, key);
+  });
+}
+
+function keyDisplay(): HTMLElement {
+  return document.getElementById("admin-video-key") as HTMLElement;
+}
+
+/** The objects beside a video: its stem carries all of them. */
+export function videoSidecarKeys(objectKey: string): Array<{ label: string; key: string }> {
+  const stem = objectKey.replace(/\.(zmbc|mkv)$/i, "");
+  return [
+    { label: "media", key: objectKey },
+    { label: "thumbgrid", key: `${stem}-thumbgrid.avif` },
+    { label: "poster", key: `${stem}.thumb.avif` },
+    { label: "report", key: `${stem}.report.json` },
+    { label: "metadata", key: `${stem}.meta.json` },
+  ];
+}
+
+async function loadAdminVideo(container: HTMLElement, key: string): Promise<void> {
+  const body = container.querySelector<HTMLElement>("#admin-video-body");
+  const auditEl = container.querySelector<HTMLElement>("#admin-video-audit");
+  if (!body || !auditEl) return;
+  if (!key) {
+    body.innerHTML = '<p class="admin-error">No video key given.</p>';
+    auditEl.innerHTML = "";
+    return;
+  }
+
+  try {
+    const base = apiBase();
+    if (!base) throw new Error("API base not configured");
+
+    const res = await apiFetch(`${base}/api/admin/videos`);
+    if (!res.ok) throw new Error(`HTTP ${res.status}`);
+    const videos = (await res.json()) as AdminVideo[];
+    const video = videos.find((v) => v.object_key === key);
+
+    if (!video) {
+      body.innerHTML = `<p class="admin-error">Not in the catalog: <code>${escapeHtml(key)}</code></p>`;
+      auditEl.innerHTML = "";
+      return;
+    }
+
+    const titleEl = document.getElementById("admin-video-title");
+    if (titleEl) titleEl.textContent = video.title || "(untitled)";
+
+    const rows: Array<[string, string]> = [
+      ["Status", escapeHtml(video.status)],
+      ["Media type", video.object_key.endsWith(".mkv") ? "av1_mkv" : "zmbc"],
+      ["Size", formatBytes(video.size)],
+      ["Resolution", video.width && video.height ? `${video.width}×${video.height}` : "—"],
+      ["Duration", formatDuration(video.duration_ms)],
+      ["Frames", video.frame_count != null ? String(video.frame_count) : "—"],
+      ["GOPs", video.gop_count != null ? String(video.gop_count) : "—"],
+      ["Owner", `<code>${escapeHtml(video.owner_id || "—")}</code>`],
+      ["Visibility", escapeHtml(video.visibility)],
+      ["Moderated", video.moderated ? "yes" : "no"],
+      ["Created", escapeHtml(new Date(video.created_at * 1000).toLocaleString())],
+    ];
+
+    body.innerHTML = `
+      <div class="admin-video-grid">
+        <table class="admin-table admin-kv">
+          <tbody>
+            ${rows.map(([label, value]) => `<tr><th>${label}</th><td>${value}</td></tr>`).join("")}
+          </tbody>
+        </table>
+        <div class="admin-video-links">
+          <h3 class="admin-section-title">Objects</h3>
+          <ul class="admin-link-list">
+            ${videoSidecarKeys(video.object_key)
+              .map(
+                (sidecar) =>
+                  `<li><a class="admin-link" href="${escapeAttr(resolveMediaUrl(`/${sidecar.key}`))}" target="_blank" rel="noopener">${escapeHtml(
+                    sidecar.label,
+                  )}</a> <code class="admin-note-sm">${escapeHtml(sidecar.key)}</code></li>`,
+              )
+              .join("")}
+            <li><a class="admin-link" href="/watch?url=${encodeURIComponent(resolveLinkUrl(`/${video.object_key}`))}">watch page</a></li>
+            <li><a class="admin-link" href="/studio?url=${encodeURIComponent(resolveLinkUrl(`/${video.object_key}`))}">studio</a></li>
+          </ul>
+        </div>
+      </div>
+    `;
+
+    await loadVideoAudit(auditEl, base, key);
+  } catch (err: any) {
+    body.innerHTML = `<p class="admin-error">Failed to load the video: ${escapeHtml(err.message)}</p>`;
+    auditEl.innerHTML = "";
+  }
+}
+
+/** Escape a value for a quoted HTML attribute. `escapeHtml` covers the
+ *  markup-significant ones (<, >, &) but not the quote, which is exactly the
+ *  one that can end an attribute. */
+function escapeAttr(value: string): string {
+  return escapeHtml(value).replace(/"/g, "&quot;").replace(/'/g, "&#39;");
+}
+
+async function loadVideoAudit(el: HTMLElement, base: string, key: string): Promise<void> {
+  try {
+    const res = await apiFetch(`${base}/api/admin/audit?key=${encodeURIComponent(key)}&limit=100`);
+    if (!res.ok) throw new Error(`HTTP ${res.status}`);
+    const data = (await res.json()) as { entries?: AdminAuditEntry[] };
+    const entries = data.entries ?? [];
+    el.innerHTML =
+      entries.length === 0
+        ? '<p class="admin-loading">No changes recorded for this video yet.</p>'
+        : auditTableHtml(entries);
+  } catch (err: any) {
+    el.innerHTML = `<p class="admin-error">Failed to load the activity: ${escapeHtml(err.message)}</p>`;
+  }
+}
+
 async function checkAdminStatus(userId: string): Promise<boolean> {
   try {
     const base = apiBase();
@@ -187,9 +344,8 @@ async function loadUsers(container: HTMLElement): Promise<void> {
 
     containerEl.innerHTML = `
       <table class="admin-table">
-        <thead>
-          <tr>
-            <th>ID</th>
+        <thead>                  <tr>
+                  <th>ID</th>
             <th>Email</th>
             <th>Name</th>
             <th>Admin</th>
@@ -248,9 +404,8 @@ async function loadVideos(container: HTMLElement): Promise<void> {
 
     containerEl.innerHTML = `
       <table class="admin-table">
-        <thead>
-          <tr>
-            <th>Title</th>
+        <thead>                  <tr>
+                  <th>Title</th>
             <th>Key</th>
             <th>Status</th>
             <th>Size</th>
@@ -267,7 +422,7 @@ async function loadVideos(container: HTMLElement): Promise<void> {
         <tbody>
           ${videos.map((v) => `
             <tr>
-              <td>${escapeHtml(v.title || "—")}</td>
+              <td><a class="admin-link" href="/admin/video?key=${encodeURIComponent(v.object_key)}">${escapeHtml(v.title || "—")}</a></td>
               <td><code>${escapeHtml(v.object_key)}</code></td>
               <td><span class="admin-badge badge-status-${escapeHtml(v.status)}">${escapeHtml(v.status)}</span></td>
               <td>${formatBytes(v.size)}</td>
@@ -366,7 +521,7 @@ async function loadStats(container: HTMLElement): Promise<void> {
  * entry's `detail` — see `describeAuditDetail`.
  */
 export async function loadAudit(container: HTMLElement): Promise<void> {
-  const containerEl = container.querySelector("#audit-table-container");
+  const containerEl = container.querySelector<HTMLElement>("#audit-table-container");
   if (!containerEl) return;
   containerEl.innerHTML = '<p class="admin-loading">Loading activity…</p>';
 
@@ -378,44 +533,139 @@ export async function loadAudit(container: HTMLElement): Promise<void> {
     if (!response.ok) throw new Error("Failed to load the activity trail");
 
     const data = (await response.json()) as { entries?: AdminAuditEntry[] };
-    const entries = data.entries ?? [];
-
-    if (entries.length === 0) {
-      containerEl.innerHTML = '<p class="admin-loading">No changes recorded yet.</p>';
-      return;
-    }
-
-    containerEl.innerHTML = `
-      <table class="admin-table">
-        <thead>
-          <tr>
-            <th>When</th>
-            <th>Who</th>
-            <th>Action</th>
-            <th>Video</th>
-            <th>What changed</th>
-          </tr>
-        </thead>
-        <tbody>
-          ${entries.map((entry) => {
-            const lines = describeAuditDetail(entry);
-            return `
-            <tr data-action="${escapeHtml(entry.action)}">
-              <td>${escapeHtml(new Date(entry.created_at * 1000).toLocaleString())}</td>
-              <td>${escapeHtml(auditActor(entry))}${entry.actor_id ? ` <code>${escapeHtml(entry.actor_id)}</code>` : ""}${
-                entry.subject_id ? `<br><span class="admin-note-sm">on <code>${escapeHtml(entry.subject_id)}</code></span>` : ""
-              }</td>
-              <td><span class="admin-badge">${escapeHtml(auditActionLabel(entry.action))}</span></td>
-              <td>${entry.object_key ? `<code>${escapeHtml(entry.object_key)}</code>` : "—"}</td>
-              <td>${lines.length ? lines.map((l) => escapeHtml(l)).join("<br>") : "—"}</td>
-            </tr>`;
-          }).join("")}
-        </tbody>
-      </table>
-    `;
+    renderAuditView(containerEl, data.entries ?? []);
   } catch (err: any) {
     containerEl.innerHTML = `<p class="admin-error">Failed to load the activity trail: ${escapeHtml(err.message)}</p>`;
   }
+}
+
+/** What the tab is currently showing. Filtering happens in the browser over
+ *  the page already fetched — the API returns the newest 100, and paging is
+ *  not what an operator reading recent changes needs. */
+export interface AuditFilter {
+  /** An exact action (`video.update`), or "" for all of them. */
+  action: string;
+  /** Case-insensitive substring of the video key, or "" for all. */
+  key: string;
+}
+
+/** The rows a filter leaves, newest first (the API's order, untouched). */
+export function filterAuditEntries(
+  entries: AdminAuditEntry[],
+  filter: Partial<AuditFilter>,
+): AdminAuditEntry[] {
+  const action = (filter.action ?? "").trim();
+  const key = (filter.key ?? "").trim().toLowerCase();
+  return entries.filter((entry) => {
+    if (action && entry.action !== action) return false;
+    if (key && !(entry.object_key ?? "").toLowerCase().includes(key)) return false;
+    return true;
+  });
+}
+
+/** The action choices for the filter: what is actually in the trail, labelled,
+ *  sorted by label so the list reads like the table's Action column. */
+export function auditActionOptions(
+  entries: AdminAuditEntry[],
+): Array<{ value: string; label: string }> {
+  const actions = [...new Set(entries.map((e) => e.action))];
+  return actions
+    .map((value) => ({ value, label: auditActionLabel(value) }))
+    .sort((a, b) => a.label.localeCompare(b.label));
+}
+
+/** The trail plus its filter bar. Only the rows region re-renders while
+ *  filtering, so typing in the key box never loses focus. */
+function renderAuditView(el: HTMLElement, entries: AdminAuditEntry[]): void {
+  if (entries.length === 0) {
+    el.innerHTML = '<p class="admin-loading">No changes recorded yet.</p>';
+    return;
+  }
+
+  const options = auditActionOptions(entries)
+    .map((o) => `<option value="${escapeHtml(o.value)}">${escapeHtml(o.label)}</option>`)
+    .join("");
+
+  el.innerHTML = `
+    <div class="admin-filters">
+      <label class="admin-filter">Action
+        <select class="admin-filter-action">
+          <option value="">All actions</option>
+          ${options}
+        </select>
+      </label>
+      <label class="admin-filter">Video
+        <input class="admin-filter-key" type="search" placeholder="key contains…" />
+      </label>
+      <span class="admin-filter-count" role="status"></span>
+    </div>
+    <div class="admin-audit-rows"></div>
+  `;
+
+  const select = el.querySelector(".admin-filter-action") as HTMLSelectElement | null;
+  const input = el.querySelector(".admin-filter-key") as HTMLInputElement | null;
+  const rows = el.querySelector<HTMLElement>(".admin-audit-rows");
+  const count = el.querySelector(".admin-filter-count") as HTMLElement | null;
+  if (!rows) return;
+
+  // Kept outside the rows so the label always reflects the full trail.
+  const filter: AuditFilter = { action: "", key: "" };
+  const apply = (): void => {
+    const shown = filterAuditEntries(entries, filter);
+    rows.innerHTML = auditTableHtml(shown);
+    if (count) {
+      count.textContent = shown.length === entries.length
+        ? `${entries.length} entr${entries.length === 1 ? "y" : "ies"}`
+        : `${shown.length} of ${entries.length} entries`;
+    }
+  };
+
+  select?.addEventListener("change", () => {
+    filter.action = select.value;
+    apply();
+  });
+  input?.addEventListener("input", () => {
+    filter.key = input.value;
+    apply();
+  });
+
+  apply();
+}
+
+/** The rows themselves; `[]` says the filter matched nothing rather than
+ *  pretending the trail is empty. */
+export function auditTableHtml(entries: AdminAuditEntry[]): string {
+  if (entries.length === 0) {
+    return '<p class="admin-loading">No changes match this filter.</p>';
+  }
+  return `
+    <table class="admin-table">
+      <thead>
+        <tr>
+          <th>When</th>
+          <th>Who</th>
+          <th>Action</th>
+          <th>Video</th>
+          <th>What changed</th>
+        </tr>
+      </thead>
+      <tbody>
+        ${entries.map((entry) => {
+          const lines = describeAuditDetail(entry);
+          return `
+          <tr data-action="${escapeHtml(entry.action)}">
+            <td>${escapeHtml(new Date(entry.created_at * 1000).toLocaleString())}</td>
+            <td>${escapeHtml(auditActor(entry))}${entry.actor_id ? ` <code>${escapeHtml(entry.actor_id)}</code>` : ""}${
+              entry.subject_id ? `<br><span class="admin-note-sm">on <code>${escapeHtml(entry.subject_id)}</code></span>` : ""
+            }</td>
+            <td><span class="admin-badge">${escapeHtml(auditActionLabel(entry.action))}</span></td>
+            <td>${entry.object_key ? `<code>${escapeHtml(entry.object_key)}</code>` : "—"}</td>
+            <td>${lines.length ? lines.map((l) => escapeHtml(l)).join("<br>") : "—"}</td>
+          </tr>`;
+        }).join("")}
+      </tbody>
+    </table>
+  `;
 }
 
 /** Who did it: the recorded display name, else the account id, else the

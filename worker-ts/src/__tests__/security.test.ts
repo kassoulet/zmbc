@@ -19,6 +19,7 @@ import {
   FakeD1,
   FakeR2,
   makeEnv,
+  sqliteD1,
   jsonRequest,
   buildZmbc,
   pendingRow,
@@ -174,21 +175,6 @@ const sql = (rel: string): string => readFileSync(new URL(rel, import.meta.url),
 
 /** The D1 surface the handlers use, over a real SQLite database. Every call
  *  yields first, like a network round trip, so concurrent requests interleave. */
-function sqliteD1(db: any) {
-  const tick = () => new Promise((r) => setTimeout(r, 0));
-  const stmt = (q: string, params: unknown[] = []): any => ({
-    bind: (...p: unknown[]) => stmt(q, p),
-    first: async () => (await tick(), db.prepare(q).get(...params) ?? null),
-    all: async () => (await tick(), { results: db.prepare(q).all(...params) }),
-    run: async () => {
-      await tick();
-      if (/^\s*SELECT/i.test(q)) return { success: true, results: db.prepare(q).all(...params) };
-      return { success: true, results: [], meta: { changes: Number(db.prepare(q).run(...params).changes) } };
-    },
-  });
-  return { prepare: (q: string) => stmt(q), batch: async (ss: any[]) => Promise.all(ss.map((x) => x.run())) };
-}
-
 describe('admin moderation sticks', () => {
   // Real SQLite running docs/schema.sql (alone, then with migration 0004 on
   // top): the catalog_public view is the enforcement point, so a SQL router

@@ -522,6 +522,33 @@ export interface TestEnvOptions {
   environment?: string;
 }
 
+/**
+ * A D1 binding over a real `node:sqlite` database.
+ *
+ * For the few things a SQL router cannot prove — a view's WHERE clause, a
+ * UNIQUE constraint, a cascade, a trigger — run `docs/schema.sql` into an
+ * in-memory SQLite and hand this wrapper to `makeEnv`. It implements exactly
+ * the surface the handlers use: `prepare().bind().first()/all()/run()` and
+ * `batch()`.
+ */
+export function sqliteD1(db: any): FakeD1 {
+  const tick = () => new Promise((r) => setTimeout(r, 0));
+  const stmt = (q: string, params: unknown[] = []): any => ({
+    bind: (...p: unknown[]) => stmt(q, p),
+    first: async () => ((await tick()), db.prepare(q).get(...params) ?? null),
+    all: async () => ((await tick()), { results: db.prepare(q).all(...params) }),
+    run: async () => {
+      await tick();
+      if (/^\s*SELECT/i.test(q)) return { success: true, results: db.prepare(q).all(...params) };
+      return { success: true, results: [], meta: { changes: Number(db.prepare(q).run(...params).changes) } };
+    },
+  });
+  return {
+    prepare: (q: string) => stmt(q),
+    batch: async (ss: any[]) => Promise.all(ss.map((x) => x.run())),
+  } as unknown as FakeD1;
+}
+
 export function makeEnv(opts: TestEnvOptions): Env {
   const creds =
     opts.r2Credentials === undefined

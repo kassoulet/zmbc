@@ -286,6 +286,7 @@ router.onRoute(async (path, query) => {
   if ((root as any).__watchCleanup) (root as any).__watchCleanup();
   if ((root as any).__aboutCleanup) (root as any).__aboutCleanup();
   if ((root as any).__adminCleanup) (root as any).__adminCleanup();
+  if ((root as any).__adminVideoCleanup) (root as any).__adminVideoCleanup();
   if ((root as any).__stressCleanup) (root as any).__stressCleanup();
   if ((root as any).__landingCleanup) (root as any).__landingCleanup();
   root.innerHTML = "";
@@ -375,6 +376,12 @@ router.onRoute(async (path, query) => {
     const m = await lazy(loadAbout);
     if (!m) return;
     m.renderAbout(root);
+  } else if (path === "/admin/video") {
+    // Admin-only, single video: `#/admin/video?key=<object key>`.
+    root.classList.add("admin");
+    const m = await lazy(loadAdmin);
+    if (!m) return;
+    m.renderAdminVideo(root, query.get("key") || "");
   } else if (path === "/admin") {
     root.classList.add("admin");
     const m = await lazy(loadAdmin);

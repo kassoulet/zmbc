@@ -9,7 +9,15 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 vi.mock("../src/router", () => ({ navigate: vi.fn() }));
 vi.mock("../src/media-base", () => ({ apiBase: () => "https://api.example" }));
 
-import { auditActionLabel, auditActor, describeAuditDetail, loadAudit } from "../src/admin";
+import {
+  auditActionLabel,
+  auditActionOptions,
+  auditActor,
+  auditTableHtml,
+  describeAuditDetail,
+  filterAuditEntries,
+  loadAudit,
+} from "../src/admin";
 
 afterEach(() => vi.unstubAllGlobals());
 
@@ -140,5 +148,98 @@ describe("admin activity tab", () => {
       entry({ actor_name: '<img src=x onerror=alert(1)>', detail: null }),
     ]);
     expect(text).toContain("<img src=x onerror=alert(1)>"); // textContent, not markup
+  });
+
+  it("offers one action option per action in the trail, and filters on it", async () => {
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async () => ({
+        ok: true,
+        json: async () => ({
+          entries: [
+            entry({ id: 1, action: "video.update" }),
+            entry({ id: 2, action: "video.delete", object_key: "lowres-stream/u/uc9b87912/zzz-demo.zmbc" }),
+            entry({ id: 3, action: "video.update", object_key: "lowres-stream/u/uc9b87912/aaa-demo.zmbc" }),
+          ],
+        }),
+      })),
+    );
+    const container = document.createElement("div");
+    container.innerHTML = '<div id="audit-table-container"></div>';
+    await loadAudit(container);
+
+    const options = [...container.querySelectorAll(".admin-filter-action option")].map((o) =>
+      (o as HTMLOptionElement).value,
+    );
+    expect(options).toEqual(["", "video.delete", "video.update"]);
+
+    const select = container.querySelector(".admin-filter-action") as HTMLSelectElement;
+    select.value = "video.delete";
+    select.dispatchEvent(new Event("change"));
+    expect(container.querySelectorAll(".admin-audit-rows tbody tr")).toHaveLength(1);
+    expect(container.querySelector(".admin-filter-count").textContent).toBe("1 of 3 entries");
+
+    // "zzz-demo" is the deleted video: the key filter narrows it further.
+    const input = container.querySelector(".admin-filter-key") as HTMLInputElement;
+    input.value = "AAA-DEMO";
+    input.dispatchEvent(new Event("input"));
+    expect(container.querySelector(".admin-audit-rows").textContent).toContain(
+      "No changes match this filter.",
+    );
+
+    select.value = "";
+    select.dispatchEvent(new Event("change"));
+    expect(container.querySelectorAll(".admin-audit-rows tbody tr")).toHaveLength(1);
+    expect(container.querySelector(".admin-audit-rows").textContent).toContain("aaa-demo.zmbc");
+  });
+});
+
+describe("filterAuditEntries", () => {
+  const entries = [
+    entry({ id: 1, action: "video.update", object_key: "lowres-stream/u/u1/demo.zmbc" }),
+    entry({ id: 2, action: "account.register", object_key: null }),
+    entry({ id: 3, action: "video.update", object_key: "lowres-stream/u/u2/OTHER.mkv" }),
+  ];
+
+  it("returns everything for an empty filter", () => {
+    expect(filterAuditEntries(entries, {})).toHaveLength(3);
+    expect(filterAuditEntries(entries, { action: "", key: "  " })).toHaveLength(3);
+  });
+
+  it("matches the action exactly", () => {
+    expect(filterAuditEntries(entries, { action: "video.update" }).map((e) => e.id)).toEqual([1, 3]);
+    expect(filterAuditEntries(entries, { action: "video.up" })).toEqual([]);
+  });
+
+  it("matches a case-insensitive key substring, and skips entries without one", () => {
+    expect(filterAuditEntries(entries, { key: "other" }).map((e) => e.id)).toEqual([3]);
+    expect(filterAuditEntries(entries, { key: "/u/u1/" }).map((e) => e.id)).toEqual([1]);
+  });
+
+  it("applies both filters together", () => {
+    expect(filterAuditEntries(entries, { action: "video.update", key: "other" }).map((e) => e.id)).toEqual([3]);
+    expect(filterAuditEntries(entries, { action: "account.register", key: "demo" })).toEqual([]);
+  });
+});
+
+describe("auditActionOptions", () => {
+  it("lists the actions present, labelled and sorted by label", () => {
+    expect(
+      auditActionOptions([
+        entry({ action: "video.update" }),
+        entry({ action: "video.future_thing" }),
+        entry({ action: "video.upload" }),
+      ]),
+    ).toEqual([
+      { value: "video.update", label: "Edited metadata" },
+      { value: "video.upload", label: "Uploaded" },
+      { value: "video.future_thing", label: "video.future_thing" },
+    ]);
+  });
+});
+
+describe("auditTableHtml", () => {
+  it("says the filter matched nothing rather than that the trail is empty", () => {
+    expect(auditTableHtml([])).toContain("No changes match this filter.");
   });
 });
