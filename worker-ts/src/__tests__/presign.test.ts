@@ -18,7 +18,7 @@
 
 import { describe, it, expect, beforeEach, vi } from 'vitest';
 import { presignUpload } from '../presign';
-import { MAX_UPLOAD_BYTES, PRESIGN_TTL_SECS, COMPLETE_WINDOW_SECS, stagingKey, sanitizeStem } from '../utils';
+import { MAX_UPLOAD_BYTES, PRESIGN_TTL_SECS, COMPLETE_WINDOW_SECS, UPLOAD_HOURLY_LIMIT, UPLOAD_DAILY_LIMIT, stagingKey, sanitizeStem } from '../utils';
 import { generateJWT } from '../auth';
 import {
   D1Route,
@@ -32,6 +32,7 @@ import {
   keyFor,
   makeEnv,
   pendingRow,
+  type Row,
 } from './helpers';
 
 let tokenA: string;
@@ -60,6 +61,8 @@ function setup(opts: PresignSetup = {}) {
     routes: [
       ...(opts.routes ?? []),
       ...QUOTA_ROUTES,
+      // No counters yet: the pre-flight's read-only quota query allows.
+      { match: SQL.uploadQuotaRead, rows: [] },
       { match: SQL.pendingInsert, rows: [] },
       { match: SQL.keyTaken, rows: [] },
     ],
@@ -148,70 +151,87 @@ describe('presign auth', () => {
 
 import { uploadOk } from '../upload_ok';
 
+function uploadOkRequest(token: string | null, action: string): Request {
+  return jsonRequest('/api/auth/upload-ok', { token, origin: TEST_ORIGIN, body: { action } });
+}
+
 describe('upload-ok pre-check', () => {
+  /** The counters `checkUploadQuota` reads, as D1 would return them. */
+  function counters(over: { hour?: number; day?: number } = {}): D1Route {
+    const now = Math.floor(Date.now() / 1000);
+    const rows: Row[] = [];
+    if (over.hour !== undefined) {
+      rows.push({ action: 'upload', count: over.hour, window_start: now - (now % 3600) });
+    }
+    if (over.day !== undefined) {
+      rows.push({ action: 'upload_daily', count: over.day, window_start: now - (now % 86400) });
+    }
+    return { match: SQL.uploadQuotaRead, rows };
+  }
+
   it('returns 200 for a signed-in user within quota', async () => {
-    const { env } = setup();
-    const r = await uploadOk(
-      jsonRequest('/api/auth/upload-ok', { token: tokenA, origin: TEST_ORIGIN, body: { action: 'upload' } }),
-      env,
-    );
+    const { env } = setup({ routes: [counters({ hour: 3, day: 4 })] });
+    const r = await uploadOk(uploadOkRequest(tokenA, 'upload'), env) as unknown as {
+      status: number;
+      json: () => Promise<{ ok: boolean }>;
+    };
     expect(r.status).toBe(200);
     expect((await r.json()).ok).toBe(true);
   });
 
-  it('returns 200 for signed-in users even when the bound quota rows are 404-deleted', async () => {
-    const { env, d1 } = setup({ routes: [] });
-    // The bare presign path needs quota INSERT routes; upload-ok only calls
-    // checkUploadRateLimit, which uses the same D1 hourly/daily counters.
-    // A missing route would throw in the fake D1 — so pin them to a low count.
-    const r = await uploadOk(
-      jsonRequest('/api/auth/upload-ok', { token: tokenA, origin: TEST_ORIGIN, body: { action: 'upload' } }),
-      env,
-    );
+  it('returns 200 when the user has no counters yet', async () => {
+    const { env } = setup({ routes: [counters()] });
+    const r = await uploadOk(uploadOkRequest(tokenA, 'upload'), env) as unknown as { status: number };
     expect(r.status).toBe(200);
   });
 
-  it('returns 429 when the hourly quota is exhausted', async () => {
-    // The dev fallback is a fresh in-isolate window per limiter; in tests the
-    // binding is always present (makeEnv), so checkUploadRateLimit never hits
-    // D1 here. Make that explicit: a single pre-loaded 429 on the UPLOAD_LIMITER
-    // binding should trip upload-ok before it ever touches the hourly D1 rows.
-    const { env } = setup({
-      routes: [
-        ...QUOTA_ROUTES,
-        { match: /INSERT INTO rate_limits .*'upload'/, rows: [{ count: 1 }] },
-        { match: /INSERT INTO rate_limits .*'upload_daily'/, rows: [{ count: 1 }] },
-      ],
-    });
-    const token = await tokenFor(USER_A);
-    // The binding returns failure once; the next real call to
-    // checkUploadRateLimit in uploadOk should see it and return 429.
-    (env as unknown as Record<string, unknown>).UPLOAD_LIMITER = {
-      limit: async () => ({ success: false }),
+  it('returns 429 once the hourly quota is spent, with the time it resets', async () => {
+    const { env } = setup({ routes: [counters({ hour: UPLOAD_HOURLY_LIMIT, day: 12 })] });
+    const r = await uploadOk(uploadOkRequest(tokenA, 'upload'), env) as unknown as {
+      status: number;
+      json: () => Promise<{ error: string; limit: string; retry_after: number }>;
     };
-    const res = await uploadOk(
-      jsonRequest('/api/auth/upload-ok', { token, origin: TEST_ORIGIN, body: { action: 'upload' } }),
-      env,
-    );
-    expect(res.status).toBe(429);
-    expect((await res.json()).error).toBe('rate limit exceeded');
+    expect(r.status).toBe(429);
+    const body = await r.json();
+    expect(body.error).toBe('rate limit exceeded');
+    expect(body.limit).toBe('hour');
+    expect(body.retry_after).toBeGreaterThan(0);
+    expect(body.retry_after).toBeLessThanOrEqual(3600);
+  });
+
+  it('returns 429 on an exhausted daily quota, however fresh the hour is', async () => {
+    const { env } = setup({ routes: [counters({ hour: 1, day: UPLOAD_DAILY_LIMIT })] });
+    const r = await uploadOk(uploadOkRequest(tokenA, 'upload'), env) as unknown as {
+      status: number;
+      json: () => Promise<{ limit: string; retry_after: number }>;
+    };
+    expect(r.status).toBe(429);
+    const body = await r.json();
+    expect(body.limit).toBe('day');
+    expect(body.retry_after).toBeGreaterThan(3600);
+  });
+
+  it('does not spend quota: the pre-flight never writes a counter', async () => {
+    // Asking "may I start?" must not change the answer — the pre-flight is a
+    // pure read, while the presign call is the one that counts.
+    const { env, d1 } = setup({ routes: [counters({ hour: 3 })] });
+    const probe = await uploadOk(uploadOkRequest(tokenA, 'upload'), env);
+    expect(probe.status).toBe(200);
+
+    const writes = d1.executed.filter((s) => /rate_limits/.test(s.sql) && !/^\s*SELECT/i.test(s.sql));
+    expect(writes).toEqual([]);
+    expect(d1.executed.some((s) => SQL.pendingInsert.test(s.sql))).toBe(false);
   });
 
   it('returns 401 without a valid token', async () => {
     const { env } = setup();
-    const res = await uploadOk(
-      jsonRequest('/api/auth/upload-ok', { token: null, origin: TEST_ORIGIN, body: { action: 'upload' } }),
-      env,
-    );
-    expect(res.status).toBe(401);
+    const r = await uploadOk(uploadOkRequest(null, 'upload'), env) as unknown as { status: number };
+    expect(r.status).toBe(401);
   });
 
   it('returns 400 for an unknown action', async () => {
     const { env } = setup();
-    const r = await uploadOk(
-      jsonRequest('/api/auth/upload-ok', { token: tokenA, origin: TEST_ORIGIN, body: { action: 'encode' } }),
-      env,
-    );
+    const r = await uploadOk(uploadOkRequest(tokenA, 'encode'), env) as unknown as { status: number; json: () => Promise<{ error: string }> };
     expect(r.status).toBe(400);
     expect((await r.json()).error).toBe('unsupported action');
   });
@@ -219,10 +239,7 @@ describe('upload-ok pre-check', () => {
   it('still writes the pending_uploads grant on a presign after upload-ok returned 200', async () => {
     const { env, d1 } = setup();
     const token = await tokenFor(USER_A);
-    const probe = await uploadOk(
-      jsonRequest('/api/auth/upload-ok', { token, origin: TEST_ORIGIN, body: { action: 'upload' } }),
-      env,
-    );
+    const probe = await uploadOk(uploadOkRequest(token, 'upload'), env);
     expect(probe.status).toBe(200);
     const presign = await post(env, { filename: 'a.avi', file_size: 4096, content_type: OCTET }, token);
     expect(presign.res.status).toBe(200);

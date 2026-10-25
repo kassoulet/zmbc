@@ -2725,6 +2725,7 @@ async function uploadMkvViaWorker(api: string): Promise<void> {
  * than being 429'd by upload-complete.
  */
 async function uploadViaWorker(api: string): Promise<void> {
+  // `uploadMkvViaWorker` runs the same pre-flight itself.
   if (state.fileType === "mkv") return uploadMkvViaWorker(api);
 
   await checkUploadQuotaBeforeStarting(api);
@@ -2808,40 +2809,55 @@ async function uploadViaWorker(api: string): Promise<void> {
 }
 
 
+/** "about 8 minutes" / "about an hour" from a `retry_after` in seconds. */
+function describeWait(secs: number): string {
+  if (!(secs > 0)) return "";
+  if (secs < 90) return "a minute";
+  const mins = Math.round(secs / 60);
+  if (mins < 60) return `${mins} minutes`;
+  const hours = Math.round(secs / 3600);
+  return hours <= 1 ? "an hour" : `${hours} hours`;
+}
+
 /**
- * Before the browser spends any real time on an upload/transcode, ask the
- * Worker whether the signed-in user is still within their upload quotas. This
- * runs on the same mutation that the rate limits gate, so we surface the
- * 429/403 here instead of being refused by `upload-complete` after the encode
- * and the PUT already ran.
+ * Ask the Worker, before any work starts, whether this user may upload at all.
  *
- * Guests and timed-out sessions are not upload actions here — they will be
- * rejected by `requireAuth` / the presign grant — so this is skipped when
- * there is no signed-in user.
+ * Encodes take minutes and uploads take as long as the file needs, so a blown
+ * quota must be known up front: `doTranscode` runs this before the encoder is
+ * created and both upload paths run it before the presigned PUT, and a
+ * refusal stops the action with the reason on screen. The Worker's
+ * `/api/auth/upload-ok` is read-only — it reports on the same hourly/daily
+ * counters the presign call enforces without spending one.
+ *
+ * Only a real refusal (429) throws. A network blip, a dead session or a 5xx
+ * must not block an upload the Worker would accept: `presign-upload` itself
+ * is the enforcing check and it runs before a single byte is sent.
+ *
+ * Guests are skipped — they are refused by `requireAuth`, which says so.
  */
 async function checkUploadQuotaBeforeStarting(api: string): Promise<void> {
   const user = await getCurrentUser();
   if (!user) return;
+
+  let resp: Response;
   try {
-    const resp = await apiFetch(`${api}/api/auth/upload-ok`, {
+    resp = await apiFetch(`${api}/api/auth/upload-ok`, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ action: "upload" }),
       signal: AbortSignal.timeout(10_000),
     });
-    if (!resp.ok) {
-      const body = await resp.json().catch(() => ({}));
-      const message =
-        body.error &&
-        typeof body.error === "string"
-          ? body.error
-          : `Upload quota exceeded (HTTP ${resp.status})`;
-      throw new Error(message);
-    }
-  } catch (e: any) {
-    if (e instanceof Error && e.message.startsWith("Upload quota exceeded")) throw e;
-    throw new Error("Could not check upload quota");
+  } catch {
+    return;
   }
+  if (resp.status !== 429) return;
+
+  const body = await resp.json().catch(() => ({} as Record<string, unknown>));
+  const wait = describeWait(Number(body.retry_after));
+  const which = body.limit === "day" ? "today's upload limit" : "this hour's upload limit";
+  throw new Error(
+    `You have reached ${which}.${wait ? ` It resets in about ${wait}.` : ""} Nothing was uploaded.`,
+  );
 }
 
 
@@ -3498,3 +3514,6 @@ function getUploadHeaders(fileName: string): {
     cacheControl: "public, max-age=31536000, immutable",
   };
 }
+
+// ── Exposed for the upload-quota test suite ─────────────────────────────
+export { checkUploadQuotaBeforeStarting };

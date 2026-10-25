@@ -4,10 +4,12 @@
 // the PUT, so a quota-exhausted user is told _before_ the work, not 429'd by
 // `upload-complete` after it finished. This route is intentionally separate
 // from `presign-upload` — it is read-only and must never mint a
-// `pending_uploads` grant.
+// `pending_uploads` grant, and it must never spend a unit of the quota it is
+// reporting on (see `checkUploadQuota`), so asking "may I start?" cannot
+// change the answer.
 
 import type { Env } from './utils';
-import { jsonResponse, checkUploadRateLimit } from './utils';
+import { jsonResponse, checkUploadQuota } from './utils';
 import { authenticate } from './auth';
 import { verifyCSRF } from './auth';
 
@@ -37,8 +39,13 @@ export async function uploadOk(req: Request, env: Env): Promise<Response> {
     return jsonResponse(400, { error: 'unsupported action' });
   }
 
-  if (!await checkUploadRateLimit(userId, env)) {
-    return jsonResponse(429, { error: 'rate limit exceeded', retry_after: 3600 });
+  const quota = await checkUploadQuota(userId, env);
+  if (!quota.allowed) {
+    return jsonResponse(429, {
+      error: 'rate limit exceeded',
+      limit: quota.window,
+      retry_after: quota.retry_after,
+    });
   }
 
   return jsonResponse(200, { ok: true });

@@ -151,11 +151,13 @@ export async function presignUpload(req: Request, env: Env): Promise<Response> {
     });
   }
 
-  // ── 3. Rate limit (per user). This check is also hit by the separate
-  //        /api/auth/upload-ok probe the frontend calls before starting an
-  //        upload/transcode, so a quota-exhausted user is told before the
-  //        browser spends time on the encode/PUT rather than at
-  //        upload-complete.
+  // ── 3. Rate limit (per user). This is the ENFORCING check, and the only
+  //        one that spends quota. The portal also probes
+  //        `/api/auth/upload-ok` before starting an upload/transcode, so a
+  //        quota-exhausted user is told before the browser spends time on
+  //        the encode or the PUT; that probe only reads these counters.
+  //        Presign runs before the file body is sent, so even a burst
+  //        refusal lands before the transfer, not at upload-complete.
   if (!await checkUploadRateLimit(userId, env)) {
     return jsonResponse(429, { error: 'rate limit exceeded', retry_after: 3600 });
   }

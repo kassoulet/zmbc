@@ -32,6 +32,16 @@ written by an older release may need to be re-encoded.
   `npx wrangler d1 migrations apply <database> --remote`.
 
 
+- **Uploads check the quota before they start, not after.** The upload page
+  asks the Worker whether the signed-in user may upload *before* it begins an
+  AVI transcode or the `.zmbc`/`.mkv` PUT, and refuses up front with the limit
+  that was hit and when it resets — instead of failing at `upload-complete`
+  once the encode and the transfer are done. The pre-flight
+  (`POST /api/auth/upload-ok`) is read-only: it reports on the same hourly and
+  daily counters the presign call enforces without spending one, so asking
+  does not shorten a quota. A pre-flight that cannot be answered (offline,
+  timeout) never blocks an upload; presign remains the enforcing check.
+
 - **Uploads show a time remaining and land with an encoding report.** The
   upload page's progress line estimates what is left of the encode and of the
   upload, and every upload stages a  `<stem>.report.json` beside the video: the source capture(s) and their probe

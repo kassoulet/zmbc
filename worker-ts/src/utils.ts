@@ -114,12 +114,20 @@ export async function checkCatalogRateLimit(identifier: string, env: Env): Promi
   return rateLimit(env, `cat:${ipKey(identifier)}`, 60, 60);
 }
 
+/** Hourly upload quota, per user (D1 `rate_limits`). */
+export const UPLOAD_HOURLY_LIMIT = 10;
+/** Daily upload quota, per user (D1 `rate_limits`). */
+export const UPLOAD_DAILY_LIMIT = 50;
+
 /**
  * Upload limiter: the burst dimension moved to the edge binding
  * (6/min — abuse brake), while the hourly (10/h) and daily (50/day) quotas
  * stay in D1: they are auth-gated (a JWT'd userId, never an anonymous IP),
  * low-volume, and need >60s windows the binding does not offer. D1 writes
  * here are bounded by the edge limiter itself.
+ *
+ * This is the ENFORCING check: it spends one unit of each window. The portal's
+ * pre-flight (`checkUploadQuota` below) must not call it.
  */
 export async function checkUploadRateLimit(userId: string, env: Env): Promise<boolean> {
   if (await adminBypass(env)) return true;
@@ -145,7 +153,7 @@ export async function checkUploadRateLimit(userId: string, env: Env): Promise<bo
       .bind(userId, hourStart)
       .first<{ count: number }>();
 
-    if (hourly?.count !== undefined && hourly.count > 10) {
+    if (hourly?.count !== undefined && hourly.count > UPLOAD_HOURLY_LIMIT) {
       return false;
     }
   } catch (e) {
@@ -167,7 +175,7 @@ export async function checkUploadRateLimit(userId: string, env: Env): Promise<bo
       .bind(userId, dayStart)
       .first<{ count: number }>();
 
-    if (daily?.count !== undefined && daily.count > 50) {
+    if (daily?.count !== undefined && daily.count > UPLOAD_DAILY_LIMIT) {
       return false;
     }
   } catch (e) {
@@ -176,6 +184,76 @@ export async function checkUploadRateLimit(userId: string, env: Env): Promise<bo
   }
 
   return true;
+}
+
+/** What the portal's pre-flight reports: whether the NEXT upload would be
+ *  refused, and when the exhausted window rolls over. */
+export interface UploadQuotaState {
+  allowed: boolean;
+  /** The exhausted window, when one is. */
+  window?: 'hour' | 'day';
+  /** Seconds until that window rolls over. 0 when allowed. */
+  retry_after: number;
+}
+
+/**
+ * READ-ONLY upload quota check for the portal's pre-flight
+ * (`POST /api/auth/upload-ok`).
+ *
+ * The portal calls this before it spends time on an encode or starts the PUT
+ * of a large file, so a user who is out of quota is told then rather than
+ * after the work is finished. It therefore must not spend a unit of the quota
+ * it reports on — which is exactly what `checkUploadRateLimit` does (its
+ * upserts increment). Counting a pre-flight against the limits would halve
+ * every quota and make "am I allowed to start?" change the answer.
+ *
+ * The burst dimension (`UPLOAD_LIMITER`, 6/min) cannot be peeked: calling the
+ * edge binding is what increments it. It is left to the presign call, which
+ * happens before the file body is sent, so a burst refusal still lands before
+ * the upload rather than at upload-complete.
+ *
+ * Advisory by design: a D1 error allows the upload to proceed, because presign
+ * is the enforcing check and fails closed there.
+ */
+export async function checkUploadQuota(userId: string, env: Env): Promise<UploadQuotaState> {
+  if (await adminBypass(env)) return { allowed: true, retry_after: 0 };
+
+  const now = Math.floor(Date.now() / 1000);
+  const hourStart = now - (now % 3600);
+  const dayStart = now - (now % 86400);
+
+  let rows: { action: string; count: number; window_start: number }[];
+  try {
+    const res = await env.ZMBC_D1
+      .prepare(
+        `SELECT action, count, window_start FROM rate_limits
+          WHERE user_id = ?1 AND window_start IN (?2, ?3)
+            AND action IN ('upload', 'upload_daily')`
+      )
+      .bind(userId, hourStart, dayStart)
+      .all<{ action: string; count: number; window_start: number }>();
+    rows = res.results ?? [];
+  } catch (e) {
+    console.error('[checkUploadQuota] D1 read failed:', e);
+    return { allowed: true, retry_after: 0 };
+  }
+
+  // The stored count is the number of uploads already allowed in the window;
+  // the next one is refused once that reaches the limit (checkUploadRateLimit
+  // refuses when the incremented count exceeds it).
+  const countOf = (action: string, windowStart: number): number =>
+    rows.find((r) => r.action === action && Number(r.window_start) === windowStart)?.count ?? 0;
+
+  const overHour = countOf('upload', hourStart) >= UPLOAD_HOURLY_LIMIT;
+  const overDay = countOf('upload_daily', dayStart) >= UPLOAD_DAILY_LIMIT;
+  if (!overHour && !overDay) return { allowed: true, retry_after: 0 };
+
+  // Whichever exhausted window is slower to reset is when uploads resume.
+  const hourReset = hourStart + 3600 - now;
+  const dayReset = dayStart + 86400 - now;
+  return overDay
+    ? { allowed: false, window: 'day', retry_after: dayReset }
+    : { allowed: false, window: 'hour', retry_after: hourReset };
 }
 
 /**

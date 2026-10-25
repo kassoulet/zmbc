@@ -648,6 +648,8 @@ export const SQL = {
   shortIdCheck: /SELECT 1 FROM catalog WHERE short_id = \?1/,
   hourlyQuota: /INSERT INTO rate_limits .*'upload',/,
   dailyQuota: /INSERT INTO rate_limits .*'upload_daily',/,
+  /** The read-only pre-flight (`checkUploadQuota`) — a SELECT, no upsert. */
+  uploadQuotaRead: /SELECT action, count, window_start FROM rate_limits/,
 } as const;
 
 /** Rate-limit rows the presign path needs (both quotas report a low count). */

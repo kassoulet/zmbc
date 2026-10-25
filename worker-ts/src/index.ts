@@ -82,9 +82,9 @@ app.get('/api/auth/me', async (c) => me(c.req.raw, c.env));
 app.post('/api/presign-upload', async (c) => presignUpload(c.req.raw, c.env));
 app.post('/api/upload-complete', async (c) => uploadComplete(c.req.raw, c.env));
 // Quota pre-check the frontend calls before starting an upload/transcode.
-// It reuses the real `checkUploadRateLimit` policy (same D1/hourly+D1/daily
-// counters and edge burst) but is read-only — it must never mint a
-// pending_uploads grant, so it is a separate route, not a flag on presign.
+// It answers from the same hourly/daily counters presign enforces, but
+// strictly read-only: it spends no quota and mints no pending_uploads grant,
+// so it is a separate route, not a flag on presign.
 app.post('/api/auth/upload-ok', async (c) => uploadOk(c.req.raw, c.env));
 app.patch('/api/catalog/:key', async (c) => updateMetadata(c.req.raw, c.env, c.req.param()));
 
