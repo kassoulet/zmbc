@@ -54,9 +54,17 @@ pub struct AudioInfo {
 }
 
 /// Streaming reader positioned at the start of `LIST movi`'s content.
+///
+/// A capture past the RIFF size limit is split into further `RIFF AVIX`
+/// segments (OpenDML), each with its own `LIST movi`; the reader continues
+/// into them when the current `movi` runs out, so the chunks it yields are the
+/// whole file's, in order. `next_segment_at` is where that scan resumes.
 pub struct AviReader<R: Read + Seek> {
     inner: R,
     movi_remaining: u64,
+    /// Absolute offset of the top-level chunk just past the current `movi`
+    /// (inside its `RIFF` segment). `None` once the file is exhausted.
+    next_segment_at: Option<u64>,
 }
 
 impl<R: Read + Seek> AviReader<R> {
@@ -119,10 +127,14 @@ impl<R: Read + Seek> AviReader<R> {
                     b"movi" => {
                         let info = video_info
                             .ok_or_else(|| "AVI: 'movi' found before 'hdrl'".to_string())?;
+                        // `absolute` already counts this LIST chunk, so it sits
+                        // on the chunk just past `movi` — the resume point for
+                        // any `RIFF AVIX` segment that follows.
                         return Ok((
                             Self {
                                 inner,
                                 movi_remaining: content_len,
+                                next_segment_at: Some(absolute),
                             },
                             info,
                             audio_info,
@@ -150,9 +162,63 @@ impl<R: Read + Seek> AviReader<R> {
     /// Read the next raw chunk from `movi`. Returns `(fourcc, payload)` for
     /// ANY chunk — video (`00dc`/`00db`), audio (`01wb`/`01bd`), or other.
     /// Returns `None` when all chunks have been consumed.
+    /// Continue from the end of the current `LIST movi` into the next one.
+    ///
+    /// DOSBox writes one `RIFF AVI` with a single `movi`, but ffmpeg — and any
+    /// OpenDML writer — splits a capture past 1 GiB into `RIFF AVIX` segments,
+    /// each holding another `LIST movi`. Stopping at the first `movi` silently
+    /// dropped every later frame: the encoder wrote a file missing a whole
+    /// segment, and the browser's audio pre-encode (which walks the entire
+    /// file) disagreed with the pass-1 frame count.
+    ///
+    /// Returns false when no further `movi` exists.
+    fn advance_to_next_movi(&mut self) -> Result<bool, String> {
+        while let Some(pos) = self.next_segment_at.take() {
+            self.inner
+                .seek(SeekFrom::Start(pos))
+                .map_err(|e| format!("AVI: seek to chunk at {pos}: {e}"))?;
+            let mut hdr = [0u8; 12];
+            // Clean EOF at a chunk boundary is the normal end of the file.
+            if self.inner.read_exact(&mut hdr[..8]).is_err() {
+                return Ok(false);
+            }
+            let tag = [hdr[0], hdr[1], hdr[2], hdr[3]];
+            let size = u32::from_le_bytes([hdr[4], hdr[5], hdr[6], hdr[7]]) as u64;
+            let padded = size + (size & 1);
+            match &tag {
+                // Container: its content follows, so step inside rather than
+                // skipping over the `movi` this segment holds.
+                b"RIFF" => {
+                    if self.inner.read_exact(&mut hdr[8..12]).is_err() {
+                        return Ok(false);
+                    }
+                    if &hdr[8..12] != b"AVIX" && &hdr[8..12] != b"AVI " {
+                        return Ok(false);
+                    }
+                    self.next_segment_at = Some(pos + 12);
+                }
+                b"LIST" => {
+                    if self.inner.read_exact(&mut hdr[8..12]).is_err() {
+                        return Ok(false);
+                    }
+                    self.next_segment_at = Some(pos + 8 + padded);
+                    if &hdr[8..12] == b"movi" {
+                        // Position is already at `movi`'s content.
+                        self.movi_remaining = size.saturating_sub(4);
+                        return Ok(self.movi_remaining > 0);
+                    }
+                }
+                _ => {
+                    self.next_segment_at = Some(pos + 8 + padded);
+                }
+            }
+        }
+        Ok(false)
+    }
+
     #[allow(clippy::type_complexity)]
     pub fn next_chunk(&mut self) -> Result<Option<([u8; 4], Vec<u8>)>, String> {
-        if self.movi_remaining == 0 {
+        if self.movi_remaining == 0 && !self.advance_to_next_movi()? {
             return Ok(None);
         }
 
@@ -225,7 +291,7 @@ impl<R: Read + Seek> AviReader<R> {
     /// need counts/durations — a full `next_chunk` would transiently copy
     /// the whole `movi` payload for no reason.
     pub fn next_chunk_skip(&mut self) -> Result<Option<([u8; 4], u64)>, String> {
-        if self.movi_remaining == 0 {
+        if self.movi_remaining == 0 && !self.advance_to_next_movi()? {
             return Ok(None);
         }
 
@@ -618,6 +684,63 @@ mod tests {
         assert_eq!(p3, b"audio1");
 
         assert!(reader.next_chunk().unwrap().is_none());
+    }
+
+    #[test]
+    fn continues_into_opendml_avix_segments_after_the_first_movi() {
+        // First segment: the standard `RIFF AVI` with `hdrl` + `movi`.
+        let first = build_avi(
+            320,
+            200,
+            6000,
+            100,
+            &[(b"00dc", b"frame0"), (b"01wb", b"audio0")],
+        );
+        // Second segment: `RIFF AVIX` carrying only another `LIST movi`.
+        let mut movi2 = Vec::new();
+        movi2.extend_from_slice(&chunk(b"00dc", b"frame1"));
+        movi2.extend_from_slice(&chunk(b"01wb", b"audio1"));
+        movi2.extend_from_slice(&chunk(b"00dc", b"frame2"));
+        let avix = chunk(
+            b"RIFF",
+            &[b"AVIX".as_slice(), &list(b"movi", &movi2)].concat(),
+        );
+        let avi = [first, avix].concat();
+
+        let (mut reader, _info, _audio) = AviReader::open(Cursor::new(avi)).unwrap();
+        let mut tags = Vec::new();
+        while let Some((tag, payload)) = reader.next_chunk().unwrap() {
+            tags.push((String::from_utf8_lossy(&tag).to_string(), payload));
+        }
+        assert_eq!(
+            tags,
+            vec![
+                ("00dc".to_string(), b"frame0".to_vec()),
+                ("01wb".to_string(), b"audio0".to_vec()),
+                ("00dc".to_string(), b"frame1".to_vec()),
+                ("01wb".to_string(), b"audio1".to_vec()),
+                ("00dc".to_string(), b"frame2".to_vec()),
+            ]
+        );
+    }
+
+    #[test]
+    fn next_chunk_skip_crosses_avix_segments_too() {
+        let first = build_avi(320, 200, 6000, 100, &[(b"00dc", b"frame0")]);
+        let avix = chunk(
+            b"RIFF",
+            &[
+                b"AVIX".as_slice(),
+                &list(b"movi", &chunk(b"00dc", b"frame1")),
+            ]
+            .concat(),
+        );
+        let avi = [first, avix].concat();
+
+        let (mut reader, _info, _audio) = AviReader::open(Cursor::new(avi)).unwrap();
+        assert_eq!(reader.next_chunk_skip().unwrap(), Some((*b"00dc", 6)));
+        assert_eq!(reader.next_chunk_skip().unwrap(), Some((*b"00dc", 6)));
+        assert_eq!(reader.next_chunk_skip().unwrap(), None);
     }
 
     #[test]

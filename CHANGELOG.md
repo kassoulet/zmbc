@@ -106,6 +106,14 @@ written by an older release may need to be re-encoded.
 
 ### Fixed
 
+- **Captures larger than 1 GiB no longer lose their tail.** A writer that
+  splits an AVI into OpenDML `RIFF AVIX` segments (ffmpeg does, past the RIFF
+  size limit) had everything after the first segment ignored: the encode
+  stopped at the end of the first `LIST movi`, so the `.zmbc` was missing the
+  rest of the video and the audio that went with it. The demuxer now continues
+  into each following segment, and a browser Opus upload of such a file no
+  longer fails with `GOP packet table(s) supplied but the pass-1 count is …`.
+
 - **AV1 encoding is actually parallel now.** GOPs were handed to workers
   round-robin, but each worker accepted only 4 frames at a time, so the feed
   stalled on one worker while the others idled (effectively one thread). A
