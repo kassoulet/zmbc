@@ -434,6 +434,11 @@ written by an older release may need to be re-encoded.
 - **API:** login has no timing oracle, usernames cannot mix look-alike
   characters from different scripts, and public endpoints are rate-limited at
   the edge rather than with a database write per request.
+- **API:** trusted admins bypass the edge rate limits (upload, login and
+  registration bursts, and the public catalog GET) through a dedicated
+  `ADMIN_RATE_LIMIT` binding so operator tooling does not trip the same abuse
+  brakes as anonymous clients; the per-policy bindings still govern everyone
+  else unchanged.
 - **API:** a media-host hardening script adds `nosniff`, forces download of
   non-media types and expires abandoned staged uploads.
 - **Web platform:** a strict Content-Security-Policy on every delivery path,

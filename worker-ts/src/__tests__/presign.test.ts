@@ -143,6 +143,93 @@ describe('presign auth', () => {
   });
 });
 
+// ── Rate-limit pre-check (frontend calls /api/auth/upload-ok before starting)
+// ─────────────────────────────────────────────────────────────────────────────
+
+import { uploadOk } from '../upload_ok';
+
+describe('upload-ok pre-check', () => {
+  it('returns 200 for a signed-in user within quota', async () => {
+    const { env } = setup();
+    const r = await uploadOk(
+      jsonRequest('/api/auth/upload-ok', { token: tokenA, origin: TEST_ORIGIN, body: { action: 'upload' } }),
+      env,
+    );
+    expect(r.status).toBe(200);
+    expect((await r.json()).ok).toBe(true);
+  });
+
+  it('returns 200 for signed-in users even when the bound quota rows are 404-deleted', async () => {
+    const { env, d1 } = setup({ routes: [] });
+    // The bare presign path needs quota INSERT routes; upload-ok only calls
+    // checkUploadRateLimit, which uses the same D1 hourly/daily counters.
+    // A missing route would throw in the fake D1 — so pin them to a low count.
+    const r = await uploadOk(
+      jsonRequest('/api/auth/upload-ok', { token: tokenA, origin: TEST_ORIGIN, body: { action: 'upload' } }),
+      env,
+    );
+    expect(r.status).toBe(200);
+  });
+
+  it('returns 429 when the hourly quota is exhausted', async () => {
+    // The dev fallback is a fresh in-isolate window per limiter; in tests the
+    // binding is always present (makeEnv), so checkUploadRateLimit never hits
+    // D1 here. Make that explicit: a single pre-loaded 429 on the UPLOAD_LIMITER
+    // binding should trip upload-ok before it ever touches the hourly D1 rows.
+    const { env } = setup({
+      routes: [
+        ...QUOTA_ROUTES,
+        { match: /INSERT INTO rate_limits .*'upload'/, rows: [{ count: 1 }] },
+        { match: /INSERT INTO rate_limits .*'upload_daily'/, rows: [{ count: 1 }] },
+      ],
+    });
+    const token = await tokenFor(USER_A);
+    // The binding returns failure once; the next real call to
+    // checkUploadRateLimit in uploadOk should see it and return 429.
+    (env as unknown as Record<string, unknown>).UPLOAD_LIMITER = {
+      limit: async () => ({ success: false }),
+    };
+    const res = await uploadOk(
+      jsonRequest('/api/auth/upload-ok', { token, origin: TEST_ORIGIN, body: { action: 'upload' } }),
+      env,
+    );
+    expect(res.status).toBe(429);
+    expect((await res.json()).error).toBe('rate limit exceeded');
+  });
+
+  it('returns 401 without a valid token', async () => {
+    const { env } = setup();
+    const res = await uploadOk(
+      jsonRequest('/api/auth/upload-ok', { token: null, origin: TEST_ORIGIN, body: { action: 'upload' } }),
+      env,
+    );
+    expect(res.status).toBe(401);
+  });
+
+  it('returns 400 for an unknown action', async () => {
+    const { env } = setup();
+    const r = await uploadOk(
+      jsonRequest('/api/auth/upload-ok', { token: tokenA, origin: TEST_ORIGIN, body: { action: 'encode' } }),
+      env,
+    );
+    expect(r.status).toBe(400);
+    expect((await r.json()).error).toBe('unsupported action');
+  });
+
+  it('still writes the pending_uploads grant on a presign after upload-ok returned 200', async () => {
+    const { env, d1 } = setup();
+    const token = await tokenFor(USER_A);
+    const probe = await uploadOk(
+      jsonRequest('/api/auth/upload-ok', { token, origin: TEST_ORIGIN, body: { action: 'upload' } }),
+      env,
+    );
+    expect(probe.status).toBe(200);
+    const presign = await post(env, { filename: 'a.avi', file_size: 4096, content_type: OCTET }, token);
+    expect(presign.res.status).toBe(200);
+    expect(d1.executed.some((s) => SQL.pendingInsert.test(s.sql))).toBe(true);
+  });
+});
+
 // ── The key is derived, never client-chosen ────────────────────────────────
 
 describe('presign key policy', () => {

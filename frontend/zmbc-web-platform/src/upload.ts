@@ -1824,6 +1824,24 @@ function startAviTranscode(): void {
 async function doTranscode(): Promise<void> {
   if (!state.file || !state.aviMeta || state.encoding || state.uploading) return;
 
+  // Do not start encoding if the signed-in user is already rate-limited on
+  // uploads — that way the tab learns before it spends time on the encode,
+  // not after. AVI transcoding is an account action (a new catalog row + an
+  // upload), so it uses the same `upload` quota as a direct `.zmbc` upload.
+  const api = apiBase();
+  if (api) {
+    try {
+      await checkUploadQuotaBeforeStarting(api);
+    } catch (e) {
+      state.encoding = false;
+      state.encodeProgress = 0;
+      state.result = "error";
+      state.resultMessage = e instanceof Error ? e.message : "Transcode blocked by upload quota";
+      showResult(false);
+      return;
+    }
+  }
+
   const meta = state.aviMeta;
   const startTime = performance.now();
   const t = () => ((performance.now() - startTime) / 1000).toFixed(1);
@@ -2598,21 +2616,26 @@ async function putEncodingReport(api: string, videoKey: string, report: Blob | n
 }
 
 /**
- * Worker upload of an AV1 `.mkv` rendition: presign → PUT the file as it is →
- * PUT the in-pass thumbgrid/poster (when captured) → upload-complete, which
- * re-checks the container and — when a grid was staged — writes the catalog
- * row, exactly as the `.zmbc` path does.
+ * Worker upload of an AV1 `.mkv` rendition: rate-limit check → presign → PUT
+ * the file as it is → PUT the in-pass thumbgrid/poster (when captured) →
+ * upload-complete, which re-checks the container and — when a grid was staged
+ * — writes the catalog row, exactly as the `.zmbc` path does.
  *
  * No META chunk is stamped (that writes into a `.zmbc`'s own chunk layout and
  * would corrupt a Matroska file), and no `.meta.json` follows: the catalog row
  * is built from the form metadata in `upload-complete`. The AVIF sidecars
  * attach to the `.mkv` key itself.
+ *
+ * The rate-check is on the presign request, before the browser commits to the
+ * PUT, so we learn about a blown quota before the long upload starts rather
+ * than being 429'd by upload-complete.
  */
 async function uploadMkvViaWorker(api: string): Promise<void> {
   const file = state.file!;
   const meta = buildMetaPayload();
   const title = meta.title || file.name.replace(/\.mkv$/i, "").replace(/[-_]+/g, " ").trim() || "Untitled";
 
+  await checkUploadQuotaBeforeStarting(api);
   updateProgress(0.05, "Requesting upload token…");
   const grant = await workerPost<PresignGrant>(`${api}/api/presign-upload`, {
     filename: sanitizeFilename(file.name),
@@ -2692,12 +2715,19 @@ async function uploadMkvViaWorker(api: string): Promise<void> {
 }
 
 /**
- * Worker upload: presign → PUT the .zmbc to R2 → PUT the client thumbgrid
- * (needs the still-pending grant) → upload-complete, which validates the
- * object server-side and writes the catalog row from the form metadata.
+ * Worker upload: rate-limit check → presign → PUT the .zmbc to R2 → PUT the
+ * client thumbgrid (needs the still-pending grant) → upload-complete, which
+ * validates the object server-side and writes the catalog row from the form
+ * metadata.
+ *
+ * The rate check is on the presign request, before the browser commits to the
+ * PUT, so we learn about a blown quota before the long upload starts rather
+ * than being 429'd by upload-complete.
  */
 async function uploadViaWorker(api: string): Promise<void> {
   if (state.fileType === "mkv") return uploadMkvViaWorker(api);
+
+  await checkUploadQuotaBeforeStarting(api);
 
   const clientThumbgrid: Promise<Blob | null> = state.thumbgridAvif
     ? Promise.resolve(state.thumbgridAvif)
@@ -2775,6 +2805,43 @@ async function uploadViaWorker(api: string): Promise<void> {
   state.mediaUrl = resolveLinkUrl(`/${grant.key}`);
   updateProgress(1.0, "Done!");
   showNotification(`✅ Uploaded — ${state.file!.name} sent to media server`);
+}
+
+
+/**
+ * Before the browser spends any real time on an upload/transcode, ask the
+ * Worker whether the signed-in user is still within their upload quotas. This
+ * runs on the same mutation that the rate limits gate, so we surface the
+ * 429/403 here instead of being refused by `upload-complete` after the encode
+ * and the PUT already ran.
+ *
+ * Guests and timed-out sessions are not upload actions here — they will be
+ * rejected by `requireAuth` / the presign grant — so this is skipped when
+ * there is no signed-in user.
+ */
+async function checkUploadQuotaBeforeStarting(api: string): Promise<void> {
+  const user = await getCurrentUser();
+  if (!user) return;
+  try {
+    const resp = await apiFetch(`${api}/api/auth/upload-ok`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ action: "upload" }),
+      signal: AbortSignal.timeout(10_000),
+    });
+    if (!resp.ok) {
+      const body = await resp.json().catch(() => ({}));
+      const message =
+        body.error &&
+        typeof body.error === "string"
+          ? body.error
+          : `Upload quota exceeded (HTTP ${resp.status})`;
+      throw new Error(message);
+    }
+  } catch (e: any) {
+    if (e instanceof Error && e.message.startsWith("Upload quota exceeded")) throw e;
+    throw new Error("Could not check upload quota");
+  }
 }
 
 

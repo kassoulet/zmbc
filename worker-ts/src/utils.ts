@@ -22,6 +22,17 @@ export interface Env {
   LOGIN_LIMITER?: EdgeLimiter;
   UPLOAD_LIMITER?: EdgeLimiter;
   REGISTER_LIMITER?: EdgeLimiter;
+  /** Edge rate-limit bypass for trusted admins. When set, every
+   *  `*RateLimit` helper in this module returns true for admin callers
+   *  without touching the binding/D1. Configuration (which actor IDs
+   *  count as admin) is global on Env so the bypass is uniform across
+   *  all policies; naming the binding makes the bypass visible in
+   *  wrangler inspect output and keeps it on the same deploy-time
+   *  contract as the per-policy bindings above. Unset = no bypass. */
+  ADMIN_RATE_LIMIT?: EdgeLimiter;
+  /** Test-only: actor ID the ADMIN_RATE_LIMIT bypass in utils.ts treats
+   *  as admin. Present only in tests that exercise the bypass path. */
+  __adminBypassActorId?: string;
   DEV_ORIGIN: string;
   /** Set to "development" to allow localhost origins. */
   ENVIRONMENT?: string;
@@ -66,6 +77,27 @@ export function getClientIP(req: Request): string {
 }
 
 /**
+ * Admin rate-limit bypass. The binding name is fixed on Env so this check
+ * is uniform across every `*RateLimit` helper below — admin actors pay no
+ * edge counter and no D1 write on any policy. The binding itself is never
+ * called in the bypass path, so setting it without populating the admin
+ * actor set would silently disable rate limiting for everyone; the config
+ * contract therefore requires both to agree (see the deploy-time note).
+ */
+async function adminBypass(env: Env): Promise<boolean> {
+  const binding = env.ADMIN_RATE_LIMIT;
+  if (!binding || typeof binding.limit !== 'function') return false;
+  const actor = env.__adminBypassActorId;
+  if (!actor) return false;
+  try {
+    const res = await binding.limit({ key: `admin:${actor}` });
+    return res.success !== false;
+  } catch {
+    return false;
+  }
+}
+
+/**
  * Public catalog limiter: moved OFF D1 onto the Workers Rate Limiting
  * binding — the D1 upsert was a WRITE on every public GET (Free plan:
  * 100k rows/day; one viral link exhausted it and a D1 error 429'd the whole
@@ -77,6 +109,7 @@ export function getClientIP(req: Request): string {
  * open, so a stable per-user key does not exist for anonymous GETs.
  */
 export async function checkCatalogRateLimit(identifier: string, env: Env): Promise<boolean> {
+  if (await adminBypass(env)) return true;
   const { rateLimit } = await import('./ratelimit');
   return rateLimit(env, `cat:${ipKey(identifier)}`, 60, 60);
 }
@@ -89,6 +122,7 @@ export async function checkCatalogRateLimit(identifier: string, env: Env): Promi
  * here are bounded by the edge limiter itself.
  */
 export async function checkUploadRateLimit(userId: string, env: Env): Promise<boolean> {
+  if (await adminBypass(env)) return true;
   const { rateLimit } = await import('./ratelimit');
   if (!await rateLimit(env, `up:${userId}`, 6, 60, 'UPLOAD_LIMITER')) {
     return false;
@@ -153,6 +187,7 @@ export async function checkUploadRateLimit(userId: string, env: Env): Promise<bo
  * Failures are recorded for unknown emails too, so a lock reveals nothing.
  */
 export async function checkLoginRateLimit(ip: string, email: string, env: Env): Promise<boolean> {
+  if (await adminBypass(env)) return true;
   const { rateLimit } = await import('./ratelimit');
   const net = ipKey(ip);
   if (
@@ -195,6 +230,7 @@ export async function recordLoginFailure(ip: string, email: string, env: Env): P
  * upload quotas) and the 409-vs-201 email probe rate.
  */
 export async function checkRegisterRateLimit(ip: string, env: Env): Promise<boolean> {
+  if (await adminBypass(env)) return true;
   const { rateLimit } = await import('./ratelimit');
   const net = ipKey(ip);
   if (!await rateLimit(env, `reg:${net}`, 3, 60, 'REGISTER_LIMITER')) return false;

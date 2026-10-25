@@ -151,12 +151,15 @@ export async function presignUpload(req: Request, env: Env): Promise<Response> {
     });
   }
 
-  // ── 3. Rate limit (per user) ───────────────────────────────────────
+  // ── 3. Rate limit (per user). This check is also hit by the separate
+  //        /api/auth/upload-ok probe the frontend calls before starting an
+  //        upload/transcode, so a quota-exhausted user is told before the
+  //        browser spends time on the encode/PUT rather than at
+  //        upload-complete.
   if (!await checkUploadRateLimit(userId, env)) {
     return jsonResponse(429, { error: 'rate limit exceeded', retry_after: 3600 });
   }
 
-  // ── 4. Parse and validate request (accepts camelCase or snake_case) ─
   let body: PresignRequest;
   try {
     body = await req.json();
