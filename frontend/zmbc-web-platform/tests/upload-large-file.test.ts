@@ -29,6 +29,20 @@ vi.mock("../src/av1-encode", () => ({
   av1EncodeSupported: vi.fn(async () => true),
 }));
 
+// `renderUpload` is a signed-in view: without a session it renders the gate and
+// returns before the portal exists. These tests are about the drop flow, so
+// give them a session.
+vi.mock("../src/auth", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("../src/auth")>()),
+  getCurrentUser: vi.fn(async () => ({
+    id: "user_x",
+    name: "Tester",
+    username: "tester",
+    email: "t@x.test",
+    avatar: "👤",
+  })),
+}));
+
 import { probe_avi_details } from "zmbc-encoder-wasm";
 import { av1EncodeSupported } from "../src/av1-encode";
 import { renderUpload } from "../src/upload";

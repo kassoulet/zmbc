@@ -63,6 +63,18 @@ written by an older release may need to be re-encoded.
 
 ### Changed
 
+- **The upload portal asks for a sign-in before it renders.** Without a session,
+  `#/upload` shows the sign-in gate and leaves the portal out entirely ("Back"
+  returns to browse). The Worker already refused the presign, the completion and
+  the quota probe without a session, so the old flow let a guest pick a file,
+  sit through a transcode and be turned away at the last step.
+- **A built app with no `ZMBC_API_BASE_URL` talks to its own origin**, which is
+  what the docs always said it did. A build emitted no API base at all, so a
+  same-origin deployment (a Pages Function, a reverse proxy, `vite preview` in
+  the local stack) failed sign-in with "API base not configured";
+  `zmbc-config.js` now sets `window.location.origin` unless the variable is set
+  explicitly.
+
 - **Rate limits no longer apply to an admin.** An admin — the `users.admin`
   row read on that very request, never the JWT claim, so a demotion takes
   effect with the next request — is exempt from the upload quotas

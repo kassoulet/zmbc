@@ -277,6 +277,19 @@ const uploadEta = new EtaTracker();
 // ── Render ─────────────────────────────────────────────────────────────
 
 export async function renderUpload(container: HTMLElement): Promise<void> {
+  // An upload is an account action: the Worker refuses the presign, the
+  // completion and the quota probe without a session, and it owns the catalog
+  // row. Ask for the sign-in BEFORE the portal renders — otherwise a guest
+  // picks a file, waits through a transcode (minutes of CPU) and is refused at
+  // the last step, which is the worst possible time to find out.
+  if (!(await getCurrentUser())) {
+    if (!(await requireAuth(container, "upload videos"))) {
+      // "Back" means back to browsing, not an empty portal behind the gate.
+      navigate("/");
+      return;
+    }
+  }
+
   // Terminate any previous worker
   state.worker?.terminate();
   state = { ...DEFAULT_STATE };

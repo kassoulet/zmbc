@@ -32,6 +32,19 @@ vi.mock("zmbc-encoder-wasm", () => ({
   probe_avi_details: vi.fn(() => null),
 }));
 
+// `renderUpload` is a signed-in view: without a session it renders the gate and
+// returns before the portal exists. These tests are about the settings wiring.
+vi.mock("../src/auth", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("../src/auth")>()),
+  getCurrentUser: vi.fn(async () => ({
+    id: "user_x",
+    name: "Tester",
+    username: "tester",
+    email: "t@x.test",
+    avatar: "👤",
+  })),
+}));
+
 import { renderUpload } from "../src/upload";
 
 // ── Helpers ────────────────────────────────────────────────────────────

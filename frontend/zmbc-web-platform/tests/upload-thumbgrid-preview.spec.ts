@@ -32,6 +32,15 @@ test.describe("upload thumbgrid preview (real AVIF from the encode worker)", () 
   }) => {
     test.setTimeout(120_000);
 
+    // `#/upload` is a signed-in view now (the Worker refuses an unauthenticated
+    // presign), so give the page a mock session before it loads.
+    await page.addInitScript(() => {
+      sessionStorage.setItem(
+        "zmbc-mock-user",
+        JSON.stringify({ id: "user_x", name: "Tester", username: "t@x.test", email: "t@x.test", avatar: "👤" }),
+      );
+    });
+
     await page.goto("/upload");
     await page.waitForLoadState("networkidle");
 

@@ -325,6 +325,16 @@ function buildWindowInjection(): Plugin {
     const value = process.env[key];
     if (value) assigns.push(`window.${key} = ${JSON.stringify(value)};`);
   }
+  // No explicit API base means same-origin `/api` (docs/DOWNSTREAM.md §5.2) —
+  // a Pages Function, a reverse proxy, or `vite preview` in the local stack.
+  // The dev server always did this (`devWindowInjection`); a build emitted
+  // nothing, so the built app had no API base at all and sign-in threw "API
+  // base not configured". Resolved at load time, so it follows whichever host
+  // alias the page was opened through and the session cookie stays
+  // first-party.
+  if (!process.env.ZMBC_API_BASE_URL) {
+    assigns.push("window.ZMBC_API_BASE_URL = window.location.origin;");
+  }
   if (assigns.length === 0) return { name: "zmbc-build-config" };
   // External file, not an inline <script>: the CSP pins inline scripts by
   // SHA-256 of index.html's source, so a build-injected inline script is blocked.
