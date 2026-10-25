@@ -5,7 +5,8 @@
   "type": "module",
   "scripts": {
     "dev": "vite",
-    "build": "tsc --noEmit && vite build",
+    "build": "tsc --noEmit && npm run typecheck:functions && vite build",
+    "typecheck:functions": "tsc -p functions/tsconfig.json",
     "preview": "vite preview",
     "build:wasm": "cd ../.. && npx wasm-pack build crates/zmbc-decoder-wasm --release --target web --out-dir $PWD/frontend/zmbc-web-platform/pkg",
     "build:wasm-dev": "cd ../.. && npx wasm-pack build crates/zmbc-decoder-wasm --dev --target web --out-dir $PWD/frontend/zmbc-web-platform/pkg-dev",
@@ -22,6 +23,7 @@
     "zmbc-web-player-shared": "file:../zmbc-web-player-shared"
   },
   "devDependencies": {
+    "@cloudflare/workers-types": "^5.20260930.2",
     "@playwright/test": "^1.61.1",
     "@types/node": "^26.1.1",
     "jsdom": "^29.1.1",

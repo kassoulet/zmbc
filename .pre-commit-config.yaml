@@ -146,6 +146,16 @@ repos:
         language: script
         pass_filenames: false
 
+      # The staging Pages API carries copies of the Worker's modules (Pages
+      # only bundles ./functions). Those copies drifted once already; this
+      # keeps them byte-identical so the tested behaviour is the deployed one.
+      - id: check-fork-sync
+        name: check-fork-sync (staging Pages fork matches worker-ts)
+        entry: scripts/check-fork-sync.sh
+        language: script
+        files: ^(worker-ts/src/|frontend/zmbc-web-platform/functions/lib/)
+        pass_filenames: false
+
       # Pre-commit check for Mermaid diagram validity. Catches the
       # GitHub rendering error "Packet block X - Y is not contiguous"
       # which occurs when packet-beta blocks have overlapping or gapped

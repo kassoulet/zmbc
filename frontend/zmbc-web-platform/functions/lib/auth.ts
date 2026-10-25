@@ -41,9 +41,20 @@ const JWT_TTL_SECS = 7 * 86400;
  *  fetches but never a cross-site request. */
 export const SESSION_COOKIE = '__Host-zmbc_session';
 
+/** The cookie name this environment uses. Dev is reached over plain HTTP on a
+ *  LAN IP (not localhost), where a browser strips `Secure` and then rejects a
+ *  `__Host-` cookie as "invalid prefix" — login would never persist. Dev
+ *  therefore uses an unprefixed, non-Secure cookie; production always keeps
+ *  the `__Host-` name. */
+function sessionCookieName(env: Env): string {
+  return env.ENVIRONMENT === 'development' ? 'zmbc_session' : SESSION_COOKIE;
+}
+
 /** `Set-Cookie` value carrying a session token; `null` clears it. */
-export function sessionCookie(token: string | null): string {
-  return `${SESSION_COOKIE}=${token ?? ''}; Max-Age=${token ? JWT_TTL_SECS : 0}; Path=/; Secure; HttpOnly; SameSite=Strict`;
+export function sessionCookie(env: Env, token: string | null): string {
+  const dev = env.ENVIRONMENT === 'development';
+  const secure = dev ? '' : ' Secure;';
+  return `${sessionCookieName(env)}=${token ?? ''}; Max-Age=${token ? JWT_TTL_SECS : 0}; Path=/;${secure} HttpOnly; SameSite=Strict`;
 }
 
 /** Token issuer/audience pinned by this Worker. */
@@ -101,8 +112,10 @@ function getAllowedOrigins(env: Env): string[] {
   const origins = [
     'https://lowres.stream',
     'https://www.lowres.stream',
-    'https://staging.lowres.stream',
+    'https://lowres-web.pages.dev',
+    'https://lowres-web-staging.pages.dev',
     'https://lowres-stream-staging.pages.dev',
+    'https://staging.lowres.stream',
   ];
 
   if (env.ENVIRONMENT === 'development') {
@@ -128,12 +141,9 @@ export function isAllowedOrigin(env: Env, origin: string | null): boolean {
  *  header. */
 function requestToken(env: Env, req: Request): string | null {
   const cookie = req.headers.get('Cookie') ?? '';
-  const m = cookie.match(new RegExp(`(?:^|;\\s*)${SESSION_COOKIE}=([^;]+)`));
+  const m = cookie.match(new RegExp(`(?:^|;\\s*)${sessionCookieName(env)}=([^;]+)`));
   const safe = req.method === 'GET' || req.method === 'HEAD';
-  // Pages Functions serve the SPA and the API from one origin, so the request's
-  // own origin is trusted too (a cross-site page cannot forge its Origin header).
-  const origin = req.headers.get('Origin');
-  if (m && (safe || isAllowedOrigin(env, origin) || (!!origin && origin === new URL(req.url).origin))) return m[1];
+  if (m && (safe || isAllowedOrigin(env, req.headers.get('Origin')))) return m[1];
   const header = req.headers.get('Authorization');
   return header?.startsWith('Bearer ') ? header.slice(7) : null;
 }
@@ -173,8 +183,10 @@ export async function authenticate(
  * demoted admin loses the rate-limit exemption with the role.
  *
  * Anonymous requests (no cookie, no Bearer) answer false without touching
- * D1 or the crypto path, which lets the public catalog GET call this for no
- * cost: only traffic that actually has a session pays a lookup.
+ * D1 or the crypto path, which is what lets the public catalog GET call this
+ * for no cost: only the traffic that actually has a session pays a lookup.
+ * Used to exempt admins from the limits in `utils.ts` where the caller of a
+ * route is otherwise anonymous (catalog, registration).
  */
 export async function isAdminSession(env: Env, req: Request): Promise<boolean> {
   if (!requestToken(env, req)) return false;
@@ -259,18 +271,12 @@ export function verifyCSRF(env: Env, req: Request): void {
 /// Verify Origin/Referer headers against allowed origins (exact match).
 /// A request with neither header passes (non-browser clients); a mismatching
 /// header is rejected.
-///
-/// The request's own origin is always accepted: Pages Functions serve the SPA
-/// and this API from the same host, and a browser cannot forge `Origin` for a
-/// cross-site request — so `*.pages.dev` staging/preview hostnames work
-/// without being enumerated here (the same rule `requestToken` uses).
 function verifyOrigin(env: Env, req: Request): void {
   const allowed = getAllowedOrigins(env);
-  const selfOrigin = new URL(req.url).origin;
 
   // Check Origin header first
   const origin = req.headers.get('Origin');
-  if (origin && origin !== selfOrigin && !isOriginAllowed(origin, allowed)) {
+  if (origin && !isOriginAllowed(origin, allowed)) {
     throw new Error('Invalid Origin');
   }
 
@@ -283,7 +289,7 @@ function verifyOrigin(env: Env, req: Request): void {
     } catch {
       throw new Error('Invalid Referer');
     }
-    if (refererOrigin !== selfOrigin && !isOriginAllowed(refererOrigin, allowed)) {
+    if (!isOriginAllowed(refererOrigin, allowed)) {
       throw new Error('Invalid Referer');
     }
   }

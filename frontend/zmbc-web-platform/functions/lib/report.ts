@@ -24,6 +24,8 @@
 import { Env, jsonResponse, stagingKey, PRESIGN_TTL_SECS, COMPLETE_WINDOW_SECS } from './utils';
 import { requireAdmin } from './admin_auth';
 import { verifyCSRF } from './auth';
+import { objectStore } from './s3';
+import { AUDIT_RETENTION_SECS } from './audit';
 
 export interface BucketObject {
   key: string;
@@ -57,8 +59,10 @@ function clip(s: string, max: number): string {
   const cps = Array.from(s);
   return cps.length > max ? cps.slice(0, max - 1).join('') + '…' : s;
 }
-/** Per-video sidecar suffixes (also deleted with the video, see admin.ts). */
-export const SIDECARS = ['-thumbgrid.avif', '.meta.json', '.thumb.avif'];
+/** Per-video sidecar suffixes (also deleted with the video, see admin.ts).
+ *  `.report.json` is the upload page's encoding report — client-written, but
+ *  it shares the video's stem, so it leaves when the video does. */
+export const SIDECARS = ['-thumbgrid.avif', '.meta.json', '.thumb.avif', '.report.json'];
 
 /** Every key the catalog accounts for. Pure — unit-tested. */
 export function registeredKeys(
@@ -72,7 +76,7 @@ export function registeredKeys(
   const keys = new Set<string>([`${prefix}manifest.json`, ...inflight, ...inflight.map((k) => stagingKey(k, prefix))]);
   for (const key of catalogKeys) {
     keys.add(key);
-    const stem = key.replace(/\.zmbc$/, '');
+    const stem = key.replace(/\.(zmbc|mkv)$/, '');
     for (const suffix of SIDECARS) keys.add(stem + suffix);
   }
   for (const t of thumbnails) if (t) keys.add(t);
@@ -106,10 +110,11 @@ export function digestText(r: Report, weekly: boolean): string {
 }
 
 async function listBucket(env: Env, prefix?: string): Promise<R2Object[]> {
+  const bucket = objectStore(env);
   const out: R2Object[] = [];
   let cursor: string | undefined;
   do {
-    const page = await env.ZMBC_BUCKET.list({ prefix, cursor, limit: 1000 });
+    const page = await bucket.list({ prefix, cursor, limit: 1000 });
     out.push(...page.objects);
     cursor = page.truncated ? page.cursor : undefined;
   } while (cursor);
@@ -129,7 +134,8 @@ export async function sweepStaging(env: Env, nowSecs: number): Promise<string[]>
     .filter((o) => o.uploaded.getTime() < cutoffMs)
     .map((o) => o.key);
   // R2 deletes at most 1000 keys per call.
-  for (let i = 0; i < stale.length; i += 1000) await env.ZMBC_BUCKET.delete(stale.slice(i, i + 1000));
+  const bucket = objectStore(env);
+  for (let i = 0; i < stale.length; i += 1000) await bucket.delete(stale.slice(i, i + 1000));
   return stale;
 }
 
@@ -174,7 +180,10 @@ export async function buildReport(env: Env, nowSecs: number): Promise<Report> {
     prefix
   );
   const present = new Set(objects.map((o) => o.key));
-  const orphans = objects.filter((o) => !registered.has(o.key));
+  // Moderation deletes move objects to `trash/`, which is deliberately not
+  // catalogued: don't page the operator about every recoverable deletion.
+  const trash = `${prefix}trash/`;
+  const orphans = objects.filter((o) => !registered.has(o.key) && !o.key.startsWith(trash));
   const missing = rows.filter((r) => r.status !== 'removed' && !present.has(r.object_key)).map((r) => r.object_key);
   // Digest lists are bounded by the register/upload limits; the sweep lists
   // are not (anyone can plant objects through a grant), so cap and clip them.
@@ -240,6 +249,8 @@ export async function pruneD1(env: Env, nowSecs: number): Promise<void> {
   await db.batch([
     db.prepare('DELETE FROM rate_limits WHERE window_start < ?1').bind(nowSecs - 2 * DAY),
     db.prepare('DELETE FROM pending_uploads WHERE expires_at < ?1').bind(nowSecs - 7 * DAY),
+    // The modification trail is history, not an archive: half a year of it.
+    db.prepare('DELETE FROM audit_log WHERE created_at < ?1').bind(nowSecs - AUDIT_RETENTION_SECS),
   ]);
 }
 

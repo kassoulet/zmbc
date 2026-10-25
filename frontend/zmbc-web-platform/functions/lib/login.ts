@@ -6,6 +6,7 @@
 import { Env, jsonResponse, checkLoginRateLimit, checkRegisterRateLimit, recordLoginFailure, getClientIP, randomHex } from './utils';
 import { readJsonObject } from './metadata';
 import { hashPassword, verifyPassword, needsRehash, generateJWT, authenticate, verifyCSRF, sessionCookie, isAdminSession, PBKDF2_ITERATIONS } from './auth';
+import { audit } from './audit';
 
 const MIN_PASSWORD_LENGTH = 8;
 /** RFC 5321 path limit. */
@@ -54,9 +55,9 @@ interface LoginRequest {
 
 /** A signed-in answer: the user in the body, the JWT only in the HttpOnly
  *  cookie — page JS never sees it. */
-function sessionResponse(status: number, token: string, user: { id: string; email: string; name: string }): Response {
+function sessionResponse(env: Env, status: number, token: string, user: { id: string; email: string; name: string }): Response {
   const resp = jsonResponse(status, { user });
-  resp.headers.append('Set-Cookie', sessionCookie(token));
+  resp.headers.append('Set-Cookie', sessionCookie(env, token));
   return resp;
 }
 
@@ -140,9 +141,9 @@ export async function register(req: Request, env: Env): Promise<Response> {
 
   // Throttle per network (each account multiplies the upload quotas, and
   // each attempt costs a PBKDF2) — after the captcha, so bots that fail it
-  // never write to D1.
-  // An admin session is exempt (auth.ts `isAdminSession`); an anonymous
-  // visitor, the caller this brake exists for, is still throttled.
+  // never write to D1. A session belonging to an admin is exempt (auth.ts
+  // `isAdminSession`), so the operator creating accounts is not throttled;
+  // an anonymous visitor, the caller this brake exists for, still is.
   if (!await isAdminSession(env, req) && !await checkRegisterRateLimit(getClientIP(req), env)) {
     return jsonResponse(429, { error: 'Too many registrations. Try again later.' });
   }
@@ -187,10 +188,13 @@ export async function register(req: Request, env: Env): Promise<Response> {
     }
   }
 
+  // An account creation is a modification of the catalog's own state.
+  await audit(env, { action: 'account.register', actorId: userId });
+
   // Generate JWT
   const token = await generateJWT(env, userId, email, name, false, 0);
 
-  return sessionResponse(201, token, { id: userId, email, name });
+  return sessionResponse(env, 201, token, { id: userId, email, name });
 }
 
 export async function login(req: Request, env: Env): Promise<Response> {
@@ -269,7 +273,7 @@ export async function login(req: Request, env: Env): Promise<Response> {
   // Generate JWT
   const token = await generateJWT(env, userId, userEmail, userName, isAdmin, Number(user.token_version ?? 0));
 
-  return sessionResponse(200, token, { id: userId, email: userEmail, name: userName });
+  return sessionResponse(env, 200, token, { id: userId, email: userEmail, name: userName });
 }
 
 // Dummy PBKDF2 hash — verified against when an email is unknown (or
@@ -298,7 +302,7 @@ export async function logout(req: Request, env: Env): Promise<Response> {
       .run();
   }
   const resp = jsonResponse(200, { ok: true });
-  resp.headers.append('Set-Cookie', sessionCookie(null));
+  resp.headers.append('Set-Cookie', sessionCookie(env, null));
   return resp;
 }
 

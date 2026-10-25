@@ -66,6 +66,18 @@ export function getClientIP(req: Request): string {
 }
 
 /**
+ * Admin exemption from the per-user limits.
+ *
+ * The flag is the one `authenticate()` reads from `users.admin` on this very
+ * request — never the JWT's `admin` claim, which a demoted admin would still
+ * carry — so a moderator can upload without meeting a quota and loses the
+ * exemption the moment the role does. Only the identity-keyed limits can be
+ * exempted this way; the anonymous ones (catalog, login, register) have no
+ * authenticated caller to check, and deliberately keep applying to everyone
+ * (see their comments).
+ */
+
+/**
  * Public catalog limiter: moved OFF D1 onto the Workers Rate Limiting
  * binding — the D1 upsert was a WRITE on every public GET (Free plan:
  * 100k rows/day; one viral link exhausted it and a D1 error 429'd the whole
@@ -81,6 +93,11 @@ export async function checkCatalogRateLimit(identifier: string, env: Env): Promi
   return rateLimit(env, `cat:${ipKey(identifier)}`, 60, 60);
 }
 
+/** Hourly upload quota, per user (D1 `rate_limits`). */
+export const UPLOAD_HOURLY_LIMIT = 10;
+/** Daily upload quota, per user (D1 `rate_limits`). */
+export const UPLOAD_DAILY_LIMIT = 50;
+
 /**
  * Upload limiter: the burst dimension moved to the edge binding
  * (6/min — abuse brake), while the hourly (10/h) and daily (50/day) quotas
@@ -88,9 +105,12 @@ export async function checkCatalogRateLimit(identifier: string, env: Env): Promi
  * low-volume, and need >60s windows the binding does not offer. D1 writes
  * here are bounded by the edge limiter itself.
  *
- * An admin (`isAdmin`, the `users.admin` flag `authenticate()` read on this
- * request — never the JWT claim) is exempt: no edge counter, no D1 write.
- * These quotas bound ordinary accounts, not the operator.
+ * This is the ENFORCING check: it spends one unit of each window. The portal's
+ * pre-flight (`checkUploadQuota` below) must not call it.
+ *
+ * An admin (`isAdmin`, from `authenticate()`) is exempt: no edge counter is
+ * spent and no `rate_limits` row is written, so an operator re-uploading a
+ * batch never waits out a window.
  */
 export async function checkUploadRateLimit(
   userId: string,
@@ -120,7 +140,7 @@ export async function checkUploadRateLimit(
       .bind(userId, hourStart)
       .first<{ count: number }>();
 
-    if (hourly?.count !== undefined && hourly.count > 10) {
+    if (hourly?.count !== undefined && hourly.count > UPLOAD_HOURLY_LIMIT) {
       return false;
     }
   } catch (e) {
@@ -142,7 +162,7 @@ export async function checkUploadRateLimit(
       .bind(userId, dayStart)
       .first<{ count: number }>();
 
-    if (daily?.count !== undefined && daily.count > 50) {
+    if (daily?.count !== undefined && daily.count > UPLOAD_DAILY_LIMIT) {
       return false;
     }
   } catch (e) {
@@ -153,6 +173,83 @@ export async function checkUploadRateLimit(
   return true;
 }
 
+/** What the portal's pre-flight reports: whether the NEXT upload would be
+ *  refused, and when the exhausted window rolls over. */
+export interface UploadQuotaState {
+  allowed: boolean;
+  /** The exhausted window, when one is. */
+  window?: 'hour' | 'day';
+  /** Seconds until that window rolls over. 0 when allowed. */
+  retry_after: number;
+}
+
+/**
+ * READ-ONLY upload quota check for the portal's pre-flight
+ * (`POST /api/auth/upload-ok`).
+ *
+ * The portal calls this before it spends time on an encode or starts the PUT
+ * of a large file, so a user who is out of quota is told then rather than
+ * after the work is finished. It therefore must not spend a unit of the quota
+ * it reports on — which is exactly what `checkUploadRateLimit` does (its
+ * upserts increment). Counting a pre-flight against the limits would halve
+ * every quota and make "am I allowed to start?" change the answer.
+ *
+ * The burst dimension (`UPLOAD_LIMITER`, 6/min) cannot be peeked: calling the
+ * edge binding is what increments it. It is left to the presign call, which
+ * happens before the file body is sent, so a burst refusal still lands before
+ * the upload rather than at upload-complete.
+ *
+ * Advisory by design: a D1 error allows the upload to proceed, because presign
+ * is the enforcing check and fails closed there.
+ *
+ * An admin is exempt exactly as in `checkUploadRateLimit`, so the pre-flight
+ * cannot refuse a start the presign would have allowed.
+ */
+export async function checkUploadQuota(
+  userId: string,
+  env: Env,
+  isAdmin: boolean = false
+): Promise<UploadQuotaState> {
+  if (isAdmin) return { allowed: true, retry_after: 0 };
+
+  const now = Math.floor(Date.now() / 1000);
+  const hourStart = now - (now % 3600);
+  const dayStart = now - (now % 86400);
+
+  let rows: { action: string; count: number; window_start: number }[];
+  try {
+    const res = await env.ZMBC_D1
+      .prepare(
+        `SELECT action, count, window_start FROM rate_limits
+          WHERE user_id = ?1 AND window_start IN (?2, ?3)
+            AND action IN ('upload', 'upload_daily')`
+      )
+      .bind(userId, hourStart, dayStart)
+      .all<{ action: string; count: number; window_start: number }>();
+    rows = res.results ?? [];
+  } catch (e) {
+    console.error('[checkUploadQuota] D1 read failed:', e);
+    return { allowed: true, retry_after: 0 };
+  }
+
+  // The stored count is the number of uploads already allowed in the window;
+  // the next one is refused once that reaches the limit (checkUploadRateLimit
+  // refuses when the incremented count exceeds it).
+  const countOf = (action: string, windowStart: number): number =>
+    rows.find((r) => r.action === action && Number(r.window_start) === windowStart)?.count ?? 0;
+
+  const overHour = countOf('upload', hourStart) >= UPLOAD_HOURLY_LIMIT;
+  const overDay = countOf('upload_daily', dayStart) >= UPLOAD_DAILY_LIMIT;
+  if (!overHour && !overDay) return { allowed: true, retry_after: 0 };
+
+  // Whichever exhausted window is slower to reset is when uploads resume.
+  const hourReset = hourStart + 3600 - now;
+  const dayReset = dayStart + 86400 - now;
+  return overDay
+    ? { allowed: false, window: 'day', retry_after: dayReset }
+    : { allowed: false, window: 'hour', retry_after: hourReset };
+}
+
 /**
  * Login limiter. Burst: 10/min per network and per email
  * at the edge (LOGIN_LIMITER). Failure locks in D1, hourly:
@@ -160,6 +257,10 @@ export async function checkUploadRateLimit(
  *   attacker elsewhere can no longer lock a victim out;
  * - 200 failures for one email from anywhere locks it (distributed spray).
  * Failures are recorded for unknown emails too, so a lock reveals nothing.
+ *
+ * Deliberately NOT exempt for admins: the caller's identity is only known
+ * after the password verifies, so exempting the admin account would mean
+ * exempting every guess at its password — the one account worth brute-forcing.
  */
 export async function checkLoginRateLimit(ip: string, email: string, env: Env): Promise<boolean> {
   const { rateLimit } = await import('./ratelimit');
@@ -202,6 +303,9 @@ export async function recordLoginFailure(ip: string, email: string, env: Env): P
  * Registration limiter: 3/min per network at the edge, 5/hour per
  * network in D1. Bounds account farming (each account multiplies the
  * upload quotas) and the 409-vs-201 email probe rate.
+ *
+ * Not exempt for admins: registering is how an anonymous visitor becomes an
+ * account, so there is no admin identity to check yet.
  */
 export async function checkRegisterRateLimit(ip: string, env: Env): Promise<boolean> {
   const { rateLimit } = await import('./ratelimit');
@@ -263,16 +367,41 @@ export const MAX_THUMBGRID_BYTES = 16 * 1024 * 1024;
  *  a poster near this cap is not a poster. */
 export const MAX_POSTER_BYTES = 256 * 1024;
 
-/** Bucket key of a video's browse-card poster. */
+/** Bucket key of a video's browse-card poster (`.zmbc` or AV1 `.mkv`). */
 export function posterKey(videoKey: string): string {
-  return `${videoKey.slice(0, -'.zmbc'.length)}.thumb.avif`;
+  return `${videoKey.replace(/\.(zmbc|mkv)$/, '')}.thumb.avif`;
+}
+
+/** The client-written encoding report (`<stem>.report.json`) is a few KB per
+ *  hundred GOPs; a megabyte-scale one is not a report. */
+export const MAX_REPORT_BYTES = 4 * 1024 * 1024;
+
+/** Bucket key of a video's encoding report — `<stem>.report.json` beside the
+ *  video, so a `.zmbc` and its AV1 rendition do not share one. */
+export function reportKey(videoKey: string): string {
+  return `${videoKey.replace(/\.(zmbc|mkv)$/, '')}.report.json`;
 }
 
 export function sanitizeStem(name: string): string {
   const sanitized = sanitizeFilename(name);
+  // The video extension is added back by the caller (`<stem>.zmbc` or
+  // `<stem>.mkv`), so drop whichever one the upload carried.
   // 200 keeps `<prefix>u/<user>/<6hex>-<stem>.thumbgrid.avif` far under R2's
   // 1024-byte key limit.
-  return sanitized.replace(/\.zmbc$/, '').slice(0, 200).replace(/\.+$/, '');
+  return sanitized.replace(/\.(zmbc|mkv)$/, '').slice(0, 200).replace(/\.+$/, '');
+}
+
+/** The video formats the upload path accepts, and the exact content type
+ *  each one is signed with (the presigned PUT covers it, so a client cannot
+ *  send one format's bytes under the other's name). */
+export const VIDEO_KINDS = {
+  '.zmbc': 'application/octet-stream',
+  '.mkv': 'video/x-matroska',
+} as const;
+
+/** The video extension of an uploaded filename, defaulting to `.zmbc`. */
+export function videoExtension(filename: string): keyof typeof VIDEO_KINDS {
+  return filename.toLowerCase().endsWith('.mkv') ? '.mkv' : '.zmbc';
 }
 
 export function nowSecs(): number {

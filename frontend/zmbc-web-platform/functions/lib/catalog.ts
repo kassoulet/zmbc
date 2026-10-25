@@ -52,9 +52,11 @@ interface CatalogEntry {
   gop_count?: number;
   moderated: boolean;
   catalog_version: number;
+  media_type?: string;
   id?: string;
   title: string;
   description?: string;
+  notes?: string;
   tags?: string[];
   group_name?: string;
   groups?: string[];
@@ -100,8 +102,10 @@ function parseOptionalNumber(s: string | null): number | undefined {
 }
 
 /** Edge cache for the public catalog: the response never depends
- *  on the caller (no Authorization, no cookies are read), so a hit costs no
- *  D1 read and no rate-limit token. Edits show up within CACHE_SECS at the
+ *  on the caller — the body is the same for everyone, and a hit costs no D1
+ *  read and no rate-limit token. The one caller-dependent decision is the
+ *  admin exemption from that limiter, which is why it is checked after the
+ *  cache lookup and never changes the cached bytes. Edits show up within CACHE_SECS at the
  *  edge plus CACHE_SECS in the browser. Absent outside the Workers runtime. */
 const CACHE_SECS = 30;
 const CACHE_CONTROL = `public, max-age=${CACHE_SECS}, stale-while-revalidate=${CACHE_SECS}`;
@@ -139,14 +143,20 @@ export async function getCatalog(req: Request, env: Env): Promise<Response> {
   const url = new URL(req.url);
   const cache = typeof caches !== 'undefined' ? (caches as unknown as { default: Cache }).default : undefined;
   const cacheKey = new Request(cacheKeyUrl(url), { method: 'GET' });
-  const hit = await cache?.match(cacheKey);
+  // `?fresh=` (sent by a page that just changed the catalog, e.g. an upload)
+  // skips the read but not the write, so the recomputed listing replaces the
+  // stale edge entry. It is not in CACHE_PARAMS, so it cannot fork the cache,
+  // and a miss still passes the rate limit below.
+  const hit = url.searchParams.has('fresh') ? undefined : await cache?.match(cacheKey);
   // Mutable copy: CORS is added later.
   if (hit) return conditional(req, hit.headers.get('ETag'), new Response(hit.body, hit));
 
   const clientIP = getClientIP(req);
-  // An admin session is exempt (auth.ts `isAdminSession`); checked first so
-  // an admin spends no counter, and after the cache lookup so the session
-  // read happens only on a miss and never for anonymous traffic.
+  // An admin session is exempt (auth.ts `isAdminSession`): the operator must
+  // not be throttled while working. Checked first so an admin spends no
+  // counter, and only after the cache lookup above, so the extra session
+  // read happens on a miss — where this limiter already runs — and never on
+  // the anonymous traffic that has no token to look up.
   if (!await isAdminSession(env, req) && !await checkCatalogRateLimit(clientIP, env)) {
     return jsonResponse(429, { error: 'rate limit exceeded', retry_after: 60 });
   }
@@ -263,9 +273,11 @@ export async function getCatalog(req: Request, env: Env): Promise<Response> {
     gop_count: row.gop_count ? Number(row.gop_count) : undefined,
     moderated: Boolean(row.moderated),
     catalog_version: Number(row.catalog_version || 1),
+    media_type: row.media_type ? String(row.media_type) : undefined,
     id: row.id ? String(row.id) : undefined,
     title: String(row.title || ''),
     description: row.description ? String(row.description) : undefined,
+    notes: row.notes ? String(row.notes) : undefined,
     tags: parseJSONArray(row.tags as string | null),
     group_name: row.group_name ? String(row.group_name) : undefined,
     groups: parseJSONArray(row.groups as string | null),

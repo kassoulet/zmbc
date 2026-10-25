@@ -1,6 +1,6 @@
 // CORS middleware for API routes
 import { isAllowedOrigin } from '../lib/auth';
-import type { Env } from '../lib/media-base';
+import type { Env } from '../lib/utils';
 
 export async function onRequest(context: { request: Request; env: Env; next: () => Promise<Response> }) {
   const { request, env, next } = context;

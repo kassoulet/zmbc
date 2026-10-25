@@ -15,6 +15,8 @@ import { verifyCSRF } from './auth';
 import { requireAdmin } from './admin_auth';
 import { SIDECARS } from './report';
 import { readJsonObject } from './metadata';
+import { copyObject, objectStore } from './s3';
+import { audit } from './audit';
 
 /** FNV-1a 32-bit hash, returns low 16 bits as 4 hex chars. */
 function fnv1a16(input: string): string {
@@ -105,7 +107,15 @@ export async function toggleAdmin(req: Request, env: Env, params: Record<string,
     )
     .bind(body.admin ? 1 : 0, Math.floor(Date.now() / 1000), userId)
     .run();
-  if (result.meta?.changes) return jsonResponse(200, { ok: true });
+  if (result.meta?.changes) {
+    await audit(env, {
+      action: 'account.role',
+      actorId: admin.payload.sub,
+      subjectId: userId,
+      detail: { admin: body.admin },
+    });
+    return jsonResponse(200, { ok: true });
+  }
 
   // Nothing changed: no such user, or the last admin.
   const exists = await db.prepare('SELECT 1 FROM users WHERE user_id = ?1').bind(userId).first();
@@ -128,6 +138,7 @@ export async function listVideos(req: Request, env: Env): Promise<Response> {
   const rows = await env.ZMBC_D1
     .prepare(
       `SELECT c.object_key, c.status, c.size, c.frame_count, c.gop_count, c.owner_id,
+              c.width, c.height, c.duration_ms,
               c.moderated, c.created_at, m.title, m.visibility
        FROM catalog c
        LEFT JOIN catalog_meta m ON m.object_key = c.object_key
@@ -142,6 +153,9 @@ export async function listVideos(req: Request, env: Env): Promise<Response> {
     size: Number(row.size || 0),
     frame_count: row.frame_count != null ? Number(row.frame_count) : undefined,
     gop_count: row.gop_count != null ? Number(row.gop_count) : undefined,
+    width: row.width != null ? Number(row.width) : undefined,
+    height: row.height != null ? Number(row.height) : undefined,
+    duration_ms: row.duration_ms != null ? Number(row.duration_ms) : undefined,
     owner_id: String(row.owner_id || ''),
     moderated: Number(row.moderated) === 1,
     created_at: Number(row.created_at || 0),
@@ -191,11 +205,38 @@ export async function updateVideoVisibility(req: Request, env: Env, params: Reco
   if (!(hide as D1Result).meta?.changes) {
     return jsonResponse(404, { error: 'video not found' });
   }
+  await audit(env, {
+    action: 'video.visibility',
+    actorId: admin.payload.sub,
+    objectKey: key,
+    detail: { visibility: body.visibility },
+  });
   return jsonResponse(200, { ok: true });
 }
 
-/// Delete a video (admin moderation): catalog row (meta cascades), R2
-/// objects, and a tombstone.
+/** Move a video's objects under `<prefix>trash/`, preserving the relative
+ *  key so a per-user upload stays in its user folder
+ *  (`lowres-stream/u/<id>/x.zmbc` → `lowres-stream/trash/u/<id>/x.zmbc`).
+ *  R2 bindings have no server-side move, so stream the body across; a large
+ *  video is never buffered whole. */
+function trashKey(key: string, prefix: string): string {
+  const rel = key.startsWith(prefix) ? key.slice(prefix.length) : key;
+  return `${prefix}trash/${rel.replace(/^\/+/, '')}`;
+}
+
+async function moveToTrash(bucket: Env['ZMBC_BUCKET'], key: string, dest: string): Promise<boolean> {
+  const object = await bucket.head(key);
+  if (!object) return false;
+  await copyObject(bucket, key, dest, {
+    httpMetadata: object.httpMetadata,
+    customMetadata: object.customMetadata,
+  });
+  await bucket.delete(key);
+  return true;
+}
+
+/// Delete a video (admin moderation): move its objects to the trash prefix,
+/// then remove the catalog row (meta cascades) and write a tombstone.
 export async function deleteVideo(req: Request, env: Env, params: Record<string, string>): Promise<Response> {
   const admin = await requireAdmin(env, req);
   if (!admin) return deny();
@@ -212,7 +253,26 @@ export async function deleteVideo(req: Request, env: Env, params: Record<string,
   }
 
   const db = env.ZMBC_D1;
-  const bucket = env.ZMBC_BUCKET;
+  const bucket = objectStore(env);
+  const prefix = env.R2_PREFIX || 'lowres-stream/';
+
+  // A video and its sidecars share a stem, for both `.zmbc` and `.mkv`.
+  const stem = key.replace(/\.(zmbc|mkv)$/, '');
+  const objects = [key, ...SIDECARS.map((s) => stem + s)];
+
+  // Move first: if the bucket write fails the video is still catalogued and
+  // the delete can be retried. A missing object is already gone — not a
+  // failure.
+  const trashed: string[] = [];
+  try {
+    for (const k of objects) {
+      const dest = trashKey(k, prefix);
+      if (await moveToTrash(bucket, k, dest)) trashed.push(dest);
+    }
+  } catch (e) {
+    console.error('trash move failed', key, e);
+    return jsonResponse(502, { error: 'could not move video to trash' });
+  }
 
   // Delete the CATALOG row — meta cascades via FK. Deleting meta only
   // (the old behaviour) left the catalog row alive and publicly listed.
@@ -226,12 +286,15 @@ export async function deleteVideo(req: Request, env: Env, params: Record<string,
     return jsonResponse(500, { error: 'delete failed' });
   }
 
-  // Remove the objects so a re-upload cannot resurrect the
-  // content under an existing grant; failures are non-fatal (logged shape).
-  const stem = key.endsWith('.zmbc') ? key.slice(0, -'.zmbc'.length) : key;
-  await Promise.allSettled([key, ...SIDECARS.map((s) => stem + s)].map((k) => bucket.delete(k)));
+  // The trashed keys are the evidence of what went with it.
+  await audit(env, {
+    action: 'video.delete',
+    actorId: admin.payload.sub,
+    objectKey: key,
+    detail: { trashed },
+  });
 
-  return jsonResponse(200, { ok: true });
+  return jsonResponse(200, { ok: true, trashed });
 }
 
 /// Platform statistics
@@ -294,6 +357,12 @@ export async function regenerateThumbgrid(req: Request, env: Env): Promise<Respo
   if (!(result.meta?.changes)) {
     return jsonResponse(404, { error: 'video not found' });
   }
+
+  await audit(env, {
+    action: 'video.thumbgrid_regenerate',
+    actorId: admin.payload.sub,
+    objectKey: key,
+  });
 
   return jsonResponse(200, {
     ok: true,
@@ -465,5 +534,74 @@ export async function backfillShortIds(req: Request, env: Env): Promise<Response
     if (rows.results.length < batchSize) break;
   }
 
+  await audit(env, {
+    action: 'catalog.backfill',
+    actorId: admin.payload.sub,
+    detail: { updated },
+  });
   return jsonResponse(200, { updated });
+}
+
+/// The modification trail, newest first (admin only).
+/// `?key=` narrows it to one video, `?limit=` caps it (default 50, max 200).
+const AUDIT_PAGE_DEFAULT = 50;
+const AUDIT_PAGE_MAX = 200;
+
+export async function listAudit(req: Request, env: Env): Promise<Response> {
+  const admin = await requireAdmin(env, req);
+  if (!admin) return deny();
+
+  try {
+    verifyCSRF(env, req);
+  } catch {
+    return jsonResponse(403, { error: 'origin verification failed' });
+  }
+
+  const url = new URL(req.url);
+  const key = url.searchParams.get('key');
+  const rawLimit = Number(url.searchParams.get('limit') ?? AUDIT_PAGE_DEFAULT);
+  const limit = Number.isFinite(rawLimit)
+    ? Math.max(1, Math.min(AUDIT_PAGE_MAX, Math.floor(rawLimit)))
+    : AUDIT_PAGE_DEFAULT;
+
+  const db = env.ZMBC_D1;
+  const rows = key
+    ? await db
+        .prepare(
+          `SELECT id, created_at, action, actor_id, actor_name, object_key, subject_id, detail
+             FROM audit_log WHERE object_key = ?1 ORDER BY created_at DESC, id DESC LIMIT ?2`
+        )
+        .bind(key, limit)
+        .all<Record<string, unknown>>()
+    : await db
+        .prepare(
+          `SELECT id, created_at, action, actor_id, actor_name, object_key, subject_id, detail
+             FROM audit_log ORDER BY created_at DESC, id DESC LIMIT ?1`
+        )
+        .bind(limit)
+        .all<Record<string, unknown>>();
+
+  const entries = (rows.results || []).map((row) => ({
+    id: Number(row.id),
+    created_at: Number(row.created_at),
+    action: String(row.action),
+    actor_id: row.actor_id === null ? null : String(row.actor_id),
+    actor_name: row.actor_name === null ? null : String(row.actor_name),
+    object_key: row.object_key === null ? null : String(row.object_key),
+    subject_id: row.subject_id === null ? null : String(row.subject_id),
+    // `detail` is JSON we wrote ourselves; a row that failed to parse (or an
+    // older one without detail) reads as null rather than breaking the view.
+    detail: parseDetail(row.detail),
+  }));
+
+  return jsonResponse(200, { entries, limit });
+}
+
+function parseDetail(value: unknown): unknown {
+  if (typeof value !== 'string' || !value) return null;
+  try {
+    return JSON.parse(value);
+  } catch {
+    return null;
+  }
 }
