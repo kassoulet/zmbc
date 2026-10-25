@@ -50,7 +50,14 @@ test("uploads through the Worker presign + upload-complete API", async ({ page }
     if (path === "/api/presign-upload") {
       calls.push(`presign:${body.content_type}${body.kind ? `:${body.kind}` : ""}`);
       const avif = body.content_type === "image/avif";
-      const target = !avif ? "zmbc" : body.kind === "poster" ? "poster" : "grid";
+      const target =
+        !avif
+          ? body.content_type === "application/json"
+            ? "report"
+            : "zmbc"
+          : body.kind === "poster"
+            ? "poster"
+            : "grid";
       return route.fulfill({
         status: 200,
         contentType: "application/json",
@@ -103,6 +110,9 @@ test("uploads through the Worker presign + upload-complete API", async ({ page }
     // the 320×240 card poster rides the same grant.
     "presign:image/avif:poster",
     "PUT:/poster",
+    // The encoding report rides it too (kind: 'report', application/json).
+    "presign:application/json:report",
+    "PUT:/report",
     `complete:${KEY}`,
   ]);
 });

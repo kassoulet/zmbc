@@ -1,5 +1,5 @@
 /**
- * Admin view — user management and video moderation.
+ * Admin view — user management, video moderation, and the modification trail.
  */
 
 import { escapeHtml } from "zmbc-web-player-shared/dom";
@@ -14,6 +14,17 @@ interface AdminUser {
   name: string;
   admin: boolean;
   created_at: number;
+}
+
+interface AdminAuditEntry {
+  id: number;
+  created_at: number;
+  action: string;
+  actor_id: string | null;
+  actor_name: string | null;
+  object_key: string | null;
+  subject_id: string | null;
+  detail: unknown;
 }
 
 interface AdminVideo {
@@ -67,6 +78,7 @@ export function renderAdmin(container: HTMLElement): void {
             <button class="admin-tab active" data-tab="users">👥 Users</button>
             <button class="admin-tab" data-tab="videos">🎬 Videos</button>
             <button class="admin-tab" data-tab="stats">📊 Stats</button>
+            <button class="admin-tab" data-tab="audit">📝 Activity</button>
           </div>
 
           <div class="admin-tab-content">
@@ -98,6 +110,17 @@ export function renderAdmin(container: HTMLElement): void {
                 <p class="admin-loading">Loading stats…</p>
               </div>
             </div>
+
+            <div id="tab-audit" class="admin-tab-panel">
+              <div class="admin-panel-header">
+                <h2>Recent Changes</h2>
+                <button id="admin-refresh-audit" class="admin-btn admin-btn-secondary">↻ Refresh</button>
+              </div>
+              <p class="admin-note">Who changed what: uploads, metadata edits (with the fields that changed), visibility, deletes, admin and account actions. Kept for 180 days.</p>
+              <div id="audit-table-container" class="admin-table-container">
+                <p class="admin-loading">Loading activity…</p>
+              </div>
+            </div>
           </div>
         </div>
       </div>
@@ -127,10 +150,12 @@ export function renderAdmin(container: HTMLElement): void {
     await loadUsers(container);
     await loadVideos(container);
     await loadStats(container);
+    await loadAudit(container);
 
     // Refresh buttons
     container.querySelector("#admin-refresh-users")?.addEventListener("click", () => loadUsers(container));
     container.querySelector("#admin-refresh-videos")?.addEventListener("click", () => loadVideos(container));
+    container.querySelector("#admin-refresh-audit")?.addEventListener("click", () => loadAudit(container));
   });
 }
 
@@ -333,6 +358,136 @@ async function loadStats(container: HTMLElement): Promise<void> {
   } catch (err: any) {
     containerEl.innerHTML = `<p class="admin-error">Failed to load stats: ${escapeHtml(err.message)}</p>`;
   }
+}
+
+/**
+ * The modification trail (`GET /api/admin/audit`, Worker audit.ts): who
+ * changed what, newest first. The changed fields come straight from each
+ * entry's `detail` — see `describeAuditDetail`.
+ */
+export async function loadAudit(container: HTMLElement): Promise<void> {
+  const containerEl = container.querySelector("#audit-table-container");
+  if (!containerEl) return;
+  containerEl.innerHTML = '<p class="admin-loading">Loading activity…</p>';
+
+  try {
+    const base = apiBase();
+    if (!base) throw new Error("API base not configured");
+
+    const response = await apiFetch(`${base}/api/admin/audit?limit=100`);
+    if (!response.ok) throw new Error("Failed to load the activity trail");
+
+    const data = (await response.json()) as { entries?: AdminAuditEntry[] };
+    const entries = data.entries ?? [];
+
+    if (entries.length === 0) {
+      containerEl.innerHTML = '<p class="admin-loading">No changes recorded yet.</p>';
+      return;
+    }
+
+    containerEl.innerHTML = `
+      <table class="admin-table">
+        <thead>
+          <tr>
+            <th>When</th>
+            <th>Who</th>
+            <th>Action</th>
+            <th>Video</th>
+            <th>What changed</th>
+          </tr>
+        </thead>
+        <tbody>
+          ${entries.map((entry) => {
+            const lines = describeAuditDetail(entry);
+            return `
+            <tr data-action="${escapeHtml(entry.action)}">
+              <td>${escapeHtml(new Date(entry.created_at * 1000).toLocaleString())}</td>
+              <td>${escapeHtml(auditActor(entry))}${entry.actor_id ? ` <code>${escapeHtml(entry.actor_id)}</code>` : ""}${
+                entry.subject_id ? `<br><span class="admin-note-sm">on <code>${escapeHtml(entry.subject_id)}</code></span>` : ""
+              }</td>
+              <td><span class="admin-badge">${escapeHtml(auditActionLabel(entry.action))}</span></td>
+              <td>${entry.object_key ? `<code>${escapeHtml(entry.object_key)}</code>` : "—"}</td>
+              <td>${lines.length ? lines.map((l) => escapeHtml(l)).join("<br>") : "—"}</td>
+            </tr>`;
+          }).join("")}
+        </tbody>
+      </table>
+    `;
+  } catch (err: any) {
+    containerEl.innerHTML = `<p class="admin-error">Failed to load the activity trail: ${escapeHtml(err.message)}</p>`;
+  }
+}
+
+/** Who did it: the recorded display name, else the account id, else the
+ *  service that acted without an account (the daily job). */
+export function auditActor(entry: AdminAuditEntry): string {
+  return entry.actor_name || entry.actor_id || "system";
+}
+
+const AUDIT_ACTION_LABELS: Record<string, string> = {
+  "video.upload": "Uploaded",
+  "video.update": "Edited metadata",
+  "video.visibility": "Set visibility",
+  "video.delete": "Deleted",
+  "video.recompress": "Recompressed",
+  "video.thumbgrid_regenerate": "Queued thumbgrid",
+  "account.register": "Registered",
+  "account.role": "Changed role",
+  "catalog.backfill": "Backfilled ids",
+};
+
+/** A readable name for an action, falling back to the raw `video.foo`. */
+export function auditActionLabel(action: string): string {
+  return AUDIT_ACTION_LABELS[action] ?? action;
+}
+
+/** One value as it appears in a change line; long text is clipped, an absent
+ *  value reads as a dash rather than "undefined". */
+function auditValue(value: unknown): string {
+  if (value === null || value === undefined || value === "") return "—";
+  if (Array.isArray(value)) return value.map((v) => String(v)).join(", ");
+  const text = String(value);
+  return text.length > 60 ? `${text.slice(0, 57)}…` : text;
+}
+
+/**
+ * The entry's `detail` as human lines: `title: Old → New` for an edit, the
+ * trashed objects for a delete, the new value for a flag. Unknown shapes fall
+ * back to the raw JSON so a new action is still visible before this list is
+ * taught about it.
+ */
+export function describeAuditDetail(entry: AdminAuditEntry): string[] {
+  const detail = entry.detail;
+  if (!detail || typeof detail !== "object") return [];
+  const d = detail as Record<string, unknown>;
+  const out: string[] = [];
+
+  // A metadata edit: only the fields that actually changed arrive here.
+  if (d.changes && typeof d.changes === "object") {
+    for (const [field, change] of Object.entries(
+      d.changes as Record<string, { from?: unknown; to?: unknown }>,
+    )) {
+      out.push(`${field}: ${auditValue(change?.from)} → ${auditValue(change?.to)}`);
+    }
+  }
+  if (Array.isArray(d.trashed) && d.trashed.length > 0) {
+    out.push(`${d.trashed.length} object(s) moved to trash`);
+  }
+  if (Array.isArray(d.deleted) && d.deleted.length > 0) {
+    out.push(`${d.deleted.length} object(s) deleted`);
+  }
+  if (typeof d.visibility === "string") out.push(`visibility → ${d.visibility}`);
+  if (typeof d.admin === "boolean") out.push(`admin → ${d.admin ? "yes" : "no"}`);
+  if (typeof d.from_bytes === "number" && typeof d.to_bytes === "number") {
+    out.push(`${formatBytes(d.from_bytes)} → ${formatBytes(d.to_bytes)}`);
+  }
+  if (typeof d.media_type === "string") {
+    out.push(`media ${d.media_type}${typeof d.size === "number" ? ` · ${formatBytes(d.size)}` : ""}`);
+  }
+  if (typeof d.updated === "number") out.push(`${d.updated} video(s) backfilled`);
+  if (typeof d.via === "string") out.push(`via ${d.via}`);
+
+  return out.length > 0 ? out : [JSON.stringify(d)];
 }
 
 /** The daily operator report (Worker report.ts): bucket sweep + digest.

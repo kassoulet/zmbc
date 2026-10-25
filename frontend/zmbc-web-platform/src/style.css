@@ -7407,6 +7407,19 @@ html.colour-rainbow {
   color: var(--text-muted);
 }
 
+/* Activity tab (the modification trail): a caption under the panel header and
+   the account an admin action was about, under the actor. */
+.admin-note {
+  margin: 0 0 12px;
+  color: var(--text-muted);
+  font-size: 13px;
+}
+
+.admin-note-sm {
+  color: var(--text-muted);
+  font-size: 12px;
+}
+
 .admin-error {
   color: #dc2626;
 }

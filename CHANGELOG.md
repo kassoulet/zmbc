@@ -16,7 +16,9 @@ written by an older release may need to be re-encoded.
 - **A modification trail.** Migration `0013_audit_log.sql` adds `audit_log`:
   one row per change — upload, metadata edit (per-field old → new), visibility,
   delete (with the trashed keys), admin and account actions — readable at
-  `GET /api/admin/audit` (admin-only, optional `?key=` and `?limit=`).
+  `GET /api/admin/audit` (admin-only, optional `?key=` and `?limit=`) and in
+  the admin panel's new **Activity** tab, which lists who changed what, when,
+  with the fields that changed.
   Recording is best-effort: a failed row never fails the operation it records,
   and rows older than 180 days are pruned by the daily job. Operators sharing
   the D1 catalog (catalog-sync in prod) append their own entries with the same
