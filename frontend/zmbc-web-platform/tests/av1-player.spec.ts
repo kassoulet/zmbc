@@ -185,6 +185,13 @@ test.describe("AV1 rendition in /player", () => {
     await expect(page.locator("#details-overlay")).toContainText("Bounded range requests");
     await page.click('.details-tab[data-tab="performance"]');
     await expect(page.locator("#details-overlay")).toContainText("Frame render");
+    // The two numbers that say whether playback kept up, and the plot that
+    // shows how full the decoded-ahead buffer was while it did.
+    await expect(page.locator("#details-overlay")).toContainText("Dropped frames");
+    await expect(page.locator("#details-overlay")).toContainText("Buffer ahead");
+    const plot = page.locator("#av1-buffer-plot");
+    await expect(plot).toBeVisible();
+    expect(await plot.evaluate((el) => (el as HTMLCanvasElement).width)).toBeGreaterThan(0);
     await page.click('.details-tab[data-tab="cache"]');
     await expect(page.locator("#details-overlay")).toContainText("Decoded frames");
     await page.click('.details-tab[data-tab="memory"]');

@@ -32,6 +32,15 @@ written by an older release may need to be re-encoded.
   `npx wrangler d1 migrations apply <database> --remote`.
 
 
+- **The AV1 player's F1 overlay reports whether it kept up.** The Performance
+  tab gains **Dropped frames** — frames the pacer superseded because a newer
+  one was already due, the number a viewer calls a stutter — and **Buffer
+  ahead** (decoded video waiting for the playhead, in seconds and frames),
+  plus a **buffer-health plot** of the last 2.5 minutes: the buffer depth over
+  time with a red tick where frames were dropped and the read-ahead budget as
+  its full scale. The trace is sampled while the video plays, not while the
+  overlay is open, so a dip is still visible after it recovered.
+
 - **Uploads check the quota before they start, not after.** The upload page
   asks the Worker whether the signed-in user may upload *before* it begins an
   AVI transcode or the `.zmbc`/`.mkv` PUT, and refuses up front with the limit

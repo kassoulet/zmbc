@@ -40,6 +40,14 @@ import { Av1MkvPlayer, type Av1PlayerStatus } from "zmbc-web-player-shared/av1-m
 import { formatLatencyStats } from "zmbc-web-player-shared/details-overlay";
 import { escapeHtml } from "zmbc-web-player-shared/dom";
 import { isCrtEnabled } from "./features";
+import {
+  BUFFER_PLOT_SAMPLE_MS,
+  BufferHealthTrace,
+  bufferPlotHtml,
+  drawBufferHealthPlot,
+  formatBufferAhead,
+  formatDropRate,
+} from "./av1-perf";
 
 const AV1_PLAYER_HTML = `
   <div id="viewport">
@@ -150,6 +158,10 @@ export function renderAv1Player(container: HTMLElement, url: string): Av1View {
   let detailsVisible = false;
   let lastDetailsRender = 0;
   let activeDetailsTab: DetailsTab = "video";
+  /** Buffer readings behind the Performance tab's plot. Sampled on a timer,
+   *  not on render, so opening the overlay shows the history that produced the
+   *  stutter the viewer just saw. */
+  const bufferTrace = new BufferHealthTrace();
 
   const renderer = new Renderer(canvas);
   const player = new Av1MkvPlayer(renderer, {
@@ -169,6 +181,15 @@ export function renderAv1Player(container: HTMLElement, url: string): Av1View {
       statusText.textContent = message;
     },
   });
+
+  // Sample the decoded-ahead buffer for the plot. It has to run whether or
+  // not the overlay is open: the interesting part of a buffer-health trace is
+  // the dip that already happened, and a trace that starts when someone
+  // presses F1 cannot show it.
+  const bufferTimer = window.setInterval(() => {
+    if (destroyed || !readyStatus) return;
+    bufferTrace.record(performance.now(), player.bufferAheadSecs, player.framesDropped);
+  }, BUFFER_PLOT_SAMPLE_MS);
 
   /** Build the F1 overlay from what the engine actually did: the container's
    *  codecs and geometry, the seek index it found, and the bytes the bounded
@@ -251,6 +272,18 @@ export function renderAv1Player(container: HTMLElement, url: string): Av1View {
               `${s.frameDurationMs.toFixed(2)} ms`
             : "—",
         ),
+        // The two numbers that say whether the player actually kept up: lost
+        // frames, and how much decoded video is in hand right now.
+        detailRow("Dropped frames", formatDropRate(player.framesDropped, player.framesPresented)),
+        detailRow(
+          "Buffer ahead",
+          formatBufferAhead(
+            player.bufferAheadSecs,
+            player.bufferedFrameCount,
+            player.readAheadBudgetFrames,
+          ),
+        ),
+        bufferPlotHtml(),
         detailRow(
           "Position",
           `${formatTime(player.currentTimeSecs)} / ${formatTime(s.durationSecs)}`,
@@ -306,10 +339,24 @@ export function renderAv1Player(container: HTMLElement, url: string): Av1View {
       upd.forEach((el, i) => {
         if (cur[i].innerHTML !== el.innerHTML) cur[i].innerHTML = el.innerHTML;
       });
+      drawPlot();
       return;
     }
     detailsOverlay.innerHTML = html;
     detailsOverlay.dataset.tab = activeDetailsTab;
+    drawPlot();
+  };
+
+  /** Paint the buffer-health plot, when the Performance tab is on screen. The
+   *  canvas lives inside the tab's markup, so it is recreated by a tab switch
+   *  and has to be redrawn after every render. */
+  const drawPlot = (): void => {
+    if (!detailsVisible || destroyed) return;
+    const plot = document.getElementById("av1-buffer-plot") as HTMLCanvasElement | null;
+    if (!plot) return;
+    const budgetSecs =
+      (player.readAheadBudgetFrames * (player.frameIntervalMs ?? 0)) / 1000;
+    drawBufferHealthPlot(plot, bufferTrace.series, budgetSecs);
   };
 
   const toggleDetails = (): void => {
@@ -486,6 +533,7 @@ export function renderAv1Player(container: HTMLElement, url: string): Av1View {
       destroyed = true;
       window.removeEventListener("resize", onResize);
       document.removeEventListener("keydown", onDetailsKeydown);
+      window.clearInterval(bufferTimer);
       detachChromeIdle();
       player.destroy();
       display.destroy();

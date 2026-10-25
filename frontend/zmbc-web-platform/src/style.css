@@ -2096,6 +2096,25 @@ html.colour-rainbow {
   image-rendering: pixelated;
 }
 
+/* ── Buffer-health block (AV1 details overlay) ─────────────────── */
+.details-plot {
+  margin-top: 4px;
+  padding-top: 4px;
+  border-top: 1px dashed rgba(255, 255, 255, 0.12);
+}
+
+.details-plot-title {
+  color: #888888;
+  font-size: 10px;
+  margin-bottom: 2px;
+}
+
+.details-plot-legend {
+  color: #666666;
+  font-size: 9px;
+  margin-top: 2px;
+}
+
 /* ── Cached scrubber overlay canvas (behind the range input) ─── */
 .scrubber-cache-overlay {
   position: absolute;

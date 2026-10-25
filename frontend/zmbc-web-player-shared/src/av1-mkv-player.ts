@@ -356,6 +356,13 @@ export class Av1MkvPlayer {
   private rgba: Uint8Array | null = null;
   /** Rolling per-frame render cost (VideoFrame copy + texture upload), ms. */
   private readonly _frameTimes: number[] = [];
+  /** Frames the pacer superseded before they could be drawn — the frames a
+   *  viewer experienced as missing. Reset only by a new session, never by a
+   *  seek: it is a session statistic, and a seek's legitimate lead-in
+   *  discard is not a drop (see {@link present}). */
+  private _framesDropped = 0;
+  /** Frames actually drawn — the denominator for the drop rate. */
+  private _framesPresented = 0;
   /** Size of the frame in `rgba`, so {@link redraw} can re-upload it. */
   private lastFrameSize: { width: number; height: number } | null = null;
   /** Set once a `copyTo` format conversion has proven unusable here. */
@@ -888,7 +895,13 @@ export class Av1MkvPlayer {
       this.frames[0].timestamp / 1000 <= nowMs + PRESENT_LEAD_MS
     ) {
       const frame = this.frames.shift()!;
-      if (show) show.close();
+      if (show) {
+        // A newer frame is already due, so this one can never be shown: that
+        // is a dropped frame. A frame before the seek target is not — the
+        // decoder has to hand us the keyframe's lead-in to reach the target.
+        if (show.timestamp / 1000 >= this.dropBeforeMs) this._framesDropped++;
+        show.close();
+      }
       show = frame;
     }
     if (!show) {
@@ -926,6 +939,7 @@ export class Av1MkvPlayer {
       this.draw(frame);
       this._frameTimes.push(performance.now() - t0);
       if (this._frameTimes.length > 120) this._frameTimes.shift();
+      this._framesPresented++;
       this.presentedMs = frame.timestamp / 1000;
       this.callbacks.onTime?.(this.presentedMs / 1000);
     } catch (e) {
@@ -1015,6 +1029,42 @@ export class Av1MkvPlayer {
   /** Decoded frames waiting to be presented — the read-ahead buffer depth. */
   get bufferedFrameCount(): number {
     return this.frames.length;
+  }
+
+  /**
+   * Seconds of decoded video waiting ahead of the playhead.
+   *
+   * The same buffer as {@link bufferedFrameCount}, in the unit a viewer
+   * actually feels: 20 frames is comfortable at 10 fps and a stutter at 60.
+   * 0 when the container declares no frame duration.
+   */
+  get bufferAheadSecs(): number {
+    const interval = this.frameIntervalMs;
+    return interval === null ? 0 : (this.frames.length * interval) / 1000;
+  }
+
+  /** The read-ahead budget in frames — what {@link bufferAheadSecs} can reach
+   *  before the reader pauses itself. */
+  get readAheadBudgetFrames(): number {
+    return this.maxAheadFrames();
+  }
+
+  /** The stream's frame interval in ms, from the container's default frame
+   *  duration; null when it declares none. */
+  get frameIntervalMs(): number | null {
+    const ns = this.header?.video?.defaultDurationNs ?? 0;
+    return ns > 0 ? ns / 1e6 : null;
+  }
+
+  /** Frames the pacer superseded before they could be drawn (session total).
+   *  The viewer's "it stutters" in one number. */
+  get framesDropped(): number {
+    return this._framesDropped;
+  }
+
+  /** Frames drawn this session — pair with {@link framesDropped} for a rate. */
+  get framesPresented(): number {
+    return this._framesPresented;
   }
 
   /** Chunks submitted to the decoder but not yet output. */

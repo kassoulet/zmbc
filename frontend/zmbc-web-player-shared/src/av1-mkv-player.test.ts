@@ -548,6 +548,45 @@ describe("playback", () => {
     harness.player.destroy();
   });
 
+  it("counts the frames the pacer had to skip, and the frames it showed", async () => {
+    const harness = makeHarness(fixture, "av1-opus.mkv", {});
+    await harness.player.open("https://example.test/a.mkv");
+    harness.player.play();
+    // One long step: several frames are already due when the pacer next runs,
+    // so it shows the newest and supersedes the rest — a dropped frame.
+    await harness.tick(1000);
+    for (let i = 0; i < 14; i++) await harness.tick(120);
+
+    expect(harness.player.framesDropped).toBeGreaterThan(0);
+    expect(harness.player.framesPresented).toBeGreaterThan(0);
+    // Both are session totals: they only ever grow, so a playback rate can be
+    // read off two snapshots.
+    const dropped = harness.player.framesDropped;
+    const presented = harness.player.framesPresented;
+    await harness.tick(120);
+    expect(harness.player.framesDropped).toBeGreaterThanOrEqual(dropped);
+    expect(harness.player.framesPresented).toBeGreaterThanOrEqual(presented);
+    harness.player.destroy();
+  });
+
+  it("reports the decoded-ahead buffer in seconds, from the frame interval", async () => {
+    const harness = makeHarness(fixture, "av1-opus.mkv", {});
+    await harness.player.open("https://example.test/a.mkv");
+    harness.player.play();
+    for (let i = 0; i < 4; i++) await harness.tick(120);
+
+    const interval = harness.player.frameIntervalMs;
+    expect(interval).toBeGreaterThan(0);
+    expect(harness.player.bufferAheadSecs).toBeCloseTo(
+      (harness.player.bufferedFrameCount * interval!) / 1000,
+      9,
+    );
+    // The read-ahead budget is what the buffer fills towards; it is at least
+    // one frame so the pump cannot deadlock on a huge picture.
+    expect(harness.player.readAheadBudgetFrames).toBeGreaterThan(0);
+    harness.player.destroy();
+  });
+
   it("stops the decoder when the clock runs off the end of the stream", async () => {
     // A file with one keyframe at 0 and no audio: the wall clock drives it.
     const bytes = fixture("av1-noaudio.mkv");
