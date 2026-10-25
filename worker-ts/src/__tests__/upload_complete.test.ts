@@ -896,4 +896,29 @@ describe('upload-complete publish metadata', () => {
       expect(await bucket.get(stagedPoster), 'staging is cleaned up').toBeNull();
     }
   });
+
+  it('publishes the staged encoding report beside the video, and drops an oversized one', async () => {
+    const report = `${key.slice(0, -'.zmbc'.length)}.report.json`;
+    const stagedReport = stagingKey(report, 'lowres-stream/');
+    for (const [size, published] of [[2048, true], [4 * 1024 * 1024 + 1, false]] as const) {
+      const body = JSON.stringify({ schema: 'zmbc-encoding-report/1' });
+      const object = size === 2048 ? new TextEncoder().encode(body) : new Uint8Array(size);
+      const { env, bucket } = setup({
+        routes: happyRoutes(),
+        objects: { ...objectsFor(key), [stagedReport]: object },
+      });
+      const puts = new Map<string, unknown>();
+      const put = bucket.put.bind(bucket);
+      bucket.put = (k, b, o) => (puts.set(k, o), put(k, b, o));
+      expect((await complete(env, { key, title: 'x' })).res.status).toBe(200);
+      if (published) {
+        expect(puts.get(report)).toMatchObject({
+          httpMetadata: { contentType: 'application/json', cacheControl: MEDIA_CACHE_CONTROL },
+        });
+      } else {
+        expect(puts.has(report), `size ${size}`).toBe(false);
+      }
+      expect(await bucket.get(stagedReport), 'staging is cleaned up').toBeNull();
+    }
+  });
 });

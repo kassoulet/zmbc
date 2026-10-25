@@ -41,6 +41,7 @@ import {
   type Av1FrameSource,
 } from "./av1-encode";
 import { ConcatAviSource, concatGopCount, type Av1ConcatMeta } from "./av1-concat-source";
+import { analyseMkvClusters, type ReportGop } from "./encoding-report";
 
 let wasmReady = false;
 let encodeStartTime = 0;
@@ -210,6 +211,16 @@ async function encodeAndPostAv1(
       gridBuilder.free?.();
     }
 
+    // Per-GOP analysis for the encoding report. The muxed bytes are in hand
+    // here and nowhere else (they are transferred to the page below), so the
+    // cluster walk happens now: cluster offsets/sizes, frames and timestamps.
+    let gops: ReportGop[] = [];
+    try {
+      gops = analyseMkvClusters(av1.bytes);
+    } catch (e: any) {
+      console.warn("[encode-worker] GOP analysis failed (non-fatal):", e?.message ?? e);
+    }
+
     dbg(
       `[encode-worker] AV1 ${forced ? "rendition" : "rendition (over budget)"} encoded: ` +
         `${(av1.bytes.length / 1024 / 1024).toFixed(1)} MB ` +
@@ -233,6 +244,7 @@ async function encodeAndPostAv1(
         height: av1.height,
         durationMs: av1.durationMs,
         chroma420: av1.chroma420,
+        gops,
         budgetBytes,
         forced,
       },

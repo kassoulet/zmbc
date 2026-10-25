@@ -259,6 +259,16 @@ export function posterKey(videoKey: string): string {
   return `${videoKey.replace(/\.(zmbc|mkv)$/, '')}.thumb.avif`;
 }
 
+/** The client-written encoding report (`<stem>.report.json`) is a few KB per
+ *  hundred GOPs; a megabyte-scale one is not a report. */
+export const MAX_REPORT_BYTES = 4 * 1024 * 1024;
+
+/** Bucket key of a video's encoding report — `<stem>.report.json` beside the
+ *  video, so a `.zmbc` and its AV1 rendition do not share one. */
+export function reportKey(videoKey: string): string {
+  return `${videoKey.replace(/\.(zmbc|mkv)$/, '')}.report.json`;
+}
+
 export function sanitizeStem(name: string): string {
   const sanitized = sanitizeFilename(name);
   // The video extension is added back by the caller (`<stem>.zmbc` or

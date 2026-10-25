@@ -11,6 +11,17 @@ written by an older release may need to be re-encoded.
 
 ## [Unreleased]
 
+### Added
+
+- **Uploads show a time remaining and land with an encoding report.** The
+  upload page's progress line estimates what is left of the encode and of the
+  upload, and every upload stages a `<stem>.report.json` beside the video: the
+  source capture(s) and their probe results, the codecs and compression
+  settings used, and one entry per GOP (offset, size, frames, duration,
+  bitrate, share of the file) with a summary. The Worker publishes it with the
+  video (`POST /api/presign-upload` with `kind: "report"`, capped at 4 MiB) and
+  never reads it back for catalog fields.
+
 ### Changed
 
 - **The database is the catalog; `manifest.json` is gone.** Browse, watch and

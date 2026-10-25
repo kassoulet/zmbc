@@ -28,7 +28,7 @@ import {
   type TranscodeSettings,
 } from "./transcode-config";
 import { webCodecsOpusEncodeSupported } from "./opus-encode";
-import { pixelFormatLabel, audioLabel } from "zmbc-web-player-shared/format-helpers";
+import { pixelFormatLabel, audioLabel, compressionLabel } from "zmbc-web-player-shared/format-helpers";
 import encoderInit, { probe_avi_details, type AviMetadata } from "zmbc-encoder-wasm";
 import { PouetSearch, type PouetCandidate, type RankStatus } from "zmbc-web-player-shared/pouet";
 import {
@@ -38,8 +38,21 @@ import {
   pixelFormatLabel as gopPixelLabel,
 } from "zmbc-web-player-shared/gop-stats";
 import { metaEntriesFromPayload, withMetaChunk } from "zmbc-web-player-shared/meta-stamp";
+import { parseMkvHeader } from "zmbc-web-player-shared/mkv-demux";
 import { dbg } from "./debug";
 import { invalidateCatalog } from "./manifest";
+import { EtaTracker } from "./eta";
+import { AV1_KEYFRAME_INTERVAL_SECS, AV1_QUANTIZER } from "./av1-encode";
+import {
+  analyseZmbcGops,
+  buildEncodingReport,
+  describeMkvHeader,
+  encodingReportBlob,
+  zmbcAudioLabel,
+  type ReportGop,
+  type ReportSource,
+  type ReportSourceFile,
+} from "./encoding-report";
 
 // Build-time values injected by Vite's `define` (same as media-base.ts)
 declare const __ZMBC_MEDIA_BASE_URL__: string;
@@ -57,6 +70,16 @@ declare const __ZMBC_API_BASE_URL__: string;
  * file is never read: the upload body streams from the `File` itself.
  */
 const ZMBC_HEAD_BYTES = 8 * 1024 * 1024;
+
+/**
+ * How much of a Matroska file to read for its `Info`/`Tracks` elements.
+ *
+ * They precede the first `Cluster`, so 1 MiB is far more than the header
+ * needs while staying a rounding error against a rendition. The clusters
+ * themselves are never re-read: the encode worker already walked them (see
+ * `state.av1Gops`).
+ */
+const MKV_HEAD_BYTES = 1024 * 1024;
 
 /**
  * Largest `.avi` the browser will attempt to transcode.
@@ -150,6 +173,19 @@ interface UploadState {
    *  stamped on its catalog row so the watch view sizes the thumbgrid. 0 for
    *  `.zmbc` (the container header carries it) and for a dropped-in `.mkv`. */
   gopCount: number;
+  /** Per-cluster analysis of a browser-encoded AV1 rendition, walked by the
+   *  encode worker while it still held the muxed bytes. Empty for a dropped
+   *  `.mkv` — its clusters are never read into memory. */
+  av1Gops: ReportGop[];
+  /** Chroma of a browser-encoded AV1 rendition (`4:2:0` only on browsers
+   *  without a 4:4:4 encoder). Null when this page encoded nothing. */
+  av1Chroma: string | null;
+  /** When the encode worker was handed the source, for the report's
+   *  `elapsed_ms`. Null when the delivered file was not encoded here. */
+  encodeStartedAt: number | null;
+  /** How long the encode took, captured when it finished (the worker is
+   *  terminated by then). Null for a file that was not encoded on this page. */
+  encodeElapsedMs: number | null;
   worker: Worker | null;
   /** Compression mode: 0 = zlib, 1 = zstd. */
   compressionMode: number;
@@ -213,6 +249,10 @@ const DEFAULT_STATE: UploadState = {
   thumbgridPreviewUrl: null,
   mkvInfo: null,
   gopCount: 0,
+  av1Gops: [],
+  av1Chroma: null,
+  encodeStartedAt: null,
+  encodeElapsedMs: null,
   worker: null,
   compressionMode: 1,
   zstdLevel: 1,
@@ -228,6 +268,11 @@ const DEFAULT_STATE: UploadState = {
 };
 
 let state: UploadState = { ...DEFAULT_STATE };
+
+/** Progress→ETA for the two phases of an upload (encode, then the PUT):
+ *  separate windows, because their rates have nothing to do with each other. */
+const encodeEta = new EtaTracker();
+const uploadEta = new EtaTracker();
 
 // ── Render ─────────────────────────────────────────────────────────────
 
@@ -1838,6 +1883,8 @@ async function doTranscode(): Promise<void> {
 
   let _progressStartLogged = false;
   let _lastLoggedPct = -1;
+  encodeEta.reset();
+  state.encodeStartedAt = performance.now();
 
   worker.onmessage = (e) => {
     const msg = e.data;
@@ -1857,10 +1904,11 @@ async function doTranscode(): Promise<void> {
         state.encodeProgress = msg.progress;
         progressFill.style.width = `${pct}%`;
         progressPct.textContent = `${pct}%`;
+        const eta = encodeEta.text(msg.progress);
         progressText.textContent =
-          msg.phase === "av1"
+          (msg.phase === "av1"
             ? `Encoding AV1${isFirefox() ? " (WASM)" : ""}… ${pct}%`
-            : `Transcoding… ${pct}%`;
+            : `Transcoding… ${pct}%`) + (eta ? ` · ${eta}` : "");
         if (msg.phase === "av1" && isFirefox()) {
           progressDetail.textContent = `${progressDetailBase} · Firefox has no 4:4:4 AV1 encoder, so this runs the bundled WASM rav1e encoder on the CPU — much slower than Chrome/Chromium's native encoder.`;
         }
@@ -1900,6 +1948,7 @@ async function doTranscode(): Promise<void> {
           Number(msg.durationMs ?? 0),
           msg.forced === true,
           msg.chroma420 === true,
+          (msg.gops as ReportGop[] | undefined) ?? [],
         );
         break;
 
@@ -1986,6 +2035,9 @@ function finishAviTranscode(
   state.worker?.terminate();
   state.worker = null;
   state.encoding = false;
+  state.encodeElapsedMs =
+    state.encodeStartedAt !== null ? performance.now() - state.encodeStartedAt : null;
+  state.encodeStartedAt = null;
   state.encodedZmbcBytes = zmbcBytes;
 
   const kbSize = (zmbcBytes.length / 1024).toFixed(0);
@@ -2087,10 +2139,14 @@ function finishAv1Encode(
   durationMs: number,
   forced = false,
   chroma420 = false,
+  gops: ReportGop[] = [],
 ): void {
   state.worker?.terminate();
   state.worker = null;
   state.encoding = false;
+  state.encodeElapsedMs =
+    state.encodeStartedAt !== null ? performance.now() - state.encodeStartedAt : null;
+  state.encodeStartedAt = null;
   state.encodeProgress = 1;
 
   const progressSection = document.getElementById("upload-progress-section");
@@ -2110,6 +2166,9 @@ function finishAv1Encode(
   // poster for the browse card. Best-effort: without a grid the rendition is
   // still catalogued, just with no thumbnail.
   state.gopCount = gopCount;
+  // Per-cluster analysis for the encoding report (see `encoding-report.ts`).
+  state.av1Gops = gops;
+  state.av1Chroma = chroma420 ? "4:2:0" : "4:4:4";
   state.thumbgridAvif =
     thumbgridBytes && thumbgridBytes.length > 0
       ? new Blob([thumbgridBytes as BlobPart], { type: "image/avif" })
@@ -2278,6 +2337,266 @@ interface PresignGrant {
   headers: Record<string, string>;
 }
 
+// ── Encoding report (.report.json sidecar) ──────────────────────────────
+
+/** The file(s) that were fed into the encoder, for the report's `source`. */
+function reportSourceFiles(): ReportSourceFile[] {
+  if (state.aviFiles.length > 0) {
+    return state.aviFiles.map((f) => ({ name: f.name, size_bytes: f.size }));
+  }
+  const file = state.file;
+  return file ? [{ name: file.name, size_bytes: file.size }] : [];
+}
+
+const reportKbps = (bytes: number, durationMs: number | null): number | null =>
+  durationMs && durationMs > 0 ? Math.round((bytes * 8) / durationMs) : null;
+
+/**
+ * The report for a `.zmbc` upload: what it was made from, how it was
+ * compressed, and one entry per GOP from the at-start index.
+ *
+ * `uploaded` is the object actually being delivered (after any META chunk was
+ * stamped in), so `output.size_bytes` and the per-GOP shares describe the
+ * file a reader will download. Best-effort: a failure just means no sidecar.
+ */
+async function buildZmbcReportBlob(uploaded: Blob, videoName: string): Promise<Blob | null> {
+  try {
+    const head = new Uint8Array(await uploaded.slice(0, ZMBC_HEAD_BYTES).arrayBuffer());
+    const { header, gops } = analyseZmbcGops(head, uploaded.size);
+    if (!header) return null;
+
+    const fps = header.framerate_den > 0 ? header.framerate_num / header.framerate_den : null;
+    const frameCount = header.frame_count || gops.reduce((n, g) => n + g.frames, 0);
+    const durationMs = fps && frameCount > 0 ? (frameCount / fps) * 1000 : null;
+
+    // Transcodes on this page came from AVI(s); a direct `.zmbc` upload was
+    // encoded elsewhere, so this page can only describe the file itself.
+    const fromAvi = state.aviMetas.length > 0;
+    const first = state.aviMetas[0];
+    const aviSeconds = state.aviMetas.reduce(
+      (sum, m) =>
+        sum + (m.fps_num > 0 && m.fps_den > 0 ? m.frame_count / (m.fps_num / m.fps_den) : 0),
+      0,
+    );
+    const sourceBytes = fromAvi
+      ? state.aviFiles.reduce((n, f) => n + f.size, 0)
+      : state.file?.size ?? uploaded.size;
+    const sourceDurationMs = fromAvi
+      ? Math.round(aviSeconds * 1000)
+      : durationMs === null
+        ? null
+        : Math.round(durationMs);
+    const audioCodec = zmbcAudioLabel(header.audio_codec);
+    const compression = compressionLabel(header.compression);
+
+    const source: ReportSource = fromAvi
+      ? {
+          kind: "avi",
+          container: "AVI (ZMBV capture)",
+          files: reportSourceFiles(),
+          size_bytes: sourceBytes,
+          video_codec: "zmbv",
+          audio_codec: first?.has_audio ? "pcm_s16le" : null,
+          width: Number(state.aviMeta?.width ?? first?.width ?? 0),
+          height: Number(state.aviMeta?.height ?? first?.height ?? 0),
+          pixel_format: null,
+          framerate: `${first?.fps_num ?? 0}/${first?.fps_den ?? 1}`,
+          framerate_value: first && first.fps_den > 0 ? first.fps_num / first.fps_den : null,
+          frame_count: Number(state.aviMeta?.frame_count ?? 0),
+          duration_ms: sourceDurationMs ?? 0,
+          bitrate_kbps: reportKbps(sourceBytes, sourceDurationMs),
+        }
+      : {
+          kind: "zmbc",
+          container: "Zmbc/1",
+          files: reportSourceFiles(),
+          size_bytes: sourceBytes,
+          video_codec: "zmbv",
+          audio_codec: audioCodec,
+          width: header.width,
+          height: header.height,
+          pixel_format: pixelFormatLabel(header.pixel_format),
+          framerate: `${header.framerate_num}/${header.framerate_den}`,
+          framerate_value: fps,
+          frame_count: frameCount,
+          duration_ms: sourceDurationMs ?? 0,
+          bitrate_kbps: reportKbps(sourceBytes, sourceDurationMs),
+        };
+
+    const report = buildEncodingReport({
+      source,
+      encoding: {
+        path: fromAvi ? "lossless-zmbc" : "passthrough",
+        video: {
+          codec: "zmbv",
+          compression,
+          compression_level: fromAvi && /zstd/i.test(compression) ? state.zstdLevel : null,
+          gop_size: fromAvi ? state.gopSize : null,
+          quantizer: null,
+          keyframe_interval_secs: null,
+          encoder: fromAvi ? "browser (zmbc-encoder wasm)" : null,
+          chroma: null,
+        },
+        audio: audioCodec
+          ? {
+              codec: audioCodec,
+              compression_level: fromAvi && /flac/i.test(audioCodec) ? state.flacLevel : null,
+              bitrate_kbps: fromAvi && /opus/i.test(audioCodec) ? state.opusBitrate : null,
+              channels: header.audio_channels || null,
+              sample_rate_hz: header.audio_sample_rate || null,
+            }
+          : null,
+        elapsed_ms: fromAvi ? state.encodeElapsedMs : null,
+      },
+      output: {
+        name: videoName,
+        media_type: "zmbc",
+        container: "Zmbc/1",
+        size_bytes: uploaded.size,
+        duration_ms: sourceDurationMs,
+        bitrate_kbps: reportKbps(uploaded.size, sourceDurationMs),
+        gop_count: gops.length,
+      },
+      gops,
+    });
+    return encodingReportBlob(report);
+  } catch (e: any) {
+    console.warn("[upload] Encoding report skipped:", e?.message ?? e);
+    return null;
+  }
+}
+
+/**
+ * The report for an AV1 + Opus Matroska upload.
+ *
+ * A rendition this page encoded carries its per-cluster analysis
+ * (`state.av1Gops`, walked by the encode worker) and the settings it was
+ * encoded with; a `.mkv` dropped in from elsewhere gets the container header
+ * only — its clusters are never read into memory.
+ */
+async function buildMkvReportBlob(file: File): Promise<Blob | null> {
+  try {
+    const head = new Uint8Array(await file.slice(0, MKV_HEAD_BYTES).arrayBuffer());
+    const info = describeMkvHeader(parseMkvHeader(head, file.size));
+    const gops = state.av1Gops;
+    const encodedHere = state.gopCount > 0;
+    const gopDurationMs = gops.reduce((n, g) => n + (g.duration_ms ?? 0), 0);
+    const durationMs =
+      info.durationMs ?? (gopDurationMs > 0 ? Math.round(gopDurationMs) : null);
+    const fromAvi = state.aviMetas.length > 0;
+    const first = state.aviMetas[0];
+    const sourceBytes = fromAvi
+      ? state.aviFiles.reduce((n, f) => n + f.size, 0)
+      : file.size;
+    const frameCount = gops.reduce((n, g) => n + g.frames, 0);
+
+    const source: ReportSource = fromAvi
+      ? {
+          kind: "avi",
+          container: "AVI (ZMBV capture)",
+          files: reportSourceFiles(),
+          size_bytes: sourceBytes,
+          video_codec: "zmbv",
+          audio_codec: first?.has_audio ? "pcm_s16le" : null,
+          width: Number(state.aviMeta?.width ?? first?.width ?? 0),
+          height: Number(state.aviMeta?.height ?? first?.height ?? 0),
+          pixel_format: null,
+          framerate: `${first?.fps_num ?? 0}/${first?.fps_den ?? 1}`,
+          framerate_value: first && first.fps_den > 0 ? first.fps_num / first.fps_den : null,
+          frame_count: Number(state.aviMeta?.frame_count ?? 0),
+          duration_ms: Math.round(
+            state.aviMetas.reduce(
+              (sum, m) =>
+                sum +
+                (m.fps_num > 0 && m.fps_den > 0 ? m.frame_count / (m.fps_num / m.fps_den) : 0),
+              0,
+            ) * 1000,
+          ),
+          bitrate_kbps: reportKbps(sourceBytes, durationMs),
+        }
+      : {
+          kind: "mkv",
+          container: info.container,
+          files: reportSourceFiles(),
+          size_bytes: sourceBytes,
+          video_codec: info.videoCodec ?? "av1",
+          audio_codec: info.audioCodec,
+          width: info.width ?? 0,
+          height: info.height ?? 0,
+          pixel_format: null,
+          framerate: info.framerateValue
+            ? `${info.framerateValue.toFixed(3)} fps`
+            : "unknown",
+          framerate_value: info.framerateValue,
+          frame_count: frameCount,
+          duration_ms: durationMs ?? 0,
+          bitrate_kbps: reportKbps(sourceBytes, durationMs),
+        };
+
+    const report = buildEncodingReport({
+      source,
+      encoding: {
+        path: encodedHere ? "av1-mkv" : "passthrough",
+        video: {
+          codec: info.videoCodec ?? "av1",
+          compression: null,
+          compression_level: null,
+          gop_size: null,
+          quantizer: encodedHere ? AV1_QUANTIZER : null,
+          keyframe_interval_secs: encodedHere ? AV1_KEYFRAME_INTERVAL_SECS : null,
+          encoder: encodedHere ? (isFirefox() ? "rav1e (wasm)" : "WebCodecs") : null,
+          chroma: encodedHere ? state.av1Chroma : null,
+        },
+        audio: info.audioCodec
+          ? {
+              codec: info.audioCodec,
+              compression_level: null,
+              bitrate_kbps: encodedHere ? state.opusBitrate : null,
+              channels: info.channels,
+              sample_rate_hz: info.sampleRateHz,
+            }
+          : null,
+        elapsed_ms: encodedHere ? state.encodeElapsedMs : null,
+      },
+      output: {
+        name: file.name,
+        media_type: "av1_mkv",
+        container: info.container,
+        size_bytes: file.size,
+        duration_ms: durationMs,
+        bitrate_kbps: reportKbps(file.size, durationMs),
+        gop_count: gops.length,
+      },
+      gops,
+    });
+    return encodingReportBlob(report);
+  } catch (e: any) {
+    console.warn("[upload] Encoding report skipped:", e?.message ?? e);
+    return null;
+  }
+}
+
+/**
+ * Stage the report beside the (still-pending) video key. Like the thumbgrid,
+ * it is best-effort: upload-complete publishes it when it is there and the
+ * video is catalogued either way.
+ */
+async function putEncodingReport(api: string, videoKey: string, report: Blob | null): Promise<void> {
+  if (!report) return;
+  try {
+    const g = await workerPost<PresignGrant>(`${api}/api/presign-upload`, {
+      filename: videoKey,
+      file_size: report.size,
+      content_type: "application/json",
+      kind: "report",
+    });
+    await putPresigned(g.url, g.headers, report);
+    dbg(`[upload] Encoding report staged (${report.size} bytes JSON)`);
+  } catch (e: any) {
+    console.warn("[upload] Encoding report upload failed (non-fatal):", e.message);
+  }
+}
+
 /**
  * Worker upload of an AV1 `.mkv` rendition: presign → PUT the file as it is →
  * PUT the in-pass thumbgrid/poster (when captured) → upload-complete, which
@@ -2302,9 +2621,14 @@ async function uploadMkvViaWorker(api: string): Promise<void> {
   });
   dbg(`[upload] Worker presign granted ${grant.key} (AV1 MKV rendition)`);
 
+  uploadEta.reset();
   await putPresigned(grant.url, grant.headers, file, (f) => {
     const pct = 0.05 + f * 0.8; // 5%–85%
-    updateProgress(pct, `Uploading AV1 MKV… ${Math.round(pct * 100)}%`);
+    const eta = uploadEta.text(f);
+    updateProgress(
+      pct,
+      `Uploading AV1 MKV… ${Math.round(pct * 100)}%${eta ? ` · ${eta}` : ""}`,
+    );
   });
 
   // Stage the grid (+ poster) against the still-pending `.mkv` key. The
@@ -2336,6 +2660,10 @@ async function uploadMkvViaWorker(api: string): Promise<void> {
       console.warn("[upload] AV1 poster upload failed (non-fatal):", e.message);
     }
   }
+
+  // The encoding report: what was encoded, how, and how it came out.
+  updateProgress(0.92, "Uploading the encoding report…");
+  await putEncodingReport(api, grant.key, await buildMkvReportBlob(file));
 
   updateProgress(0.95, "Validating…");
   const result = await workerPost<Av1RenditionInfo & { key: string }>(
@@ -2376,6 +2704,9 @@ async function uploadViaWorker(api: string): Promise<void> {
     : renderThumbgridForUpload().catch(() => null);
   const meta = buildMetaPayload();
   const body = await withMetaChunk(state.file!, metaEntriesFromPayload(meta));
+  // Built while the video uploads: reading the index out of the (already in
+  // memory) body costs a few milliseconds, not a round trip.
+  const report = buildZmbcReportBlob(body, state.file!.name);
 
   updateProgress(0.05, "Requesting upload token…");
   const grant = await workerPost<PresignGrant>(`${api}/api/presign-upload`, {
@@ -2385,9 +2716,11 @@ async function uploadViaWorker(api: string): Promise<void> {
   });
   dbg(`[upload] Worker presign granted ${grant.key}`);
 
+  uploadEta.reset();
   await putPresigned(grant.url, grant.headers, body, (f) => {
     const pct = 0.05 + f * 0.8; // 5%–85%
-    updateProgress(pct, `Uploading .zmbc… ${Math.round(pct * 100)}%`);
+    const eta = uploadEta.text(f);
+    updateProgress(pct, `Uploading .zmbc… ${Math.round(pct * 100)}%${eta ? ` · ${eta}` : ""}`);
   });
 
   updateProgress(0.88, "Uploading thumbnails…");
@@ -2420,6 +2753,10 @@ async function uploadViaWorker(api: string): Promise<void> {
       console.warn("[upload] Poster upload failed (non-fatal):", e.message);
     }
   }
+
+  // The encoding report: what was encoded, how, and how it came out.
+  updateProgress(0.92, "Uploading the encoding report…");
+  await putEncodingReport(api, grant.key, await report);
 
   updateProgress(0.95, "Validating…");
   await workerPost(`${api}/api/upload-complete`, {

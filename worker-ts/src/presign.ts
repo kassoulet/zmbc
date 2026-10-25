@@ -21,9 +21,12 @@
 // The policy allows exactly one content-type per video extension
 // (`VIDEO_KINDS`: application/octet-stream for `.zmbc`, video/x-matroska for
 // an AV1 `.mkv`); thumbgrids and card posters (`kind: 'poster'`) are
-// requested with their own presign call (image/avif).
+// requested with their own presign call (image/avif), and the client-written
+// encoding report (`kind: 'report'`) as application/json. Every sidecar is
+// tied to a pending video grant: the caller names the video key and must own
+// an unexpired grant for it.
 
-import { Env, jsonResponse, sanitizeStem, randomHex, stagingKey, MAX_THUMBGRID_BYTES, MAX_POSTER_BYTES, posterKey, checkUploadRateLimit, PRESIGN_TTL_SECS, COMPLETE_WINDOW_SECS, MAX_UPLOAD_BYTES, MIN_FILE_SIZE, VIDEO_KINDS, videoExtension } from './utils';
+import { Env, jsonResponse, sanitizeStem, randomHex, stagingKey, MAX_THUMBGRID_BYTES, MAX_POSTER_BYTES, MAX_REPORT_BYTES, posterKey, reportKey, checkUploadRateLimit, PRESIGN_TTL_SECS, COMPLETE_WINDOW_SECS, MAX_UPLOAD_BYTES, MIN_FILE_SIZE, VIDEO_KINDS, videoExtension } from './utils';
 import { authenticate, verifyCSRF } from './auth';
 import { amzDates, authorizationHeader, hexEncode, hmacSHA256, sha256Hex, signingKey } from './sigv4';
 
@@ -33,7 +36,8 @@ interface PresignRequest {
   fileSize?: number;
   content_type?: string;
   contentType?: string;
-  /** image/avif only: 'thumbgrid' (default) or 'poster'. */
+  /** Sidecar kind: 'thumbgrid' (default for image/avif), 'poster', or
+   *  'report' (application/json). */
   kind?: string;
 }
 
@@ -48,9 +52,10 @@ interface PresignResponse {
 }
 
 /** Video kinds (`VIDEO_KINDS` in utils, so the extension cannot be granted
- *  a mismatched content type) plus the thumbgrid image type. */
+ *  a mismatched content type) plus the sidecar types: AVIF images and the
+ *  JSON encoding report. */
 const ALLOWED_EXACT_CONTENT_TYPES = [
-  ...new Set([...Object.values(VIDEO_KINDS), 'image/avif']),
+  ...new Set([...Object.values(VIDEO_KINDS), 'image/avif', 'application/json']),
 ];
 
 
@@ -173,7 +178,9 @@ export async function presignUpload(req: Request, env: Env): Promise<Response> {
     return badRequest('content type not allowed', { allowed: ALLOWED_EXACT_CONTENT_TYPES });
   }
 
-  const isThumbgrid = contentType === 'image/avif';
+  // Sidecars ride beside a video that is already pending (the grid, the card
+  // poster, the encoding report).
+  const isSidecar = contentType === 'image/avif' || contentType === 'application/json';
 
   // ── 5. Build the object key: per-user namespace ────────────────────
   const prefix = env.R2_PREFIX || 'lowres-stream/';
@@ -181,10 +188,10 @@ export async function presignUpload(req: Request, env: Env): Promise<Response> {
   // default to the deployment's real bucket.
   const bucket = env.R2_BUCKET_NAME || 'zmbc-media';
 
-  if (isThumbgrid) {
-    // Thumbgrids must name the video they belong to (a `.zmbc` or a browser-
+  if (isSidecar) {
+    // A sidecar must name the video it belongs to (a `.zmbc` or a browser-
     // encoded AV1 `.mkv`), and the caller must own a pending grant for that
-    // key. The image rides beside the (still-pending) video key.
+    // key. It rides beside the (still-pending) video key.
     const videoKey = String(body.filename || '');
     const expectedPrefix = `${prefix}u/${userId}/`;
     if (
@@ -199,6 +206,15 @@ export async function presignUpload(req: Request, env: Env): Promise<Response> {
       .first();
     if (!granted) {
       return jsonResponse(403, { error: 'no pending upload for this key' });
+    }
+    if (contentType === 'application/json') {
+      if (body.kind !== undefined && body.kind !== 'report') {
+        return badRequest('image sidecars cannot be sent as application/json');
+      }
+      if (fileSize > MAX_REPORT_BYTES) {
+        return badRequest('report too large', { max: MAX_REPORT_BYTES });
+      }
+      return jsonResponse(200, await grant(env, bucket, reportKey(videoKey), userId, contentType, fileSize));
     }
     if (body.kind === 'poster') {
       if (fileSize > MAX_POSTER_BYTES) {
@@ -305,7 +321,7 @@ async function grant(
     // The grid key beside the video (`.` + extension stripped). A thumbgrid/
     // poster presign call (no `stem`) reports its owner video key back.
     thumbgrid_key: !stem
-      ? `${key.slice(0, -'.avif'.length)}`
+      ? key.replace(/\.(avif|json)$/, '')
       : `${key.slice(0, -extension.length)}-thumbgrid.avif`,
   };
 }

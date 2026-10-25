@@ -349,10 +349,11 @@ describe('presign request validation', () => {
 
   it('refuses any other content type', async () => {
     const { env } = setup();
+    // `application/json` is not in this list: it is the encoding report's own
+    // type, and the sidecar branch refuses it unless it names an owned video.
     for (const ct of [
       'text/html',
       'image/png',
-      'application/json',
       'text/plain',
       'video/mp4',
       'video/webm',
@@ -541,6 +542,58 @@ describe('presign thumbgrid targeting', () => {
       content_type: 'image/avif',
     });
     expect(json.key).toMatch(new RegExp(`^lowres-stream/u/${USER_A}/`));
+  });
+
+  it('issues a capped encoding-report key beside the video', async () => {
+    const videoKey = keyFor(USER_A);
+    const { env } = setup({ routes: [granted()] });
+    const ok = await post(env, {
+      filename: videoKey,
+      file_size: 12_000,
+      content_type: 'application/json',
+      kind: 'report',
+    });
+    expect(ok.res.status).toBe(200);
+    expect(ok.json.key).toBe(`${videoKey.slice(0, -'.zmbc'.length)}.report.json`);
+    // An AV1 rendition gets its own report, beside its own key.
+    const mkv = await post(env, {
+      filename: `${keyFor(USER_A).replace(/\.zmbc$/, '')}.mkv`,
+      file_size: 12_000,
+      content_type: 'application/json',
+      kind: 'report',
+    });
+    expect(mkv.json.key).toMatch(/\.report\.json$/);
+
+    const big = await post(env, {
+      filename: videoKey,
+      file_size: 4 * 1024 * 1024 + 1,
+      content_type: 'application/json',
+      kind: 'report',
+    });
+    expect(big.res.status).toBe(400);
+    expect(big.json.error).toBe('report too large');
+  });
+
+  it('refuses an image sidecar sent as application/json', async () => {
+    const { env } = setup({ routes: [granted()] });
+    const { res } = await post(env, {
+      filename: keyFor(USER_A),
+      file_size: 8192,
+      content_type: 'application/json',
+      kind: 'thumbgrid',
+    });
+    expect(res.status).toBe(400);
+  });
+
+  it('refuses a report for a video with no pending grant', async () => {
+    const { env } = setup({ routes: [{ match: SQL.pendingGrantForThumbgrid, rows: [] }] });
+    const { res } = await post(env, {
+      filename: keyFor(USER_A),
+      file_size: 8192,
+      content_type: 'application/json',
+      kind: 'report',
+    });
+    expect(res.status).toBe(403);
   });
 });
 

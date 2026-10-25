@@ -237,6 +237,22 @@ With the Worker, browser uploads are presigned PUTs straight to R2 under
 `incoming/`; `upload-complete` validates the container server-side (nothing
 the browser uploads is trusted) before cataloguing it in D1.
 
+A video's sidecars sit beside it, sharing its stem:
+
+```
+<name>-thumbgrid.avif   ← per-GOP contact sheet (the browse/watch thumbnail)
+<name>.thumb.avif       ← 320×240 browse-card poster
+<name>.report.json      ← encoding report, written by the upload page
+<name>.meta.json        ← descriptive metadata (studio)
+```
+
+The **encoding report** records what the upload page had to work with (source
+file(s), probe results), the codecs and compression settings it encoded with,
+and one entry per GOP — offset, size, frames, duration, bitrate and share of
+the file — plus a summary. It is client-written documentation only: the Worker
+publishes it when present (capped at 4 MiB) and never reads it back for
+catalog fields, so a missing report costs nothing.
+
 ### 4.2 CORS Configuration
 
 A cross-origin bucket needs CORS. AWS-style JSON (R2 accepts the same rule

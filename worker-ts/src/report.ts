@@ -58,8 +58,10 @@ function clip(s: string, max: number): string {
   const cps = Array.from(s);
   return cps.length > max ? cps.slice(0, max - 1).join('') + '…' : s;
 }
-/** Per-video sidecar suffixes (also deleted with the video, see admin.ts). */
-export const SIDECARS = ['-thumbgrid.avif', '.meta.json', '.thumb.avif'];
+/** Per-video sidecar suffixes (also deleted with the video, see admin.ts).
+ *  `.report.json` is the upload page's encoding report — client-written, but
+ *  it shares the video's stem, so it leaves when the video does. */
+export const SIDECARS = ['-thumbgrid.avif', '.meta.json', '.thumb.avif', '.report.json'];
 
 /** Every key the catalog accounts for. Pure — unit-tested. */
 export function registeredKeys(

@@ -24,7 +24,7 @@
 //   `rank_status` / `uploader` / arbitrary `thumbnail`; visibility is an
 //   enum; catalog + meta are written in one `db.batch`.
 
-import { Env, jsonResponse, nowSecs, durationMS, MAX_UPLOAD_BYTES, MAX_THUMBGRID_BYTES, MAX_POSTER_BYTES, posterKey, stagingKey as _stagingKey, generateShortId } from './utils';
+import { Env, jsonResponse, nowSecs, durationMS, MAX_UPLOAD_BYTES, MAX_THUMBGRID_BYTES, MAX_POSTER_BYTES, MAX_REPORT_BYTES, posterKey, reportKey, stagingKey as _stagingKey, generateShortId } from './utils';
 
 const stagingKey = _stagingKey;
 
@@ -325,6 +325,35 @@ function metaBindValues(
 }
 
 /**
+ * Publish the client-written encoding report (`<stem>.report.json`) beside the
+ * video, when the upload staged one.
+ *
+ * Best-effort by design: the report documents what the client encoded, it is
+ * never read back for catalog fields, so an absent or oversized one leaves the
+ * video catalogued without it rather than failing the upload. An oversized
+ * staging object is deleted so a rejected report does not linger on the bucket.
+ */
+async function publishEncodingReport(
+  bucket: ReturnType<typeof objectStore>,
+  staged: string,
+  final: string
+): Promise<void> {
+  try {
+    const report = await bucket.head(staged);
+    if (!report) return;
+    if (report.size > MAX_REPORT_BYTES) {
+      await bucket.delete(staged);
+      return;
+    }
+    await copyObject(bucket, staged, final, {
+      httpMetadata: { contentType: 'application/json', cacheControl: MEDIA_CACHE_CONTROL },
+    });
+  } catch (e) {
+    console.error('[upload-complete] encoding report publish failed:', e);
+  }
+}
+
+/**
  * Finish an AV1 `.mkv` rendition upload: check it, publish it, consume its
  * grant — and catalogue it when the browser also staged its in-pass
  * thumbgrid.
@@ -355,9 +384,16 @@ async function completeAv1Upload(
   const stagedGrid = stagingKey(finalGrid, prefix);
   const finalPoster = posterKey(key);
   const stagedPoster = stagingKey(finalPoster, prefix);
+  const finalReport = reportKey(key);
+  const stagedReport = stagingKey(finalReport, prefix);
 
   const reject = async (status: number, payload: unknown): Promise<Response> => {
-    await Promise.allSettled([bucket.delete(staged), bucket.delete(stagedGrid), bucket.delete(stagedPoster)]);
+    await Promise.allSettled([
+      bucket.delete(staged),
+      bucket.delete(stagedGrid),
+      bucket.delete(stagedPoster),
+      bucket.delete(stagedReport),
+    ]);
     return jsonResponse(status, payload);
   };
 
@@ -421,6 +457,7 @@ async function completeAv1Upload(
       httpMetadata: { contentType: 'image/avif', cacheControl: MEDIA_CACHE_CONTROL },
     });
   }
+  await publishEncodingReport(bucket, stagedReport, finalReport);
 
   const visibility =
     body.visibility && VISIBILITIES.has(body.visibility) ? body.visibility : 'public';
@@ -467,10 +504,20 @@ async function completeAv1Upload(
     ]);
   } catch (e) {
     console.error('upload-complete AV1 catalog write failed', key, e);
-    await Promise.allSettled([bucket.delete(key), bucket.delete(finalGrid), bucket.delete(finalPoster)]);
+    await Promise.allSettled([
+      bucket.delete(key),
+      bucket.delete(finalGrid),
+      bucket.delete(finalPoster),
+      bucket.delete(finalReport),
+    ]);
     return jsonResponse(500, { error: 'catalog write failed' });
   }
-  await Promise.allSettled([bucket.delete(staged), bucket.delete(stagedGrid), bucket.delete(stagedPoster)]);
+  await Promise.allSettled([
+    bucket.delete(staged),
+    bucket.delete(stagedGrid),
+    bucket.delete(stagedPoster),
+    bucket.delete(stagedReport),
+  ]);
 
   const response: Av1CompleteResponse = {
     key,
@@ -567,9 +614,16 @@ export async function uploadComplete(req: Request, env: Env): Promise<Response> 
   const stagedGrid = stagingKey(finalGrid, prefix);
   const finalPoster = posterKey(body.key);
   const stagedPoster = stagingKey(finalPoster, prefix);
+  const finalReport = reportKey(body.key);
+  const stagedReport = stagingKey(finalReport, prefix);
   // A rejected upload is deleted, never left on the public bucket.
   const reject = async (status: number, payload: unknown): Promise<Response> => {
-    await Promise.allSettled([bucket.delete(staged), bucket.delete(stagedGrid), bucket.delete(stagedPoster)]);
+    await Promise.allSettled([
+      bucket.delete(staged),
+      bucket.delete(stagedGrid),
+      bucket.delete(stagedPoster),
+      bucket.delete(stagedReport),
+    ]);
     return jsonResponse(status, payload);
   };
 
@@ -643,6 +697,7 @@ export async function uploadComplete(req: Request, env: Env): Promise<Response> 
       httpMetadata: { contentType: 'image/avif', cacheControl: MEDIA_CACHE_CONTROL },
     });
   }
+  await publishEncodingReport(bucket, stagedReport, finalReport);
 
   const now = nowSecs();
   const frameCount = parsed.frame_count;
@@ -693,10 +748,20 @@ export async function uploadComplete(req: Request, env: Env): Promise<Response> 
     // Logged (visible in `wrangler tail`), never echoed — D1 messages leak schema.
     console.error('upload-complete catalog write failed', body.key, e);
     // Unpublish; staging stays so the client can simply retry.
-    await Promise.allSettled([bucket.delete(body.key), bucket.delete(finalGrid), bucket.delete(finalPoster)]);
+    await Promise.allSettled([
+      bucket.delete(body.key),
+      bucket.delete(finalGrid),
+      bucket.delete(finalPoster),
+      bucket.delete(finalReport),
+    ]);
     return jsonResponse(500, { error: 'catalog write failed' });
   }
-  await Promise.allSettled([bucket.delete(staged), bucket.delete(stagedGrid), bucket.delete(stagedPoster)]);
+  await Promise.allSettled([
+    bucket.delete(staged),
+    bucket.delete(stagedGrid),
+    bucket.delete(stagedPoster),
+    bucket.delete(stagedReport),
+  ]);
 
   const response: UploadCompleteResponse = {
     key: body.key,
