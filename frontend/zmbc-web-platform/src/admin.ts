@@ -6,6 +6,7 @@ import { escapeHtml } from "zmbc-web-player-shared/dom";
 import { apiFetch, getCurrentUser, requireAuth } from "./auth";
 import { apiBase, resolveMediaUrl, resolveLinkUrl } from "./media-base";
 import { navigate } from "./router";
+import type { EncodingReport, ReportGop } from "./encoding-report";
 
 // Types
 interface AdminUser {
@@ -117,7 +118,7 @@ export function renderAdmin(container: HTMLElement): void {
                 <button id="admin-refresh-audit" class="admin-btn admin-btn-secondary">↻ Refresh</button>
               </div>
               <p class="admin-note">Who changed what: uploads, metadata edits (with the fields that changed), visibility, deletes, admin and account actions. Kept for 180 days.</p>
-              <div id="audit-table-container" class="admin-table-container">
+              <div id="audit-table-container" class="admin-audit">
                 <p class="admin-loading">Loading activity…</p>
               </div>
             </div>
@@ -189,6 +190,8 @@ export function renderAdminVideo(container: HTMLElement, key: string): void {
           <h1 class="admin-title" id="admin-video-title">Video</h1>
           <p class="admin-note"><code id="admin-video-key"></code></p>
           <div id="admin-video-body"><p class="admin-loading">Loading the video…</p></div>
+          <h2 class="admin-section-title">Encoding report</h2>
+          <div id="admin-video-report"><p class="admin-loading">Loading the encoding report…</p></div>
           <h2 class="admin-section-title">Activity for this video</h2>
           <div id="admin-video-audit"><p class="admin-loading">Loading activity…</p></div>
         </div>
@@ -231,8 +234,7 @@ async function loadAdminVideo(container: HTMLElement, key: string): Promise<void
   }
 
   try {
-    const base = apiBase();
-    if (!base) throw new Error("API base not configured");
+    const base = apiBase(); // "" = same-origin (dev server proxy)
 
     const res = await apiFetch(`${base}/api/admin/videos`);
     if (!res.ok) throw new Error(`HTTP ${res.status}`);
@@ -287,10 +289,152 @@ async function loadAdminVideo(container: HTMLElement, key: string): Promise<void
       </div>
     `;
 
+    // The report lives in the media bucket, not the API: fetched on its own
+    // so the facts above paint while it is on the wire.
+    void loadEncodingReport(container.querySelector<HTMLElement>("#admin-video-report"), key);
     await loadVideoAudit(auditEl, base, key);
   } catch (err: any) {
     body.innerHTML = `<p class="admin-error">Failed to load the video: ${escapeHtml(err.message)}</p>`;
     auditEl.innerHTML = "";
+  }
+}
+
+/** How many GOP rows the page renders before it says "and N more". A long
+ *  capture has thousands; the point here is to see the shape, not to page a
+ *  table nobody scrolls. The summary above it carries the totals. */
+export const REPORT_GOP_ROWS = 200;
+
+/** One value for a facts table; absent reads as a dash, never "undefined". */
+const dash = (value: unknown): string =>
+  value === null || value === undefined || value === "" ? "—" : String(value);
+
+/** What the report says about the source file(s). */
+export function encodingSourceRows(report: EncodingReport): Array<[string, string]> {
+  const s = report.source;
+  return [
+    ["Source", s.files.map((f) => f.name).join(", ") || "—"],
+    ["Container", s.container],
+    ["Video codec", s.video_codec],
+    ["Audio codec", dash(s.audio_codec)],
+    ["Resolution", s.width && s.height ? `${s.width}×${s.height}` : "—"],
+    [
+      "Frame rate",
+      // A rational rate reads better with its decimal: "70/1 (70.00 Hz)".
+      s.framerate_value != null && s.framerate.includes("/")
+        ? `${s.framerate} (${s.framerate_value.toFixed(2)} Hz)`
+        : s.framerate,
+    ],
+    ["Frames", s.frame_count ? s.frame_count.toLocaleString() : "—"],
+    ["Duration", s.duration_ms ? formatDuration(s.duration_ms) : "—"],
+    ["Bitrate", s.bitrate_kbps != null ? `${s.bitrate_kbps.toLocaleString()} kbps` : "—"],
+    ["Size", s.size_bytes ? formatBytes(s.size_bytes) : "—"],
+  ];
+}
+
+/** How it was encoded: the codecs and their compression settings. */
+export function encodingSettingsRows(report: EncodingReport): Array<[string, string]> {
+  const { encoding } = report;
+  const v = encoding.video;
+  const a = encoding.audio;
+  const rows: Array<[string, string]> = [
+    ["Path", encoding.path],
+    ["Video", v.codec],
+    ["Compression", dash(v.compression)],
+    ["Level", dash(v.compression_level)],
+    ["GOP size", dash(v.gop_size)],
+    ["Quantizer", dash(v.quantizer)],
+    ["Keyframe every", v.keyframe_interval_secs != null ? `${v.keyframe_interval_secs} s` : "—"],
+    ["Chroma", dash(v.chroma)],
+    ["Encoder", dash(v.encoder)],
+    ["Audio", a ? a.codec : "—"],
+    ["Audio effort", dash(a?.compression_level)],
+    ["Audio bitrate", a?.bitrate_kbps != null ? `${a.bitrate_kbps} kbps` : "—"],
+    ["Channels", dash(a?.channels)],
+    ["Sample rate", a?.sample_rate_hz != null ? `${a.sample_rate_hz} Hz` : "—"],
+    ["Encode time", encoding.elapsed_ms != null ? `${(encoding.elapsed_ms / 1000).toFixed(1)} s` : "—"],
+  ];
+  return rows;
+}
+
+/** The delivered file and its per-GOP breakdown. */
+export function gopTableHtml(gops: ReportGop[], limit = REPORT_GOP_ROWS): string {
+  if (gops.length === 0) {
+    return '<p class="admin-loading">The report has no per-GOP detail for this video.</p>';
+  }
+  const shown = gops.slice(0, limit);
+  return `
+    <table class="admin-table admin-gop-table">
+      <thead>
+        <tr>
+          <th>GOP</th>
+          <th>Offset</th>
+          <th>Size</th>
+          <th>Frames</th>
+          <th>Duration</th>
+          <th>Bitrate</th>
+          <th>Share</th>
+        </tr>
+      </thead>
+      <tbody>
+        ${shown
+          .map(
+            (g) => `<tr>
+              <td>${g.index}</td>
+              <td><code>${g.offset_bytes.toLocaleString()}</code></td>
+              <td>${formatBytes(g.bytes)}</td>
+              <td>${g.frames}</td>
+              <td>${g.duration_ms != null ? formatDuration(g.duration_ms) : "—"}</td>
+              <td>${g.bitrate_kbps != null ? `${g.bitrate_kbps.toLocaleString()} kbps` : "—"}</td>
+              <td>${g.share_pct}%</td>
+            </tr>`,
+          )
+          .join("")}
+      </tbody>
+    </table>
+    ${gops.length > shown.length ? `<p class="admin-note">Showing the first ${shown.length} of ${gops.length} GOPs.</p>` : ""}
+  `;
+}
+
+/** The whole report: source and settings side by side, totals, then the GOPs. */
+export function encodingReportHtml(report: EncodingReport): string {
+  const summary = report.gop_summary;
+  const kv = (rows: Array<[string, string]>): string =>
+    `<table class="admin-table admin-kv"><tbody>${rows
+      .map(([label, value]) => `<tr><th>${escapeHtml(label)}</th><td>${escapeHtml(value)}</td></tr>`)
+      .join("")}</tbody></table>`;
+
+  return `
+    <div class="admin-video-grid">
+      <div><h3 class="admin-section-title">Source</h3>${kv(encodingSourceRows(report))}</div>
+      <div><h3 class="admin-section-title">Settings</h3>${kv(encodingSettingsRows(report))}</div>
+    </div>
+    <p class="admin-note">
+      Delivered ${escapeHtml(report.output.container)} · ${formatBytes(report.output.size_bytes)}
+      ${report.output.bitrate_kbps != null ? ` · ${report.output.bitrate_kbps.toLocaleString()} kbps` : ""}
+      · ${report.output.gop_count} GOP(s)
+      ${summary ? ` · mean ${formatBytes(summary.mean_bytes)} per GOP (min ${formatBytes(summary.min_bytes)}, max ${formatBytes(summary.max_bytes)})` : ""}
+      · generated ${escapeHtml(new Date(report.generated_at).toLocaleString())}
+    </p>
+    ${gopTableHtml(report.gops)}
+  `;
+}
+
+/** Fetch `<stem>.report.json` from the media bucket and render it inline. */
+async function loadEncodingReport(el: HTMLElement | null, objectKey: string): Promise<void> {
+  if (!el) return;
+
+  const stem = objectKey.replace(/\.(zmbc|mkv)$/i, "");
+  const url = resolveMediaUrl(`/${stem}.report.json`);
+  try {
+    const res = await fetch(url, { signal: AbortSignal.timeout(15_000) });
+    if (res.status === 404) {
+      el.innerHTML = '<p class="admin-loading">No encoding report for this video.</p>';
+      return;
+    }
+    if (!res.ok) throw new Error(`HTTP ${res.status}`);
+    el.innerHTML = encodingReportHtml((await res.json()) as EncodingReport);
+  } catch (err: any) {
+    el.innerHTML = `<p class="admin-error">Could not load the encoding report: ${escapeHtml(err.message)}</p>`;
   }
 }
 
@@ -318,8 +462,9 @@ async function loadVideoAudit(el: HTMLElement, base: string, key: string): Promi
 
 async function checkAdminStatus(userId: string): Promise<boolean> {
   try {
+    // An empty base is same-origin (the dev server proxies /api), not
+    // "unconfigured": refusing here locked the whole panel out of local dev.
     const base = apiBase();
-    if (!base) return false;
     const response = await apiFetch(`${base}/api/admin/check`);
     return response.ok;
   } catch {
@@ -333,8 +478,7 @@ async function loadUsers(container: HTMLElement): Promise<void> {
   containerEl.innerHTML = '<p class="admin-loading">Loading users…</p>';
 
   try {
-    const base = apiBase();
-    if (!base) throw new Error("API base not configured");
+    const base = apiBase(); // "" = same-origin (dev server proxy)
 
     const response = await apiFetch(`${base}/api/admin/users`);
 
@@ -393,8 +537,7 @@ async function loadVideos(container: HTMLElement): Promise<void> {
   containerEl.innerHTML = '<p class="admin-loading">Loading videos…</p>';
 
   try {
-    const base = apiBase();
-    if (!base) throw new Error("API base not configured");
+    const base = apiBase(); // "" = same-origin (dev server proxy)
 
     const response = await apiFetch(`${base}/api/admin/videos`);
 
@@ -479,8 +622,7 @@ async function loadStats(container: HTMLElement): Promise<void> {
   if (!containerEl) return;
 
   try {
-    const base = apiBase();
-    if (!base) throw new Error("API base not configured");
+    const base = apiBase(); // "" = same-origin (dev server proxy)
 
     const response = await apiFetch(`${base}/api/admin/stats`);
 
@@ -526,8 +668,7 @@ export async function loadAudit(container: HTMLElement): Promise<void> {
   containerEl.innerHTML = '<p class="admin-loading">Loading activity…</p>';
 
   try {
-    const base = apiBase();
-    if (!base) throw new Error("API base not configured");
+    const base = apiBase(); // "" = same-origin (dev server proxy)
 
     const response = await apiFetch(`${base}/api/admin/audit?limit=100`);
     if (!response.ok) throw new Error("Failed to load the activity trail");
@@ -599,7 +740,9 @@ function renderAuditView(el: HTMLElement, entries: AdminAuditEntry[]): void {
       </label>
       <span class="admin-filter-count" role="status"></span>
     </div>
-    <div class="admin-audit-rows"></div>
+    <div class="admin-table-container">
+      <div class="admin-audit-rows"></div>
+    </div>
   `;
 
   const select = el.querySelector(".admin-filter-action") as HTMLSelectElement | null;
@@ -770,8 +913,7 @@ export async function loadReport(el: HTMLElement, method: "GET" | "POST"): Promi
 }
 
 async function toggleAdmin(userId: string, makeAdmin: boolean): Promise<void> {
-  const base = apiBase();
-  if (!base) return;
+  const base = apiBase(); // "" = same-origin
   await apiFetch(`${base}/api/admin/users/${encodeURIComponent(userId)}/admin`, {
     method: "PATCH",
     headers: {
@@ -782,8 +924,7 @@ async function toggleAdmin(userId: string, makeAdmin: boolean): Promise<void> {
 }
 
 async function updateVideoVisibility(key: string, visibility: string): Promise<void> {
-  const base = apiBase();
-  if (!base) return;
+  const base = apiBase(); // "" = same-origin
   await apiFetch(`${base}/api/admin/videos/${encodeURIComponent(key)}/visibility`, {
     method: "PATCH",
     headers: {
@@ -794,8 +935,7 @@ async function updateVideoVisibility(key: string, visibility: string): Promise<v
 }
 
 async function deleteVideo(key: string): Promise<void> {
-  const base = apiBase();
-  if (!base) throw new Error("API base not configured");
+  const base = apiBase(); // "" = same-origin
   const response = await apiFetch(`${base}/api/admin/videos/${encodeURIComponent(key)}`, {
     method: "DELETE",
   });

@@ -7420,12 +7420,14 @@ html.colour-rainbow {
   font-size: 12px;
 }
 
-/* Activity tab filters: action type and a video-key substring. */
+/* Activity tab filters: action type and a video-key substring. Kept outside
+   the table's scroll box so the row never scrolls or clips with it. */
 .admin-filters {
   display: flex;
   flex-wrap: wrap;
   align-items: center;
   gap: 12px;
+  width: 100%;
   margin-bottom: 12px;
 }
 
@@ -7452,9 +7454,11 @@ html.colour-rainbow {
 }
 
 .admin-filter-count {
+  flex: 0 0 auto;
   margin-left: auto;
   color: var(--text-muted);
   font-size: 12px;
+  white-space: nowrap;
 }
 
 /* Admin → one video (`#/admin/video?key=`): facts beside the object links. */
@@ -7501,6 +7505,27 @@ html.colour-rainbow {
 
 .admin-link:hover {
   text-decoration: underline;
+}
+
+/* The inline encoding report's GOP table: numbers, compact, scrolls sideways
+   rather than reflowing into unreadable columns. */
+.admin-gop-table {
+  display: block;
+  max-width: 100%;
+  overflow-x: auto;
+  font-size: 12px;
+}
+
+.admin-gop-table th,
+.admin-gop-table td {
+  padding: 4px 10px;
+  white-space: nowrap;
+  text-align: right;
+}
+
+.admin-gop-table th:first-child,
+.admin-gop-table td:first-child {
+  text-align: left;
 }
 
 .admin-error {

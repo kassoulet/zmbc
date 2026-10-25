@@ -22,6 +22,9 @@ written by an older release may need to be re-encoded.
   The admin panel also gains a read-only page per video (`#/admin/video?key=`):
   its catalog facts, a link to every object that shares its stem (media,
   thumbgrid, poster, `report.json`, `.meta.json`), and that video's own trail.
+  The page also renders the video's encoding report inline: where the capture
+  came from, the codecs and compression settings, and the per-GOP table
+  (offset, size, frames, duration, bitrate, share) with its summary.
   Recording is best-effort: a failed row never fails the operation it records,
   and rows older than 180 days are pruned by the daily job. Operators sharing
   the D1 catalog (catalog-sync in prod) append their own entries with the same
