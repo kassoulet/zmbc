@@ -6,6 +6,7 @@
 import { Env, jsonResponse, checkLoginRateLimit, checkRegisterRateLimit, recordLoginFailure, getClientIP, randomHex } from './utils';
 import { readJsonObject } from './metadata';
 import { hashPassword, verifyPassword, needsRehash, generateJWT, authenticate, verifyCSRF, sessionCookie, PBKDF2_ITERATIONS } from './auth';
+import { audit } from './audit';
 
 const MIN_PASSWORD_LENGTH = 8;
 /** RFC 5321 path limit. */
@@ -184,6 +185,9 @@ export async function register(req: Request, env: Env): Promise<Response> {
       throw e;
     }
   }
+
+  // An account creation is a modification of the catalog's own state.
+  await audit(env, { action: 'account.register', actorId: userId });
 
   // Generate JWT
   const token = await generateJWT(env, userId, email, name, false, 0);

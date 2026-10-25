@@ -13,6 +13,17 @@ written by an older release may need to be re-encoded.
 
 ### Added
 
+- **A modification trail.** Migration `0013_audit_log.sql` adds `audit_log`:
+  one row per change — upload, metadata edit (per-field old → new), visibility,
+  delete (with the trashed keys), admin and account actions — readable at
+  `GET /api/admin/audit` (admin-only, optional `?key=` and `?limit=`).
+  Recording is best-effort: a failed row never fails the operation it records,
+  and rows older than 180 days are pruned by the daily job. Operators sharing
+  the D1 catalog (catalog-sync in prod) append their own entries with the same
+  shape. **Apply the migration** with
+  `npx wrangler d1 migrations apply <database> --remote`.
+
+
 - **Uploads show a time remaining and land with an encoding report.** The
   upload page's progress line estimates what is left of the encode and of the
   upload, and every upload stages a `<stem>.report.json` beside the video: the

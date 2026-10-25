@@ -25,6 +25,7 @@ import { Env, jsonResponse, stagingKey, PRESIGN_TTL_SECS, COMPLETE_WINDOW_SECS }
 import { requireAdmin } from './admin_auth';
 import { verifyCSRF } from './auth';
 import { objectStore } from './s3';
+import { AUDIT_RETENTION_SECS } from './audit';
 
 export interface BucketObject {
   key: string;
@@ -248,6 +249,8 @@ export async function pruneD1(env: Env, nowSecs: number): Promise<void> {
   await db.batch([
     db.prepare('DELETE FROM rate_limits WHERE window_start < ?1').bind(nowSecs - 2 * DAY),
     db.prepare('DELETE FROM pending_uploads WHERE expires_at < ?1').bind(nowSecs - 7 * DAY),
+    // The modification trail is history, not an archive: half a year of it.
+    db.prepare('DELETE FROM audit_log WHERE created_at < ?1').bind(nowSecs - AUDIT_RETENTION_SECS),
   ]);
 }
 

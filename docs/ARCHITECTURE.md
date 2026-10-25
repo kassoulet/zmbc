@@ -448,6 +448,13 @@ media bucket.
   + every later migration, test-enforced); changes ship as numbered files in
   `worker-ts/migrations/`, applied by the deploy workflow with
   `wrangler d1 migrations apply <database> --remote`.
+- **Modification trail** (`src/audit.ts`, D1 `audit_log`, migration 0013): one
+  row per change — upload, metadata edit (per-field old → new), visibility,
+  delete (with the trashed keys), admin and account actions, and the
+  operations catalog-sync pushes through D1 in prod. `audit()` is
+  best-effort by contract: a failed row is logged, never surfaced as a failed
+  upload or edit. Read it with `GET /api/admin/audit[?key=…&limit=…]`
+  (admin-only); rows older than 180 days are pruned with the daily job.
 - **Daily operator report** (`src/report.ts`, Cron Trigger `0 6 * * *`): sweeps
   the bucket against the catalog — **orphans** (objects that are no catalogued
   `.zmbc`, sidecar, thumbnail, manifest or in-flight upload) and **missing**

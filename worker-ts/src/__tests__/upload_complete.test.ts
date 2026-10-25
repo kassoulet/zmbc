@@ -897,6 +897,24 @@ describe('upload-complete publish metadata', () => {
     }
   });
 
+  it('records the upload in the modification trail', async () => {
+    const { env, d1 } = setup({
+      routes: [
+        ...happyRoutes(),
+        { match: /^SELECT name FROM users/, rows: [{ name: 'dev' }] },
+        { match: /^INSERT INTO audit_log/, rows: [] },
+      ],
+      objects: objectsFor(key),
+    });
+    expect((await complete(env, { key, title: 'x' })).res.status).toBe(200);
+    const row = d1.executed.find((s) => /^INSERT INTO audit_log/.test(s.sql));
+    expect(row).toBeDefined();
+    expect(row!.params[1]).toBe('video.upload');
+    expect(row!.params[3]).toBe('dev');
+    expect(row!.params[4]).toBe(key);
+    expect(JSON.parse(String(row!.params[6]))).toMatchObject({ media_type: 'zmbc' });
+  });
+
   it('publishes the staged encoding report beside the video, and drops an oversized one', async () => {
     const report = `${key.slice(0, -'.zmbc'.length)}.report.json`;
     const stagedReport = stagingKey(report, 'lowres-stream/');

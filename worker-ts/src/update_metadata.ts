@@ -16,6 +16,7 @@
 import { Env, jsonResponse } from './utils';
 import { authenticate, verifyCSRF } from './auth';
 import { metadataError, readJsonObject } from './metadata';
+import { audit, diffFields } from './audit';
 
 interface UpdateMetadataRequest {
   title?: string;
@@ -89,6 +90,8 @@ export async function updateMetadata(req: Request, env: Env, params: Record<stri
   // server-derived and silently ignored here.
   const updates: string[] = [];
   const bindValues: (string | number)[] = [];
+  /** As-stored values, for the audit trail's old → new diff. */
+  const newValues: Record<string, unknown> = {};
 
   const addField = (column: string, value: unknown): void => {
     if (value === undefined) return;
@@ -100,6 +103,7 @@ export async function updateMetadata(req: Request, env: Env, params: Record<stri
     } else {
       bindValues.push(String(value));
     }
+    newValues[column] = bindValues[bindValues.length - 1];
   };
 
   addField('title', body.title);
@@ -129,14 +133,33 @@ export async function updateMetadata(req: Request, env: Env, params: Record<stri
     return jsonResponse(200, { ok: true, message: 'no changes' });
   }
 
+  // The columns the update touches are an allowlist, so naming them in the
+  // read-back is safe. Read first: a diff needs the row as it stands.
+  const columns = Object.keys(newValues);
+  const before = await db
+    .prepare(`SELECT ${columns.join(', ')} FROM catalog_meta WHERE object_key = ?1`)
+    .bind(key)
+    .first<Record<string, unknown>>();
+
   const sql = `UPDATE catalog_meta SET ${updates.join(', ')} WHERE object_key = ?`;
   bindValues.push(key);
 
   try {
     // `.bind()` returns a new statement — chain it.
     await db.prepare(sql).bind(...bindValues).run();
-    return jsonResponse(200, { ok: true });
   } catch {
     return jsonResponse(500, { error: 'metadata update failed' });
   }
+
+  // One audit row per save, listing only the fields that actually changed.
+  const changes = diffFields(before ?? {}, newValues);
+  if (Object.keys(changes).length > 0) {
+    await audit(env, {
+      action: 'video.update',
+      actorId: userId,
+      objectKey: key,
+      detail: { changes },
+    });
+  }
+  return jsonResponse(200, { ok: true });
 }

@@ -33,6 +33,7 @@ import { authenticate, verifyCSRF } from './auth';
 import { metadataError, readJsonObject } from './metadata';
 import { MKV_SCAN_BYTES, checkAv1Matroska } from './matroska';
 import { copyObject, objectStore } from './s3';
+import { audit } from './audit';
 
 interface UploadCompleteRequest {
   key: string;
@@ -512,6 +513,12 @@ async function completeAv1Upload(
     ]);
     return jsonResponse(500, { error: 'catalog write failed' });
   }
+  await audit(env, {
+    action: 'video.upload',
+    actorId: userId,
+    objectKey: key,
+    detail: { media_type: 'av1_mkv', size: object.size, gop_count: gopCount },
+  });
   await Promise.allSettled([
     bucket.delete(staged),
     bucket.delete(stagedGrid),
@@ -756,6 +763,17 @@ export async function uploadComplete(req: Request, env: Env): Promise<Response> 
     ]);
     return jsonResponse(500, { error: 'catalog write failed' });
   }
+  await audit(env, {
+    action: 'video.upload',
+    actorId: userId,
+    objectKey: body.key,
+    detail: {
+      media_type: 'zmbc',
+      size: object.size,
+      frame_count: frameCount,
+      gop_count: parsed.gop_count,
+    },
+  });
   await Promise.allSettled([
     bucket.delete(staged),
     bucket.delete(stagedGrid),

@@ -154,6 +154,25 @@ CREATE TABLE IF NOT EXISTS operator_reports (
     report  TEXT NOT NULL
 );
 
+-- Modification trail (migration 0013, worker-ts/src/audit.ts): one row per
+-- upload, metadata edit, visibility change, delete, admin action, account
+-- creation and catalog-sync operation. `detail` is JSON — per-field old → new
+-- for an edit, the trashed keys for a delete, and so on. Pruned after 180
+-- days (report.ts: pruneD1).
+CREATE TABLE IF NOT EXISTS audit_log (
+    id         INTEGER PRIMARY KEY AUTOINCREMENT,
+    created_at INTEGER NOT NULL,      -- unix seconds
+    action     TEXT NOT NULL,         -- 'video.update', 'video.delete', …
+    actor_id   TEXT,                  -- user_id of whoever did it (NULL: system)
+    actor_name TEXT,                  -- display name, or the service name
+    object_key TEXT,                  -- the video involved, when there is one
+    subject_id TEXT,                  -- the account involved (admin actions)
+    detail     TEXT                   -- JSON: what changed
+);
+
+CREATE INDEX IF NOT EXISTS idx_audit_log_created ON audit_log(created_at);
+CREATE INDEX IF NOT EXISTS idx_audit_log_object ON audit_log(object_key);
+
 -- View for the public catalog API (joins catalog + catalog_meta)
 CREATE VIEW IF NOT EXISTS catalog_public AS
 SELECT

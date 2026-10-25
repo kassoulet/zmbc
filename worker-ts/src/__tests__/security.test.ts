@@ -222,6 +222,11 @@ describe('admin moderation sticks', () => {
       return {
         adminSets: (v: string) => updateVideoVisibility(patch(admin, v), env, { key: KEY }),
         ownerSets: (v: string) => updateMetadata(patch(owner, v), env, { key: KEY }),
+        /** The modification trail, oldest first (audit_log). */
+        auditRows: () =>
+          db
+            .prepare('SELECT action, actor_id, actor_name, object_key, detail FROM audit_log ORDER BY id')
+            .all(),
         /** [listed in browse, served by exact key] */
         served: async () => {
           const count = async (q: string) =>
@@ -250,6 +255,20 @@ describe('admin moderation sticks', () => {
       await w.adminSets('private');
       await w.adminSets('public');
       expect(await w.served()).toEqual([1, 1]);
+    });
+
+    it('records an admin visibility change in the trail', async () => {
+      const w = await world();
+      await w.adminSets('private');
+      expect(w.auditRows()).toEqual([
+        {
+          action: 'video.visibility',
+          actor_id: ADMIN,
+          actor_name: 'Adm',
+          object_key: KEY,
+          detail: '{"visibility":"private"}',
+        },
+      ]);
     });
   });
 });

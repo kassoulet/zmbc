@@ -16,6 +16,7 @@ import { requireAdmin } from './admin_auth';
 import { SIDECARS } from './report';
 import { readJsonObject } from './metadata';
 import { copyObject, objectStore } from './s3';
+import { audit } from './audit';
 
 /** FNV-1a 32-bit hash, returns low 16 bits as 4 hex chars. */
 function fnv1a16(input: string): string {
@@ -106,7 +107,15 @@ export async function toggleAdmin(req: Request, env: Env, params: Record<string,
     )
     .bind(body.admin ? 1 : 0, Math.floor(Date.now() / 1000), userId)
     .run();
-  if (result.meta?.changes) return jsonResponse(200, { ok: true });
+  if (result.meta?.changes) {
+    await audit(env, {
+      action: 'account.role',
+      actorId: admin.payload.sub,
+      subjectId: userId,
+      detail: { admin: body.admin },
+    });
+    return jsonResponse(200, { ok: true });
+  }
 
   // Nothing changed: no such user, or the last admin.
   const exists = await db.prepare('SELECT 1 FROM users WHERE user_id = ?1').bind(userId).first();
@@ -196,6 +205,12 @@ export async function updateVideoVisibility(req: Request, env: Env, params: Reco
   if (!(hide as D1Result).meta?.changes) {
     return jsonResponse(404, { error: 'video not found' });
   }
+  await audit(env, {
+    action: 'video.visibility',
+    actorId: admin.payload.sub,
+    objectKey: key,
+    detail: { visibility: body.visibility },
+  });
   return jsonResponse(200, { ok: true });
 }
 
@@ -271,6 +286,14 @@ export async function deleteVideo(req: Request, env: Env, params: Record<string,
     return jsonResponse(500, { error: 'delete failed' });
   }
 
+  // The trashed keys are the evidence of what went with it.
+  await audit(env, {
+    action: 'video.delete',
+    actorId: admin.payload.sub,
+    objectKey: key,
+    detail: { trashed },
+  });
+
   return jsonResponse(200, { ok: true, trashed });
 }
 
@@ -334,6 +357,12 @@ export async function regenerateThumbgrid(req: Request, env: Env): Promise<Respo
   if (!(result.meta?.changes)) {
     return jsonResponse(404, { error: 'video not found' });
   }
+
+  await audit(env, {
+    action: 'video.thumbgrid_regenerate',
+    actorId: admin.payload.sub,
+    objectKey: key,
+  });
 
   return jsonResponse(200, {
     ok: true,
@@ -505,5 +534,74 @@ export async function backfillShortIds(req: Request, env: Env): Promise<Response
     if (rows.results.length < batchSize) break;
   }
 
+  await audit(env, {
+    action: 'catalog.backfill',
+    actorId: admin.payload.sub,
+    detail: { updated },
+  });
   return jsonResponse(200, { updated });
+}
+
+/// The modification trail, newest first (admin only).
+/// `?key=` narrows it to one video, `?limit=` caps it (default 50, max 200).
+const AUDIT_PAGE_DEFAULT = 50;
+const AUDIT_PAGE_MAX = 200;
+
+export async function listAudit(req: Request, env: Env): Promise<Response> {
+  const admin = await requireAdmin(env, req);
+  if (!admin) return deny();
+
+  try {
+    verifyCSRF(env, req);
+  } catch {
+    return jsonResponse(403, { error: 'origin verification failed' });
+  }
+
+  const url = new URL(req.url);
+  const key = url.searchParams.get('key');
+  const rawLimit = Number(url.searchParams.get('limit') ?? AUDIT_PAGE_DEFAULT);
+  const limit = Number.isFinite(rawLimit)
+    ? Math.max(1, Math.min(AUDIT_PAGE_MAX, Math.floor(rawLimit)))
+    : AUDIT_PAGE_DEFAULT;
+
+  const db = env.ZMBC_D1;
+  const rows = key
+    ? await db
+        .prepare(
+          `SELECT id, created_at, action, actor_id, actor_name, object_key, subject_id, detail
+             FROM audit_log WHERE object_key = ?1 ORDER BY created_at DESC, id DESC LIMIT ?2`
+        )
+        .bind(key, limit)
+        .all<Record<string, unknown>>()
+    : await db
+        .prepare(
+          `SELECT id, created_at, action, actor_id, actor_name, object_key, subject_id, detail
+             FROM audit_log ORDER BY created_at DESC, id DESC LIMIT ?1`
+        )
+        .bind(limit)
+        .all<Record<string, unknown>>();
+
+  const entries = (rows.results || []).map((row) => ({
+    id: Number(row.id),
+    created_at: Number(row.created_at),
+    action: String(row.action),
+    actor_id: row.actor_id === null ? null : String(row.actor_id),
+    actor_name: row.actor_name === null ? null : String(row.actor_name),
+    object_key: row.object_key === null ? null : String(row.object_key),
+    subject_id: row.subject_id === null ? null : String(row.subject_id),
+    // `detail` is JSON we wrote ourselves; a row that failed to parse (or an
+    // older one without detail) reads as null rather than breaking the view.
+    detail: parseDetail(row.detail),
+  }));
+
+  return jsonResponse(200, { entries, limit });
+}
+
+function parseDetail(value: unknown): unknown {
+  if (typeof value !== 'string' || !value) return null;
+  try {
+    return JSON.parse(value);
+  } catch {
+    return null;
+  }
 }

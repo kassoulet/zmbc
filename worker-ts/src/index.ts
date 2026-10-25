@@ -22,6 +22,7 @@ import {
   listUsers,
   toggleAdmin,
   listVideos,
+  listAudit,
   updateVideoVisibility,
   deleteVideo,
   adminStats,
@@ -103,6 +104,7 @@ app.get('/api/admin/report', async (c) => adminReport(c.req.raw, c.env));
 app.post('/api/admin/report', async (c) => adminReport(c.req.raw, c.env));
 app.post('/api/admin/thumbgrid/regenerate', async (c) => regenerateThumbgrid(c.req.raw, c.env));
 app.post('/api/admin/backfill', async (c) => backfillShortIds(c.req.raw, c.env));
+app.get('/api/admin/audit', async (c) => listAudit(c.req.raw, c.env));
 
 // Public: resolve short ID to full video URL
 app.get('/api/resolve', async (c) => resolveShortId(c.req.raw, c.env));
