@@ -24,7 +24,7 @@
   --signal-ink: #f2f2ee;
   --signal-ink-dim: rgba(242, 242, 238, 0.72);
   --signal-line: rgba(242, 242, 238, 0.35);
-  --signal-glass: rgba(8, 9, 11, 0.55);
+  --signal-glass: rgba(8, 9, 11, 0.8);
   --signal-accent: #5f8bff;
 }
 
@@ -86,7 +86,7 @@ textarea {
   right: 0;
   z-index: 10;
   border: 0;
-  /* The gradient strips must not swallow clicks meant for the picture. */
+  /* The backdrop strips must not swallow clicks meant for the picture. */
   pointer-events: none;
   transition: opacity 0.3s ease;
 }
@@ -100,8 +100,8 @@ textarea {
   top: 0;
   align-items: center;
   gap: 16px;
-  padding: 24px 32px 64px;
-  background: linear-gradient(180deg, rgba(8, 9, 11, 0.72), rgba(8, 9, 11, 0));
+  padding: 16px 32px;
+  background: rgba(8, 9, 11, 0.85);
 }
 
 #watch-app .controls {
@@ -109,8 +109,8 @@ textarea {
   flex-wrap: wrap;
   align-items: center;
   gap: 8px 20px;
-  padding: 72px 32px 28px;
-  background: linear-gradient(0deg, rgba(8, 9, 11, 0.85), rgba(8, 9, 11, 0));
+  padding: 16px 32px 20px;
+  background: rgba(8, 9, 11, 0.78);
 }
 
 #watch-app.chrome-hidden .watch-header,
@@ -144,7 +144,7 @@ textarea {
   background: var(--signal-glass);
   color: var(--signal-ink);
   border: 1px solid var(--signal-line);
-  border-radius: 50%;
+  border-radius: 2px;
   text-decoration: none;
 }
 
@@ -172,7 +172,7 @@ textarea {
   color: var(--signal-ink-dim);
   background: var(--signal-glass);
   border-color: var(--signal-line);
-  border-radius: 12px;
+  border-radius: 2px;
 }
 
 #watch-app .watch-tag-link {
@@ -198,7 +198,7 @@ textarea {
 
 #watch-app .scrubber-preview {
   border: 1px solid var(--signal-line);
-  border-radius: 6px;
+  border-radius: 2px;
   box-shadow: 0 0 0 1px rgba(8, 9, 11, 0.6), 0 8px 24px rgba(0, 0, 0, 0.5);
 }
 
@@ -216,7 +216,7 @@ textarea {
   min-width: 48px;
   padding: 0 20px;
   border: 0;
-  border-radius: 24px;
+  border-radius: 2px;
   background: var(--signal-ink);
   color: #08090b;
   font-size: 14px;
@@ -258,7 +258,7 @@ textarea {
   background: var(--signal-glass);
   color: var(--signal-ink);
   border: 1px solid var(--signal-line);
-  border-radius: 20px;
+  border-radius: 2px;
   font-family: var(--font-mono);
   font-size: 12px;
   letter-spacing: 0.04em;
@@ -291,9 +291,9 @@ textarea {
   max-width: min(520px, calc(100% - 64px));
   max-height: 30vh;
   padding: 12px 16px;
-  background: rgba(8, 9, 11, 0.72);
+  background: rgba(8, 9, 11, 0.85);
   border: 1px solid var(--signal-line);
-  border-radius: 8px;
+  border-radius: 2px;
   color: var(--signal-ink);
   transition: opacity 0.3s ease;
 }
@@ -317,7 +317,7 @@ textarea {
   top: 84px;
   background: var(--signal-glass);
   border-color: var(--signal-line);
-  border-radius: 12px;
+  border-radius: 2px;
   font-family: var(--font-mono);
 }
 
@@ -336,8 +336,8 @@ textarea {
   bottom: 0;
   z-index: 10;
   width: auto;
-  padding: 72px 32px 24px;
-  background: linear-gradient(0deg, rgba(8, 9, 11, 0.85), rgba(8, 9, 11, 0));
+  padding: 16px 32px 20px;
+  background: rgba(8, 9, 11, 0.78);
   border: 0;
   color: var(--signal-ink);
   pointer-events: none;
@@ -386,7 +386,7 @@ textarea {
   background: var(--signal-glass);
   color: var(--signal-ink);
   border: 1px solid var(--signal-line);
-  border-radius: 20px;
+  border-radius: 2px;
   font-family: var(--font-mono);
   font-size: 12px;
   letter-spacing: 0.04em;
@@ -401,7 +401,7 @@ textarea {
   height: 48px;
   padding: 0 20px;
   border: 0;
-  border-radius: 24px;
+  border-radius: 2px;
   background: var(--signal-ink);
   color: #08090b;
   font-size: 14px;
@@ -437,12 +437,12 @@ textarea {
 
 @media (max-width: 640px) {
   #watch-app .watch-header {
-    padding: 16px 16px 48px;
+    padding: 12px 16px;
   }
 
   #watch-app .controls,
   #app.simple-player #controls {
-    padding: 56px 16px 16px;
+    padding: 12px 16px;
   }
 
   #watch-app #watch-title {
@@ -471,7 +471,7 @@ textarea {
   background: var(--signal-glass);
   color: var(--signal-ink);
   border: 1px solid var(--signal-line);
-  border-radius: 20px;
+  border-radius: 2px;
   font-family: var(--font-mono);
   font-size: 12px;
 }
@@ -487,9 +487,9 @@ textarea {
   z-index: 10;
   width: min(320px, calc(100% - 64px));
   max-height: 40vh;
-  background: rgba(8, 9, 11, 0.72);
+  background: rgba(8, 9, 11, 0.85);
   border: 1px solid var(--signal-line);
-  border-radius: 8px;
+  border-radius: 2px;
   overflow: hidden;
   color: var(--signal-ink);
   transition: opacity 0.3s ease;
