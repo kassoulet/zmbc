@@ -633,9 +633,14 @@ export const SQL = {
   keyTaken: /SELECT 1 FROM pending_uploads WHERE key = \?1 UNION ALL SELECT 1 FROM catalog/,
   pendingConsume: /UPDATE pending_uploads SET consumed = 1 WHERE key = \?1/,
   catalogOwner: /SELECT owner_id FROM catalog WHERE object_key = \?1/,
+  /** The video a `replace_id` names, with the fields a replacement inherits. */
+  catalogMetaById:
+    /SELECT c\.object_key, c\.owner_id, c\.short_id, m\.uploader, m\.visibility/,
   catalogDuplicate: /SELECT object_key FROM catalog WHERE owner_id = \?1 AND etag = \?2/,
   catalogInsert: /INSERT INTO catalog /,
   catalogMetaInsert: /INSERT INTO catalog_meta/,
+  catalogDelete: /DELETE FROM catalog WHERE object_key = \?1/,
+  catalogMetaDelete: /DELETE FROM catalog_meta WHERE object_key = \?1/,
   shortIdCheck: /SELECT 1 FROM catalog WHERE short_id = \?1/,
   hourlyQuota: /INSERT INTO rate_limits .*'upload',/,
   dailyQuota: /INSERT INTO rate_limits .*'upload_daily',/,

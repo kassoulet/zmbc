@@ -13,6 +13,19 @@ written by an older release may need to be re-encoded.
 
 ### Added
 
+- **A video keeps its watch URL when its rendition is replaced.** A
+  recompression publishes new bytes, and when it changes the container
+  (`.zmbc` → AV1 `.mkv`) the object key changes with it — which used to mint a
+  new video id, so every existing link broke. `POST /api/upload-complete` now
+  accepts an optional `replace_id` (the `#/watch?id=` key): the new rendition
+  inherits the video's id, short id, owner and attribution, the replaced rows
+  are dropped and its objects move to `trash/`, and the video stays at the same
+  watch URL. The watch page mounts its player from the catalog's `media_type`
+  (`/api/resolve` now returns it) instead of sniffing the URL's extension, and
+  `#/watch?id=…` — the id-based link — resolves the video's current rendition;
+  the `.mkv` suffix remains only the fallback for a bare media URL that has no
+  catalog row.
+
 - **A modification trail.** Migration `0013_audit_log.sql` adds `audit_log`:
   one row per change — upload, metadata edit (per-field old → new), visibility,
   delete (with the trashed keys), admin and account actions — readable at

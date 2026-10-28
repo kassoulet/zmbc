@@ -32,7 +32,8 @@ export { stagingKey } from './utils';
 import { authenticate, verifyCSRF } from './auth';
 import { metadataError, readJsonObject } from './metadata';
 import { MKV_SCAN_BYTES, checkAv1Matroska } from './matroska';
-import { copyObject, objectStore } from './s3';
+import { copyObject, objectStore, trashKey, moveToTrash } from './s3';
+import { SIDECARS } from './report';
 import { audit } from './audit';
 
 interface UploadCompleteRequest {
@@ -55,6 +56,12 @@ interface UploadCompleteRequest {
    *  encoder produced. A display hint for the watch thumbgrid, clamped
    *  server-side; ignored for `.zmbc` (whose header carries the real count). */
   gop_count?: number;
+  /** Replace this video's rendition instead of cataloguing a new video: the
+   *  `catalog_meta.id` behind `#/watch?id=`. The uploaded object takes the
+   *  video's place — its id, short id and owner are inherited — so a
+   *  recompression may change the container (and therefore the object key)
+   *  without changing the watch URL the video is published at. */
+  replace_id?: string;
 }
 
 interface UploadCompleteResponse {
@@ -295,13 +302,16 @@ const META_UPSERT_SQL = `
          catalog_version = catalog_version + 1`;
 
 /** Bind values for `META_UPSERT_SQL`. Server-owned fields (`visibility`,
- *  `uploader`, `thumbnail`) are passed in, never read off the request. */
+ *  `uploader`, `thumbnail`) are passed in, never read off the request, and
+ *  `id` is the video's stable key — inherited when this upload replaces a
+ *  rendition, derived from the object key otherwise. */
 function metaBindValues(
   key: string,
   body: UploadCompleteRequest,
   uploader: string,
   visibility: string,
   thumbnail: string,
+  id: string,
 ): (string | number)[] {
   return [
     key,
@@ -321,8 +331,125 @@ function metaBindValues(
     body.thumbnail_gop !== undefined ? String(Math.max(0, Math.floor(Number(body.thumbnail_gop) || 0))) : '0',
     body.thumbnail_keyframe !== undefined ? String(Math.max(0, Math.floor(Number(body.thumbnail_keyframe) || 0))) : '0',
     thumbnail,
-    makeMediaId(body.title, key),
+    id,
   ];
+}
+
+/**
+ * The catalog writes for one rendition: retire the replaced rows, then upsert
+ * the new one.
+ *
+ * The deletes go first, in the same `db.batch`, because `catalog.short_id` is
+ * unique: a replacement inherits its video's short id, so inserting first
+ * would collide with the row it is replacing.
+ */
+function catalogBatch(
+  db: Env['ZMBC_D1'],
+  replacement: Replacement | null,
+  newKey: string,
+  catalogSql: string,
+  catalogBind: (string | number)[],
+): D1PreparedStatement[] {
+  const retire = replacement && replacement.oldKey !== newKey
+    ? [
+        db.prepare('DELETE FROM catalog_meta WHERE object_key = ?1').bind(replacement.oldKey),
+        db.prepare('DELETE FROM catalog WHERE object_key = ?1').bind(replacement.oldKey),
+      ]
+    : [];
+  return [...retire, db.prepare(catalogSql).bind(...catalogBind)];
+}
+
+/** A rendition replacement in flight: the video this upload takes the place
+ *  of. Its id and short id are what the watch URL is built from, so they must
+ *  survive a container change. */
+interface Replacement {
+  /** `catalog_meta.id` — the `#/watch?id=` key. */
+  id: string;
+  /** `catalog.short_id` — the `#/watch?v=` key. */
+  shortId: string;
+  /** The object key this upload retires. */
+  oldKey: string;
+  /** The video's owner. An admin replacing someone else's rendition must not
+   *  make it theirs. */
+  ownerId: string | null;
+  /** The original uploader's display name, kept across a replacement. */
+  uploader: string;
+  /** The video's current visibility, kept when the request does not name one. */
+  visibility: string | null;
+}
+
+/**
+ * Resolve `replace_id` to the video it names, or refuse.
+ *
+ * The id is looked up through `catalog_meta` (the same column `?id=` reads),
+ * and only its owner or an admin may replace it: publishing a rendition is a
+ * different act from taking over somebody else's video. A missing video is a
+ * 404 rather than a silent second copy — the caller asked to replace one.
+ */
+async function resolveReplacement(
+  env: Env,
+  body: UploadCompleteRequest,
+  userId: string,
+  isAdmin: boolean,
+): Promise<Replacement | Response | null> {
+  if (body.replace_id === undefined || body.replace_id === null) return null;
+  const id = typeof body.replace_id === 'string' ? body.replace_id.trim() : '';
+  if (!id || id.length > 200) {
+    return jsonResponse(400, { error: 'invalid replace_id' });
+  }
+
+  const row = await env.ZMBC_D1
+    .prepare(
+      `SELECT c.object_key, c.owner_id, c.short_id, m.uploader, m.visibility
+         FROM catalog c JOIN catalog_meta m ON m.object_key = c.object_key
+        WHERE m.id = ?1`
+    )
+    .bind(id)
+    .first<{
+      object_key: string;
+      owner_id: string | null;
+      short_id: string | null;
+      uploader: string | null;
+      visibility: string | null;
+    }>();
+  if (!row) return jsonResponse(404, { error: 'video to replace not found' });
+  if (!isAdmin && row.owner_id !== userId) {
+    return jsonResponse(403, { error: 'video belongs to another user' });
+  }
+
+  return {
+    id,
+    shortId: row.short_id || (await generateShortId(env)),
+    oldKey: row.object_key,
+    ownerId: row.owner_id,
+    uploader: row.uploader || '',
+    visibility: row.visibility,
+  };
+}
+
+/**
+ * Retire the replaced rendition's objects: the video, its thumbgrids and its
+ * encoding report move to `trash/` (the same retention an admin delete uses)
+ * rather than being destroyed — a mistaken replacement should stay
+ * recoverable, and the sidecars document bytes that no longer exist.
+ *
+ * The catalog rows are already gone by now (they are deleted in the same
+ * batch that inserts the new key, because `short_id` is unique). Object moves
+ * are best-effort: the new rendition is catalogued and playable, which a
+ * failed trash copy must not undo.
+ */
+async function retireObjects(env: Env, replacement: Replacement, newKey: string): Promise<void> {
+  if (replacement.oldKey === newKey) return;
+  const bucket = objectStore(env);
+  const prefix = env.R2_PREFIX || 'lowres-stream/';
+  const stem = replacement.oldKey.replace(/\.(zmbc|mkv)$/, '');
+  for (const key of [replacement.oldKey, ...SIDECARS.map((s) => stem + s)]) {
+    try {
+      await moveToTrash(bucket, key, trashKey(key, prefix));
+    } catch (e) {
+      console.error('[upload-complete] could not trash the replaced object', key, e);
+    }
+  }
 }
 
 /**
@@ -373,7 +500,8 @@ async function completeAv1Upload(
   userId: string,
   uploader: string,
   staged: string,
-  prefix: string
+  prefix: string,
+  replacement: Replacement | null
 ): Promise<Response> {
   const db = env.ZMBC_D1;
   const bucket = objectStore(env);
@@ -461,12 +589,14 @@ async function completeAv1Upload(
   await publishEncodingReport(bucket, stagedReport, finalReport);
 
   const visibility =
-    body.visibility && VISIBILITIES.has(body.visibility) ? body.visibility : 'public';
+    body.visibility && VISIBILITIES.has(body.visibility)
+      ? body.visibility
+      : replacement?.visibility || 'public';
   const gopCount = Math.max(
     0,
     Math.min(MAX_GOP_COUNT, Math.floor(Number(body.gop_count) || 0))
   );
-  const shortId = await generateShortId(env);
+  const shortId = replacement?.shortId ?? (await generateShortId(env));
   const now = nowSecs();
 
   const catalogSql = `
@@ -490,7 +620,7 @@ async function completeAv1Upload(
     0,
     gopCount,
     now,
-    userId,
+    replacement?.ownerId ?? userId,
     shortId,
     checked.width,
     checked.height,
@@ -499,8 +629,10 @@ async function completeAv1Upload(
 
   try {
     await db.batch([
-      db.prepare(catalogSql).bind(...catalogBind),
-      db.prepare(META_UPSERT_SQL).bind(...metaBindValues(key, body, uploader, visibility, thumbnail)),
+      ...catalogBatch(db, replacement, key, catalogSql, catalogBind),
+      db.prepare(META_UPSERT_SQL).bind(
+        ...metaBindValues(key, body, uploader, visibility, thumbnail, replacement?.id ?? makeMediaId(body.title, key))
+      ),
       db.prepare('UPDATE pending_uploads SET consumed = 1 WHERE key = ?1').bind(key),
     ]);
   } catch (e) {
@@ -517,8 +649,14 @@ async function completeAv1Upload(
     action: 'video.upload',
     actorId: userId,
     objectKey: key,
-    detail: { media_type: 'av1_mkv', size: object.size, gop_count: gopCount },
+    detail: {
+      media_type: 'av1_mkv',
+      size: object.size,
+      gop_count: gopCount,
+      ...(replacement ? { replaced: replacement.oldKey } : {}),
+    },
   });
+  if (replacement) await retireObjects(env, replacement, key);
   await Promise.allSettled([
     bucket.delete(staged),
     bucket.delete(stagedGrid),
@@ -602,14 +740,23 @@ export async function uploadComplete(req: Request, env: Env): Promise<Response> 
     return jsonResponse(410, { error: 'upload grant expired' });
   }
 
+  // Replacing a rendition keeps the video it belongs to: same id, same short
+  // id, same owner, same attribution. Resolved before either path writes a
+  // row, so a bad `replace_id` never stages a second copy.
+  const replacement = await resolveReplacement(env, body, userId, payload.isAdmin === true);
+  if (replacement instanceof Response) return replacement;
+
   // Derive a display uploader from the token's own identity — never accept
   // it from the request (used by both the AV1 and `.zmbc` catalog writes).
-  const uploader = payload.name || payload.email || '';
+  // A replacement keeps the original attribution, even when an admin ran it.
+  const uploader = replacement?.uploader || payload.name || payload.email || '';
 
   // An AV1 `.mkv` rendition: checked and stored. Catalogued too when the
   // browser staged its in-pass thumbgrid (the grid's presence is the signal).
   if (isAv1) {
-    return completeAv1Upload(env, body, userId, uploader, stagingKey(body.key, prefix), prefix);
+    return completeAv1Upload(
+      env, body, userId, uploader, stagingKey(body.key, prefix), prefix, replacement
+    );
   }
 
   // ── Read + validate the object ──────────────────────────────────────
@@ -676,7 +823,9 @@ export async function uploadComplete(req: Request, env: Env): Promise<Response> 
 
   // ── Server-owned fields; client may set only descriptive metadata ───
   const visibility =
-    body.visibility && VISIBILITIES.has(body.visibility) ? body.visibility : 'public';
+    body.visibility && VISIBILITIES.has(body.visibility)
+      ? body.visibility
+      : replacement?.visibility || 'public';
 
   // ── Publish exactly the validated version ──────────────────────────
   // `etagMatch` pins the copy to the object the parse read; a re-PUT in
@@ -711,7 +860,7 @@ export async function uploadComplete(req: Request, env: Env): Promise<Response> 
   const duration = durationMS(parsed.framerate_num, parsed.framerate_den, frameCount);
 
   // Generate short ID for shareable URLs
-  const shortId = await generateShortId(env);
+  const shortId = replacement?.shortId ?? (await generateShortId(env));
 
   // Catalog row: moderated = 0 until an admin (or the sheet pipeline)
   // approves; owner_id is set only on fresh INSERT, never on UPDATE.
@@ -736,7 +885,7 @@ export async function uploadComplete(req: Request, env: Env): Promise<Response> 
     frameCount,
     parsed.gop_count,
     now,
-    userId,
+    replacement?.ownerId ?? userId,
     shortId,
     parsed.width,
     parsed.height,
@@ -747,8 +896,13 @@ export async function uploadComplete(req: Request, env: Env): Promise<Response> 
   // partial write can never leave a catalogued-but-unowned row.
   try {
     await db.batch([
-      db.prepare(catalogSql).bind(...catalogBind),
-      db.prepare(META_UPSERT_SQL).bind(...metaBindValues(body.key, body, uploader, visibility, thumbnail)),
+      ...catalogBatch(db, replacement, body.key, catalogSql, catalogBind),
+      db.prepare(META_UPSERT_SQL).bind(
+        ...metaBindValues(
+          body.key, body, uploader, visibility, thumbnail,
+          replacement?.id ?? makeMediaId(body.title, body.key)
+        )
+      ),
       db.prepare('UPDATE pending_uploads SET consumed = 1 WHERE key = ?1').bind(body.key),
     ]);
   } catch (e) {
@@ -772,8 +926,10 @@ export async function uploadComplete(req: Request, env: Env): Promise<Response> 
       size: object.size,
       frame_count: frameCount,
       gop_count: parsed.gop_count,
+      ...(replacement ? { replaced: replacement.oldKey } : {}),
     },
   });
+  if (replacement) await retireObjects(env, replacement, body.key);
   await Promise.allSettled([
     bucket.delete(staged),
     bucket.delete(stagedGrid),

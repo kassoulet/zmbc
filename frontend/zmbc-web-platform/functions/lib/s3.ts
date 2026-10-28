@@ -39,6 +39,32 @@ export interface S3Endpoint {
 
 const UNSIGNED_PAYLOAD = 'UNSIGNED-PAYLOAD';
 
+/** Move a video's objects under `<prefix>trash/`, preserving the relative
+ *  key so a per-user upload stays in its user folder
+ *  (`lowres-stream/u/<id>/x.zmbc` → `lowres-stream/trash/u/<id>/x.zmbc`). */
+export function trashKey(key: string, prefix: string): string {
+  const rel = key.startsWith(prefix) ? key.slice(prefix.length) : key;
+  return `${prefix}trash/${rel.replace(/^\/+/, '')}`;
+}
+
+/** Move one object to its trash key. R2 bindings have no server-side move, so
+ *  stream the body across; a large video is never buffered whole. Returns
+ *  false when the object is already gone (nothing to retire). */
+export async function moveToTrash(
+  bucket: ObjectStore,
+  key: string,
+  dest: string
+): Promise<boolean> {
+  const object = await bucket.head(key);
+  if (!object) return false;
+  await copyObject(bucket, key, dest, {
+    httpMetadata: object.httpMetadata,
+    customMetadata: object.customMetadata,
+  });
+  await bucket.delete(key);
+  return true;
+}
+
 /** The S3 endpoint local development stores objects in, or null anywhere else
  *  (production is the R2 binding; dev without credentials has no bucket).
  *

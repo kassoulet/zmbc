@@ -28,7 +28,7 @@ import { escapeHtml } from "zmbc-web-player-shared/dom";
 import { PerfConsole, perfConsoleEnabled, type PerfSnapshot } from "zmbc-web-player-shared/perf-console";
 import { pixelFormatLabel, audioLabel, compressionLabel } from "zmbc-web-player-shared/format-helpers";
 import { navigate } from "./router";
-import { loadManifest } from "./manifest";
+import { loadEntryById, loadManifest } from "./manifest";
 import { getGridCell, loadServerThumbgrid, type ThumbnailGrid } from "zmbc-web-player-shared/thumbnail-grid";
 import { markWatched } from "zmbc-web-player-shared/user-preferences";
 import { TIMEOUT_META_SIDECAR } from "zmbc-web-player-shared/timeouts";
@@ -93,6 +93,25 @@ function formatTimeParam(seconds: number): string {
  *  the AV1 view can. Catalogued renditions keep their `.mkv` key. */
 const MKV_URL = /\.mkv(?:[?#]|$)/i;
 
+/** The catalog's container for a video (`catalog.media_type`, migration 0009). */
+type MediaType = "zmbc" | "av1_mkv" | null | undefined;
+
+/**
+ * Which player a video needs.
+ *
+ * `media_type` decides, and the URL suffix only breaks the tie when there is
+ * no type to read. That order is the whole point: a video's rendition can be
+ * replaced with a different container under the same id (a `.zmbc`
+ * recompressed to an AV1 `.mkv`), so the extension describes today's bytes but
+ * is not the contract. A direct media URL — no catalog row — still has only
+ * its suffix to go on, and a row that predates `media_type` answers null.
+ */
+function isAv1Rendition(url: string, mediaType: MediaType): boolean {
+  if (mediaType === "av1_mkv") return true;
+  if (mediaType === "zmbc") return false;
+  return MKV_URL.test(url);
+}
+
 /** Mount the AV1 view in place of the `.zmbc` watch UI. */
 async function renderAv1InWatch(
   container: HTMLElement,
@@ -126,7 +145,9 @@ async function resolveShortIdAndRender(container: HTMLElement, shortId: string, 
     }
 
     // An AV1 rendition is not a `.zmbc`; mount the view that can play it.
-    if (MKV_URL.test(normalizedUrl)) {
+    // The resolve answer carries the container, so the decision does not
+    // depend on what the URL happens to end with.
+    if (isAv1Rendition(normalizedUrl, data.media_type)) {
       await renderAv1InWatch(container, normalizedUrl, isCurrent);
       return;
     }
@@ -230,6 +251,39 @@ async function resolveShortIdAndRender(container: HTMLElement, shortId: string, 
     (container as any).__watchCleanup = () => app.destroy();
     app.init().catch((e) => showError(`Error: ${e.message}`));
 
+  } catch (e: any) {
+    container.innerHTML = `<div class="watch"><div class="studio-status error">Failed to resolve video: ${escapeHtml(e.message)}</div></div>`;
+  }
+}
+
+/**
+ * Open a video by its stable id (`#/watch?id=`).
+ *
+ * This is the link that survives a rendition replacement — the video keeps its
+ * id while its object key (and container) can change — so the id is resolved
+ * to whatever the catalog lists now, and the player is chosen from that row's
+ * `media_type` rather than from the URL.
+ */
+async function resolveIdAndRender(
+  container: HTMLElement,
+  id: string,
+  query?: URLSearchParams | null,
+  isCurrent: () => boolean = () => true,
+): Promise<void> {
+  try {
+    const entry = await loadEntryById(id);
+    if (!isCurrent()) return;
+    if (!entry) {
+      container.innerHTML = `<div class="watch"><div class="studio-status error">Video not found: ${escapeHtml(id)}</div></div>`;
+      return;
+    }
+    if (isAv1Rendition(entry.url, entry.mediaType as MediaType)) {
+      await renderAv1InWatch(container, entry.url, isCurrent);
+      return;
+    }
+    // Re-enter the `.zmbc` render with the resolved URL (the id is dropped so
+    // this branch cannot run twice, `t=` is kept).
+    renderWatch(container, entry.url, query ?? undefined, isCurrent);
   } catch (e: any) {
     container.innerHTML = `<div class="watch"><div class="studio-status error">Failed to resolve video: ${escapeHtml(e.message)}</div></div>`;
   }
@@ -392,8 +446,17 @@ export function renderWatch(container: HTMLElement, url: string, query?: URLSear
     return;
   }
 
-  // A direct `.mkv` URL is an AV1 rendition, not a `.zmbc`.
-  if (MKV_URL.test(url)) {
+  // A stable video id: resolve the video's current rendition first, because
+  // its container may have changed since the link was written.
+  const stableId = query?.get("id");
+  if (!url && stableId) {
+    void resolveIdAndRender(container, stableId, query, isCurrent);
+    return;
+  }
+
+  // A direct `.mkv` URL is an AV1 rendition, not a `.zmbc`. This is the one
+  // case with no catalog row to read a `media_type` from.
+  if (isAv1Rendition(url, null)) {
     void renderAv1InWatch(container, url, isCurrent);
     return;
   }

@@ -940,3 +940,129 @@ describe('upload-complete publish metadata', () => {
     }
   });
 });
+
+// ── Replacing a rendition in place ─────────────────────────────────────────
+//
+// A recompression publishes new bytes; when it changes the container the
+// object key changes with it (`.zmbc` → `.mkv`). The video must not: the
+// watch URLs are built from `catalog_meta.id` and `catalog.short_id`, so
+// `replace_id` carries both onto the new row, retires the old one, and leaves
+// the replaced objects recoverable under `trash/`.
+
+describe('replacing a rendition', () => {
+  const VIDEO_ID = 'zilog-a1b2';
+  const SHORT_ID = 'q7Xk2p9a';
+  const oldKey = `lowres-stream/u/${USER_A}/zilog-8f2a.zmbc`;
+
+  const replacementRow = {
+    object_key: oldKey,
+    owner_id: USER_A,
+    short_id: SHORT_ID,
+    uploader: 'Alice',
+    visibility: 'public',
+  };
+
+  /** Happy-path routes plus the `replace_id` lookup and its retirements. */
+  function replaceRoutes(row: Row[] = [replacementRow]): D1Route[] {
+    return [
+      { match: SQL.catalogMetaById, rows: row },
+      { match: SQL.catalogMetaDelete, rows: [] },
+      { match: SQL.catalogDelete, rows: [] },
+      ...happyRoutes(),
+    ];
+  }
+
+  it('keeps the video id and short id when the container changes to AV1', async () => {
+    const key = keyFor(USER_A, 'zilog', 'aa11bb', '.mkv');
+    const { env, d1, bucket } = setup({
+      routes: replaceRoutes(),
+      // The rendition being replaced is already published, with its sidecars.
+      objects: {
+        ...objectsFor(key, buildMkv()),
+        [oldKey]: new Uint8Array([0x5a, 0x4d, 0x42, 0x43]),
+        [`lowres-stream/u/${USER_A}/zilog-8f2a-thumbgrid.avif`]: new Uint8Array([1]),
+      },
+    });
+
+    const { res, json } = await complete(env, {
+      key,
+      title: 'Zilog',
+      replace_id: VIDEO_ID,
+      gop_count: 3,
+    });
+
+    expect(res.status).toBe(200);
+    expect(json.catalogued).toBe(true);
+
+    // The replaced rows go first inside the same batch: `catalog.short_id` is
+    // unique, so the insert would collide with the row it inherits from.
+    expect(d1.batches[0].map((s) => s.sql)).toEqual([
+      expect.stringMatching(SQL.catalogMetaDelete),
+      expect.stringMatching(SQL.catalogDelete),
+      expect.stringMatching(SQL.catalogInsert),
+      expect.stringMatching(SQL.catalogMetaInsert),
+      expect.stringMatching(SQL.pendingConsume),
+    ]);
+
+    // Identity survives the container change …
+    const insert = d1.executed.find((s) => SQL.catalogInsert.test(s.sql))!;
+    expect(insert.params).toContain(SHORT_ID);
+    expect(insert.params).toContain(USER_A); // the video's owner, not the caller
+    const meta = d1.executed.find((s) => SQL.catalogMetaInsert.test(s.sql))!;
+    expect(meta.params).toContain(VIDEO_ID);
+    expect(meta.params).toContain('Alice'); // original attribution
+
+    // … and the bytes it replaced are kept under trash/, not destroyed.
+    expect(bucket.objects.has(oldKey)).toBe(false);
+    expect(bucket.objects.has(`lowres-stream/trash/u/${USER_A}/zilog-8f2a.zmbc`)).toBe(true);
+    // The sidecars document bytes that no longer exist, so they go too.
+    expect(bucket.objects.has(`lowres-stream/trash/u/${USER_A}/zilog-8f2a-thumbgrid.avif`)).toBe(true);
+  });
+
+  it("refuses to replace another user's video", async () => {
+    const key = keyFor(USER_A, 'zilog', 'aa11bb', '.mkv');
+    const { env, d1 } = setup({
+      routes: replaceRoutes([{ ...replacementRow, owner_id: USER_B }]),
+      objects: objectsFor(key, buildMkv()),
+    });
+
+    const { res, json } = await complete(env, {
+      key,
+      title: 'Zilog',
+      replace_id: VIDEO_ID,
+    });
+
+    expect(res.status).toBe(403);
+    expect(json.error).toContain('another user');
+    expect(d1.batches).toHaveLength(0);
+  });
+
+  it('answers 404 for a replace_id that names no video', async () => {
+    const key = keyFor(USER_A, 'zilog', 'aa11bb', '.mkv');
+    const { env, d1 } = setup({
+      routes: replaceRoutes([]),
+      objects: objectsFor(key, buildMkv()),
+    });
+
+    const { res } = await complete(env, { key, title: 'Zilog', replace_id: VIDEO_ID });
+
+    expect(res.status).toBe(404);
+    expect(d1.batches).toHaveLength(0);
+  });
+
+  it('recompressing to the same key only updates the row', async () => {
+    const key = keyFor(USER_A, 'clip', 'a1b2c3', '.zmbc');
+    const { env, d1, bucket } = setup({
+      routes: replaceRoutes([{ ...replacementRow, object_key: key }]),
+      objects: objectsFor(key),
+    });
+
+    const { res } = await complete(env, { key, title: 'clip', replace_id: VIDEO_ID });
+
+    // Same key: nothing is deleted or trashed — the same rendition slot got
+    // new bytes.
+    expect(res.status).toBe(200);
+    expect(d1.batches[0].some((s) => SQL.catalogDelete.test(s.sql))).toBe(false);
+    expect(bucket.objects.has(key)).toBe(true);
+  });
+});
