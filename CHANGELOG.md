@@ -134,6 +134,15 @@ written by an older release may need to be re-encoded.
 
 ### Fixed
 
+- **A failed upload names the host that failed.** An upload talks to two
+  origins — the API and the storage host its presign names — and everything
+  after the presign used to surface as `Network error during upload`. The
+  result card now names the storage host and lists what to check (the name does
+  not resolve here, the connection is refused, or the host does not allow the
+  page's origin), reports a host that answered and refused the bytes as
+  `HTTP 403` instead of as unreachable, and reports an unreachable API as the
+  API — not as the storage.
+
 - **A local Worker whose public host only the browser can resolve completes
   uploads.** The dev stack's `PUBLIC_HOST` may be a name only the browsing
   machine knows (a `.local` alias, a hosts entry on that machine), and the

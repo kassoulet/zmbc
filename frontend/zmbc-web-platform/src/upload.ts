@@ -2400,20 +2400,64 @@ async function startUpload(): Promise<void> {
 
 // ── S3 Upload (Presigned POST) ────────────────────────────────────────
 
+/** The host (with port) an absolute URL points at, for error messages. */
+function urlHost(url: string): string {
+  try {
+    return new URL(url, location.href).host;
+  } catch {
+    return url;
+  }
+}
+
 /** POST JSON to a Worker endpoint with the session cookie; throws on
- *  non-2xx. */
+ *  non-2xx.
+ *
+ *  A fetch rejection is reported as its own failure, naming the API host:
+ *  "Failed to fetch" says nothing about which of the page's several hosts did
+ *  not answer, and the storage host is a different origin from this one. */
 async function workerPost<T>(url: string, body: unknown): Promise<T> {
-  const resp = await apiFetch(url, {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify(body),
-    signal: AbortSignal.timeout(TIMEOUT_S3_PRESIGNED),
-  });
+  const path = new URL(url, location.href).pathname;
+  let resp: Response;
+  try {
+    resp = await apiFetch(url, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(body),
+      signal: AbortSignal.timeout(TIMEOUT_S3_PRESIGNED),
+    });
+  } catch (e: any) {
+    const timedOut = e?.name === "TimeoutError" || e?.name === "AbortError";
+    throw new Error(
+      timedOut
+        ? `${path} timed out — the API did not answer in time.`
+        : `${path} got no response from the API at ${urlHost(url)} ` +
+          `(offline, or the API is blocking this page's origin).`,
+    );
+  }
   const data = await resp.json().catch(() => ({}));
   if (!resp.ok) {
-    throw new Error(`${new URL(url, location.href).pathname} failed (HTTP ${resp.status}): ${data.error || ""}`);
+    throw new Error(`${path} failed (HTTP ${resp.status}): ${data.error || ""}`);
   }
   return data as T;
+}
+
+/**
+ * The presigned PUT got no HTTP response at all (`xhr.onerror`, status 0).
+ *
+ * A hostname that does not resolve, a closed port and a CORS refusal are all
+ * indistinguishable here — and all of them used to read as "network error",
+ * which points at the viewer's connection. Name the storage host instead: the
+ * presign call has just answered on the API's origin, so this host is the only
+ * link in the chain that can be wrong (a `PUBLIC_HOST` that resolves nowhere
+ * the browser runs, a bucket endpoint the browser cannot reach).
+ */
+function storageUnreachable(url: string): Error {
+  return new Error(
+    `No response from the storage host ${urlHost(url)} — the presigned upload ` +
+      `URL could not be reached from this browser: the host does not resolve ` +
+      `here, refuses the connection, or does not allow this page's origin. ` +
+      `Nothing was published.`,
+  );
 }
 
 /** PUT a blob to a presigned R2 URL, reporting upload progress (0–1). */
@@ -2423,6 +2467,7 @@ function putPresigned(
   body: Blob,
   onProgress?: (f: number) => void,
 ): Promise<void> {
+  const host = urlHost(url);
   return new Promise<void>((resolve, reject) => {
     const xhr = new XMLHttpRequest();
     xhr.open("PUT", url, true);
@@ -2430,12 +2475,18 @@ function putPresigned(
     if (onProgress) {
       xhr.upload.onprogress = (e) => { if (e.lengthComputable) onProgress(e.loaded / e.total); };
     }
-    xhr.onload = () =>
-      xhr.status >= 200 && xhr.status < 300
-        ? resolve()
-        : reject(new Error(`Upload failed (HTTP ${xhr.status})`));
-    xhr.onerror = () => reject(new Error("Network error during upload"));
-    xhr.ontimeout = () => reject(new Error("Upload timed out"));
+    xhr.onload = () => {
+      if (xhr.status >= 200 && xhr.status < 300) {
+        resolve();
+        return;
+      }
+      // The host answered and refused the bytes: its own verdict, not a
+      // network failure (an expired or mis-signed URL lands here).
+      const verdict = xhr.statusText ? `HTTP ${xhr.status} ${xhr.statusText}` : `HTTP ${xhr.status}`;
+      reject(new Error(`The storage host ${host} rejected the upload (${verdict}).`));
+    };
+    xhr.onerror = () => reject(storageUnreachable(url));
+    xhr.ontimeout = () => reject(new Error(`The upload to ${host} timed out.`));
     // No timeout: a 1 GiB upload on a slow link legitimately runs for an
     // hour; the presigned URL only bounds when the PUT may start.
     xhr.timeout = 0;
