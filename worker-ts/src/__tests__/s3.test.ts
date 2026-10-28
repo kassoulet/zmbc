@@ -69,6 +69,21 @@ describe('which store the Worker uses', () => {
     expect(objectStore(env)).toBeInstanceOf(S3ObjectStore);
   });
 
+  it('reaches its own requests at the Worker-internal endpoint when one is set', async () => {
+    // The dev stack's browser may know the server by a name this host cannot
+    // resolve (`zen.local` here): the presigned URL must name that host, but
+    // the Worker's own reads must not — they used to die with
+    // `getaddrinfo(): DNS lookup failed` and fail upload-complete with a 500.
+    const cfg = devS3(
+      devEnv({ R2_ENDPOINT: 'http://zen.local:9000', R2_ENDPOINT_INTERNAL: 'http://localhost:9000' }),
+    );
+    expect(cfg).toMatchObject({ endpoint: 'http://localhost:9000' });
+
+    const calls = stubFetch(404);
+    await new S3ObjectStore(cfg!).head('lowres-stream/a.zmbc');
+    expect(new URL(calls[0].url).host).toBe('localhost:9000');
+  });
+
   it('falls back to the binding when development has no credentials or endpoint', () => {
     const env = devEnv({ R2_SECRET_ACCESS_KEY: '' });
     expect(devS3(env)).toBeNull();

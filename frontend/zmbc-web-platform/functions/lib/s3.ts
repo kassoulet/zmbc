@@ -40,10 +40,19 @@ export interface S3Endpoint {
 const UNSIGNED_PAYLOAD = 'UNSIGNED-PAYLOAD';
 
 /** The S3 endpoint local development stores objects in, or null anywhere else
- *  (production is the R2 binding; dev without credentials has no bucket). */
+ *  (production is the R2 binding; dev without credentials has no bucket).
+ *
+ *  `R2_ENDPOINT_INTERNAL` wins over `R2_ENDPOINT` for the requests the Worker
+ *  makes itself. In the dev stack RustFS runs on this machine, so the Worker
+ *  can reach it on `localhost`, while the presigned URL has to name the host
+ *  the *browser* resolves (`R2_ENDPOINT`) — which may be a `.local` alias or a
+ *  LAN name that this host knows nothing about. Signing both with one host
+ *  made the Worker's own reads fail with `getaddrinfo(): DNS lookup failed`
+ *  and upload-complete answer 500, for uploads the browser had already staged
+ *  successfully. */
 export function devS3(env: Env): S3Endpoint | null {
   if (env.ENVIRONMENT !== 'development') return null;
-  const endpoint = (env.R2_ENDPOINT || '').replace(/\/+$/, '');
+  const endpoint = (env.R2_ENDPOINT_INTERNAL || env.R2_ENDPOINT || '').replace(/\/+$/, '');
   if (!/^https?:\/\//i.test(endpoint)) return null;
   const accessKey = env.R2_ACCESS_KEY_ID || '';
   const secretKey = env.R2_SECRET_ACCESS_KEY || '';

@@ -7,7 +7,17 @@ export interface Env {
   R2_ACCESS_KEY_ID: string;
   R2_SECRET_ACCESS_KEY: string;
   R2_REGION: string;
+  /** The object store as the **browser** reaches it — the host presigned PUT
+   *  URLs name, so it has to resolve on the client, not necessarily here. */
   R2_ENDPOINT: string;
+  /** The same store as **this Worker** reaches it (local development only).
+   *  The dev stack runs RustFS on the Worker's own machine, while the browser
+   *  may know the server under a name only it can resolve (a `.local` alias, a
+   *  client-side hosts entry). Such a name can fail this host's
+   *  `getaddrinfo()` — which used to turn every `upload-complete` into a 500
+   *  and the browser's PUT into a network error. Unset = use `R2_ENDPOINT`
+   *  for both, as a single-endpoint deployment (R2) does. */
+  R2_ENDPOINT_INTERNAL?: string;
   R2_PREFIX: string;
   /** R2 bucket name, used for the presigned-PUT host/path. */
   R2_BUCKET_NAME?: string;

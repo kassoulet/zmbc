@@ -134,6 +134,17 @@ written by an older release may need to be re-encoded.
 
 ### Fixed
 
+- **A local Worker whose public host only the browser can resolve completes
+  uploads.** The dev stack's `PUBLIC_HOST` may be a name only the browsing
+  machine knows (a `.local` alias, a hosts entry on that machine), and the
+  Worker was using it for its own S3 calls too: `getaddrinfo(): DNS lookup
+  failed` inside workerd turned every `upload-complete` into a `500` after the
+  browser had already staged the file, while the browser's PUT to the same
+  unresolvable name surfaced as a CORS/network error with no status. The
+  Worker now fetches the bucket at `R2_ENDPOINT_INTERNAL`, which the local
+  stack sets to `http://localhost:9000`, and the presigned URL still names
+  `R2_ENDPOINT` for the browser. Unset, both use the one endpoint, as a
+  single-endpoint deployment (R2) does.
 - **Captures larger than 1 GiB no longer lose their tail.** A writer that
   splits an AVI into OpenDML `RIFF AVIX` segments (ffmpeg does, past the RIFF
   size limit) had everything after the first segment ignored: the encode

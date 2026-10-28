@@ -352,6 +352,24 @@ describe('presign key policy', () => {
     expect(url.search).not.toContain('starts-with');
   });
 
+  it('names the browser-facing endpoint, never the Worker-internal one', async () => {
+    const { env } = setup();
+    // The dev stack splits the two: `R2_ENDPOINT` is the host the *browser*
+    // resolves (possibly a `.local` alias only the client knows),
+    // `R2_ENDPOINT_INTERNAL` the loopback the Worker uses for its own reads.
+    // A presigned URL carrying the internal host would be unreachable from the
+    // browser; carrying the public one is the whole point.
+    const split = {
+      ...env,
+      R2_ENDPOINT: 'http://zen.local:9000',
+      R2_ENDPOINT_INTERNAL: 'http://localhost:9000',
+    } as typeof env;
+    const { json } = await post(split, { filename: 'a.avi', file_size: 4096, content_type: OCTET });
+    const url = new URL(json.url as string);
+    expect(url.host).toBe('zen.local:9000');
+    expect(json.url).not.toContain('localhost');
+  });
+
   it('binds the signature to the key — a different key yields a different signature', async () => {
     const { env } = setup();
     const first = await post(env, { filename: 'a.avi', file_size: 4096, content_type: OCTET });
