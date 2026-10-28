@@ -18,7 +18,7 @@ import { escapeHtml } from "zmbc-web-player-shared/dom";
 import { formatSize, setupDropZone } from "zmbc-web-player-shared/dom-helpers";
 import { navigate } from "./router";
 import { apiFetch, getCurrentUser, renderAuthButton, requireAuth } from "./auth";
-import { resolveLinkUrl, resolveMediaUrl, uploadEndpoint, uploadBucket, mediaBase, linkBase, apiBase, s3UploadToken, av1BudgetBytes } from "./media-base";
+import { resolveLinkUrl, resolveMediaUrl, uploadEndpoint, uploadBucket, mediaBase, linkBase, apiBase, s3UploadToken, av1BudgetBytes, av1EncodeEnabled } from "./media-base";
 import {
   audioCodecMode,
   compressionMode,
@@ -42,6 +42,13 @@ import { parseMkvHeader } from "zmbc-web-player-shared/mkv-demux";
 import { dbg } from "./debug";
 import { invalidateCatalog } from "./manifest";
 import { EtaTracker } from "./eta";
+import {
+  hideStreamProgress,
+  initialStreamView,
+  paintStreamProgress,
+  streamProgressFor,
+  type EncodeProgressMessage,
+} from "./transcode-progress";
 import { AV1_KEYFRAME_INTERVAL_SECS, AV1_QUANTIZER } from "./av1-encode";
 import {
   analyseZmbcGops,
@@ -101,6 +108,10 @@ const AVI_MAX_BYTES = 2 * 1024 * 1024 * 1024;
  * size, so the browser encodes AV1 up front instead of making one and then
  * finding it over the served-size budget. Decided at probe time in
  * `handleAviFile`; the encode worker's Phase 0 (`preferAv1`) acts on it.
+ *
+ * Only consulted when the deployment opted into browser AV1 encoding
+ * (`av1EncodeEnabled`, `ZMBC_AV1_ENCODE`) — by default every capture ships as
+ * `.zmbc` and this rule selects nothing.
  */
 const AV1_MIN_VIDEO_BITRATE_BPS = 2_000_000;
 
@@ -211,14 +222,20 @@ interface UploadState {
 
 // ── State ──────────────────────────────────────────────────────────────
 
-/** Built-in code defaults for the AVI transcode, when no `ZMBC_TRANSCODE_*` config is set. */
+/**
+ * Built-in code defaults for the AVI transcode, when no `ZMBC_TRANSCODE_*`
+ * config is set: zstd at level 6 with Opus audio, chosen for upload speed —
+ * level 6 encodes far faster than the level 19+ delivery setting, and the
+ * audio bitrate is the Opus ceiling. A deployment that wants the smaller
+ * file can raise both (see `ZMBC_TRANSCODE_FORCED`).
+ */
 const TRANSCODE_CODE_DEFAULTS: TranscodeSettings = {
   compression: "zstd",
-  zstdLevel: 1,
+  zstdLevel: 6,
   gopSize: 255,
-  audioCodec: "flac",
+  audioCodec: "opus",
   flacLevel: 5,
-  opusBitrate: 128,
+  opusBitrate: 256,
 };
 
 /** Effective transcode settings: forced > configured defaults > code defaults. */
@@ -255,11 +272,11 @@ const DEFAULT_STATE: UploadState = {
   encodeElapsedMs: null,
   worker: null,
   compressionMode: 1,
-  zstdLevel: 1,
+  zstdLevel: 6,
   gopSize: 255,
-  audioCodec: "flac" as TranscodeSettings["audioCodec"],
+  audioCodec: "opus" as TranscodeSettings["audioCodec"],
   flacLevel: 5,
-  opusBitrate: 128,
+  opusBitrate: 256,
   encoderWasmReady: false,
   pouet: new PouetSearch(applyUploadPouet),
   appliedPouetId: null,
@@ -876,6 +893,27 @@ const TEMPLATE = `
         <span class="upload-progress-pct" id="upload-progress-pct">0%</span>
       </div>
       <div class="upload-progress-detail" id="upload-progress-detail"></div>
+      <!-- Per-pass readouts for the transcode. The Opus pre-pass and the video
+           pass differ in duration by orders of magnitude, so each gets its own
+           bar: a single combined percentage sat at 50% a couple of seconds into
+           an encode that then ran for minutes. Hidden during the upload, which
+           really does have one rate. -->
+      <div class="stream-progress" id="upload-stream-progress" hidden>
+        <div class="stream-row" id="upload-stream-audio-row">
+          <span class="stream-label" id="upload-stream-audio-label">Audio · Opus</span>
+          <div class="stream-track">
+            <div class="stream-fill stream-fill-audio" id="upload-stream-audio-fill"></div>
+          </div>
+          <span class="stream-pct" id="upload-stream-audio-pct">0%</span>
+        </div>
+        <div class="stream-row">
+          <span class="stream-label" id="upload-stream-video-label">Video · ZMBV → zstd</span>
+          <div class="stream-track">
+            <div class="stream-fill" id="upload-stream-video-fill"></div>
+          </div>
+          <span class="stream-pct" id="upload-stream-video-pct">0%</span>
+        </div>
+      </div>
     </div>
 
     <!-- ── Transcode Result (AVI → .zmbc) ── -->
@@ -1182,8 +1220,11 @@ async function handleAviFile(file: File): Promise<void> {
     // Media type from the input (ZMBV) video bitrate: >= 2 Mbps → HQ AV1.
     // Lossless `.zmbc` is sub-optimal there, so the encode worker produces AV1
     // up front (Phase 0, `preferAv1`) and the pre-encode screen says so before
-    // the user clicks Transcode. The type follows the bitrate alone.
-    state.preferAv1 = meta.video_bitrate_bps >= AV1_MIN_VIDEO_BITRATE_BPS;
+    // the user clicks Transcode. The type follows the bitrate alone — but only
+    // when the deployment enabled browser AV1 encoding; otherwise the capture
+    // ships as `.zmbc` like every other one.
+    state.preferAv1 =
+      av1EncodeEnabled() && meta.video_bitrate_bps >= AV1_MIN_VIDEO_BITRATE_BPS;
     // AV1 is encoded in the browser (WebCodecs) and nowhere else — no
     // server-side encoder exists — so when the bitrate selects AV1 the browser
     // must be able to make it. Probe lazily so the AV1 code stays out of this
@@ -1339,7 +1380,8 @@ async function handleAviFiles(files: File[]): Promise<void> {
   state.aviFiles = files;
   state.aviMetas = metas;
   state.aviMeta = combined;
-  state.preferAv1 = combined.video_bitrate_bps >= AV1_MIN_VIDEO_BITRATE_BPS;
+  state.preferAv1 =
+    av1EncodeEnabled() && combined.video_bitrate_bps >= AV1_MIN_VIDEO_BITRATE_BPS;
   if (state.preferAv1) {
     if (isFirefox()) {
       state.av1EncodeSupported = true;
@@ -1856,6 +1898,13 @@ async function doTranscode(): Promise<void> {
   }
 
   const meta = state.aviMeta;
+  // A silent AVI has no frames to hand `AudioEncoder`, so asking the worker for
+  // Opus fails outright ("AVI carries no audio chunks"). The audio setting says
+  // how a capture's audio is written, not whether audio exists: a silent source
+  // is encoded with the no-audio path whatever the toggle says. The per-pass
+  // readout hides its audio bar for the same reason.
+  const hasAudio = meta.audio_channels > 0 && meta.audio_sample_rate > 0;
+  const effectiveAudioCodec = hasAudio ? state.audioCodec : ("none" as const);
   const startTime = performance.now();
   const t = () => ((performance.now() - startTime) / 1000).toFixed(1);
   dbg(`[upload] [0.0s] Starting AVI transcode`, {
@@ -1912,6 +1961,16 @@ async function doTranscode(): Promise<void> {
   );
   state.worker = worker;
 
+  // Per-pass readouts (audio / video), shared with `#/encode`. They replace the
+  // need to read a single blended number: the video pass is what takes the
+  // minutes, and it now says so instead of hiding behind a bar the audio pass
+  // had already filled to the half.
+  const streamCodes = {
+    audioCodec: effectiveAudioCodec,
+    compression: state.compressionMode === 1 ? ("zstd" as const) : ("zlib" as const),
+  };
+  paintStreamProgress("upload-stream", initialStreamView(streamCodes));
+
   let _progressStartLogged = false;
   let _lastLoggedPct = -1;
   encodeEta.reset();
@@ -1925,6 +1984,25 @@ async function doTranscode(): Promise<void> {
           _progressStartLogged = true;
           dbg(`[upload] [${t()}s] First progress message received from worker: ${Math.round(msg.progress * 100)}%`);
         }
+        const streams = streamProgressFor(msg as EncodeProgressMessage, {
+          ...streamCodes,
+          av1: msg.phase === "av1",
+          wasmAv1: msg.phase === "av1" && isFirefox(),
+        });
+        paintStreamProgress("upload-stream", streams);
+
+        // Keyframe pre-pass: the capture is scanned for an integer scale
+        // before AV1 starts, so there is no encode rate for the ETA yet.
+        if (msg.phase === "scan") {
+          state.encodeProgress = msg.progress;
+          progressFill.classList.add("progress-indeterminate");
+          progressFill.style.width = "30%";
+          progressPct.textContent = `${Math.max(0, Math.round(msg.progress * 100))}%`;
+          progressText.textContent = streams.text;
+          progressDetail.textContent = `${progressDetailBase} · scanning keyframes for an integer downscale`;
+          break;
+        }
+
         progressFill.classList.remove("progress-indeterminate");
         // The encoder fires an immediate pre-work tick (cb(0.01) → 1%) before
         // any encoding, so the bar leaves 0% instantly; the indeterminate
@@ -1936,10 +2014,7 @@ async function doTranscode(): Promise<void> {
         progressFill.style.width = `${pct}%`;
         progressPct.textContent = `${pct}%`;
         const eta = encodeEta.text(msg.progress);
-        progressText.textContent =
-          (msg.phase === "av1"
-            ? `Encoding AV1${isFirefox() ? " (WASM)" : ""}… ${pct}%`
-            : `Transcoding… ${pct}%`) + (eta ? ` · ${eta}` : "");
+        progressText.textContent = streams.text + (eta ? ` · ${eta}` : "");
         if (msg.phase === "av1" && isFirefox()) {
           progressDetail.textContent = `${progressDetailBase} · Firefox has no 4:4:4 AV1 encoder, so this runs the bundled WASM rav1e encoder on the CPU — much slower than Chrome/Chromium's native encoder.`;
         }
@@ -2036,14 +2111,17 @@ async function doTranscode(): Promise<void> {
       compressionMode: state.compressionMode,
       zstdLevel: state.zstdLevel,
       gopSize: state.gopSize,
-      audioCodec: audioCodecMode(state.audioCodec),
+      audioCodec: hasAudio ? audioCodecMode(state.audioCodec) : 0,
       audioChannels: meta.audio_channels,
       audioSampleRate: meta.audio_sample_rate,
       flacLevel: state.flacLevel,
       opusBitrate: state.opusBitrate,
       // Over this, the worker encodes the AV1 rendition instead of shipping
-      // an unservable .zmbc (see `media-base.ts: av1BudgetBytes`).
-      av1BudgetBytes: av1BudgetBytes(),
+      // an unservable .zmbc (see `media-base.ts: av1BudgetBytes`). 0 disables
+      // the switch entirely — the worker only replaces a `.zmbc` when the
+      // budget is positive — which is what happens when the deployment has
+      // not opted into browser AV1 encoding.
+      av1BudgetBytes: av1EncodeEnabled() ? av1BudgetBytes() : 0,
       // Probe-time media type: high-bitrate input → HQ AV1 up front, no
       // `.zmbc` pass (encode worker Phase 0).
       preferAv1: state.preferAv1,
@@ -2089,6 +2167,9 @@ function finishAviTranscode(
   progressFill.style.width = "100%";
   progressPct.textContent = "100%";
   progressText.textContent = "Transcode complete!";
+
+  // Both passes finished: the readouts have said everything they can.
+  hideStreamProgress("upload-stream");
 
   const baseName = (state.file?.name || "untitled").replace(/\.avi$/i, "");
   const zmbcFileName = `${baseName}.zmbc`;
@@ -2916,6 +2997,9 @@ function updateProgress(pct: number, text: string): void {
   fill.style.width = `${Math.round(pct * 100)}%`;
   textEl.textContent = text;
   pctEl.textContent = `${Math.round(pct * 100)}%`;
+
+  // The upload has one rate; the per-pass transcode readouts do not describe it.
+  hideStreamProgress("upload-stream");
 }
 
 // ── Result Display ─────────────────────────────────────────────────────

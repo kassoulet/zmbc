@@ -326,7 +326,11 @@ domain. Routes:
   native `<video>` instead. A catalogued AV1 rendition (`mediaType:
   "av1_mkv"`) reaches this page through the same browse/watch routes as a
   `.zmbc`; it is listed only when the upload staged its thumbgrid sidecars
-- The upload portal produces the **AV1 + Opus Matroska** rendition in two cases:
+- The upload portal produces the **AV1 + Opus Matroska** rendition in two cases
+  — but only in a deployment that opted in by setting `ZMBC_AV1_ENCODE`
+  (unset, which is the default, every capture is uploaded as a lossless
+  `.zmbc` transcoded at zstd level 6 with Opus at 256 kbps — quick to make in
+  the browser; a smaller delivery file is a server-side pass, not an upload):
   when an AVI's input video bitrate is at or above 2 Mbps
   (`AV1_MIN_VIDEO_BITRATE_BPS` — a lossless `.zmbc` is sub-optimal there, so the
   HQ AV1 rendition is encoded up front and the pre-encode screen says so), or

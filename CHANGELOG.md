@@ -63,6 +63,34 @@ written by an older release may need to be re-encoded.
 
 ### Changed
 
+- **The upload portal uploads every capture as a `.zmbc`, and makes it quickly.**
+  The AVI transcode now defaults to zstd **level 6** with **Opus at 256 kbps**
+  instead of the delivery-grade settings, because the encode is the slow half of
+  an upload: the file the browser makes is the one that gets served, and a
+  smaller re-encode is a later server-side pass. Browser AV1 encoding is now
+  **opt-in** via `ZMBC_AV1_ENCODE` (truthy enables it, at build or serve time):
+  unset — the default — the input-bitrate rule selects nothing and the
+  over-budget switch is off, so a capture that would have needed AV1 is
+  transcoded to `.zmbc` like any other, including in a browser with no WebCodecs
+  AV1 encoder (Transcode used to be disabled there). Set it to bring both AV1 +
+  Opus Matroska paths back. A deployment that wants the smaller delivery file
+  keeps forcing settings with `ZMBC_TRANSCODE_FORCED`.
+- **The upload transcode reports audio and video progress separately.** One bar
+  could not describe both passes of an AVI transcode: the Opus pre-pass runs at
+  roughly playback speed while the video pass recompresses every frame, so the
+  combined bar used to sit at 50% a couple of seconds in and then crawl for the
+  rest of the encode. The upload page now shows an **Audio · Opus** bar and a
+  **Video · ZMBV → zstd** bar, each with its own percentage, and the video pass
+  gets nearly all of the overall bar. `encode-worker.ts` reports the fraction
+  within the current pass (`phaseProgress`) alongside the overall `progress`
+  that the bar and the time estimate use.
+- **A capture with no audio stream transcodes as a silent `.zmbc`.** Opus needs
+  audio frames to hand `AudioEncoder`, so a silent AVI failed with "carries no
+  audio chunks" once Opus was the default — from the portal and from `#/encode`,
+  where a forced Opus setting did the same. The codec setting now picks how a
+  capture's audio is written, not whether audio exists: a source with no audio
+  stream goes through the no-audio path, and the upload page leaves the audio
+  bar out.
 - **The upload portal asks for a sign-in before it renders.** Without a session,
   `#/upload` shows the sign-in gate and leaves the portal out entirely ("Back"
   returns to browse). The Worker already refused the presign, the completion and

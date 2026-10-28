@@ -16,7 +16,13 @@
  *                     AVIF contact sheet from an already-encoded .zmbc
  *                     (direct uploads — the transcode flow renders the grid
  *                     inside the same wasm call below).
- *   Worker → Main:  { type: "progress", progress, phase?: "audio" | "mux" }
+ *   Worker → Main:  { type: "progress", progress, phaseProgress, phase }
+ *                     — `progress` is the whole transcode (one bar, one ETA),
+ *                     `phaseProgress` the current pass ("scan" | "audio" |
+ *                     "mux" | "av1"), which the upload page draws as separate
+ *                     audio and video readouts: the passes differ in duration
+ *                     by orders of magnitude, so one number cannot describe
+ *                     both honestly.
  *   Worker → Main:  { type: "result", zmbcBytes, thumbgridBytes?, posterBytes? }
  *                                                       — success; the
  *                     per-GOP AVIF contact sheet (real AVIF via Rust ravif,
@@ -46,6 +52,18 @@ import { analyseMkvClusters, type ReportGop } from "./encoding-report";
 let wasmReady = false;
 let encodeStartTime = 0;
 let gopCount = 0;
+
+/**
+ * Share of the overall bar the Opus pre-pass owns.
+ *
+ * `AudioEncoder` runs at roughly playback speed while the video pass
+ * recompresses every pixel of the same span, so the audio pass is a rounding
+ * error next to it — an even split (which this used to be) put the bar at 50%
+ * after a couple of seconds and then crawled for the rest of the encode. The
+ * upload page also draws the two passes as separate bars; this weight only
+ * keeps the combined number honest.
+ */
+const AUDIO_PHASE_WEIGHT = 0.05;
 
 interface EncodeMessage {
   type: "encode";
@@ -158,7 +176,7 @@ async function encodeAndPostAv1(
       files.length === 1 ? av1GopCount(frameCount, fpsNum, fpsDen) : concatGopCount(metas);
     const gridBuilder: any = gopCount > 0 ? new mod.ThumbgridBuilder(gopCount, 0) : null;
 
-    self.postMessage({ type: "progress", progress: 0, phase: "av1" });
+    self.postMessage({ type: "progress", progress: 0, phase: "av1", phaseProgress: 0 });
     const av1Start = performance.now();
     const av1 = await encodeAv1Mkv({
       source,
@@ -190,7 +208,7 @@ async function encodeAndPostAv1(
       onProgress: (p) => {
         // Video dominates; the bar reaches 90% there, the mux finishes it.
         const progress = p.phase === "video" ? p.fraction * 0.9 : 0.9 + p.fraction * 0.1;
-        self.postMessage({ type: "progress", progress, phase: "av1" });
+        self.postMessage({ type: "progress", progress, phase: "av1", phaseProgress: p.fraction });
       },
     });
 
@@ -369,7 +387,12 @@ self.onmessage = async (e: MessageEvent) => {
         audioSampleRate: data.audioSampleRate ?? 44100,
         opusBitrateKbps: data.opusBitrate ?? 128,
         onProgress: (fraction: number) => {
-          self.postMessage({ type: "progress", progress: fraction * 0.5, phase: "audio" });
+          self.postMessage({
+            type: "progress",
+            progress: fraction * AUDIO_PHASE_WEIGHT,
+            phase: "audio",
+            phaseProgress: fraction,
+          });
         },
       };
       // Several files: every file's GOP tables, in order (same audio layout).
@@ -407,9 +430,12 @@ self.onmessage = async (e: MessageEvent) => {
             `(${elapsedSec.toFixed(1)}s elapsed) ${gopKbps.toFixed(1)} kbps`,
         );
       }
-      // Opus: mux is phase 2 → map onto the upper half of the bar.
-      const mapped = audioCodec === 1 ? 0.5 + progress * 0.5 : progress;
-      self.postMessage({ type: "progress", progress: mapped, phase: "mux" });
+      // Opus: the mux pass is phase 2 → map it onto the rest of the bar.
+      const mapped =
+        audioCodec === 1
+          ? AUDIO_PHASE_WEIGHT + progress * (1 - AUDIO_PHASE_WEIGHT)
+          : progress;
+      self.postMessage({ type: "progress", progress: mapped, phase: "mux", phaseProgress: progress });
     };
 
     // The quality-aware entry point handles both codecs: FLAC uses the

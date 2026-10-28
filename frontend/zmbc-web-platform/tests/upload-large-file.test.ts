@@ -117,6 +117,7 @@ beforeEach(async () => {
 
 afterEach(() => {
   document.body.innerHTML = "";
+  delete window.ZMBC_AV1_ENCODE;
   vi.restoreAllMocks();
 });
 
@@ -333,7 +334,8 @@ describe("AVI pre-transcode checks", () => {
     expect(container.querySelector<HTMLElement>("#upload-av1-note")!.hidden).toBe(true);
   });
 
-  it("selects HQ AV1 and says so for a >= 2 Mbps source", async () => {
+  it("selects HQ AV1 and says so for a >= 2 Mbps source when AV1 encoding is enabled", async () => {
+    window.ZMBC_AV1_ENCODE = "1";
     vi.mocked(probe_avi_details).mockReturnValue(meta({ video_bitrate_bps: 3_200_000 }) as never);
     await drop(container, avi());
     const grid = container.querySelector("#upload-file-info-grid")!;
@@ -344,7 +346,8 @@ describe("AVI pre-transcode checks", () => {
     expect(note.textContent).toContain("sub-optimal");
   });
 
-  it("disables Transcode when the browser cannot encode AV1", async () => {
+  it("disables Transcode when AV1 encoding is enabled and the browser cannot encode AV1", async () => {
+    window.ZMBC_AV1_ENCODE = "1";
     vi.mocked(av1EncodeSupported).mockResolvedValue(false);
     vi.mocked(probe_avi_details).mockReturnValue(meta({ video_bitrate_bps: 13_000_000 }) as never);
     await drop(container, avi());
@@ -357,5 +360,25 @@ describe("AVI pre-transcode checks", () => {
     expect(note.textContent).toContain("cannot encode AV1");
     const btn = container.querySelector<HTMLButtonElement>("#upload-transcode-btn")!;
     expect(btn.disabled).toBe(true);
+  });
+
+  it("keeps .zmbc for a high-bitrate source while browser AV1 encoding is off", async () => {
+    // The default deployment: `ZMBC_AV1_ENCODE` is unset, so the 2 Mbps rule
+    // selects nothing and the capture transcode stays the `.zmbc` one — even
+    // in a browser that could not encode AV1 at all.
+    vi.mocked(av1EncodeSupported).mockResolvedValue(false);
+    // Call history outlives a test (restoreAllMocks does not reset a vi.fn),
+    // so count only this drop's probe.
+    vi.mocked(av1EncodeSupported).mockClear();
+    vi.mocked(probe_avi_details).mockReturnValue(meta({ video_bitrate_bps: 13_000_000 }) as never);
+    await drop(container, avi());
+    const grid = container.querySelector("#upload-file-info-grid")!;
+    expect(grid.querySelector(".upload-info-target")?.textContent).toBe("ZMBC");
+    expect(grid.textContent).toContain(".zmbc");
+    expect(container.querySelector<HTMLElement>("#upload-av1-note")!.hidden).toBe(true);
+    const btn = container.querySelector<HTMLButtonElement>("#upload-transcode-btn")!;
+    expect(btn.disabled).toBe(false);
+    // The AV1 encoder is never even probed when the rendition is off.
+    expect(av1EncodeSupported).not.toHaveBeenCalled();
   });
 });

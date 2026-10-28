@@ -72,6 +72,12 @@ async function runOverBudgetUpload(page: Page, wasmAv1: boolean) {
       writable: false,
       configurable: false,
     });
+    // Opt in to the browser AV1 rendition (off by default).
+    Object.defineProperty(window as any, "ZMBC_AV1_ENCODE", {
+      value: "1",
+      writable: false,
+      configurable: false,
+    });
     // Small enough that the fixture's `.zmbc` is over it, which is what makes
     // the worker produce the AV1 rendition instead of shipping the lossless file.
     Object.defineProperty(window as any, "ZMBC_AV1_BUDGET_BYTES", {

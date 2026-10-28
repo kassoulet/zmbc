@@ -20,6 +20,13 @@ import {
   resolveTranscodeSettings,
   type TranscodeSettings,
 } from "./transcode-config";
+import {
+  hideStreamProgress,
+  initialStreamView,
+  paintStreamProgress,
+  streamProgressFor,
+  type EncodeProgressMessage,
+} from "./transcode-progress";
 
 // ── Constants ──────────────────────────────────────────────────────────
 
@@ -382,6 +389,25 @@ const TEMPLATE = `
       <div class="progress-info">
         <span class="progress-text" id="progress-text">Starting…</span>
         <span class="progress-detail" id="progress-detail"></span>
+      </div>
+      <!-- Per-pass readouts, same split as the upload portal's transcode: the
+           Opus pre-pass and the video pass run at rates that differ by orders
+           of magnitude, so each gets its own bar. -->
+      <div class="stream-progress" id="encode-stream-progress" hidden>
+        <div class="stream-row" id="encode-stream-audio-row">
+          <span class="stream-label" id="encode-stream-audio-label">Audio · Opus</span>
+          <div class="stream-track">
+            <div class="stream-fill stream-fill-audio" id="encode-stream-audio-fill"></div>
+          </div>
+          <span class="stream-pct" id="encode-stream-audio-pct">0%</span>
+        </div>
+        <div class="stream-row">
+          <span class="stream-label" id="encode-stream-video-label">Video · ZMBV → zstd</span>
+          <div class="stream-track">
+            <div class="stream-fill" id="encode-stream-video-fill"></div>
+          </div>
+          <span class="stream-pct" id="encode-stream-video-pct">0%</span>
+        </div>
       </div>
     </div>
 
@@ -802,6 +828,16 @@ function startEncoding(): void {
   progressText.textContent = "Initializing worker…";
 
   const meta = state.metadata!;
+  // A silent AVI has no audio frames for `AudioEncoder`: the codec setting says
+  // how existing audio is written, not whether audio exists (same guard as the
+  // portal's transcode — a forced Opus setting used to fail these outright).
+  const hasAudio = meta.audio_channels > 0 && meta.audio_sample_rate > 0;
+  const streamCodes = {
+    audioCodec: hasAudio ? state.audioCodec : ("none" as const),
+    compression: state.compressionMode === 1 ? ("zstd" as const) : ("zlib" as const),
+  };
+  paintStreamProgress("encode-stream", initialStreamView(streamCodes));
+
   const frames = meta.frame_count;
   const fps = meta.fps_num / meta.fps_den;
   const seconds = frames / fps;
@@ -824,7 +860,9 @@ function startEncoding(): void {
         // shrink — purely cosmetic.
         const pct = Math.max(5, Math.round(msg.progress * 100));
         progressFill.style.width = `${pct}%`;
-        progressText.textContent = `Encoding… ${pct}%`;
+        const streams = streamProgressFor(msg as EncodeProgressMessage, streamCodes);
+        paintStreamProgress("encode-stream", streams);
+        progressText.textContent = `${streams.text} ${pct}%`;
         break;
 
       case "result":
@@ -855,7 +893,7 @@ function startEncoding(): void {
     compressionMode: state.compressionMode,
     zstdLevel: state.zstdLevel,
     gopSize: state.gopSize,
-    audioCodec: audioCodecMode(state.audioCodec),
+    audioCodec: hasAudio ? audioCodecMode(state.audioCodec) : 0,
     flacLevel: state.flacLevel,
     opusBitrate: state.opusBitrate,
   });
@@ -889,6 +927,8 @@ function finishEncoding(result: Uint8Array, thumbgridBytes?: Uint8Array | null):
 
   progressFill.classList.remove("progress-indeterminate");
   progressFill.style.width = "100%";
+  // Both passes are finished: the readouts have said everything they can.
+  hideStreamProgress("encode-stream");
 
   setTimeout(() => {
     progressSection.hidden = true;
@@ -942,6 +982,7 @@ function failEncoding(message: string): void {
   const progressSection = document.getElementById("progress-section")!;
   const settingsPanel = document.getElementById("settings-panel")!;
 
+  hideStreamProgress("encode-stream");
   progressSection.hidden = true;
   settingsPanel.hidden = false;
 

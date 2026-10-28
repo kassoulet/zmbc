@@ -50,6 +50,7 @@ declare global {
     ZMBC_SCENEID_SCOPES?: string;
     ZMBC_TURNSTILE_SITE_KEY?: string;
     ZMBC_AV1_BUDGET_BYTES?: string | number;
+    ZMBC_AV1_ENCODE?: string;
   }
 }
 
@@ -63,6 +64,7 @@ declare const __ZMBC_S3_UPLOAD_URL__: string;
 declare const __ZMBC_S3_UPLOAD_BUCKET__: string;
 declare const __ZMBC_API_BASE_URL__: string;
 declare const __ZMBC_TURNSTILE_SITE_KEY__: string;
+declare const __ZMBC_AV1_ENCODE__: string;
 
 /** Runtime `window` value if set, otherwise the build-time default. */
 function setting(runtime: string | undefined, buildTime: string): string {
@@ -166,6 +168,29 @@ export function av1BudgetBytes(): number {
   const raw = window.ZMBC_AV1_BUDGET_BYTES;
   const parsed = typeof raw === "number" ? raw : Number.parseInt(String(raw ?? ""), 10);
   return Number.isFinite(parsed) && parsed > 0 ? parsed : DEFAULT_AV1_BUDGET_BYTES;
+}
+
+/** True for "1" / "true" / "yes" / "on" (case-insensitive, trimmed). */
+function isTruthy(raw: string): boolean {
+  return ["1", "true", "yes", "on"].includes(raw.trim().toLowerCase());
+}
+
+/**
+ * Whether the upload portal may produce the browser-encoded AV1 + Opus
+ * Matroska rendition.
+ *
+ * **Opt-in, and off by default.** A capture is uploaded as a lossless
+ * `.zmbc` — quick to encode — unless a deployment turns the AV1 rendition
+ * back on by setting `ZMBC_AV1_ENCODE` to a truthy value (`1`/`true`/`yes`/
+ * `on`) at serve time (`window.ZMBC_AV1_ENCODE`) or at build time (the env
+ * var, see `vite.config.ts`). While it is off, `upload.ts` never selects the
+ * rendition (the input-bitrate rule is skipped) and the encode worker's
+ * over-budget switch is disabled with it, so every upload ships as `.zmbc`.
+ */
+export function av1EncodeEnabled(): boolean {
+  const buildTime =
+    typeof __ZMBC_AV1_ENCODE__ === "string" ? __ZMBC_AV1_ENCODE__ : "";
+  return isTruthy(setting(window.ZMBC_AV1_ENCODE, buildTime));
 }
 
 export function s3UploadToken(): string {

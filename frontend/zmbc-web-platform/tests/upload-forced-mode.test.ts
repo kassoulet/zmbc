@@ -74,6 +74,7 @@ function noteEl(container: HTMLElement): HTMLElement {
 afterEach(() => {
   delete window.ZMBC_TRANSCODE_DEFAULTS;
   delete window.ZMBC_TRANSCODE_FORCED;
+  delete (globalThis as { AudioEncoder?: unknown }).AudioEncoder;
   document.body.innerHTML = "";
 });
 
@@ -93,8 +94,10 @@ describe("renderUpload — forced transcode settings wiring", () => {
     // …and the locked note visible with the effective settings.
     const note = noteEl(container);
     expect(note.hidden).toBe(false);
+    // The audio fields fall back to the upload portal's code defaults
+    // (Opus at the 256 kbps ceiling), not to FLAC.
     expect(note.textContent).toBe(
-      "Settings locked by the operator: Zstd · level 19 · 256 frames · FLAC level 5",
+      "Settings locked by the operator: Zstd · level 19 · 256 frames · Opus 256 kbps",
     );
   });
 
@@ -122,8 +125,37 @@ describe("renderUpload — forced transcode settings wiring", () => {
     const container = await renderUploadIntoDocument();
 
     expect(noteEl(container).textContent).toBe(
-      "Settings locked by the operator: Zlib · level 3 · 64 frames · FLAC level 5",
+      "Settings locked by the operator: Zlib · level 3 · 64 frames · Opus 256 kbps",
     );
+  });
+
+  it("defaults to a fast .zmbc: zstd level 6 with Opus at 256 kbps", async () => {
+    // Nothing configured and nothing forced — the code defaults are what an
+    // upload gets, and they exist to keep the browser encode quick (the
+    // smaller delivery file is a later server-side pass). The same values are
+    // pinned end-to-end by the header assertions in upload-multi-avi.spec.ts.
+    //
+    // jsdom has no WebCodecs `AudioEncoder`, and the portal degrades the audio
+    // switch to FLAC without one — so stand in the browser capability the
+    // defaults assume (Opus support) before rendering.
+    (globalThis as { AudioEncoder?: unknown }).AudioEncoder = {
+      isConfigSupported: async () => ({ supported: true }),
+    };
+
+    const container = await renderUploadIntoDocument();
+
+    // Video: zstd (toggle data-value 1), at the fast level, not zlib/19.
+    const zstdBtn = container.querySelector('#upload-comp-toggle .toggle-btn[data-value="1"]');
+    expect(zstdBtn?.classList.contains("active")).toBe(true);
+    expect((container.querySelector("#upload-zstd-level") as HTMLInputElement).value).toBe("6");
+
+    // Audio: Opus at the bitrate ceiling, not FLAC.
+    const opusBtn = container.querySelector('#upload-audio-toggle .toggle-btn[data-value="opus"]');
+    const flacBtn = container.querySelector('#upload-audio-toggle .toggle-btn[data-value="flac"]');
+    expect(opusBtn?.classList.contains("active")).toBe(true);
+    expect(flacBtn?.classList.contains("active")).toBe(false);
+    expect((container.querySelector("#upload-opus-bitrate") as HTMLInputElement).value).toBe("256");
+    expect(container.querySelector("#upload-opus-bitrate-val")?.textContent).toBe("256 kbps");
   });
 
   it("pre-fills the settings controls from ZMBC_TRANSCODE_DEFAULTS when not forced", async () => {

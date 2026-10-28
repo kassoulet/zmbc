@@ -112,7 +112,8 @@ range-request path is exercised end to end.
 
 `av1-encode.spec.ts` runs the upload page's over-budget AV1 rendition end to
 end in Chromium: a four-second ZMBV + PCM AVI (`tests/fixtures/zmbv-pcm.avi`,
-two GOPs) is transcoded with the budget forced to 1 KiB (`ZMBC_AV1_BUDGET_BYTES`),
+two GOPs) is transcoded with browser AV1 encoding opted in (`ZMBC_AV1_ENCODE`)
+and the budget forced to 1 KiB (`ZMBC_AV1_BUDGET_BYTES`),
 so the page's encode worker encodes AV1 — one worker per GOP — and Opus with
 the browser's own WebCodecs encoders and muxes Matroska. The facts that the per-GOP
 workers were spawned and their chunks were muxed back into source order are both

@@ -130,6 +130,7 @@ it unless you change both.
 | `ZMBC_DISABLE_UPLOAD` | Truthy disables the upload portal (`#/upload` shows a notice; nav link and CTA hidden). |
 | `ZMBC_DISABLE_STUDIO` | Truthy disables the studio editor (`#/studio` shows a notice; edit links hidden). |
 | `ZMBC_DISABLE_WORKER_UPLOAD` | Truthy sends uploads through the presigned-POST relay (`ZMBC_S3_UPLOAD_URL`) instead of the Worker's presign-upload/upload-complete pair. Set by local dev stacks, where the Worker has no R2 credentials and reads a local binding. |
+| `ZMBC_AV1_ENCODE` | **Opt-in** — truthy lets the upload portal encode the **AV1 + Opus Matroska** rendition in the browser (the high-input-bitrate rule and the over-budget switch). Unset, every upload ships as a lossless `.zmbc` transcoded at zstd level 6 with Opus at 256 kbps. |
 
 These reach the browser two ways, resolved by the accessors in
 `frontend/zmbc-web-platform/src/media-base.ts` (URLs),
@@ -519,6 +520,7 @@ row is.
 | Login works but writes return 403 | Request origin not allowlisted | §2.1 |
 | Deploy workflow fails at "Require …" | Environment variables/secrets missing | §5.2, §5.3 |
 | Upload PUT blocked by CSP | R2 S3 endpoint not in `ZMBC_CSP_EXTRA_SOURCES` | §2.1 |
+| Upload transcode stalls with nothing in the console | The served bundle has no debug trace (built without `ZMBC_DEBUG`, and the worker cannot read `localStorage`) | Rebuild with `ZMBC_DEBUG=1` (§2.2) |
 
 ---
 

@@ -172,6 +172,72 @@ export function buildMultiFrameAvi(count: number): Uint8Array {
   return chunk(TAG_RIFF, form);
 }
 
+/** `buildMultiFrameAvi(count)` plus a PCM audio stream: every video chunk is
+ *  followed by a short `01wb` chunk of 44.1 kHz stereo silence.
+ *
+ * The silent fixtures drive the no-audio encode path, which has no separate
+ * audio pass — testing the upload portal's per-pass progress needs a capture
+ * whose audio is actually encoded (`AudioEncoder` for the Opus path).
+ */
+export function buildMultiFrameAviWithAudio(count: number, samplesPerChunk = 441): Uint8Array {
+  const vStrh = new Uint8Array(56);
+  vStrh.set([0x76, 0x69, 0x64, 0x73], 0);
+  vStrh.set([0x5a, 0x4d, 0x42, 0x56], 4);
+  new DataView(vStrh.buffer).setUint32(20, 1, true);
+  new DataView(vStrh.buffer).setUint32(24, 60, true);
+
+  const vStrf = new Uint8Array(40);
+  new DataView(vStrf.buffer).setUint32(0, 40, true);
+  new DataView(vStrf.buffer).setInt32(4, 4, true);
+  new DataView(vStrf.buffer).setInt32(8, 1, true);
+  new DataView(vStrf.buffer).setUint16(14, 8, true);
+  vStrf.set([0x5a, 0x4d, 0x42, 0x56], 16);
+
+  const aStrh = new Uint8Array(56);
+  aStrh.set([0x61, 0x75, 0x64, 0x73], 0);
+  aStrh.set([0x01, 0x00, 0x00, 0x00], 4);
+  new DataView(aStrh.buffer).setUint32(20, 1, true);
+  new DataView(aStrh.buffer).setUint32(24, 44100, true);
+
+  const aStrf = new Uint8Array(18);
+  new DataView(aStrf.buffer).setUint16(0, 1, true);
+  new DataView(aStrf.buffer).setUint16(2, 2, true);
+  new DataView(aStrf.buffer).setUint32(4, 44100, true);
+  new DataView(aStrf.buffer).setUint32(8, 176400, true);
+  new DataView(aStrf.buffer).setUint16(12, 4, true);
+  new DataView(aStrf.buffer).setUint16(14, 16, true);
+
+  const avih = new Uint8Array(56);
+  new DataView(avih.buffer).setUint32(0, 25_000, true);
+
+  const vStrl = list(TYPE_STRL, new Uint8Array([
+    ...chunk(TAG_STRH, vStrh), ...chunk(TAG_STRF, vStrf),
+  ]));
+  const aStrl = list(TYPE_STRL, new Uint8Array([
+    ...chunk(TAG_STRH, aStrh), ...chunk(TAG_STRF, aStrf),
+  ]));
+  const hdrl = list(TYPE_HDRL, new Uint8Array([
+    ...chunk(TAG_AVIH, avih), ...vStrl, ...aStrl,
+  ]));
+
+  const frameChunk = chunk(TAG_00DC, buildZmbvKeyframe());
+  const audioChunk = chunk(TAG_01WB, new Uint8Array(samplesPerChunk * 4));
+  const perFrame = frameChunk.length + audioChunk.length;
+  const moviContent = new Uint8Array(perFrame * count);
+  for (let i = 0; i < count; i++) {
+    moviContent.set(frameChunk, i * perFrame);
+    moviContent.set(audioChunk, i * perFrame + frameChunk.length);
+  }
+
+  const movi = list(TYPE_MOVI, moviContent);
+  const form = new Uint8Array(4 + hdrl.length + movi.length);
+  form.set(TAG_AVI, 0);
+  form.set(hdrl, 4);
+  form.set(movi, 4 + hdrl.length);
+
+  return chunk(TAG_RIFF, form);
+}
+
 /** Build an AVI containing DOSBox-style zero-length video chunks.
  *
  * Real DOSBox captures write empty `00dc` chunks ("screen unchanged"

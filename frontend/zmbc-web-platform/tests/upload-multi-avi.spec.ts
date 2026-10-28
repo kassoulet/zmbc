@@ -8,6 +8,11 @@
  * worker, and the downloaded `.zmbc` is read back here: header = the largest
  * size, then the per-GOP sizes from each GOP's lead-in.
  *
+ * Because the page runs here with nothing forced (`ZMBC_TRANSCODE_FORCED`
+ * unset, `ZMBC_AV1_ENCODE` unset), the same test also pins the portal's
+ * **default encoding**: zstd at flat header byte 19 and Opus at byte 20 — the
+ * settings an upload gets with no operator configuration.
+ *
  * A second test forces the AV1 rendition (tiny size budget) and checks the MKV
  * decodes at each file's own size, with the timeline the sum of the parts.
  *
@@ -60,6 +65,15 @@ test("several AVIs of different sizes join into one multi-resolution .zmbc", asy
   const big = makeAvi(dir, "a-big.avi", "320x240", 2); // 20 frames
   const small = makeAvi(dir, "b-small.avi", "160x120", 3); // 30 frames
 
+  // `#/upload` is a signed-in view (the Worker refuses an unauthenticated
+  // presign), so give the page a mock session before it loads.
+  await page.addInitScript(() => {
+    sessionStorage.setItem(
+      "zmbc-mock-user",
+      JSON.stringify({ id: "user_x", name: "Tester", username: "t@x.test", email: "t@x.test", avatar: "👤" }),
+    );
+  });
+
   await page.goto("/upload");
   await page.waitForLoadState("networkidle");
   await expect(page.locator("#upload-status")).toContainText("Drop a .zmbc, .avi or .mkv file to begin", {
@@ -100,6 +114,18 @@ test("several AVIs of different sizes join into one multi-resolution .zmbc", asy
   ]);
   // Header (after the 12-byte chunk header: u16 version, u16 width, u16 height): largest size.
   expect([zmbc.readUInt16LE(12 + 2), zmbc.readUInt16LE(12 + 4)]).toEqual([320, 240]);
+
+  // ── The portal's default encoding ─────────────────────────────────
+  // Nothing forced this run, so these bytes are what an upload gets by
+  // default: zstd (`0x01` at header content 0x07 → flat 12 + 7) with Opus
+  // (`0x03` at content 0x08 → flat 12 + 8). FLAC/PCM would fail the second
+  // assertion, and zlib the first — the delivery-grade settings must not
+  // creep back into the upload path.
+  expect(zmbc[12 + 0x07]).toBe(0x01); // compression: zstd
+  expect(zmbc[12 + 0x08]).toBe(0x03); // audio codec: Opus
+  // Opus is always stored at 48 kHz (the source fixture is 44.1 kHz, so a
+  // FLAC/PCM header — which keeps the source rate — fails here too).
+  expect(zmbc.readUInt32LE(12 + 0x0b)).toBe(48_000);
 });
 
 test("several AVIs become one AV1 MKV with each file's own size", async ({ page }) => {
@@ -112,6 +138,7 @@ test("several AVIs become one AV1 MKV with each file's own size", async ({ page 
     const fixed = (name: string, value: unknown) =>
       Object.defineProperty(window as any, name, { value, writable: false, configurable: false });
     fixed("ZMBC_API_BASE_URL", "https://api.example");
+    fixed("ZMBC_AV1_ENCODE", "1"); // opt in to the browser AV1 rendition
     fixed("ZMBC_AV1_BUDGET_BYTES", 1024); // any .zmbc is over it → AV1 rendition
     sessionStorage.setItem(
       "zmbc-mock-user",

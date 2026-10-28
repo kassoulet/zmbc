@@ -4987,6 +4987,60 @@ html.colour-rainbow {
   margin-top: 4px;
 }
 
+/* Per-pass transcode readouts. The Opus pre-pass and the video pass run at
+   rates that differ by orders of magnitude, so each gets its own bar instead
+   of one blended percentage that the fast pass fills to the halfway mark. */
+.stream-progress {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  margin-top: 10px;
+}
+
+.stream-row {
+  display: grid;
+  grid-template-columns: minmax(0, 13rem) 1fr auto;
+  align-items: center;
+  gap: 10px;
+  font-size: 11px;
+}
+
+.stream-label {
+  color: var(--text-muted);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.stream-track {
+  height: 5px;
+  background: var(--bg-elevated);
+  border-radius: 3px;
+  overflow: hidden;
+  border: 1px solid var(--border);
+}
+
+.stream-fill {
+  height: 100%;
+  width: 0%;
+  border-radius: 3px;
+  background: linear-gradient(90deg, var(--accent), var(--accent-hover));
+  transition: width 0.3s ease;
+}
+
+/* The fast pass: same shape, quieter colour, so the eye stays on the video. */
+.stream-fill-audio {
+  background: var(--accent);
+  opacity: 0.55;
+}
+
+.stream-pct {
+  color: var(--text-muted);
+  font-variant-numeric: tabular-nums;
+  min-width: 3ch;
+  text-align: right;
+}
+
 /* ── Upload Result ─────────────────────────────────────────────────── */
 
 .upload-result-section {
@@ -5307,6 +5361,16 @@ html.colour-rainbow {
   .upload-progress-info {
     flex-direction: column;
     gap: 2px;
+  }
+
+  /* Stack the caption above its bar: 13rem of label leaves no room for one. */
+  .stream-row {
+    grid-template-columns: 1fr auto;
+    row-gap: 3px;
+  }
+
+  .stream-label {
+    grid-column: 1 / -1;
   }
 }
 
