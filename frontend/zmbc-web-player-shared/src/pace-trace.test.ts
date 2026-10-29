@@ -12,6 +12,9 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
   installPaceTraceHook,
+  isDisplayLimitedSkip,
+  paceVsyncMs,
+  tracePaceVsync,
   paceTraceStats,
   tracePace,
   tracePaceReset,
@@ -33,6 +36,8 @@ describe("pace-trace", () => {
 
   it("starts from a clean slate", () => {
     expect(paceTraceStats()).toEqual({
+      displayDrops: 0,
+      displayHz: 0,
       late: 0,
       lateFrames: 0,
       maxLateMs: 0,
@@ -151,5 +156,34 @@ describe("pace-trace", () => {
     expect(console.log).toHaveBeenCalled();
     cleanup();
     expect(window.__zmbcPaceTrace).toBeUndefined();
+  });
+
+  describe("display-limited skips", () => {
+    const feed = (gap: number) => { for (let i = 0; i < 30; i++) tracePaceVsync(gap); };
+
+    it("explains one skipped frame per refresh when 70 fps meets 60 Hz", () => {
+      feed(16.67);
+      expect(isDisplayLimitedSkip(1, 1000 / 70)).toBe(true);
+      expect(isDisplayLimitedSkip(2, 1000 / 70)).toBe(false); // a real stall
+    });
+
+    it("explains nothing when the display is faster than the video", () => {
+      feed(6.94); // 144 Hz
+      expect(isDisplayLimitedSkip(1, 1000 / 70)).toBe(false);
+    });
+
+    it("ignores stalls and hidden-tab gaps, and needs samples first", () => {
+      feed(16.67);
+      for (let i = 0; i < 30; i++) tracePaceVsync(500);
+      expect(paceVsyncMs()).toBeCloseTo(16.67, 1);
+    });
+
+    it("counts a display skip apart from late ticks", () => {
+      tracePace({ kind: "display", frames: 1 });
+      tracePace({ kind: "display", frames: 1 });
+      const s = paceTraceStats();
+      expect(s.displayDrops).toBe(2);
+      expect(s.late).toBe(0);
+    });
   });
 });

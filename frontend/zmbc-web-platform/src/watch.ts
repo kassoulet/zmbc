@@ -16,7 +16,9 @@ import { installFetchTraceHook, traceFetch } from "zmbc-web-player-shared/fetch-
 import { installGopTraceHook, gopTraceStats } from "zmbc-web-player-shared/gop-trace";
 import {
   installPaceTraceHook,
+  isDisplayLimitedSkip,
   tracePace,
+  tracePaceVsync,
   tracePaceReset,
   tracePaceSummary,
   paceTraceStats,
@@ -576,6 +578,8 @@ class WatchApp {
   private playing = false;
   private currentFrame = 0;
   private lastFrameTime = 0;
+  /** Timestamp of the previous play-loop rAF callback (0 = none yet). */
+  private _lastRafTs = 0;
   private animId = 0;
   private header: HeaderInfo | null = null;
   // ── Audio ──────────────────────────────────────────────────────────
@@ -1178,6 +1182,7 @@ class WatchApp {
    *  the gate explicitly via `timeline.openGate()`. */
   private startPlayLoop(): void {
     this.lastFrameTime = performance.now();
+    this._lastRafTs = 0;
     tracePaceReset(`${this.header?.width}x${this.header?.height}@${this._intervalMs().toFixed(1)}ms`);
     this._perfConsole.start();
     this.loop();
@@ -1240,8 +1245,16 @@ class WatchApp {
     return (1000 * this.header.framerate_den) / this.header.framerate_num;
   }
 
-  private loop(): void {
+  /** @param ts The rAF callback's vsync-aligned timestamp. The tick grid is
+   *  taken from it rather than `performance.now()`: the latter jitters by a
+   *  millisecond or two inside the callback, and when the display is slower
+   *  than the video that jitter decides WHICH vsync skips a frame, turning an
+   *  even 1-in-7 pattern into irregular double-skips. */
+  private loop(ts?: number): void {
     if (!this.playing || !this.header) return;
+    const stamp = ts ?? performance.now();
+    if (this._lastRafTs > 0) tracePaceVsync(stamp - this._lastRafTs);
+    this._lastRafTs = stamp;
 
     // Skip this frame if the previous decode is still in flight.
     // Without this guard, multiple `requestAnimationFrame` callbacks fire
@@ -1254,7 +1267,7 @@ class WatchApp {
       if (this._intervalMs() > 0 && performance.now() - this.lastFrameTime >= this._intervalMs()) {
         tracePace({ kind: "blocked", frame: this.currentFrame });
       }
-      this.animId = requestAnimationFrame(() => this.loop());
+      this.animId = requestAnimationFrame((t) => this.loop(t));
       return;
     }
 
@@ -1264,12 +1277,12 @@ class WatchApp {
     // chain stays alive; the audio-ready callback (or the gate timeout)
     // calls startPlayLoop() to resume advancing.
     if (this.timeline.waitingForAudio) {
-      this.animId = requestAnimationFrame(() => this.loop());
+      this.animId = requestAnimationFrame((t) => this.loop(t));
       return;
     }
 
     const interval = this._intervalMs();
-    const now = performance.now();
+    const now = stamp;
     const elapsed = now - this.lastFrameTime;
 
     if (elapsed >= interval) {
@@ -1303,8 +1316,11 @@ class WatchApp {
       const framesLeft = Math.max(0, max - 1 - (this.currentFrame + 1));
       const catchUp = Math.min(missed, Decoder.WINDOW_FRAMES / 2, framesLeft);
       if (missed >= 1) {
+        // A display slower than the video forces these skips; they are
+        // expected, so they are counted as display drops, not late ticks.
+        const byDisplay = isDisplayLimitedSkip(missed, interval);
         tracePace({
-          kind: "late",
+          kind: byDisplay ? "display" : "late",
           frame: this.currentFrame,
           lateMs: elapsed - interval,
           frames: missed,
@@ -1344,7 +1360,7 @@ class WatchApp {
       this.showFrame(this.currentFrame, true).catch((e) => showError(`Decode error: ${e.message}`));
     }
 
-    this.animId = requestAnimationFrame(() => this.loop());
+    this.animId = requestAnimationFrame((t) => this.loop(t));
   }
 
   private seekTo(frame: number): void {

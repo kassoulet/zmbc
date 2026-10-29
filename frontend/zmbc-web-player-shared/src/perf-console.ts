@@ -162,6 +162,9 @@ export function formatPerfSummary(s: PerfSnapshot): string {
   // Pacing before the network: a viewer's "it stutters" is far more often
   // this than bandwidth, and a resync is the line that says so.
   const p = s.paceStats;
+  if (p && p.displayDrops > 0) {
+    parts.push(`display ${p.displayHz.toFixed(0)}Hz dropped ${p.displayDrops}`);
+  }
   if (p && (p.late > 0 || p.resyncs > 0)) {
     parts.push(
       `pace ${p.late} late` +

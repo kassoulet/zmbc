@@ -201,17 +201,24 @@ function formatBytes(n: number): string {
  *  Late ticks alone are normal on any machine. */
 function formatPacing(p: PaceTraceStats | undefined): string {
   if (!p) return "—";
+  // Frames the display could not show (video fps above refresh rate): not a
+  // fault, so a note beside the verdict rather than part of it.
+  const display =
+    p.displayDrops > 0
+      ? ` <span class="details-note">· ${p.displayDrops} dropped by the ` +
+        `${p.displayHz.toFixed(0)} Hz display</span>`
+      : "";
   if (p.late === 0 && p.resyncs === 0) {
-    return `<span style="color:#44aa66">keeping up</span>`;
+    return `<span style="color:#44aa66">keeping up</span>${display}`;
   }
   const late = `${p.late} late`;
   if (p.resyncs === 0) {
-    return `${late} <span class="details-note">(p95 ${p.p95LateMs.toFixed(0)} ms, absorbed)</span>`;
+    return `${late} <span class="details-note">(p95 ${p.p95LateMs.toFixed(0)} ms, absorbed)</span>${display}`;
   }
   return (
     `${late} · <span style="color:#dd6644">${p.resyncs} resync` +
     `</span> <span class="details-note">(${p.resyncFrames} frames skipped,` +
-    ` max jump ${p.maxResyncJump})</span>`
+    ` max jump ${p.maxResyncJump})</span>${display}`
   );
 }
 

@@ -147,6 +147,22 @@ written by an older release may need to be re-encoded.
 
 ### Fixed
 
+- **A display slower than the video is no longer reported as a pacing fault.**
+  A 70 fps capture on a 60 Hz screen has to drop about one frame in seven;
+  those drops used to show up as "late" ticks and resyncs even with zero
+  decoder drops. The player now measures the display's refresh rate, counts
+  those skips separately ("N dropped by the 60 Hz display"), and takes its
+  frame grid from the vsync-aligned timestamp so the skips fall in an even
+  pattern instead of irregular double-skips.
+
+- **High-bitrate `.zmbc` files play without a hitch at every GOP boundary.**
+  The next GOP is now decompressed in the decode worker while the current one
+  is still playing, so crossing the boundary no longer waits on a whole-GOP
+  zstd pass (about a quarter of a second for a 50 Mbps file). The compressed-GOP
+  cache is also sized from the file's largest GOP instead of a fixed 24 MiB,
+  which used to hold less than one block of such a file and evicted blocks
+  the prefetch had just fetched.
+
 - **A failed upload names the host that failed.** An upload talks to two
   origins — the API and the storage host its presign names — and everything
   after the presign used to surface as `Network error during upload`. The
@@ -174,14 +190,6 @@ written by an older release may need to be re-encoded.
   rest of the video and the audio that went with it. The demuxer now continues
   into each following segment, and a browser Opus upload of such a file no
   longer fails with `GOP packet table(s) supplied but the pass-1 count is …`.
-
-- **High-bitrate `.zmbc` files play without a hitch at every GOP boundary.**
-  The next GOP is now decompressed in the decode worker while the current one
-  is still playing, so crossing the boundary no longer waits on a whole-GOP
-  zstd pass (about a quarter of a second for a 50 Mbps file). The compressed-GOP
-  cache is also sized from the file's largest GOP instead of a fixed 24 MiB,
-  which used to hold less than one block of such a file and evicted blocks
-  the prefetch had just fetched.
 
 - **AV1 encoding is actually parallel now.** GOPs were handed to workers
   round-robin, but each worker accepted only 4 frames at a time, so the feed
