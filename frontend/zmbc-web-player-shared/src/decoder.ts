@@ -1068,7 +1068,7 @@ export class Decoder {
   /** In-flight refill, so at most one `nextFrameBatch` request is
    *  outstanding at a time. Callers that need a batch join this promise
    *  instead of issuing a second request. */
-  private _batchInFlight: Promise<void> | null = null;
+  private _batchInFlight: Promise<boolean> | null = null;
 
   /** Bumped by `_openStream` and `_closeStream` — i.e. every time the open
    *  stream's identity changes. `_pullBatch` captures this before awaiting
@@ -1725,8 +1725,10 @@ export class Decoder {
    *  captured before the (only) await and checked on the way back in, so a
    *  response for a GOP that has since been closed or replaced (`_openStream`
    *  / `_closeStream` both bump `_streamGeneration`) is dropped instead of
-   *  being applied to whatever `_window` is current by then. */
-  private async _pullBatch(): Promise<void> {
+   *  being applied to whatever `_window` is current by then. Resolves `true`
+   *  when the batch was dropped that way (superseded by a seek), `false`
+   *  otherwise — including a failure, which closes the stream itself. */
+  private async _pullBatch(): Promise<boolean> {
     const generation = this._streamGeneration;
     const recycled = this._recycled;
     this._recycled = [];
@@ -1759,16 +1761,16 @@ export class Decoder {
       // closed or reopened while this request was in flight must not have
       // ITS state clobbered by a failure that belongs to a GOP nobody is
       // looking at anymore.
-      if (generation !== this._streamGeneration) return;
+      if (generation !== this._streamGeneration) return true;
       traceGop({
         kind: "stream-error",
         block: this._currentBlockIndex,
         detail: `frame batch failed — ${String(err)}`,
       });
       await this._closeStream();
-      return;
+      return false;
     }
-    if (generation !== this._streamGeneration) return;
+    if (generation !== this._streamGeneration) return true;
     this._batchesPulled++;
     for (const f of resp.frames as Uint8Array[]) {
       this._window.push(f);
@@ -1783,6 +1785,7 @@ export class Decoder {
         this._recycled.push(evicted.buffer as ArrayBuffer);
       }
     }
+    return false;
   }
 
   /** Close whatever GOP stream is open in the worker and clear window state.
@@ -1808,9 +1811,17 @@ export class Decoder {
     if (this._openGopFrameCount === 0) return;
     const ahead = this._windowStartFrame + this._window.length - this._currentFrame;
     if (ahead > Decoder.WINDOW_FRAMES / 2) return;
-    this._batchInFlight = this._pullBatch().finally(() => {
-      this._batchInFlight = null;
+    this._startPull();
+  }
+
+  /** Start a batch pull and publish it as `_batchInFlight`. Clears the slot
+   *  only if it still holds THIS pull: a pull orphaned by a seek settles after
+   *  its successor was published and must not null the successor. */
+  private _startPull(): Promise<boolean> {
+    const pull: Promise<boolean> = this._pullBatch().finally(() => {
+      if (this._batchInFlight === pull) this._batchInFlight = null;
     });
+    return (this._batchInFlight = pull);
   }
 
   /**
@@ -1864,9 +1875,10 @@ export class Decoder {
     const _boundaryStart = nowMs();
     while (!this._frameInWindow(index)) {
       const before = this._windowStartFrame + this._window.length;
-      await (this._batchInFlight ?? (this._batchInFlight = this._pullBatch().finally(() => {
-        this._batchInFlight = null;
-      })));
+      // A seek replaced the stream under this request: its batch was dropped
+      // (`_pullBatch`'s generation fence), which is not "out of range" — redo
+      // the request against whatever stream is open now.
+      if (await (this._batchInFlight ?? this._startPull())) return this.decodeFrameStreaming(index);
       const after = this._windowStartFrame + this._window.length;
       if (after === before) {
         throw new Error(`frame ${index} out of range`);
