@@ -175,6 +175,14 @@ written by an older release may need to be re-encoded.
   into each following segment, and a browser Opus upload of such a file no
   longer fails with `GOP packet table(s) supplied but the pass-1 count is …`.
 
+- **High-bitrate `.zmbc` files play without a hitch at every GOP boundary.**
+  The next GOP is now decompressed in the decode worker while the current one
+  is still playing, so crossing the boundary no longer waits on a whole-GOP
+  zstd pass (about a quarter of a second for a 50 Mbps file). The compressed-GOP
+  cache is also sized from the file's largest GOP instead of a fixed 24 MiB,
+  which used to hold less than one block of such a file and evicted blocks
+  the prefetch had just fetched.
+
 - **AV1 encoding is actually parallel now.** GOPs were handed to workers
   round-robin, but each worker accepted only 4 frames at a time, so the feed
   stalled on one worker while the others idled (effectively one thread). A

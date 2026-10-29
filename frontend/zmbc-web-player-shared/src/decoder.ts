@@ -7,6 +7,7 @@ import {
   DEFAULT_FETCH_POLICY,
   normalizeFetchPolicy,
   planGopBatchEnd,
+  gopBufferBudget,
 } from "./fetch-policy";
 import type { DecoderFetchPolicy } from "./fetch-policy";
 
@@ -1146,6 +1147,10 @@ export class Decoder {
    *  pipeline keeps ahead, plus real headroom for seeking back into
    *  recently-played blocks. */
   private static readonly GOP_BUFFER_MAX_BYTES = 24 * 1024 * 1024;
+  /** The budget actually enforced: `GOP_BUFFER_MAX_BYTES` until `open()` has
+   *  the index, then `gopBufferBudget` (grows for high-bitrate files whose
+   *  single GOP outweighs the fixed default). */
+  private _gopBufferMaxBytes = Decoder.GOP_BUFFER_MAX_BYTES;
 
   /** Cache of GOP block raw (compressed) bytes.
    *  Populated by the prefetch pipeline and by `_fetchBlockBatch`; read —
@@ -1180,6 +1185,9 @@ export class Decoder {
    *  `resetStreamingState` so a fresh block (including a backward reopen)
    *  gets its own attempt. */
   private _audioOnlyCompletedBlock: number = -1;
+  /** Block whose video body the worker was last asked to decompress ahead of
+   *  its boundary (`prepareGopStream`); -1 = none. Reset on seek. */
+  private _preparedBlock: number = -1;
   /** Audio-only pre-decodes that landed. Surfaced for diagnostics. */
   private _audioOnlyDecodes: number = 0;
   private _audioBackend: "webcodecs" | "unavailable" = "unavailable";
@@ -1443,6 +1451,12 @@ export class Decoder {
     // policy's first-batch span (max(floor, GOP depth)) so blk#0 never
     // waits on a multi-GOP transfer after playback starts.
     this.remote = await ZmbcRemoteFile.open(url, this.fetchPolicy);
+    this._gopBufferMaxBytes = gopBufferBudget(
+      this.remote.indexEntries,
+      this.remote.frameRegionEnd,
+      this.remote.fileSize,
+      this.fetchPolicy,
+    );
 
     // Validate the remote payload is actually a .zmbc file before we do anything
     // else. This turns generic "No seek index found" / chunked decode errors into
@@ -1918,6 +1932,14 @@ export class Decoder {
     this._minUndecodedGops = p.minUndecodedGops;
     this._minBatchFetchSize = p.minBatchFetchSize;
     this._maxBatchFetchBytes = p.maxBatchFetchBytes;
+    if (this.remote) {
+      this._gopBufferMaxBytes = gopBufferBudget(
+        this.remote.indexEntries,
+        this.remote.frameRegionEnd,
+        this.remote.fileSize,
+        p,
+      );
+    }
     this.refreshPrefetch();
   }
 
@@ -1979,6 +2001,33 @@ export class Decoder {
     // in-flight request instead of issuing a duplicate one. Was reached via
     // the pixel-ceiling branch, which the sliding window retired.
     this._maybeStartAudioOnlyPreDecode(this._currentBlockIndex + 1);
+    this._maybePrepareNextGop(this._currentBlockIndex + 1);
+  }
+
+  /** Have the worker zstd-decompress the next GOP while the picture is still
+   *  playing from this one, so the boundary's `openGopStream` skips the
+   *  whole-GOP decompress — at 50 Mbps that is ~250 ms, i.e. the hitch.
+   *
+   *  Fired once per block, only right after a refill (window freshly topped
+   *  up, the most cover the worker can be busy for) and never while a batch
+   *  is in flight. Best-effort: a failure or a seek just means the open
+   *  decompresses for itself. Worker mode only — in-process, the call would
+   *  block playback instead of overlapping it. */
+  private _maybePrepareNextGop(next: number): void {
+    if (!this._worker || !this.remote || this._openGopFrameCount === 0) return;
+    if (next >= this.remote.indexEntries.length || this._preparedBlock === next) return;
+    if (this._batchInFlight) return;
+    const ahead = this._windowStartFrame + this._window.length - this._currentFrame;
+    if (ahead <= Decoder.WINDOW_FRAMES / 2) return;
+    const bytes = this._gopBuffer.get(next);
+    if (!bytes) return;
+    this._preparedBlock = next;
+    const owned = new Uint8Array(bytes);
+    this._callWorker(
+      "prepareGopStream",
+      { blockBytes: owned.buffer, gopStartFrame: this._prefixFrameCount(next) },
+      [owned.buffer],
+    ).catch(() => {});
   }
 
   /** Pre-decode just the next GOP's audio, ahead of the boundary.
@@ -2290,7 +2339,7 @@ export class Decoder {
     let total = 0;
     for (const [, buf] of this._gopBuffer) total += buf.length;
 
-    while (total > Decoder.GOP_BUFFER_MAX_BYTES && this._gopBufferOrder.length > 1) {
+    while (total > this._gopBufferMaxBytes && this._gopBufferOrder.length > 1) {
       const lru = this._gopBufferOrder.shift();
       if (lru === undefined) break;
       const victim = this._gopBuffer.get(lru);
@@ -2306,6 +2355,7 @@ export class Decoder {
     // discards it; clearing the fence lets the successor start immediately.
     this._audioOnlyLease = null;
     this._audioOnlyCompletedBlock = -1;
+    this._preparedBlock = -1;
     this._audioGeneration++;
     this._window = [];
     this._windowStartFrame = -1;

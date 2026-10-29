@@ -352,6 +352,14 @@ async function handleMessage(e: MessageEvent): Promise<void> {
         break;
       }
 
+      // Best-effort pre-decompress of the next GOP (see Decoder
+      // `_maybePrepareNextGop`); `openGopStream` picks the body up.
+      case "prepareGopStream": {
+        stateful.prepare_gop_stream(new Uint8Array(data.blockBytes), data.gopStartFrame);
+        self.postMessage({ id, type: "gopStreamPrepared" });
+        break;
+      }
+
       case "nextFrameBatch": {
         const view: Uint8Array = stateful.stream_next_batch(data.maxFrames);
         const produced: number = stateful.stream_batch_frame_count;
