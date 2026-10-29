@@ -84,8 +84,10 @@ export class ConcatAviSource implements Av1FrameSource {
         ...frame,
         ptsUs: Math.round(this.fileStartUs + frame.ptsUs),
         index: this.index++,
-        width: meta.width,
-        height: meta.height,
+        // A source that put its frames on an integer scale reports the coded
+        // size itself; the probe's size is only the fallback.
+        width: frame.width ?? meta.width,
+        height: frame.height ?? meta.height,
         durationUs: Math.round((1e6 * meta.fpsDen) / meta.fpsNum),
         segmentStart: this.fileFirstFrame,
       };

@@ -34,7 +34,12 @@ import {
   parseAv1CodecPrivate,
 } from "zmbc-web-player-shared/av1-codec";
 
+import { buildScaledAvi } from "./_avi-fixtures";
+
 const AVI = readFileSync(fileURLToPath(new URL("./fixtures/zmbv-pcm.avi", import.meta.url)));
+
+/** A 512×384 capture of a 256×192 framebuffer: a 2× nearest-neighbour zoom. */
+const SCALED_AVI = Buffer.from(buildScaledAvi(512, 384, 2, 20));
 
 /** The mocked hosts are outside the app's CSP connect-src. */
 test.use({ bypassCSP: true });
@@ -169,6 +174,11 @@ async function runOverBudgetUpload(page: Page, wasmAv1: boolean) {
   await expect(page.locator("#upload-status")).toContainText(/AV1 \+ Opus MKV/i, {
     timeout: 120_000,
   });
+  // The resolution cells report what was coded. This fixture is a native
+  // 320×240 capture, so the keyframe scan finds no integer scale and the
+  // rendition's own size is the capture's.
+  await expect(page.locator("#upload-file-info-grid")).toContainText("320 × 240");
+  await expect(page.locator("#upload-file-info-grid")).not.toContainText("integer scale");
   await expect(page.locator("#upload-start-btn")).toBeEnabled({ timeout: 15_000 });
 
   await page.locator("#upload-start-btn").click();
@@ -277,6 +287,63 @@ async function runOverBudgetUpload(page: Page, wasmAv1: boolean) {
 
 test("an over-budget AVI becomes an AV1 + Opus MKV and uploads", async ({ page }) => {
   await runOverBudgetUpload(page, false);
+});
+
+test("a 2×-scaled capture is coded at its base size and reported as such", async ({ page }) => {
+  test.setTimeout(240_000);
+  await page.addInitScript(() => {
+    Object.defineProperty(window as any, "ZMBC_API_BASE_URL", {
+      value: "https://api.example",
+      writable: false,
+      configurable: false,
+    });
+    // Opt in to the browser AV1 rendition (off by default): this capture is
+    // selected by the input-bitrate rule, which only runs when AV1 is enabled.
+    Object.defineProperty(window as any, "ZMBC_AV1_ENCODE", {
+      value: "1",
+      writable: false,
+      configurable: false,
+    });
+  });
+  await page.addInitScript(() => {
+    sessionStorage.setItem(
+      "zmbc-mock-user",
+      JSON.stringify({ id: "user_x", name: "Tester", username: "t@x.test", email: "t@x.test", avatar: "\ud83d\udc64" }),
+    );
+  });
+  await page.route("https://api.example/**", (route) => {
+    const path = new URL(route.request().url()).pathname;
+    if (path === "/api/auth/me") {
+      return route.fulfill({
+        status: 200,
+        contentType: "application/json",
+        body: JSON.stringify({ id: "user_x", name: "Tester", email: "t@x.test", admin: false }),
+      });
+    }
+    return route.fulfill({ status: 404, body: "" });
+  });
+
+  await page.goto("/upload");
+  await page.waitForLoadState("networkidle");
+  await page.locator("#upload-file-input").setInputFiles({
+    name: "scaled.avi",
+    mimeType: "video/x-msvideo",
+    buffer: SCALED_AVI,
+  });
+
+  await expect(page.locator("#upload-transcode-btn")).toBeVisible({ timeout: 30_000 });
+  await page.locator("#upload-transcode-btn").click();
+
+  // The keyframe scan finds the 2× zoom, so the rendition is coded at the
+  // capture's real 256×192 — and both the status line and the resolution cell
+  // say so.
+  await expect(page.locator("#upload-status")).toContainText(/2\u00d7 integer scale/, {
+    timeout: 180_000,
+  });
+  await expect(page.locator("#upload-status")).toContainText(/coded at 256\u00d7192/);
+  await expect(page.locator("#upload-file-info-grid")).toContainText(
+    "512 \u00d7 384 \u2192 256 \u00d7 192 (2\u00d7 integer scale)",
+  );
 });
 
 test("Firefox encodes the over-budget AVI with the wasm rav1e encoder @matrix", async ({

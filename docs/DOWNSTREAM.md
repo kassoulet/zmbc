@@ -131,6 +131,7 @@ it unless you change both.
 | `ZMBC_DISABLE_STUDIO` | Truthy disables the studio editor (`#/studio` shows a notice; edit links hidden). |
 | `ZMBC_DISABLE_WORKER_UPLOAD` | Truthy sends uploads through the presigned-POST relay (`ZMBC_S3_UPLOAD_URL`) instead of the Worker's presign-upload/upload-complete pair. Set by local dev stacks, where the Worker has no R2 credentials and reads a local binding. |
 | `ZMBC_AV1_ENCODE` | **Opt-in** — truthy lets the upload portal encode the **AV1 + Opus Matroska** rendition in the browser (the high-input-bitrate rule and the over-budget switch). Unset, every upload ships as a lossless `.zmbc` transcoded at zstd level 6 with Opus at 256 kbps. |
+| `ZMBC_DEBUG` | **Build-time only** — truthy (`1`/`true`/`yes`/`on`) keeps the `dbg()` trace (`[upload]`, `[encode-worker]`, `[av1]`: per-GOP progress, worker count and timing) in a built bundle. It has to be the build flag rather than a runtime global: the encode runs in a Web Worker, which has no `localStorage` to opt in with. Unset = silent, except for the page-side `localStorage["zmbc-debug"] = "1"` opt-in. |
 
 These reach the browser two ways, resolved by the accessors in
 `frontend/zmbc-web-platform/src/media-base.ts` (URLs),

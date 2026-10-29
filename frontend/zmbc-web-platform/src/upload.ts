@@ -191,6 +191,15 @@ interface UploadState {
   /** Chroma of a browser-encoded AV1 rendition (`4:2:0` only on browsers
    *  without a 4:4:4 encoder). Null when this page encoded nothing. */
   av1Chroma: string | null;
+  /** Integer scale the AV1 keyframe scan detected (0 = native). A 2× capture
+   *  is coded at half its sides, so this is what the page reports as the
+   *  rendition's real resolution. */
+  av1Scale: number;
+  /** Coded size of a browser-encoded AV1 rendition: its track size, which is
+   *  the scan's base when `av1Scale` > 1. 0 when the file was not encoded
+   *  here (the server reads a dropped-in `.mkv`). */
+  av1Width: number;
+  av1Height: number;
   /** When the encode worker was handed the source, for the report's
    *  `elapsed_ms`. Null when the delivered file was not encoded here. */
   encodeStartedAt: number | null;
@@ -268,6 +277,9 @@ const DEFAULT_STATE: UploadState = {
   gopCount: 0,
   av1Gops: [],
   av1Chroma: null,
+  av1Scale: 0,
+  av1Width: 0,
+  av1Height: 0,
   encodeStartedAt: null,
   encodeElapsedMs: null,
   worker: null,
@@ -1003,6 +1015,10 @@ function clearAviMeta(): void {
   state.aviFiles = [];
   state.aviMeta?.free?.();
   state.aviMeta = null;
+  // The last rendition's integer-scale detection described the last capture.
+  state.av1Scale = 0;
+  state.av1Width = 0;
+  state.av1Height = 0;
   updateAviFileList();
 }
 
@@ -1134,6 +1150,10 @@ async function handleMkvFile(file: File): Promise<void> {
   state.frameCount = 0;
   state.mkvInfo = null;
   state.gopCount = 0;
+  // Dropped in, not encoded here: its geometry is the server's to read.
+  state.av1Width = 0;
+  state.av1Height = 0;
+  state.av1Scale = 0;
   state.thumbgridAvif = null;
   state.posterAvif = null;
 
@@ -1531,7 +1551,16 @@ function updateAviInfo(meta: AviMetadata | null): void {
     const secs = Math.floor(duration % 60);
 
     rows.push({ label: "Video codec", value: meta.is_zmbv ? "ZMBV" : "not ZMBV", ok: meta.is_zmbv });
-    rows.push({ label: "Resolution", value: `${meta.width} × ${meta.height}` });
+    // Once the AV1 encode has run, the resolution cell also reports what it
+    // coded: a 2×-scaled capture is a native-resolution rendition.
+    rows.push({
+      label: "Resolution",
+      value:
+        state.av1Scale > 1 && state.av1Width > 0
+          ? `${meta.width} × ${meta.height} <span class="upload-info-target">→ ` +
+            `${state.av1Width} × ${state.av1Height} (${state.av1Scale}× integer scale)</span>`
+          : `${meta.width} × ${meta.height}`,
+    });
     rows.push({ label: "Frames", value: meta.frame_count.toLocaleString() });
     rows.push({ label: "Framerate", value: `${meta.fps_num}/${meta.fps_den} (${fps.toFixed(4)} fps)` });
     rows.push({ label: "Duration", value: `${mins}:${secs.toString().padStart(2, "0")}` });
@@ -1840,7 +1869,14 @@ function updateFileInfo(): void {
 
   if (state.fileType === "mkv") {
     rows.push({ label: "Format", value: "Matroska — AV1 video + Opus audio" });
-    rows.push({ label: "Geometry & duration", value: "Read by the server" });
+    rows.push({
+      label: "Resolution",
+      value:
+        state.av1Width > 0
+          ? `${state.av1Width} × ${state.av1Height}`
+          : "Read by the server",
+    });
+    rows.push({ label: "Duration", value: "Read by the server" });
   }
 
   if (h) {
@@ -2055,6 +2091,9 @@ async function doTranscode(): Promise<void> {
           msg.forced === true,
           msg.chroma420 === true,
           (msg.gops as ReportGop[] | undefined) ?? [],
+          (msg.detectedScales as number[] | undefined) ?? [],
+          Number(msg.width ?? 0),
+          Number(msg.height ?? 0),
         );
         break;
 
@@ -2252,6 +2291,9 @@ function finishAv1Encode(
   forced = false,
   chroma420 = false,
   gops: ReportGop[] = [],
+  detectedScales: number[] = [],
+  codedWidth = 0,
+  codedHeight = 0,
 ): void {
   state.worker?.terminate();
   state.worker = null;
@@ -2281,6 +2323,17 @@ function finishAv1Encode(
   // Per-cluster analysis for the encoding report (see `encoding-report.ts`).
   state.av1Gops = gops;
   state.av1Chroma = chroma420 ? "4:2:0" : "4:4:4";
+  // One uniform integer scale across every source file, or nothing to report
+  // (a joined upload whose files were captured at different scales is still
+  // coded correctly — each file keeps its own base — but its resolution cell
+  // shows the coded size only).
+  state.av1Scale =
+    detectedScales.length > 0 &&
+    detectedScales.every((s) => s > 1 && s === detectedScales[0])
+      ? detectedScales[0]
+      : 0;
+  state.av1Width = codedWidth;
+  state.av1Height = codedHeight;
   state.thumbgridAvif =
     thumbgridBytes && thumbgridBytes.length > 0
       ? new Blob([thumbgridBytes as BlobPart], { type: "image/avif" })
@@ -2294,6 +2347,9 @@ function finishAv1Encode(
   updateFileInfo();
   updateAviSettings(false);
   updateAv1Note(false);
+  // The resolution cell reports what was coded, so it has to be redrawn once
+  // the keyframe scan has decided (it is drawn at probe time without it).
+  if (state.aviMeta) updateAviInfo(state.aviMeta);
   const note = document.getElementById("upload-mkv-note");
   if (note) note.hidden = false;
   showMetaSection();
@@ -2307,6 +2363,11 @@ function finishAv1Encode(
         `bitrate is above the lossless .zmbc threshold, where .zmbc is sub-optimal. Ready to upload.`
       : `This capture's .zmbc would be ${formatSize(zmbcSize)}, over the ${formatSize(budgetBytes)} ` +
         `budget — encoded as AV1 + Opus MKV (${formatSize(mkvBytes.length)}). Ready to upload.`;
+    if (state.av1Scale > 1) {
+      statusEl.textContent +=
+        ` Detected a ${state.av1Scale}× integer scale, so it is coded at ` +
+        `${state.av1Width}×${state.av1Height} instead of the capture's own size.`;
+    }
     if (chroma420) {
       statusEl.textContent +=
         " Note: this browser only encodes 4:2:0 AV1, which blurs single-pixel colour detail — use Chrome for near-lossless.";

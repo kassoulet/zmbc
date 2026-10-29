@@ -128,6 +128,35 @@ function renderPoster(mod: any, zmbcBytes: Uint8Array): Uint8Array | null {
 }
 
 /**
+ * Smallest integer scale any keyframe of one AVI exposes (`0` = native), from
+ * the wasm keyframe scan. The scan decodes the whole file, so `onFrames`
+ * reports how far it has got.
+ *
+ * Best-effort: a capture that cannot be scanned is encoded at its own size
+ * rather than failing the rendition.
+ */
+function scanIntegerScale(
+  mod: any,
+  avi: Uint8Array,
+  onFrames: (frames: number) => void,
+): number {
+  let source: any = null;
+  try {
+    source = new mod.AviFrameSource(avi);
+    const scale = Number(source.scanIntegerScale(onFrames));
+    return Number.isInteger(scale) && scale >= 2 ? scale : 0;
+  } catch (e: any) {
+    console.warn(
+      "[encode-worker] integer-scale scan failed — encoding at the capture's own size:",
+      e?.message ?? String(e),
+    );
+    return 0;
+  } finally {
+    source?.free?.();
+  }
+}
+
+/**
  * Encode the AV1 + Opus Matroska rendition and post `av1Result` on success.
  *
  * Shared by the two AV1 entry points: the over-budget replacement (an
@@ -160,12 +189,43 @@ async function encodeAndPostAv1(
     });
     const frameCount = metas.reduce((total, m) => total + m.frameCount, 0);
     const { fpsNum, fpsDen } = metas[0];
+
+    // ── Integer-scale detection ──────────────────────────────────────
+    // Each file is scanned over its keyframes only, and the whole rendition is
+    // then coded at that file's smallest detected factor: a 2× capture of a
+    // 320×200 game becomes a 320×200 AV1 rendition instead of spending 4× the
+    // pixels — and 4× the bitrate — on pixels the capture never had.
+    self.postMessage({ type: "progress", progress: 0, phase: "scan", phaseProgress: 0 });
+    const totalFrames = metas.reduce((total, m) => total + Math.max(1, m.frameCount), 0);
+    let scannedFrames = 0;
+    const scales = files.map((file, i) => {
+      const base = scannedFrames;
+      const scale = scanIntegerScale(mod, file, (frames) => {
+        const scanned = Math.min(1, (base + frames) / totalFrames);
+        self.postMessage({
+          type: "progress",
+          phase: "scan",
+          progress: scanned,
+          phaseProgress: scanned,
+        });
+      });
+      scannedFrames = base + Math.max(1, metas[i].frameCount);
+      if (scale > 1) {
+        dbg(
+          `[encode-worker] file ${i + 1}: ${metas[i].width}×${metas[i].height} is a ` +
+            `${scale}× capture — coding ${metas[i].width / scale}×${metas[i].height / scale}`,
+        );
+      }
+      return scale;
+    });
+    const openSource = (i: number): Av1FrameSource => {
+      const src = new mod.AviFrameSource(files[i]) as Av1FrameSource;
+      if (scales[i] > 1) src.setIntegerScale?.(scales[i]);
+      return src;
+    };
     // One file: the wasm source directly. Several: each file keeps its own size
     // and frame rate, opened one at a time so only one AVI is decoded at once.
-    const source =
-      files.length === 1
-        ? (new mod.AviFrameSource(files[0]) as Av1FrameSource)
-        : new ConcatAviSource(metas, (i) => new mod.AviFrameSource(files[i]) as Av1FrameSource);
+    const source = files.length === 1 ? openSource(0) : new ConcatAviSource(metas, openSource);
 
     // ── In-pass thumbgrid ────────────────────────────────────────────
     // The AV1 encoder is already handed every decoded keyframe; the builder
@@ -260,6 +320,8 @@ async function encodeAndPostAv1(
         zmbcSize,
         width: av1.width,
         height: av1.height,
+        // Per-file integer scale the keyframe scan detected; 0 = native.
+        detectedScales: scales,
         durationMs: av1.durationMs,
         chroma420: av1.chroma420,
         gops,

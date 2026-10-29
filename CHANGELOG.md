@@ -26,6 +26,34 @@ written by an older release may need to be re-encoded.
   the `.mkv` suffix remains only the fallback for a bare media URL that has no
   catalog row.
 
+- **`ZMBC_DEBUG` keeps the upload trace in a built bundle.** An upload that
+  never finishes had nothing to diagnose it with: `dbg()` was a no-op outside
+  `vite dev`, and the encode Web Worker — where the encoder actually runs —
+  cannot read `localStorage` to opt in. Setting `ZMBC_DEBUG` to a truthy value
+  at build time now emits the `[upload]`, `[encode-worker]` and `[av1]` lines
+  (per-GOP progress, worker count, phase timing) in production builds too.
+  Unset by default; the page-side `localStorage["zmbc-debug"] = "1"` opt-in
+  still works on its own.
+
+- **The browser's AV1 encoder detects integer-scaled captures.** A DOSBox
+  capture is often an integer zoom of the game's real framebuffer — a 640×400
+  recording of a 320×200 screen is four times the pixels, and the AV1
+  rendition used to spend four times the bitrate on detail the game never had.
+  Before encoding, every source file's keyframes are scanned for one: each
+  keyframe votes for the largest integer factor (2–4×) whose blocks are uniform,
+  a solid keyframe abstains, a factor is only taken when its base is a size a
+  framebuffer could be, and the **smallest** factor any keyframe exposes wins.
+  The file is then coded nearest-neighbour at that base in both AV1 encoders
+  (Chrome's WebCodecs and the bundled WASM rav1e), the Matroska track is that
+  size, and the upload page reports the detection — the progress line says
+  *Detecting integer scaling…* while the keyframe pass runs, and the resolution
+  cell shows `512 × 384 → 256 × 192 (2× integer scale)`. There is no
+  DOS-resolution whitelist: an 800×600 capture of a 400×300 framebuffer is
+  detected like a 640×400 one of 320×200. The scan decodes each file once more,
+  up front, so an integer-scaled capture costs a few extra seconds and saves
+  most of the encode.
+
+
 - **A modification trail.** Migration `0013_audit_log.sql` adds `audit_log`:
   one row per change — upload, metadata edit (per-field old → new), visibility,
   delete (with the trashed keys), admin and account actions — readable at

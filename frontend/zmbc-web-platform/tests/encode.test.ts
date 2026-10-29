@@ -27,6 +27,7 @@ import {
   buildRgb565Bitcount32Avi,
   buildAviWithEmptyChunks,
   buildAviAllEmptyChunks,
+  buildScaledAvi,
 } from "./_avi-fixtures";
 
 // ── Wasm module load (dev build, works around V8/Node externref bug) ──
@@ -423,6 +424,52 @@ describe("zmbc-encoder-wasm wasm API", () => {
     // No real frames after skipping the empty chunks → the encoder must
     // fail with a clear error, not panic or emit a corrupt file.
     expect(() => encode_avi(buildAviAllEmptyChunks(), 1, 19, 1)).toThrow(/0 video frames/);
+  });
+
+  it("AviFrameSource codes an integer-scaled capture at its base size", async () => {
+    const { default: init, AviFrameSource } = await import("zmbc-encoder-wasm");
+    await init(wasmModule);
+
+    // 512×384 capture of a 256×192 framebuffer: every 2×2 block is uniform
+    // and no 4×4 block is, exactly what a 2×-zoomed DOS screen looks like.
+    const avi = buildScaledAvi(512, 384, 2, 3);
+
+    // The scan reads keyframes only and reports the factor; it consumes its
+    // own source, so the encoder opens a second one.
+    const scanner = new AviFrameSource(avi);
+    expect(scanner.scanIntegerScale()).toBe(2);
+    scanner.free();
+
+    const source = new AviFrameSource(avi);
+    expect([source.width, source.height]).toEqual([512, 384]);
+    source.setIntegerScale(2);
+    try {
+      let frames = 0;
+      for (let frame = source.nextFrame(); frame; frame = source.nextFrame()) {
+        // The frame carries its coded size, and its pixels are the base, not
+        // the capture's 2× upscale.
+        expect([frame.width, frame.height]).toEqual([256, 192]);
+        expect(frame.rgba.length).toBe(256 * 192 * 4);
+        // Base pixels 0 and 1 of the first row: shades 0 and 1 of the weave.
+        expect(Array.from(frame.rgba.subarray(0, 4))).toEqual([0, 0, 0, 255]);
+        expect(Array.from(frame.rgba.subarray(4, 8))).toEqual([36, 36, 36, 255]);
+        frames++;
+      }
+      expect(frames).toBe(3);
+    } finally {
+      source.free();
+    }
+
+    // Native content is left alone: no keyframe exposes a factor.
+    const native = new AviFrameSource(buildScaledAvi(320, 240, 1, 1));
+    expect(native.scanIntegerScale()).toBe(0);
+    native.free();
+
+    // Nor is a blocky 320×240 screen: its 2×/4× bases are too small to be a
+    // framebuffer, so it keeps its own size rather than shrinking to 80×60.
+    const blocky = new AviFrameSource(buildScaledAvi(320, 240, 4, 1));
+    expect(blocky.scanIntegerScale()).toBe(0);
+    blocky.free();
   });
 
   // NOTE: `encode_avi_with_audio_codec_quality_and_thumbgrid` (the in-pass

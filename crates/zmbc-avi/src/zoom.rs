@@ -240,34 +240,110 @@ pub fn detect_zoom_content_from_rgba_frames(
     None
 }
 
-/// Analyze a single RGBA frame and return the largest integer zoom
-/// factor `N` in `{4, 3, 2}` for which >95 % of N×N blocks are uniform.
-fn detect_zoom_content_frame(pixels: &[u8], width: usize, height: usize) -> Option<usize> {
+/// Integer scale factor of ONE decoded keyframe, for the streaming AV1
+/// encoders.
+///
+/// Those encoders cannot vote over a whole GOP: they pull one frame at a time
+/// and must know a frame's size before encoding it. A keyframe is the only
+/// frame they can inspect in time, so the scan is keyframe-only — call this
+/// per keyframe and keep the smallest factor the file's keyframes expose.
+///
+/// Unlike the `.zmbc` path's [`gop_integer_zoom_factor`] this applies to
+/// **any** source size: there is no DOS-resolution whitelist, so an 800×600
+/// capture that is really 400×300 is detected like a 640×400 one that is
+/// really 320×200. What it does keep is a sanity bound on the *result*: a
+/// factor is only reported when the base it implies is a size a capture could
+/// plausibly use ([`is_plausible_zoom_base`]). Without it the largest passing
+/// factor wins on flat content — a blocky 320×240 screen is 100 % uniform at
+/// 4× — and a rendition at 80×60 is not a rescue of that capture, it is its
+/// destruction. 320×240 is therefore native (its 2× and 4× bases are too
+/// small to be framebuffers), while 640×480 → 320×240 and 1280×960 → 320×240
+/// are detected.
+///
+/// Solid keyframes abstain outright: an all-black or all-blue screen is
+/// trivially uniform at every factor and says nothing about the capture.
+pub fn keyframe_integer_scale(pixels: &[u8], width: usize, height: usize) -> Option<usize> {
+    if width == 0 || height == 0 || pixels.len() < width * height * 4 {
+        return None;
+    }
+    if is_solid_frame(pixels, width, height) {
+        return None;
+    }
+    // Largest factor first, as in `detect_zoom_content_frame`, but only bases
+    // a framebuffer could actually be: the 4× reading of a 2×-uniform 640×400
+    // keyframe lands on 160×100 and is skipped rather than believed.
     for &n in &[4usize, 3, 2] {
         if !width.is_multiple_of(n) || !height.is_multiple_of(n) {
             continue;
         }
-        let blocks_w = width / n;
-        let blocks_h = height / n;
-        let total_blocks = blocks_w * blocks_h;
-        if total_blocks == 0 {
+        if !is_plausible_zoom_base((width / n) as u16, (height / n) as u16) {
             continue;
         }
-
-        let mut uniform = 0usize;
-        for by in 0..blocks_h {
-            for bx in 0..blocks_w {
-                if block_is_uniform(pixels, width, bx * n, by * n, n) {
-                    uniform += 1;
-                }
-            }
-        }
-
-        if (uniform as f64) / (total_blocks as f64) > ZOOM_UNIFORM_THRESHOLD {
+        if frame_uniform_fraction(pixels, width, height, n) > ZOOM_UNIFORM_THRESHOLD {
             return Some(n);
         }
     }
     None
+}
+
+/// Nearest-neighbour downscale of an RGBA frame by an integer `factor`.
+///
+/// `factor` must divide both dimensions (the detector only reports such
+/// factors); the top-left pixel of each `factor × factor` block is kept, which
+/// is exact for a nearest-neighbour upscale and never blends unrelated pixels.
+///
+pub fn integer_downscale_rgba(src: &[u8], width: usize, height: usize, factor: usize) -> Vec<u8> {
+    if factor < 2
+        || width == 0
+        || height == 0
+        || !width.is_multiple_of(factor)
+        || !height.is_multiple_of(factor)
+        || src.len() < width * height * 4
+    {
+        return src.to_vec();
+    }
+    let dst_w = width / factor;
+    let dst_h = height / factor;
+    let mut dst = Vec::with_capacity(dst_w * dst_h * 4);
+    for y in 0..dst_h {
+        let row = y * factor * width * 4;
+        for x in 0..dst_w {
+            let at = row + x * factor * 4;
+            dst.extend_from_slice(&src[at..at + 4]);
+        }
+    }
+    dst
+}
+
+/// Analyze a single RGBA frame and return the largest integer zoom
+/// factor `N` in `{4, 3, 2}` for which >95 % of N×N blocks are uniform.
+fn detect_zoom_content_frame(pixels: &[u8], width: usize, height: usize) -> Option<usize> {
+    [4usize, 3, 2]
+        .into_iter()
+        .find(|&n| frame_uniform_fraction(pixels, width, height, n) > ZOOM_UNIFORM_THRESHOLD)
+}
+
+/// Fraction of the frame's `n × n` blocks that are uniform (0 when `n` does
+/// not tile the frame).
+fn frame_uniform_fraction(pixels: &[u8], width: usize, height: usize, n: usize) -> f64 {
+    if n == 0 || !width.is_multiple_of(n) || !height.is_multiple_of(n) {
+        return 0.0;
+    }
+    let blocks_w = width / n;
+    let blocks_h = height / n;
+    let total_blocks = blocks_w * blocks_h;
+    if total_blocks == 0 {
+        return 0.0;
+    }
+    let mut uniform = 0usize;
+    for by in 0..blocks_h {
+        for bx in 0..blocks_w {
+            if block_is_uniform(pixels, width, bx * n, by * n, n) {
+                uniform += 1;
+            }
+        }
+    }
+    (uniform as f64) / (total_blocks as f64)
 }
 
 /// True if all pixels inside an N×N block differ from the block's
@@ -358,7 +434,10 @@ fn raw_is_solid(raw: &[u8], frame_bytes: usize, bppb: usize) -> bool {
 // ── Content-based zoom detection unit tests ───────────────────────────────
 #[cfg(test)]
 mod zoom_content_tests {
-    use super::{detect_zoom_content_from_rgba_frames, is_plausible_zoom_base};
+    use super::{
+        detect_zoom_content_from_rgba_frames, integer_downscale_rgba, is_plausible_zoom_base,
+        keyframe_integer_scale,
+    };
 
     #[test]
     fn plausible_zoom_base_accepts_dos_and_large_non_dos_but_rejects_tiny() {
@@ -416,6 +495,93 @@ mod zoom_content_tests {
             }
         }
         pixels
+    }
+
+    // ── keyframe_integer_scale (the AV1 encoders' keyframe-only scan) ──
+
+    #[test]
+    fn keyframe_scan_detects_scaled_content_at_any_size() {
+        // No DOS-resolution whitelist: 800×600 is not a DOS mode, yet a
+        // capture of a 400×300 framebuffer is recognised as 2×.
+        let frame = make_scaled_rgba(400, 300, 2);
+        assert_eq!(keyframe_integer_scale(&frame, 800, 600), Some(2));
+        let frame = make_scaled_rgba(320, 200, 3);
+        assert_eq!(keyframe_integer_scale(&frame, 960, 600), Some(3));
+        let frame = make_scaled_rgba(320, 240, 4);
+        assert_eq!(keyframe_integer_scale(&frame, 1280, 960), Some(4));
+    }
+
+    #[test]
+    fn keyframe_scan_stops_at_the_smallest_plausible_base() {
+        // 4×-uniform content of a 160×100 framebuffer on a 640×400 capture:
+        // 160×100 is not a framebuffer, so the truthful 2× base wins.
+        let frame = make_scaled_rgba(160, 100, 4);
+        assert_eq!(keyframe_integer_scale(&frame, 640, 400), Some(2));
+    }
+
+    #[test]
+    fn keyframe_scan_never_shrinks_below_a_framebuffer() {
+        // A blocky 320×240 screen is uniform at 2× and 4×; coding it at
+        // 80×60 would destroy it, so the scan reports nothing and the frame
+        // stays native.
+        let frame = make_scaled_rgba(80, 60, 4);
+        assert_eq!(keyframe_integer_scale(&frame, 320, 240), None);
+        let frame = make_scaled_rgba(160, 120, 2);
+        assert_eq!(keyframe_integer_scale(&frame, 320, 240), None);
+    }
+
+    #[test]
+    fn keyframe_scan_reports_native_content_as_none() {
+        let frame = make_native_rgba(64, 48);
+        assert_eq!(keyframe_integer_scale(&frame, 64, 48), None);
+    }
+
+    #[test]
+    fn keyframe_scan_abstains_on_solid_frames() {
+        // Every solid frame is 100 % uniform at 4× — it must say nothing
+        // rather than shrink the whole file to a quarter of its size.
+        let solid = vec![128u8; 640 * 400 * 4];
+        assert_eq!(keyframe_integer_scale(&solid, 640, 400), None);
+        let black = vec![0u8; 800 * 600 * 4];
+        assert_eq!(keyframe_integer_scale(&black, 800, 600), None);
+    }
+
+    #[test]
+    fn keyframe_scan_ignores_short_or_empty_buffers() {
+        let frame = make_scaled_rgba(4, 4, 2);
+        assert_eq!(keyframe_integer_scale(&frame, 8, 9), None);
+        assert_eq!(keyframe_integer_scale(&[], 0, 0), None);
+    }
+
+    #[test]
+    fn downscale_keeps_the_top_left_pixel_of_each_block() {
+        // 4×2 → 2×1: pixels (0,0) and (2,0) survive untouched.
+        let mut src = Vec::new();
+        for value in 1..=8u8 {
+            src.extend_from_slice(&[value, value, value, 255]);
+        }
+        let out = integer_downscale_rgba(&src, 4, 2, 2);
+        assert_eq!(out.len(), 2 * 4, "2 pixels × RGBA");
+        assert_eq!(&out[0..4], &[1, 1, 1, 255]);
+        assert_eq!(&out[4..8], &[3, 3, 3, 255]);
+    }
+
+    #[test]
+    fn downscale_reverses_a_nearest_neighbour_upscale_exactly() {
+        for factor in [2usize, 3, 4] {
+            let base = make_scaled_rgba(7, 5, 1);
+            let scaled = make_scaled_rgba(7, 5, factor);
+            let back = integer_downscale_rgba(&scaled, 7 * factor, 5 * factor, factor);
+            assert_eq!(back, base, "factor {factor}");
+        }
+    }
+
+    #[test]
+    fn downscale_is_a_no_op_for_unusable_factors() {
+        let src = make_scaled_rgba(4, 4, 2);
+        // A factor of 1 is native, and 5 does not divide the width.
+        assert_eq!(integer_downscale_rgba(&src, 8, 8, 1), src);
+        assert_eq!(integer_downscale_rgba(&src, 8, 8, 5).len(), src.len());
     }
 
     #[test]

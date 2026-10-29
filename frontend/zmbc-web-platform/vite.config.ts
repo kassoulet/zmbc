@@ -449,6 +449,15 @@ export default defineConfig({
     // src/media-base.ts (av1EncodeEnabled). Unset = zmbc only.
     __ZMBC_AV1_ENCODE__:
       JSON.stringify(process.env.ZMBC_AV1_ENCODE || ""),
+    // Debug logging, read through src/debug.ts (dbg). A built bundle drops
+    // the `[encode-worker]`/`[upload]`/`[av1]` trace unless this is truthy
+    // ("1"/"true"/"yes"/"on"), which is what a transcode that stalls needs.
+    // It is a `define` rather than a `window` global so the encode Web Worker
+    // gets it too — a worker has no localStorage to opt in with. Production
+    // builds leave it unset; runtime opt-in still works (localStorage
+    // `zmbc-debug`).
+    __ZMBC_DEBUG__:
+      JSON.stringify(process.env.ZMBC_DEBUG || ""),
     // Default/forced transcode settings, read through src/transcode-config.ts.
     // Each is an optional JSON string, e.g.
     //   ZMBC_TRANSCODE_DEFAULTS='{"compression":"zstd","zstdLevel":19,"gopSize":255}'

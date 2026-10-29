@@ -724,6 +724,40 @@ describe("encodeAv1Mkv", () => {
     expect(result.durationMs).toBe(1250);
   });
 
+  it("codes a downscaled file at its base size, not the capture size", async () => {
+    FakeVideoEncoder.configs = [];
+    FakeVideoEncoder.encodes = [];
+    let index = 0;
+    // A 2× capture of a 320×200 game: the source's own size is the capture's
+    // (640×400), but after its integer-scale scan it emits 320×200 frames.
+    const scaled = {
+      ...source(0, false),
+      width: 640,
+      height: 400,
+      nextFrame() {
+        if (index >= 20) return null;
+        return {
+          rgba: new Uint8Array(320 * 200 * 4),
+          pcm: new Uint8Array(0),
+          ptsUs: index * 100_000,
+          index: index++,
+          keyframe: false,
+          width: 320,
+          height: 200,
+        };
+      },
+    };
+    const result = await encodeAv1Mkv({ source: scaled, frameCount: 20, env: fakeEnv() });
+    // The capture-size config is replaced at the first keyframe…
+    expect(FakeVideoEncoder.configs.map((c) => `${c.width}x${c.height}`)).toEqual([
+      "640x400",
+      "320x200",
+    ]);
+    expect(FakeVideoEncoder.encodes.every((e) => e.frame.codedWidth === 320)).toBe(true);
+    // …and the track is the coded size, so a player shows native pixels.
+    expect([result.width, result.height]).toEqual([320, 200]);
+  });
+
   it("tells the pool worker each GOP's video mode, not only the first of a new size", async () => {
     // GOPs go round-robin, so the worker that takes a later GOP of the small
     // file may last have encoded the large one: every keyframe must carry its mode.

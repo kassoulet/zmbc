@@ -1816,6 +1816,60 @@ mod tests {
         );
     }
 
+    /// A `factor`× nearest-neighbour upscale of a gradient framebuffer: every
+    /// `factor × factor` block is uniform, so the detector reads back `factor`.
+    fn scaled_pal8_frame(width: u16, height: u16, factor: u16) -> Vec<u8> {
+        let mut frame = Vec::with_capacity((width as usize) * (height as usize));
+        for y in 0..height as usize {
+            for x in 0..width as usize {
+                let (bx, by) = (x as u16 / factor, y as u16 / factor);
+                frame.push(((bx * 31 + by * 17) % 256) as u8);
+            }
+        }
+        frame
+    }
+
+    /// The AV1 encoders' keyframe-only scan (the wasm `AviFrameSource::scanIntegerScale`):
+    /// every keyframe is inspected, and the file is coded at the smallest
+    /// factor any of them exposes. A 640×400 capture of a 320×200 game is 2×;
+    /// flat keyframes that would read 4× on their own cannot shrink it below
+    /// that, and a native capture has no factor at all.
+    #[test]
+    fn test_avi_frame_source_scan_keeps_the_smallest_keyframe_scale() {
+        const W: u16 = 640;
+        const H: u16 = 400;
+
+        let palette = gray_palette();
+        // A 4× upscale of 160×100 is also 2×-uniform, so on its own it reads
+        // 4×; the detailed true-2× keyframe pulls the file back to 2×.
+        let scaled_4x = scaled_pal8_frame(W, H, 4);
+        let scaled_2x = scaled_pal8_frame(W, H, 2);
+
+        let avi = build_pal8_multi_keyframe_avi(
+            W,
+            H,
+            &palette,
+            &[scaled_4x, scaled_2x, vec![9u8; (W as usize) * (H as usize)]],
+        );
+        let mut source = crate::AviFrameSource::new(avi).unwrap();
+        assert_eq!(
+            source.scan_integer_scale(None).unwrap(),
+            2,
+            "the smallest factor wins; the solid keyframe abstains"
+        );
+
+        // Native content: no keyframe is uniform at 2×, so the file stays put.
+        let mut native = Vec::with_capacity((W as usize) * (H as usize));
+        for y in 0..H as usize {
+            for x in 0..W as usize {
+                native.push((((x * 17 + y * 31) & 0xFF) as u8).wrapping_add((x % 3) as u8));
+            }
+        }
+        let avi = build_pal8_multi_keyframe_avi(W, H, &palette, &[native]);
+        let mut source = crate::AviFrameSource::new(avi).unwrap();
+        assert_eq!(source.scan_integer_scale(None).unwrap(), 0);
+    }
+
     /// Full round-trip: encode an AVI, then decode the resulting .zmbc
     /// through zmbc_core's reader and verify frame count + pixel output.
     #[test]

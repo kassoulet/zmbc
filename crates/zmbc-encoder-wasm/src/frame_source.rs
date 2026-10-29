@@ -29,6 +29,7 @@ use std::io::Cursor;
 
 use wasm_bindgen::prelude::*;
 use zmbc_avi::avi::{self, AudioInfo, AviReader};
+use zmbc_avi::zoom;
 use zmbc_core::Framerate;
 use zmbv_decoder::Decoder;
 
@@ -39,17 +40,25 @@ use zmbv_decoder::Decoder;
 ///   pcm: Uint8Array,      // signed 16-bit LE, interleaved, source rate
 ///   ptsUs: number,        // presentation time in microseconds
 ///   index: number,        // 0-based video frame index
-///   keyframe: boolean }   // the ZMBV frame was a keyframe
+///   keyframe: boolean,    // the ZMBV frame was a keyframe
+///   width: number,        // encoded frame size (see `setIntegerScale`)
+///   height: number }
 /// ```
 ///
 /// `pcm` covers `[cumulative_samples(index), cumulative_samples(index + 1))`
 /// and is empty when the AVI has no audio chunk for that span yet.
+///
+/// `width`/`height` are the frame's **encoded** size: the source's own size
+/// unless [`AviFrameSource::set_integer_scale`] put the whole file on an
+/// integer downscale.
 #[wasm_bindgen]
 pub struct AviFrameSource {
     reader: AviReader<Cursor<Vec<u8>>>,
     decoder: Decoder,
     width: u16,
     height: u16,
+    /// Integer factor every emitted frame is downscaled by; `< 2` is native.
+    integer_scale: u8,
     framerate: Framerate,
     audio: Option<AudioInfo>,
     /// Video chunks read while waiting for audio to catch up with a frame.
@@ -109,6 +118,7 @@ impl AviFrameSource {
             decoder: Decoder::new(info.width, info.height),
             width: info.width,
             height: info.height,
+            integer_scale: 1,
             framerate: Framerate {
                 num: info.fps_num.max(1),
                 den: info.fps_den.max(1),
@@ -158,6 +168,82 @@ impl AviFrameSource {
         self.audio.as_ref().map(|a| a.channels).unwrap_or(0)
     }
 
+    /// Scan every keyframe of this AVI and return the **smallest** integer
+    /// scale factor any of them exposes (`0` = encode at native size).
+    ///
+    /// Only keyframes are inspected: they are the frames an AV1 encoder can
+    /// still re-size before encoding, and a capture's scale is a property of
+    /// the mode, not of one frame. Solid keyframes abstain (they are trivially
+    /// uniform at 4×), so a black intro cannot shrink the file, and the
+    /// detector applies at any resolution — no DOS table. When keyframes
+    /// disagree the smallest factor wins, matching the detector's own
+    /// tie-break: the flat regions of a 2× capture also look uniform at 4×.
+    ///
+    /// A factor is only taken when the base it implies is a size a framebuffer
+    /// could plausibly be, so a blocky 320×240 screen is not shrunk to 80×60.
+    /// See [`zmbc_avi::zoom::keyframe_integer_scale`].
+    ///
+    /// ZMBV frames are deltas, so the whole stream has to be decoded: this
+    /// consumes the source. Open a second one to encode.
+    ///
+    /// `onProgress` (optional) is called with the number of frames scanned so
+    /// far, every few hundred frames and once at the end.
+    #[wasm_bindgen(js_name = scanIntegerScale)]
+    pub fn scan_integer_scale(
+        &mut self,
+        on_progress: Option<js_sys::Function>,
+    ) -> Result<u8, JsValue> {
+        let mut smallest = 0u8;
+        let mut scanned = 0usize;
+        while let Some(payload) = self.next_video_payload()? {
+            let decoded = self
+                .decoder
+                .decode(&payload)
+                .map_err(|e| JsValue::from_str(&format!("frame {}: {e}", self.index)))?;
+            self.index += 1;
+            scanned += 1;
+            if let Some(cb) = &on_progress {
+                if scanned.is_multiple_of(256) {
+                    cb.call1(&JsValue::NULL, &JsValue::from_f64(scanned as f64))?;
+                }
+            }
+            if !decoded.is_keyframe {
+                continue;
+            }
+            let Some(factor) = zoom::keyframe_integer_scale(
+                &decoded.rgba,
+                self.width as usize,
+                self.height as usize,
+            ) else {
+                continue;
+            };
+            let factor = factor as u8;
+            if smallest == 0 || factor < smallest {
+                smallest = factor;
+            }
+        }
+        if let Some(cb) = &on_progress {
+            cb.call1(&JsValue::NULL, &JsValue::from_f64(scanned as f64))?;
+        }
+        Ok(smallest)
+    }
+
+    /// Downscale every emitted frame by `scale`, a factor
+    /// [`AviFrameSource::scan_integer_scale`] returned. A factor below 2, or
+    /// one that does not divide the file's size, is ignored (native frames).
+    #[wasm_bindgen(js_name = setIntegerScale)]
+    pub fn set_integer_scale(&mut self, scale: u8) {
+        let factor = scale as u16;
+        self.integer_scale = if scale >= 2
+            && self.width.is_multiple_of(factor)
+            && self.height.is_multiple_of(factor)
+        {
+            scale
+        } else {
+            1
+        };
+    }
+
     /// Decode the next video frame, or return `null` at the end of the file.
     ///
     /// Every chunk of the file is consumed in order (ZMBV delta frames
@@ -173,10 +259,30 @@ impl AviFrameSource {
             .decoder
             .decode(&payload)
             .map_err(|e| JsValue::from_str(&format!("frame {}: {e}", self.index)))?;
+        let is_keyframe = decoded.is_keyframe;
 
         let index = self.index as usize;
         let (start, end) = self.audio_span(index);
         let pcm = self.pcm_for_span(start, end)?;
+
+        // A file the keyframe scan put on an integer scale is coded at that
+        // base size: nearest-neighbour, so no pixel is blended across a block
+        // boundary and a `2×` capture decodes back to exactly its base frame.
+        let scale = self.integer_scale;
+        let (frame_w, frame_h, rgba) = if scale >= 2 {
+            (
+                self.width / scale as u16,
+                self.height / scale as u16,
+                zoom::integer_downscale_rgba(
+                    &decoded.rgba,
+                    self.width as usize,
+                    self.height as usize,
+                    scale as usize,
+                ),
+            )
+        } else {
+            (self.width, self.height, decoded.rgba)
+        };
 
         let pts_us = if self.framerate.num == 0 {
             0.0
@@ -185,11 +291,13 @@ impl AviFrameSource {
         };
 
         let out = js_sys::Object::new();
-        set(&out, "rgba", &js_sys::Uint8Array::from(&decoded.rgba[..]))?;
+        set(&out, "rgba", &js_sys::Uint8Array::from(&rgba[..]))?;
         set(&out, "pcm", &js_sys::Uint8Array::from(&pcm[..]))?;
         set(&out, "ptsUs", &JsValue::from_f64(pts_us))?;
         set(&out, "index", &JsValue::from_f64(index as f64))?;
-        set(&out, "keyframe", &JsValue::from_bool(decoded.is_keyframe))?;
+        set(&out, "keyframe", &JsValue::from_bool(is_keyframe))?;
+        set(&out, "width", &JsValue::from_f64(frame_w as f64))?;
+        set(&out, "height", &JsValue::from_f64(frame_h as f64))?;
         self.index += 1;
         Ok(out.into())
     }

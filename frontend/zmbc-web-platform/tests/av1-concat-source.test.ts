@@ -41,6 +41,29 @@ describe("ConcatAviSource", () => {
     expect(freed).toEqual([0, 1]); // each file released as soon as it ends
   });
 
+  it("keeps a downscaled source's coded size instead of the probe's", () => {
+    const metas = [meta({ width: 640, height: 400, frameCount: 2 })];
+    let i = 0;
+    const inner: Av1FrameSource = {
+      ...fake(metas[0], [], 0),
+      // What `AviFrameSource` emits once an integer scale is applied.
+      nextFrame: () =>
+        i >= 2
+          ? null
+          : {
+              rgba: new Uint8Array(0),
+              pcm: new Uint8Array(0),
+              ptsUs: i * 100_000,
+              index: i++,
+              keyframe: i === 1,
+              width: 320,
+              height: 200,
+            },
+    };
+    const src = new ConcatAviSource(metas, () => inner);
+    expect([src.nextFrame()?.width, src.nextFrame()?.height]).toEqual([320, 200]);
+  });
+
   it("refuses mixed audio layouts", () => {
     expect(() => new ConcatAviSource([meta(), meta({ hasAudio: true, audioSampleRate: 44100, audioChannels: 2 })], () => { throw new Error("x"); })).toThrow(/audio/);
     const a = meta({ hasAudio: true, audioSampleRate: 44100, audioChannels: 2 });

@@ -44,9 +44,9 @@ export function list(listType: Uint8Array, content: Uint8Array): Uint8Array {
 
 // ── Common AVI header structures ─────────────────────────────────────
 
-/** Build the AVI header section (avih + strh + strf) for a 4×1 ZMBV video
- *  at 60 fps. Returns the raw bytes of the full `hdrl` LIST. */
-export function buildAviHdrl(): Uint8Array {
+/** Build the AVI header section (avih + strh + strf) for a ZMBV video at
+ *  60 fps, 4×1 by default. Returns the raw bytes of the full `hdrl` LIST. */
+export function buildAviHdrl(width = 4, height = 1): Uint8Array {
   const avih = new Uint8Array(56);
   new DataView(avih.buffer).setUint32(0, 25_000, true); // microsec_per_frame
 
@@ -58,8 +58,8 @@ export function buildAviHdrl(): Uint8Array {
 
   const strf = new Uint8Array(40);
   new DataView(strf.buffer).setUint32(0, 40, true);    // biSize
-  new DataView(strf.buffer).setInt32(4, 4, true);       // biWidth = 4
-  new DataView(strf.buffer).setInt32(8, 1, true);       // biHeight = 1
+  new DataView(strf.buffer).setInt32(4, width, true);   // biWidth
+  new DataView(strf.buffer).setInt32(8, height, true);  // biHeight
   new DataView(strf.buffer).setUint16(14, 8, true);     // biBitCount = 8
   strf.set([0x5a, 0x4d, 0x42, 0x56], 16);              // biCompression = "ZMBV"
 
@@ -132,6 +132,59 @@ export function buildAviHdrlBitcount32(): Uint8Array {
     new Uint8Array([...chunk(TAG_STRH, strh), ...chunk(TAG_STRF, strf)]),
   );
   return list(TYPE_HDRL, new Uint8Array([...chunk(TAG_AVIH, avih), ...strlList]));
+}
+
+/** An integer-scaled pal8 capture: `width × height` frames that are a
+ *  `scale`× nearest-neighbour upscale of a `width/scale × height/scale`
+ *  framebuffer.
+ *
+ *  The base varies per pixel (a seven-shade diagonal weave), so every
+ *  `scale`-sized block is uniform while any larger block is not: the content
+ *  detector reads exactly `scale`, which is what a capture of a 2×/3×/4×-zoomed
+ *  DOS screen looks like. The weave is deliberately not a column stripe — the
+ *  solid-frame check samples with a stride that can alias against a striped
+ *  pattern. Frames are uncompressed ZMBV keyframes, each its own GOP.
+ */
+export function buildScaledAvi(
+  width: number,
+  height: number,
+  scale: number,
+  frames = 2,
+): Uint8Array {
+  const palette = new Uint8Array(768);
+  for (let i = 0; i < 7; i++) {
+    palette[i * 3] = i * 36;      // seven distinguishable greys
+    palette[i * 3 + 1] = i * 36;
+    palette[i * 3 + 2] = i * 36;
+  }
+
+  const pixels = new Uint8Array(width * height);
+  for (let y = 0; y < height; y++) {
+    for (let x = 0; x < width; x++) {
+      const bx = Math.floor(x / scale);
+      const by = Math.floor(y / scale);
+      pixels[y * width + x] = (bx + 3 * by) % 7;
+    }
+  }
+
+  // keyframe, v0.1, uncompressed, fmt 4 (8 bpp), 8×8 blocks.
+  const header = new Uint8Array([0x01, 0, 1, 0, 4, 8, 8]);
+  const payload = new Uint8Array(header.length + palette.length + pixels.length);
+  payload.set(header, 0);
+  payload.set(palette, header.length);
+  payload.set(pixels, header.length + palette.length);
+
+  const frameChunk = chunk(TAG_00DC, payload);
+  const moviContent = new Uint8Array(frameChunk.length * frames);
+  for (let i = 0; i < frames; i++) moviContent.set(frameChunk, i * frameChunk.length);
+
+  const hdrl = buildAviHdrl(width, height);
+  const movi = list(TYPE_MOVI, moviContent);
+  const form = new Uint8Array(4 + hdrl.length + movi.length);
+  form.set(TAG_AVI, 0);
+  form.set(hdrl, 4);
+  form.set(movi, 4 + hdrl.length);
+  return chunk(TAG_RIFF, form);
 }
 
 // ── Complete AVI fixture builders ────────────────────────────────────

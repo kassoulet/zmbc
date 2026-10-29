@@ -225,7 +225,19 @@ export interface Av1FrameSource {
   readonly audioSampleRate: number;
   readonly audioChannels: number;
   nextFrame(): Av1Frame | null;
-  free?(): void;}
+  free?(): void;
+  /**
+   * Encode every frame downscaled by an integer factor, so a capture that is
+   * a 2×/3×/4× nearest-neighbour upscale is coded at its true size. Frames
+   * then carry their own `width`/`height`.
+   */
+  setIntegerScale?(scale: number): void;
+  /**
+   * The smallest integer scale any keyframe of the source exposes
+   * (`0` = native), reporting frames scanned through `onFrames`. Consumes the
+   * source: it decodes the whole stream.
+   */
+  scanIntegerScale?(onFrames?: (scanned: number) => void): number;}
 
 
 
@@ -874,6 +886,12 @@ export async function encodeAv1Mkv(options: EncodeAv1Options): Promise<Av1MkvRes
 ;
   let currentMode = `${source.width}x${source.height}`;
   const quantizer = options.quantizer ?? AV1_QUANTIZER;
+  // Largest mode actually coded. A source that put its frames on an integer
+  // scale makes the track *that* size, not the capture size: a 2× capture of
+  // a 320×200 game is a 320×200 rendition, not a 320×200 picture in a
+  // 640×400 frame.
+  let trackWidth = 0;
+  let trackHeight = 0;
 
   const emitWasmPackets = (packets: WasmAv1Packet[]) => {
     for (const packet of packets) {
@@ -1030,6 +1048,10 @@ export async function encodeAv1Mkv(options: EncodeAv1Options): Promise<Av1MkvRes
       const modeChanged = modeKey !== currentMode;
       if (modeChanged) currentMode = modeKey;
       const { width: codedW, height: codedH } = mode.config;
+      if (codedW * codedH > trackWidth * trackHeight) {
+        trackWidth = codedW;
+        trackHeight = codedH;
+      }
 
       // 4:2:0 needs even coded dimensions; 4:4:4 uses the source size.
       const rgba = codedW === frameW && codedH === frameH
@@ -1166,8 +1188,8 @@ export async function encodeAv1Mkv(options: EncodeAv1Options): Promise<Av1MkvRes
 );
   const writer = new MkvWriter({
     video: {
-      width,
-      height,
+      width: trackWidth || width,
+      height: trackHeight || height,
       codecPrivate: buildAv1CodecPrivate(codecInfo, sequenceHeader),
       frameRate: { num: fpsNum, den: fpsDen }
 ,
@@ -1213,8 +1235,8 @@ export async function encodeAv1Mkv(options: EncodeAv1Options): Promise<Av1MkvRes
 
   return {
     bytes,
-    width,
-    height,
+    width: trackWidth || width,
+    height: trackHeight || height,
     durationMs: Math.max(durationUs, 0) / 1000,
     quantizer,
     hasAudio: hasAudio && audioSamples > 0,chroma420: pixelFormat === "I420",
