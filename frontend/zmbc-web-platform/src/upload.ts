@@ -37,7 +37,7 @@ import {
   type GopStatsResult,
   pixelFormatLabel as gopPixelLabel,
 } from "zmbc-web-player-shared/gop-stats";
-import { metaEntriesFromPayload, withMetaChunk } from "zmbc-web-player-shared/meta-stamp";
+import { metaEntriesFromPayload, readMetaPairs, withMetaChunk } from "zmbc-web-player-shared/meta-stamp";
 import { parseMkvHeader } from "zmbc-web-player-shared/mkv-demux";
 import { dbg } from "./debug";
 import { invalidateCatalog } from "./manifest";
@@ -55,6 +55,7 @@ import {
   buildEncodingReport,
   describeMkvHeader,
   encodingReportBlob,
+  stampedCompressionLevel,
   zmbcAudioLabel,
   type ReportGop,
   type ReportSource,
@@ -2575,6 +2576,11 @@ function reportSourceFiles(): ReportSourceFile[] {
 const reportKbps = (bytes: number, durationMs: number | null): number | null =>
   durationMs && durationMs > 0 ? Math.round((bytes * 8) / durationMs) : null;
 
+/** The zlib level `zmbc-encoder-wasm` always applies (`ZLIB_LEVEL` in
+ *  `crates/zmbc-encoder-wasm/src/lib.rs`) — there is no UI control for it,
+ *  but the report must still name the compression the file was given. */
+const WEB_ZLIB_LEVEL = 6;
+
 /**
  * The report for a `.zmbc` upload: what it was made from, how it was
  * compressed, and one entry per GOP from the at-start index.
@@ -2612,6 +2618,18 @@ async function buildZmbcReportBlob(uploaded: Blob, videoName: string): Promise<B
         : Math.round(durationMs);
     const audioCodec = zmbcAudioLabel(header.audio_codec);
     const compression = compressionLabel(header.compression);
+
+    // The level is known two ways: this page just encoded the file (the
+    // settings in `state` — zstd has a slider, zlib is pinned), or the file
+    // records it in its own META chunk. The wasm encoder stamps
+    // `compression` / `compression_level` when it writes a `.zmbc`, so a
+    // web-encoded file uploaded directly still traces the compression used.
+    const selfReported = fromAvi ? [] : await readMetaPairs(uploaded);
+    const videoLevel = fromAvi
+      ? /zstd/i.test(compression)
+        ? state.zstdLevel
+        : WEB_ZLIB_LEVEL
+      : stampedCompressionLevel(selfReported, compression);
 
     const source: ReportSource = fromAvi
       ? {
@@ -2654,7 +2672,7 @@ async function buildZmbcReportBlob(uploaded: Blob, videoName: string): Promise<B
         video: {
           codec: "zmbv",
           compression,
-          compression_level: fromAvi && /zstd/i.test(compression) ? state.zstdLevel : null,
+          compression_level: videoLevel,
           gop_size: fromAvi ? state.gopSize : null,
           quantizer: null,
           keyframe_interval_secs: null,

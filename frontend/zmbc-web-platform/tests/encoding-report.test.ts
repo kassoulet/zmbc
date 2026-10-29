@@ -8,6 +8,7 @@ import {
   buildEncodingReport,
   encodingReportFilename,
   encodingReportJson,
+  stampedCompressionLevel,
   summariseGops,
   type EncodingReportInput,
   type ReportGop,
@@ -134,6 +135,38 @@ describe("summariseGops", () => {
     expect(summariseGops([])).toBeNull();
     const summary = summariseGops([gop({ duration_ms: null, bitrate_kbps: null })]);
     expect(summary?.mean_bitrate_kbps).toBeNull();
+  });
+});
+
+describe("stampedCompressionLevel", () => {
+  it("reads the level the encoder wrote, for the compressor in the header", () => {
+    const pairs = [
+      ["compression", "zstd"],
+      ["compression_level", "19"],
+    ] as const;
+    expect(stampedCompressionLevel(pairs, "Zstd")).toBe(19);
+    expect(stampedCompressionLevel(pairs, "zstd")).toBe(19);
+  });
+
+  it("ignores a stamp written by a different compressor", () => {
+    const pairs = [
+      ["compression", "zstd"],
+      ["compression_level", "19"],
+    ] as const;
+    expect(stampedCompressionLevel(pairs, "Zlib")).toBeNull();
+  });
+
+  it("accepts a level with no compressor stamp", () => {
+    expect(stampedCompressionLevel([["compression_level", "6"]], "Zlib")).toBe(6);
+    expect(stampedCompressionLevel([["compression_level", "0"]], null)).toBe(0);
+  });
+
+  it("is null when absent or not a plain integer", () => {
+    expect(stampedCompressionLevel([], "Zstd")).toBeNull();
+    expect(stampedCompressionLevel([["compression_level", ""]], "Zstd")).toBeNull();
+    expect(stampedCompressionLevel([["compression_level", "high"]], "Zstd")).toBeNull();
+    expect(stampedCompressionLevel([["compression_level", "19 "]], "Zstd")).toBe(19);
+    expect(stampedCompressionLevel([["compression_level", "1e2"]], "Zstd")).toBeNull();
   });
 });
 

@@ -21,6 +21,7 @@ import { parseGopStats } from "./gop-stats";
 import {
   buildMetaChunk,
   metaEntriesFromPayload,
+  readMetaPairs,
   serializeMetaContent,
   withMetaChunk,
 } from "./meta-stamp";
@@ -172,6 +173,48 @@ describe("metaEntriesFromPayload", () => {
       metaEntriesFromPayload({ title: "", group: "Solo", platforms: [] }),
     ).toEqual([["author", "Solo"]]);
     expect(metaEntriesFromPayload({})).toEqual([]);
+  });
+});
+
+describe("readMetaPairs", () => {
+  it("reads the trailing META chunk back, last occurrence winning", async () => {
+    const src = buildZmbc(8, 256);
+    const meta = buildMetaChunk([
+      ["compression", "zstd"],
+      ["compression_level", "19"],
+      ["title", "Old"],
+      ["title", "New"],
+    ]);
+    const file = new Uint8Array(src.length + meta.length);
+    file.set(src, 0);
+    file.set(meta, src.length);
+
+    expect(await readMetaPairs(blobOf(file))).toEqual([
+      ["compression", "zstd"],
+      ["compression_level", "19"],
+      ["title", "Old"],
+      ["title", "New"],
+    ]);
+  });
+
+  it("returns [] when the file carries no META chunk", async () => {
+    expect(await readMetaPairs(blobOf(buildZmbc(4, 128)))).toEqual([]);
+  });
+
+  it("returns [] rather than throwing on input it cannot parse", async () => {
+    expect(await readMetaPairs(blobOf(new TextEncoder().encode("not a .zmbc")))).toEqual([]);
+    expect(await readMetaPairs(blobOf(new Uint8Array(0)))).toEqual([]);
+  });
+
+  it("reads back exactly what withMetaChunk wrote", async () => {
+    const stamped = await withMetaChunk(blobOf(buildZmbc(8, 256)), [
+      ["title", "Demo"],
+      ["compression_level", "19"],
+    ]);
+    expect(await readMetaPairs(stamped)).toEqual([
+      ["title", "Demo"],
+      ["compression_level", "19"],
+    ]);
   });
 });
 

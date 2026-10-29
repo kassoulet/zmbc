@@ -20,6 +20,8 @@ import { describe, it, expect, vi, beforeAll } from "vitest";
 import { readFileSync } from "fs";
 import { fileURLToPath } from "url";
 
+import { readMetaPairs } from "zmbc-web-player-shared/meta-stamp";
+
 import {
   buildMinimalAvi,
   buildMultiFrameAvi,
@@ -244,6 +246,31 @@ describe("zmbc-encoder-wasm wasm API", () => {
       height: 1,
       frameCount: 1,
       compression: 1, // Zstd
+    });
+  });
+
+  it("encode_avi stamps the compression it applied into the META chunk", async () => {
+    const { default: init, encode_avi } = await import("zmbc-encoder-wasm");
+    await init(wasmModule);
+
+    const metaOf = async (zmbc: Uint8Array): Promise<Record<string, string>> =>
+      Object.fromEntries(await readMetaPairs(new Blob([zmbc as BlobPart])));
+
+    // The level the caller asked for, not the default.
+    expect(await metaOf(encode_avi(aviBytes, 1, 17, 1))).toMatchObject({
+      compression: "zstd",
+      compression_level: "17",
+    });
+    // 0 is the encoder's "default" — report the level it actually applied.
+    expect(await metaOf(encode_avi(aviBytes, 1, 0, 1))).toMatchObject({
+      compression: "zstd",
+      compression_level: "19",
+    });
+    // Zlib has no UI control: the wasm encoder pins it to 6, and the file
+    // must say so instead of leaving the report guessing.
+    expect(await metaOf(encode_avi(aviBytes, 0, 0, 1))).toMatchObject({
+      compression: "zlib",
+      compression_level: "6",
     });
   });
 

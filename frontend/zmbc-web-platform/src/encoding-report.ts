@@ -275,6 +275,40 @@ export function zmbcAudioLabel(codec: number): string | null {
   return label.startsWith("Unknown") ? null : label;
 }
 
+/**
+ * The compression level a `.zmbc` records about itself in its META chunk.
+ *
+ * The web encoder stamps `compression` / `compression_level` when it writes
+ * the file, so a `.zmbc` uploaded directly can still say which level produced
+ * it — the portal did not encode that file and has no settings to report
+ * otherwise.
+ *
+ * `compressor` is the label read from the header (`"Zstd"` / `"Zlib"`); a
+ * stamp written by a different compressor is ignored rather than reported
+ * against the header's, so a stale key cannot invent a level.
+ */
+export function stampedCompressionLevel(
+  pairs: readonly (readonly [string, string])[],
+  compressor: string | null,
+): number | null {
+  const meta = new Map(pairs);
+  const recorded = meta.get("compression_level");
+  if (recorded === undefined) return null;
+
+  const level = Number.parseInt(recorded, 10);
+  if (!Number.isFinite(level) || String(level) !== recorded.trim()) return null;
+
+  const recordedCompressor = meta.get("compression");
+  if (
+    recordedCompressor !== undefined &&
+    compressor !== null &&
+    recordedCompressor.trim().toLowerCase() !== compressor.trim().toLowerCase()
+  ) {
+    return null;
+  }
+  return level;
+}
+
 // ── Matroska analysis ───────────────────────────────────────────────────
 
 /**

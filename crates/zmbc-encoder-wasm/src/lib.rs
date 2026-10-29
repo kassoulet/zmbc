@@ -16,6 +16,15 @@ use zmbc_core::AudioCodec as CoreAudioCodec;
 
 use wasm_bindgen::prelude::*;
 
+/// Zlib level the web encoder always uses (there is no UI control for it).
+/// Stamped into the META chunk as provenance — see [`encode_avi_impl`].
+const ZLIB_LEVEL: i32 = 6;
+/// Zstd level used when the caller passes `0` ("encoder default"), matching
+/// `zmbc_core`'s mapping in `ZmbzEncoder::compress`.
+const ZSTD_DEFAULT_LEVEL: i32 = 19;
+/// Highest FLAC effort `flacenc` accepts; larger values are clamped.
+const FLAC_MAX_LEVEL: u8 = 8;
+
 /// Audio codec for the AVI → .zmbc transcode, exposed to JavaScript.
 #[wasm_bindgen]
 pub struct AudioCodecType;
@@ -623,7 +632,7 @@ fn encode_avi_impl(
     };
 
     // Parse metadata JSON into key-value pairs.
-    let metadata = match metadata_json {
+    let mut metadata = match metadata_json {
         Some(ref json) if !json.is_empty() => parse_metadata_from_json(json)?,
         _ => Vec::new(),
     };
@@ -637,13 +646,38 @@ fn encode_avi_impl(
         gop_size.min(255)
     };
     let audio_codec = audio_codec_from_mode(audio_codec)?;
+
+    // Stamp the compression settings this encode actually applies into the
+    // META chunk, so the `.zmbc` carries its own encoding provenance. The
+    // upload portal reads `compression_level` back for a directly uploaded
+    // file (its report cannot otherwise know which level produced it); the
+    // level is resolved here because this is where `zstd_level == 0` means
+    // the project default and zlib is pinned to [`ZLIB_LEVEL`].
+    let (compression_name, compression_level) = match compression {
+        zmbc_core::CompressionType::Zstd => (
+            "zstd",
+            if zstd_level == 0 {
+                ZSTD_DEFAULT_LEVEL
+            } else {
+                zstd_level
+            },
+        ),
+        zmbc_core::CompressionType::Zlib => ("zlib", ZLIB_LEVEL),
+    };
+    metadata.retain(|(key, _)| key != "compression" && key != "compression_level");
+    metadata.push(("compression".to_string(), compression_name.to_string()));
+    metadata.push((
+        "compression_level".to_string(),
+        compression_level.to_string(),
+    ));
+
     let options = encoder::EncodeOptions {
         compression,
         zstd_level,
-        zlib_level: 6,
+        zlib_level: ZLIB_LEVEL,
         gop_size,
         audio_codec,
-        flac_level: flac_level.min(8),
+        flac_level: flac_level.min(FLAC_MAX_LEVEL),
         metadata,
     };
 

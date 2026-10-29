@@ -175,6 +175,17 @@ written by an older release may need to be re-encoded.
 
 ### Fixed
 
+- **A browser-encoded `.zmbc` records the compression level that produced
+  it.** The encoding report's `compression_level` was `null` whenever the
+  portal had not performed the encode itself: a `.zmbc` uploaded directly has
+  no form settings to report from, and the page's own Zlib transcodes had no
+  level to name because the wasm encoder pins zlib at 6. The web encoder now
+  stamps `compression` / `compression_level` into the META chunk it writes, and
+  the portal reads that stamp back for a passthrough upload (ignoring it when
+  it names a different compressor than the header's); its own transcodes
+  report the Zstd level from the form and 6 for Zlib. The keys are listed in
+  `docs/FORMAT.md`.
+
 - **A display slower than the video is no longer reported as a pacing fault.**
   A 70 fps capture on a 60 Hz screen has to drop about one frame in seven;
   those drops used to show up as "late" ticks and resyncs even with zero
