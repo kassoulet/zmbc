@@ -172,6 +172,33 @@ Both import `app` from the service directory, so run them from there. Using the
 shared venv instead of `python3` works the same way:
 `../.venv/bin/python test_pouet.py`.
 
+### Kept source captures and re-encode provenance
+
+When the upload page keeps the source `<stem>.avi` for a transcoded video, the
+browser stages it beside the rendition as one object per part: `<stem>-source.avi`
+for a single capture, `<stem>-source-<n>.avi` for a joined upload (`n` is
+1-based). The on-page log emits a line of the form
+`Retained source staged: lowres-stream/u/<user>/<stem>-source<n>.avi` so it is
+findable in the same run, and `upload-complete` copies those staged grants to
+their final keys (`sourceAviKey`/`sourceSuffix` in `worker-ts/src/utils.ts`),
+deletes the staging copies, and returns the same paths in the upload response.
+
+The source lands in the same bucket and prefix as the video it was kept for, so
+its URL is the video's URL with `-source.avi` / `-source-<n>.avi` replacing the
+`.avi` name component (`lowres-stream/u/<user>/<stem>-source.avi`). It is
+stored with content type `video/x-msvideo` and is a sidecar — nothing serves it
+to a reader, and it is retrievable only by key (or deleted with the video in the
+admin replace/delete paths).
+
+A later re-encode step can find the right source by stem from the catalog row's
+`object_key` and the `-source…avi` suffix convention, or by listing the
+`listRetainedSources` prefix. What was encoded from it is recorded in the
+same object's sibling `<stem>.report.json`, which carries a `source` block
+(`ReportSourceFile[]` with per-file name + size, and the source's overall
+`bitrate_kbps`, duration and dimensions) so a re-encode worker can read the
+provenance off the sidecar rather than re-probing the original AVI. The file
+the `.zmbc` was encoded from is `report.source.files[0].name`.
+
 ## Fixtures
 
 | Location | What | Committed? |

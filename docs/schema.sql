@@ -50,7 +50,8 @@ CREATE TABLE IF NOT EXISTS catalog (
     media_type       TEXT NOT NULL DEFAULT 'zmbc',  -- container/media kind: 'zmbc' (default), 'av1_mkv' (AV1 + Opus Matroska rendition; catalogued once it carries a thumbgrid)
     width            INTEGER,  -- video pixel width (migration 0011); NULL when unknown
     height           INTEGER,  -- video pixel height (migration 0011); NULL when unknown
-    duration_ms      INTEGER   -- video duration in milliseconds (migration 0011); NULL when unknown
+    duration_ms      INTEGER,  -- video duration in milliseconds (migration 0011); NULL when unknown
+    reencoding       TEXT      -- operator re-encode state (migration 0014); NULL when none; not in catalog_public
 );
 
 -- No index on media_type: it is a low-cardinality filter the public view
