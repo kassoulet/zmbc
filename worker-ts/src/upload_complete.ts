@@ -24,7 +24,7 @@
 //   `rank_status` / `uploader` / arbitrary `thumbnail`; visibility is an
 //   enum; catalog + meta are written in one `db.batch`.
 
-import { Env, jsonResponse, nowSecs, durationMS, MAX_UPLOAD_BYTES, MAX_THUMBGRID_BYTES, MAX_POSTER_BYTES, MAX_REPORT_BYTES, posterKey, reportKey, stagingKey as _stagingKey, generateShortId } from './utils';
+import { Env, jsonResponse, nowSecs, durationMS, MAX_UPLOAD_BYTES, MAX_THUMBGRID_BYTES, MAX_POSTER_BYTES, MAX_REPORT_BYTES, SOURCE_AVI_CONTENT_TYPE, posterKey, reportKey, sourceSuffix, stagingKey as _stagingKey, generateShortId } from './utils';
 
 const stagingKey = _stagingKey;
 
@@ -32,7 +32,7 @@ export { stagingKey } from './utils';
 import { authenticate, verifyCSRF } from './auth';
 import { metadataError, readJsonObject } from './metadata';
 import { MKV_SCAN_BYTES, checkAv1Matroska } from './matroska';
-import { copyObject, objectStore, trashKey, moveToTrash } from './s3';
+import { copyObject, objectStore, trashKey, moveToTrash, listRetainedSources } from './s3';
 import { SIDECARS } from './report';
 import { audit } from './audit';
 
@@ -443,7 +443,15 @@ async function retireObjects(env: Env, replacement: Replacement, newKey: string)
   const bucket = objectStore(env);
   const prefix = env.R2_PREFIX || 'lowres-stream/';
   const stem = replacement.oldKey.replace(/\.(zmbc|mkv)$/, '');
-  for (const key of [replacement.oldKey, ...SIDECARS.map((s) => stem + s)]) {
+  // A retained source leaves with the rendition it was kept for; a listing
+  // finds however many parts that upload stored.
+  let sources: string[] = [];
+  try {
+    sources = await listRetainedSources(bucket, stem);
+  } catch (e) {
+    console.error('[upload-complete] could not list the replaced sources', replacement.oldKey, e);
+  }
+  for (const key of [replacement.oldKey, ...SIDECARS.map((s) => stem + s), ...sources]) {
     try {
       await moveToTrash(bucket, key, trashKey(key, prefix));
     } catch (e) {
@@ -479,6 +487,45 @@ async function publishEncodingReport(
   } catch (e) {
     console.error('[upload-complete] encoding report publish failed:', e);
   }
+}
+
+/**
+ * Publish the source capture(s) the uploader chose to keep beside the video:
+ * `<stem>-source.avi`, or one object per part for a joined upload.
+ *
+ * The staging prefix is listed instead of a part count being taken from the
+ * request, so a partially-uploaded source publishes exactly what arrived and
+ * nothing is guessed; the keys are checked against the source pattern, so a
+ * listing can never pick up an object that is not a retained capture.
+ * Staged copies are deleted once copied (the sweep would get them eventually,
+ * but a kept source can be large).
+ *
+ * Best-effort, like the other sidecars: the rendition is catalogued either
+ * way, and a missing source only means re-encoding needs the original file
+ * again. Returns the published keys.
+ */
+async function publishRetainedSources(
+  bucket: ReturnType<typeof objectStore>,
+  stem: string,
+  prefix: string
+): Promise<string[]> {
+  const stagedStem = stagingKey(stem, prefix);
+  const published: string[] = [];
+  try {
+    for (const stagedKey of await listRetainedSources(bucket, stagedStem)) {
+      const suffix = sourceSuffix(stagedKey, stagedStem);
+      if (!suffix) continue;
+      const final = stem + suffix;
+      await copyObject(bucket, stagedKey, final, {
+        httpMetadata: { contentType: SOURCE_AVI_CONTENT_TYPE, cacheControl: MEDIA_CACHE_CONTROL },
+      });
+      await bucket.delete(stagedKey);
+      published.push(final);
+    }
+  } catch (e) {
+    console.error('[upload-complete] retained source publish failed:', e);
+  }
+  return published;
 }
 
 /**
@@ -587,6 +634,8 @@ async function completeAv1Upload(
     });
   }
   await publishEncodingReport(bucket, stagedReport, finalReport);
+  // The capture the rendition was encoded from, when the uploader kept it.
+  const sources = await publishRetainedSources(bucket, key.replace(/\.mkv$/, ''), prefix);
 
   const visibility =
     body.visibility && VISIBILITIES.has(body.visibility)
@@ -653,6 +702,7 @@ async function completeAv1Upload(
       media_type: 'av1_mkv',
       size: object.size,
       gop_count: gopCount,
+      ...(sources.length ? { sources } : {}),
       ...(replacement ? { replaced: replacement.oldKey } : {}),
     },
   });
@@ -854,6 +904,8 @@ export async function uploadComplete(req: Request, env: Env): Promise<Response> 
     });
   }
   await publishEncodingReport(bucket, stagedReport, finalReport);
+  // The capture the `.zmbc` was encoded from, when the uploader kept it.
+  const sources = await publishRetainedSources(bucket, body.key.replace(/\.zmbc$/, ''), prefix);
 
   const now = nowSecs();
   const frameCount = parsed.frame_count;
@@ -926,6 +978,7 @@ export async function uploadComplete(req: Request, env: Env): Promise<Response> 
       size: object.size,
       frame_count: frameCount,
       gop_count: parsed.gop_count,
+      ...(sources.length ? { sources } : {}),
       ...(replacement ? { replaced: replacement.oldKey } : {}),
     },
   });

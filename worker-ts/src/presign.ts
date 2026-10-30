@@ -21,12 +21,14 @@
 // The policy allows exactly one content-type per video extension
 // (`VIDEO_KINDS`: application/octet-stream for `.zmbc`, video/x-matroska for
 // an AV1 `.mkv`); thumbgrids and card posters (`kind: 'poster'`) are
-// requested with their own presign call (image/avif), and the client-written
-// encoding report (`kind: 'report'`) as application/json. Every sidecar is
+// requested with their own presign call (image/avif), the client-written
+// encoding report (`kind: 'report'`) as application/json, and the retained
+// source capture (`kind: 'source'`) as video/x-msvideo. Every sidecar is
 // tied to a pending video grant: the caller names the video key and must own
-// an unexpired grant for it.
+// an unexpired grant for it, and the sidecar key is derived from that video
+// key — never from anything else the client sent.
 
-import { Env, jsonResponse, sanitizeStem, randomHex, stagingKey, MAX_THUMBGRID_BYTES, MAX_POSTER_BYTES, MAX_REPORT_BYTES, posterKey, reportKey, checkUploadRateLimit, PRESIGN_TTL_SECS, COMPLETE_WINDOW_SECS, MAX_UPLOAD_BYTES, MIN_FILE_SIZE, VIDEO_KINDS, videoExtension } from './utils';
+import { Env, jsonResponse, sanitizeStem, randomHex, stagingKey, MAX_THUMBGRID_BYTES, MAX_POSTER_BYTES, MAX_REPORT_BYTES, MAX_SOURCE_AVI_BYTES, MAX_SOURCE_PARTS, MAX_UPLOAD_BYTES, MIN_FILE_SIZE, SOURCE_AVI_CONTENT_TYPE, VIDEO_KINDS, posterKey, reportKey, sourceAviKey, videoExtension, checkUploadRateLimit, PRESIGN_TTL_SECS, COMPLETE_WINDOW_SECS } from './utils';
 import { authenticate, verifyCSRF } from './auth';
 import { amzDates, authorizationHeader, hexEncode, hmacSHA256, sha256Hex, signingKey } from './sigv4';
 
@@ -36,9 +38,14 @@ interface PresignRequest {
   fileSize?: number;
   content_type?: string;
   contentType?: string;
-  /** Sidecar kind: 'thumbgrid' (default for image/avif), 'poster', or
-   *  'report' (application/json). */
+  /** Sidecar kind: 'thumbgrid' (default for image/avif), 'poster', 'report'
+   *  (application/json), or 'source' (the retained `.avi` capture). */
   kind?: string;
+  /** A retained source's 1-based part number and the upload's part count
+   *  (a joined capture keeps one `.avi` per part). Only meaningful with
+   *  `kind: 'source'`. */
+  part?: number;
+  parts?: number;
 }
 
 interface PresignResponse {
@@ -52,10 +59,10 @@ interface PresignResponse {
 }
 
 /** Video kinds (`VIDEO_KINDS` in utils, so the extension cannot be granted
- *  a mismatched content type) plus the sidecar types: AVIF images and the
- *  JSON encoding report. */
+ *  a mismatched content type) plus the sidecar types: AVIF images, the JSON
+ *  encoding report and the retained source capture. */
 const ALLOWED_EXACT_CONTENT_TYPES = [
-  ...new Set([...Object.values(VIDEO_KINDS), 'image/avif', 'application/json']),
+  ...new Set([...Object.values(VIDEO_KINDS), 'image/avif', 'application/json', SOURCE_AVI_CONTENT_TYPE]),
 ];
 
 
@@ -174,10 +181,12 @@ export async function presignUpload(req: Request, env: Env): Promise<Response> {
   const fileSize = Number(body.file_size ?? body.fileSize);
   const contentType = String(body.content_type ?? body.contentType ?? '');
 
-  if (!Number.isInteger(fileSize) || fileSize < MIN_FILE_SIZE || fileSize > MAX_UPLOAD_BYTES) {
-    return badRequest(`file size out of range (max ${MAX_UPLOAD_BYTES / 1024 / 1024} MiB)`, {
+  // The upper bound is per kind (a rendition is capped at 1 GiB, a retained
+  // source at the 2 GiB the upload page will transcode), so only the floor is
+  // checked here; each branch below enforces its own cap.
+  if (!Number.isInteger(fileSize) || fileSize < MIN_FILE_SIZE) {
+    return badRequest(`file size out of range (min ${MIN_FILE_SIZE} bytes)`, {
       min: MIN_FILE_SIZE,
-      max: MAX_UPLOAD_BYTES,
     });
   }
 
@@ -186,8 +195,11 @@ export async function presignUpload(req: Request, env: Env): Promise<Response> {
   }
 
   // Sidecars ride beside a video that is already pending (the grid, the card
-  // poster, the encoding report).
-  const isSidecar = contentType === 'image/avif' || contentType === 'application/json';
+  // poster, the encoding report, the retained source capture).
+  const isSidecar =
+    contentType === 'image/avif' ||
+    contentType === 'application/json' ||
+    contentType === SOURCE_AVI_CONTENT_TYPE;
 
   // ── 5. Build the object key: per-user namespace ────────────────────
   const prefix = env.R2_PREFIX || 'lowres-stream/';
@@ -218,11 +230,38 @@ export async function presignUpload(req: Request, env: Env): Promise<Response> {
       if (body.kind !== undefined && body.kind !== 'report') {
         return badRequest('image sidecars cannot be sent as application/json');
       }
-      if (fileSize > MAX_REPORT_BYTES) {
-        return badRequest('report too large', { max: MAX_REPORT_BYTES });
-      }
-      return jsonResponse(200, await grant(env, bucket, reportKey(videoKey), userId, contentType, fileSize));
+    if (fileSize > MAX_REPORT_BYTES) {
+      return badRequest('report too large', { max: MAX_REPORT_BYTES });
     }
+    return jsonResponse(200, await grant(env, bucket, reportKey(videoKey), userId, contentType, fileSize));
+  }
+  if (contentType === SOURCE_AVI_CONTENT_TYPE) {
+    // The capture the video was encoded from, kept so it can be re-encoded
+    // later. It is larger than the rendition by construction, so it is capped
+    // separately — and it may never be signed without saying it is a source.
+    if (body.kind !== 'source') {
+      return badRequest('source captures must be sent with kind=source');
+    }
+    if (fileSize > MAX_SOURCE_AVI_BYTES) {
+      return badRequest('source capture too large', { max: MAX_SOURCE_AVI_BYTES });
+    }
+    const part = body.part === undefined ? 1 : Number(body.part);
+    const parts = body.parts === undefined ? 1 : Number(body.parts);
+    if (
+      !Number.isInteger(part) ||
+      !Number.isInteger(parts) ||
+      part < 1 ||
+      parts < 1 ||
+      part > parts ||
+      parts > MAX_SOURCE_PARTS
+    ) {
+      return badRequest('invalid source part', { max_parts: MAX_SOURCE_PARTS });
+    }
+    return jsonResponse(
+      200,
+      await grant(env, bucket, sourceAviKey(videoKey, part, parts), userId, contentType, fileSize)
+    );
+  }
     if (body.kind === 'poster') {
       if (fileSize > MAX_POSTER_BYTES) {
         return badRequest('poster too large', { max: MAX_POSTER_BYTES });
@@ -239,6 +278,13 @@ export async function presignUpload(req: Request, env: Env): Promise<Response> {
   // `.zmbc` (lossless) or `.mkv` (an AV1 + Opus rendition of a capture too
   // large for it). The extension decides the exact content type the PUT is
   // signed for — the client cannot upload one under the other's name.
+  if (fileSize > MAX_UPLOAD_BYTES) {
+    return badRequest(`file size out of range (max ${MAX_UPLOAD_BYTES / 1024 / 1024} MiB)`, {
+      min: MIN_FILE_SIZE,
+      max: MAX_UPLOAD_BYTES,
+    });
+  }
+
   const requested = String(body.filename || '');
   const extension = videoExtension(requested);
   if (contentType !== VIDEO_KINDS[extension]) {

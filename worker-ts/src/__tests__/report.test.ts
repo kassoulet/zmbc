@@ -97,6 +97,19 @@ describe('buildReport', () => {
     expect(r.orphan_count).toBe(0);
   });
 
+  it('counts retained source captures as registered, not orphans', async () => {
+    const { env } = reportEnv([
+      { key: VIDEO, size: 10 },
+      // One capture kept for the video, and one part of a joined upload.
+      { key: `${P}u/ua1/abc123-demo-source.avi`, size: 40 },
+      { key: `${P}u/ua1/abc123-demo-source-2.avi`, size: 30 },
+      // Same suffix, no video of that stem: that one is an orphan.
+      { key: `${P}u/ua1/zzzzzz-other-source.avi`, size: 20 },
+    ]);
+    const r = await buildReport(env, 5000);
+    expect(r.orphans).toEqual([{ key: `${P}u/ua1/zzzzzz-other-source.avi`, size: 20 }]);
+  });
+
   it('finds orphans across pages, missing objects and what changed since the last run', async () => {
     const pages = [
       { objects: [{ key: VIDEO, size: 10 }, { key: `${P}u/ua1/dead00-lost.zmbc`, size: 7 }], truncated: true, cursor: 'c1' },

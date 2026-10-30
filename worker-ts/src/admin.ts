@@ -14,6 +14,7 @@ import { Env, jsonResponse } from './utils';
 import { verifyCSRF } from './auth';
 import { requireAdmin } from './admin_auth';
 import { SIDECARS } from './report';
+import { listRetainedSources } from './s3';
 import { readJsonObject } from './metadata';
 import { copyObject, objectStore, trashKey, moveToTrash } from './s3';
 import { audit } from './audit';
@@ -237,7 +238,13 @@ export async function deleteVideo(req: Request, env: Env, params: Record<string,
 
   // A video and its sidecars share a stem, for both `.zmbc` and `.mkv`.
   const stem = key.replace(/\.(zmbc|mkv)$/, '');
-  const objects = [key, ...SIDECARS.map((s) => stem + s)];
+  // A retained source capture leaves with the video it was kept for — one
+  // object for a single AVI, one per part for a joined upload.
+  const retained = await listRetainedSources(bucket, stem).catch((e) => {
+    console.error('could not list retained sources', key, e);
+    return [] as string[];
+  });
+  const objects = [key, ...SIDECARS.map((s) => stem + s), ...retained];
 
   // Move first: if the bucket write fails the video is still catalogued and
   // the delete can be retried. A missing object is already gone — not a

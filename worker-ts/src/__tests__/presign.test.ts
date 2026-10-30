@@ -18,7 +18,7 @@
 
 import { describe, it, expect, beforeEach, vi } from 'vitest';
 import { presignUpload } from '../presign';
-import { MAX_UPLOAD_BYTES, PRESIGN_TTL_SECS, COMPLETE_WINDOW_SECS, UPLOAD_HOURLY_LIMIT, UPLOAD_DAILY_LIMIT, stagingKey, sanitizeStem } from '../utils';
+import { MAX_UPLOAD_BYTES, MAX_SOURCE_AVI_BYTES, MAX_SOURCE_PARTS, SOURCE_AVI_CONTENT_TYPE, PRESIGN_TTL_SECS, COMPLETE_WINDOW_SECS, UPLOAD_HOURLY_LIMIT, UPLOAD_DAILY_LIMIT, stagingKey, sanitizeStem } from '../utils';
 import { generateJWT } from '../auth';
 import {
   D1Route,
@@ -716,6 +716,101 @@ describe('presign thumbgrid targeting', () => {
       kind: 'report',
     });
     expect(res.status).toBe(403);
+  });
+});
+
+// ── Retained source captures (`<stem>-source.avi`) ─────────────────────────
+//
+// The capture a video was encoded from is stored beside it so the encoding can
+// be redone later. It is a sidecar — it belongs to a video the caller owns and
+// is pending — but it is the one sidecar that may be larger than the video
+// itself, so its cap is its own.
+
+describe('presign retained sources', () => {
+  const granted = (): D1Route => ({
+    match: SQL.pendingGrantForThumbgrid,
+    rows: [{ '1': 1 }],
+  });
+
+  const source = (filename: string, extra: Record<string, unknown> = {}) => ({
+    filename,
+    file_size: 8192,
+    content_type: SOURCE_AVI_CONTENT_TYPE,
+    kind: 'source',
+    ...extra,
+  });
+
+  it('issues a source key beside the video the caller owns', async () => {
+    const videoKey = keyFor(USER_A);
+    const { env } = setup({ routes: [granted()] });
+    const { res, json } = await post(env, source(videoKey));
+    expect(res.status).toBe(200);
+    expect(json.key).toBe(`${videoKey.slice(0, -'.zmbc'.length)}-source.avi`);
+  });
+
+  it('accepts a capture larger than the 1 GiB rendition cap', async () => {
+    // A 2 GiB capture may produce a 700 MB rendition, so the source cannot be
+    // held to the rendition's cap — but it is held to its own.
+    const videoKey = keyFor(USER_A);
+    const { env } = setup({ routes: [granted()] });
+    const ok = await post(env, source(videoKey, { file_size: MAX_UPLOAD_BYTES + 1 }));
+    expect(ok.res.status).toBe(200);
+
+    const tooBig = await post(env, source(videoKey, { file_size: MAX_SOURCE_AVI_BYTES + 1 }));
+    expect(tooBig.res.status).toBe(400);
+    expect(tooBig.json.error).toBe('source capture too large');
+    expect(tooBig.json.max).toBe(MAX_SOURCE_AVI_BYTES);
+  });
+
+  it('numbers the parts of a joined upload', async () => {
+    const videoKey = keyFor(USER_A);
+    const { env } = setup({ routes: [granted(), granted(), granted()] });
+    const stem = videoKey.slice(0, -'.zmbc'.length);
+    const keys: string[] = [];
+    for (const part of [1, 2, 3]) {
+      const { res, json } = await post(env, source(videoKey, { part, parts: 3 }));
+      expect(res.status).toBe(200);
+      keys.push(json.key as string);
+    }
+    expect(keys).toEqual([`${stem}-source-1.avi`, `${stem}-source-2.avi`, `${stem}-source-3.avi`]);
+  });
+
+  it('refuses a source that does not say it is one', async () => {
+    const { env } = setup({ routes: [granted()] });
+    // A bare `video/x-msvideo` upload is not a sidecar the caller may place.
+    const { res, json } = await post(env, {
+      filename: keyFor(USER_A),
+      file_size: 8192,
+      content_type: SOURCE_AVI_CONTENT_TYPE,
+    });
+    expect(res.status).toBe(400);
+    expect(json.error).toBe('source captures must be sent with kind=source');
+  });
+
+  it('refuses a part that cannot exist', async () => {
+    const { env } = setup({ routes: [granted()] });
+    for (const bad of [
+      { part: 0, parts: 2 },
+      { part: 3, parts: 2 },
+      { part: 1.5, parts: 2 },
+      { part: 1, parts: 0 },
+      { part: 1, parts: MAX_SOURCE_PARTS + 1 },
+    ]) {
+      const { res, json } = await post(env, source(keyFor(USER_A), bad));
+      expect(res.status, JSON.stringify(bad)).toBe(400);
+      expect(json.error).toBe('invalid source part');
+    }
+  });
+
+  it('rides on the video that is still pending, and nobody else\'s', async () => {
+    const noGrant = await post(
+      setup({ routes: [{ match: SQL.pendingGrantForThumbgrid, rows: [] }] }).env,
+      source(keyFor(USER_A))
+    );
+    expect(noGrant.res.status).toBe(403);
+
+    const foreign = await post(setup({ routes: [granted()] }).env, source(keyFor(USER_B)));
+    expect(foreign.res.status).toBe(400);
   });
 });
 

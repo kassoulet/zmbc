@@ -15,7 +15,7 @@
 // its own bytes with a presigned URL (`presign.ts`) — so no request here
 // needs a length-carrying stream (RustFS answers a chunked PUT `411`).
 
-import { Env } from './utils';
+import { Env, sourceSuffix } from './utils';
 import {
   amzDates,
   authorizationHeader,
@@ -63,6 +63,28 @@ export async function moveToTrash(
   });
   await bucket.delete(key);
   return true;
+}
+
+/**
+ * Keys of a video's retained source captures: `<stem>-source.avi`, or one
+ * object per part (`-source-1.avi` …) for an upload joined from several
+ * AVIs. Empty when the uploader kept none.
+ *
+ * A prefix listing rather than a fixed list: the number of parts is the
+ * upload's, not something a delete or a replacement can know. Works on a
+ * final stem and on its staging twin.
+ */
+export async function listRetainedSources(bucket: ObjectStore, stem: string): Promise<string[]> {
+  const keys: string[] = [];
+  let cursor: string | undefined;
+  do {
+    const page = await bucket.list({ prefix: `${stem}-source`, cursor });
+    for (const object of page.objects) {
+      if (sourceSuffix(object.key, stem)) keys.push(object.key);
+    }
+    cursor = page.truncated ? page.cursor : undefined;
+  } while (cursor);
+  return keys;
 }
 
 /** The S3 endpoint local development stores objects in, or null anywhere else

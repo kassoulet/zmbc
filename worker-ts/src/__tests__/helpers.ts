@@ -503,6 +503,28 @@ export class FakeR2 {
   async delete(key: string): Promise<void> {
     this.objects.delete(key);
   }
+
+  /** Prefix listing, like R2's `list()`: ascending keys, page-limited, with an
+   *  opaque cursor for the next page. */
+  async list(
+    opts: { prefix?: string; cursor?: string; limit?: number } = {}
+  ): Promise<{ objects: { key: string; size: number; etag: string }[]; truncated: boolean; cursor?: string }> {
+    const all = [...this.objects.keys()]
+      .filter((k) => !opts.prefix || k.startsWith(opts.prefix))
+      .sort();
+    const start = opts.cursor ? Number(opts.cursor) : 0;
+    const limit = opts.limit ?? 1000;
+    const page = all.slice(start, start + limit);
+    const next = start + page.length;
+    return {
+      objects: page.map((key) => {
+        const stored = this.objects.get(key)!;
+        return { key, size: stored.body.byteLength, etag: stored.etag ?? 'etag-1' };
+      }),
+      truncated: next < all.length,
+      cursor: next < all.length ? String(next) : undefined,
+    };
+  }
 }
 
 // ── Env ────────────────────────────────────────────────────────────────────

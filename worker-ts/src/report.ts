@@ -21,7 +21,7 @@
 // digest change, or — weekly, on Mondays — a non-empty sweep. No binding,
 // no mail; the stored report still updates.
 
-import { Env, jsonResponse, stagingKey, PRESIGN_TTL_SECS, COMPLETE_WINDOW_SECS } from './utils';
+import { Env, jsonResponse, stagingKey, sourceSuffix, PRESIGN_TTL_SECS, COMPLETE_WINDOW_SECS } from './utils';
 import { requireAdmin } from './admin_auth';
 import { verifyCSRF } from './auth';
 import { objectStore } from './s3';
@@ -183,7 +183,18 @@ export async function buildReport(env: Env, nowSecs: number): Promise<Report> {
   // Moderation deletes move objects to `trash/`, which is deliberately not
   // catalogued: don't page the operator about every recoverable deletion.
   const trash = `${prefix}trash/`;
-  const orphans = objects.filter((o) => !registered.has(o.key) && !o.key.startsWith(trash));
+  // A retained source capture (`<stem>-source.avi`, one object per joined
+  // part) belongs to the video it sits beside. The catalog cannot enumerate
+  // them — the part count is the upload's — so they are matched against the
+  // catalogued stems instead of being spelled out key by key.
+  const stems = new Set(rows.map((r) => r.object_key.replace(/\.(zmbc|mkv)$/, '')));
+  const isRetainedSource = (key: string): boolean => {
+    const stem = key.slice(0, key.lastIndexOf('-source'));
+    return stem.length > 0 && stems.has(stem) && sourceSuffix(key, stem) !== null;
+  };
+  const orphans = objects.filter(
+    (o) => !registered.has(o.key) && !o.key.startsWith(trash) && !isRetainedSource(o.key)
+  );
   const missing = rows.filter((r) => r.status !== 'removed' && !present.has(r.object_key)).map((r) => r.object_key);
   // Digest lists are bounded by the register/upload limits; the sweep lists
   // are not (anyone can plant objects through a grant), so cap and clip them.

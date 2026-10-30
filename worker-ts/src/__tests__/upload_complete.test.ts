@@ -21,7 +21,7 @@
 
 import { describe, it, expect, beforeEach } from 'vitest';
 import { uploadComplete, makeMediaId, MEDIA_CACHE_CONTROL } from '../upload_complete';
-import { MAX_UPLOAD_BYTES, stagingKey } from '../utils';
+import { MAX_UPLOAD_BYTES, SOURCE_AVI_CONTENT_TYPE, stagingKey } from '../utils';
 import { generateJWT } from '../auth';
 import {
   D1Route,
@@ -533,6 +533,17 @@ describe('AV1 rendition', () => {
     expect(d1.executed.find((s) => SQL.pendingConsume.test(s.sql))?.params).toEqual([key]);
   });
 
+  it('keeps the source capture beside the rendition it was encoded into', async () => {
+    const source = key.replace(/\.mkv$/, '-source.avi');
+    const { env, bucket } = setup({
+      routes: happyRoutes(),
+      objects: { ...objectsFor(key, buildMkv()), [stagingKey(source, 'lowres-stream/')]: new Uint8Array([1]) },
+    });
+    expect((await complete(env, { key, title: 'rendition' })).res.status).toBe(200);
+    expect(await bucket.head(source)).not.toBeNull();
+    expect(await bucket.head(stagingKey(source, 'lowres-stream/'))).toBeNull();
+  });
+
   it('catalogues a rendition that staged its in-pass thumbgrid', async () => {
     const grid = new Uint8Array([0x00, 0x00, 0x00, 0x1c, 0x66, 0x74, 0x79, 0x70]);
     const staged = stagingKey(
@@ -894,6 +905,48 @@ describe('upload-complete publish metadata', () => {
         expect(puts.has(poster), `size ${size}`).toBe(false);
       }
       expect(await bucket.get(stagedPoster), 'staging is cleaned up').toBeNull();
+    }
+  });
+
+  it('publishes the retained source capture beside the video, and cleans up staging', async () => {
+    const stem = key.slice(0, -'.zmbc'.length);
+    const source = `${stem}-source.avi`;
+    const stagedSource = stagingKey(source, 'lowres-stream/');
+    // A decoy that shares the listing prefix but is not a source part: the
+    // publish must not sweep up whatever happens to sit beside the video.
+    const decoy = `${stem}-source-notes.avi`;
+    const { env, bucket } = setup({
+      routes: happyRoutes(),
+      objects: {
+        ...objectsFor(key),
+        [stagedSource]: new Uint8Array([1, 2, 3]),
+        [stagingKey(decoy, 'lowres-stream/')]: new Uint8Array([9]),
+      },
+    });
+    const puts = new Map<string, unknown>();
+    const put = bucket.put.bind(bucket);
+    bucket.put = (k, b, o) => (puts.set(k, o), put(k, b, o));
+
+    expect((await complete(env, { key, title: 'x' })).res.status).toBe(200);
+    expect(puts.get(source)).toMatchObject({
+      httpMetadata: { contentType: SOURCE_AVI_CONTENT_TYPE, cacheControl: MEDIA_CACHE_CONTROL },
+    });
+    expect(await bucket.get(stagedSource), 'staging is cleaned up').toBeNull();
+    expect(puts.has(decoy), 'not a source part').toBe(false);
+    expect(await bucket.get(stagingKey(decoy, 'lowres-stream/'))).not.toBeNull();
+  });
+
+  it('publishes every part of a joined uploads source', async () => {
+    const stem = key.slice(0, -'.zmbc'.length);
+    const parts = [1, 2, 3].map((n) => `${stem}-source-${n}.avi`);
+    const objects = { ...objectsFor(key) };
+    for (const part of parts) objects[stagingKey(part, 'lowres-stream/')] = new Uint8Array([1]);
+    const { env, bucket } = setup({ routes: happyRoutes(), objects });
+
+    expect((await complete(env, { key, title: 'x' })).res.status).toBe(200);
+    for (const part of parts) {
+      expect(await bucket.head(part), part).not.toBeNull();
+      expect(await bucket.head(stagingKey(part, 'lowres-stream/')), part).toBeNull();
     }
   });
 

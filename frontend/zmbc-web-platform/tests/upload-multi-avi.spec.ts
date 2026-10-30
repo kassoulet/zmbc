@@ -9,9 +9,10 @@
  * size, then the per-GOP sizes from each GOP's lead-in.
  *
  * Because the page runs here with nothing forced (`ZMBC_TRANSCODE_FORCED`
- * unset, `ZMBC_AV1_ENCODE` unset), the same test also pins the portal's
- * **default encoding**: zstd at flat header byte 19 and Opus at byte 20 — the
- * settings an upload gets with no operator configuration.
+ * unset) and smptebars compresses to a few kbps — far under the AV1 threshold
+ * — the same test also pins the portal's **default lossless encoding**: zstd
+ * at flat header byte 19 and Opus at byte 20, the settings an upload gets with
+ * no operator configuration.
  *
  * A second test forces the AV1 rendition (tiny size budget) and checks the MKV
  * decodes at each file's own size, with the timeline the sum of the parts.
@@ -146,12 +147,17 @@ test("several AVIs become one AV1 MKV with each file's own size", async ({ page 
     );
   });
   let uploaded: Buffer | null = null;
+  /** Every presign request body, so the retained-source grants are visible. */
+  const presigns: Array<Record<string, unknown>> = [];
+  /** PUTs that reached the sidecar URL, with the type they were signed for. */
+  const sidecars: Array<{ type: string; size: number }> = [];
   const KEY = "lowres-stream/u/user_x/abc-a-big.mkv";
   await page.route("https://api.example/**", async (route) => {
     const path = new URL(route.request().url()).pathname;
     const body = (route.request().postDataJSON?.() ?? {}) as Record<string, unknown>;
     const json = (o: unknown) => route.fulfill({ status: 200, contentType: "application/json", body: JSON.stringify(o) });
     if (path === "/api/presign-upload") {
+      presigns.push(body);
       const isVideo = String(body.content_type) === "video/x-matroska";
       return json({
         url: isVideo ? "https://r2.example/rendition" : "https://r2.example/sidecar",
@@ -164,7 +170,14 @@ test("several AVIs become one AV1 MKV with each file's own size", async ({ page 
   });
   await page.route("https://r2.example/**", async (route) => {
     const data = route.request().postDataBuffer();
-    if (data && new URL(route.request().url()).pathname === "/rendition") uploaded = data;
+    const path = new URL(route.request().url()).pathname;
+    if (data && path === "/rendition") uploaded = data;
+    if (data && path === "/sidecar") {
+      sidecars.push({
+        type: route.request().headers()["content-type"] ?? "",
+        size: data.length,
+      });
+    }
     await route.fulfill({ status: 200, body: "" });
   });
 
@@ -186,6 +199,23 @@ test("several AVIs become one AV1 MKV with each file's own size", async ({ page 
     timeout: 60_000,
   });
   expect(uploaded).not.toBeNull();
+
+  // ── The capture is kept beside the rendition ────────────────────────
+  // On by default: one presign per part, signed as `video/x-msvideo` with
+  // `kind: 'source'`, then one PUT of the original bytes each — in join order
+  // (a-big before b-small), which is what a later re-encode feeds on.
+  const sourceGrants = presigns.filter((b) => b.content_type === "video/x-msvideo");
+  expect(sourceGrants.map((b) => [b.kind, b.part, b.parts])).toEqual([
+    ["source", 1, 2],
+    ["source", 2, 2],
+  ]);
+  expect(sourceGrants.map((b) => b.file_size)).toEqual([big.length, small.length]);
+  // The AVIF grid/poster and the JSON report ride the same sidecar URL here,
+  // so keep only the capture PUTs — same order as the grants.
+  expect(sidecars.filter((s) => s.type === "video/x-msvideo")).toEqual([
+    { type: "video/x-msvideo", size: big.length },
+    { type: "video/x-msvideo", size: small.length },
+  ]);
 
   const mkv = join(dir, "out.mkv");
   writeFileSync(mkv, uploaded!);

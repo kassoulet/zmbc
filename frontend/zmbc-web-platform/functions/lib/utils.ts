@@ -409,6 +409,37 @@ export const VIDEO_KINDS = {
   '.mkv': 'video/x-matroska',
 } as const;
 
+/** Content type a retained source capture (`<stem>-source.avi`) is signed and
+ *  stored with. A sidecar, not a video kind: nothing serves it to a reader. */
+export const SOURCE_AVI_CONTENT_TYPE = 'video/x-msvideo';
+
+/** A retained source may be as large as the upload page will transcode — its
+ *  2 GiB cap — rather than the 1 GiB cap on the rendition it produced: the
+ *  capture is the bigger object by construction. */
+export const MAX_SOURCE_AVI_BYTES = 2 * 1024 * 1024 * 1024;
+
+/** Parts one joined upload may retain (the upload page's multi-file join). */
+export const MAX_SOURCE_PARTS = 32;
+
+/**
+ * Bucket key of a retained source capture beside `videoKey`:
+ * `<stem>-source.avi` for a single capture, `<stem>-source-<part>.avi` when
+ * several were joined into one video (`part` is 1-based). Derived from the
+ * video key only, so a client cannot name an object.
+ */
+export function sourceAviKey(videoKey: string, part = 1, parts = 1): string {
+  const stem = videoKey.replace(/\.(zmbc|mkv)$/, '');
+  return parts > 1 ? `${stem}-source-${part}.avi` : `${stem}-source.avi`;
+}
+
+/** The `-source…avi` suffix `key` carries beside `stem`, or null when it is not
+ *  a retained source of that video. */
+export function sourceSuffix(key: string, stem: string): string | null {
+  if (!key.startsWith(stem)) return null;
+  const suffix = key.slice(stem.length);
+  return /^-source(?:-\d+)?\.avi$/.test(suffix) ? suffix : null;
+}
+
 /** The video extension of an uploaded filename, defaulting to `.zmbc`. */
 export function videoExtension(filename: string): keyof typeof VIDEO_KINDS {
   return filename.toLowerCase().endsWith('.mkv') ? '.mkv' : '.zmbc';
