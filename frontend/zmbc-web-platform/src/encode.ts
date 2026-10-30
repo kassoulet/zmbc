@@ -14,7 +14,6 @@ import { navigate } from "./router";
 import { renderAuthButton } from "./auth";
 import {
   compressionMode,
-  describeTranscodeSettings,
   audioCodecMode,
   hasForcedTranscodeSettings,
   resolveTranscodeSettings,
@@ -220,11 +219,6 @@ export async function renderEncode(container: HTMLElement): Promise<void> {
   if (hasForcedTranscodeSettings()) {
     const optionsEl = container.querySelector(".encode-settings-options");
     if (optionsEl) (optionsEl as HTMLElement).hidden = true;
-    const noteEl = container.querySelector(".encode-settings-locked-note");
-    if (noteEl) {
-      (noteEl as HTMLElement).hidden = false;
-      noteEl.textContent = `Settings locked by the operator: ${describeTranscodeSettings(settings)}`;
-    }
   }
 
   container.querySelectorAll(".settings-section").forEach((el) => {
@@ -373,8 +367,6 @@ const TEMPLATE = `
         </div>
       </div>
       </div>
-
-      <p class="encode-settings-locked-note" hidden></p>
 
       <button id="encode-btn" class="encode-btn" disabled>
         <span class="encode-btn-icon">⚡</span>

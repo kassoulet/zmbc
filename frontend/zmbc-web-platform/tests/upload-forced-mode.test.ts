@@ -3,10 +3,7 @@
  *
  * When the operator forces transcode settings (via `ZMBC_TRANSCODE_FORCED`,
  * read through `src/transcode-config.ts`), `renderUpload()` must:
- *   - hide `#upload-avi-settings-options` (the Compression / Zstd / GOP rows),
- *     and
- *   - show `#upload-avi-settings-locked-note` describing the effective
- *     settings.
+ *   - hide `#upload-avi-settings-options` (the Compression / Zstd / GOP rows).
  *
  * The upload page's `#upload-avi-settings` panel stays hidden until an AVI
  * file is dropped (the panel-after-drop flow is E2E-covered only for
@@ -64,12 +61,6 @@ function optionsEl(container: HTMLElement): HTMLElement {
   return el as HTMLElement;
 }
 
-function noteEl(container: HTMLElement): HTMLElement {
-  const el = container.querySelector("#upload-avi-settings-locked-note");
-  expect(el).not.toBeNull();
-  return el as HTMLElement;
-}
-
 /** Clear every runtime global and the DOM between tests. */
 afterEach(() => {
   delete window.ZMBC_TRANSCODE_DEFAULTS;
@@ -80,7 +71,7 @@ afterEach(() => {
 
 // ═══════════════════════════════════════════════════════════════════
 describe("renderUpload — forced transcode settings wiring", () => {
-  it("hides the options and shows the locked note when settings are forced", async () => {
+  it("hides the options when settings are forced", async () => {
     window.ZMBC_TRANSCODE_FORCED = {
       compression: "zstd",
       zstdLevel: 19,
@@ -89,23 +80,13 @@ describe("renderUpload — forced transcode settings wiring", () => {
 
     const container = await renderUploadIntoDocument();
 
-    // Transcode rows hidden…
     expect(optionsEl(container).hidden).toBe(true);
-    // …and the locked note visible with the effective settings.
-    const note = noteEl(container);
-    expect(note.hidden).toBe(false);
-    // The audio fields fall back to the upload portal's code defaults
-    // (Opus at the 256 kbps ceiling), not to FLAC.
-    expect(note.textContent).toBe(
-      "Settings locked by the operator: Zstd · level 19 · 256 frames · Opus 256 kbps",
-    );
   });
 
-  it("keeps the options visible and the note hidden when nothing is forced", async () => {
+  it("keeps the options visible when nothing is forced", async () => {
     const container = await renderUploadIntoDocument();
 
     expect(optionsEl(container).hidden).toBe(false);
-    expect(noteEl(container).hidden).toBe(true);
   });
 
   it("hides the options for a partial forced config (one field only)", async () => {
@@ -115,21 +96,9 @@ describe("renderUpload — forced transcode settings wiring", () => {
     const container = await renderUploadIntoDocument();
 
     expect(optionsEl(container).hidden).toBe(true);
-    expect(noteEl(container).hidden).toBe(false);
   });
 
-  it("shows the note with the effective forced values, not the defaults", async () => {
-    window.ZMBC_TRANSCODE_DEFAULTS = { zstdLevel: 6 };
-    window.ZMBC_TRANSCODE_FORCED = { compression: "zlib", zstdLevel: 3, gopSize: 64 };
-
-    const container = await renderUploadIntoDocument();
-
-    expect(noteEl(container).textContent).toBe(
-      "Settings locked by the operator: Zlib · level 3 · 64 frames · Opus 256 kbps",
-    );
-  });
-
-  it("defaults to a fast .zmbc: zstd level 6 with Opus at 256 kbps", async () => {
+  it("defaults to a fast .zmbc: zstd level 6 with Opus at 128 kbps", async () => {
     // Nothing configured and nothing forced — the code defaults are what an
     // upload gets, and they exist to keep the browser encode quick (the
     // smaller delivery file is a later server-side pass). The same values are
@@ -149,13 +118,13 @@ describe("renderUpload — forced transcode settings wiring", () => {
     expect(zstdBtn?.classList.contains("active")).toBe(true);
     expect((container.querySelector("#upload-zstd-level") as HTMLInputElement).value).toBe("6");
 
-    // Audio: Opus at the bitrate ceiling, not FLAC.
+    // Audio: Opus at the default bitrate, not FLAC.
     const opusBtn = container.querySelector('#upload-audio-toggle .toggle-btn[data-value="opus"]');
     const flacBtn = container.querySelector('#upload-audio-toggle .toggle-btn[data-value="flac"]');
     expect(opusBtn?.classList.contains("active")).toBe(true);
     expect(flacBtn?.classList.contains("active")).toBe(false);
-    expect((container.querySelector("#upload-opus-bitrate") as HTMLInputElement).value).toBe("256");
-    expect(container.querySelector("#upload-opus-bitrate-val")?.textContent).toBe("256 kbps");
+    expect((container.querySelector("#upload-opus-bitrate") as HTMLInputElement).value).toBe("128");
+    expect(container.querySelector("#upload-opus-bitrate-val")?.textContent).toBe("128 kbps");
   });
 
   it("pre-fills the settings controls from ZMBC_TRANSCODE_DEFAULTS when not forced", async () => {
@@ -165,7 +134,6 @@ describe("renderUpload — forced transcode settings wiring", () => {
 
     // Options stay visible when nothing is forced.
     expect(optionsEl(container).hidden).toBe(false);
-    expect(noteEl(container).hidden).toBe(true);
 
     // The controls reflect the configured defaults (slider + GOP input).
     const zstdSlider = container.querySelector("#upload-zstd-level") as HTMLInputElement;

@@ -111,13 +111,13 @@ probe_spec() {
 #                  filename)
 #   4 has_audio    0 or 1
 #   5 ac           flac | opus | "" (empty when video-only)
-#   6 opus_bitrate  kbps (default 160 if unset)
+#   6 opus_bitrate  kbps (default 128 if unset)
 #   7 n_batches    count of ≥2 sub-batches in this family
 #   8 family       the prefix family (astral, drift, no, stuff, …)
 #   9 avi_mzbc     output directory (default `avi-zmbc`)
 output_name() {
     local pf="$1" wh="$2" fr="$3" has_audio="$4" ac="$5"
-    local opus_bitrate="${6:-160}"
+    local opus_bitrate="${6:-128}"
     local n_batches="$7"
     local family="$8"
     local avi_mzbc="${9:-avi-zmbc}"

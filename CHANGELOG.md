@@ -13,6 +13,20 @@ written by an older release may need to be re-encoded.
 
 ### Added
 
+- **`zmbc-inspect` reports the per-GOP detail, including how each keyframe was
+  stored.** The `zmbc` report gains a GOP section: a roll-up of the GOP count,
+  frames per GOP, keyframe-body bytes and compression, plus one row per GOP
+  (frame range, per-GOP dimensions and pixel format, keyframe and delta bytes,
+  stored vs uncompressed, ratio) — and, per GOP, whether the keyframe body was
+  stored PNG-Sub filtered (`SUB`) or as raw pixels (`raw`). That split is real
+  and mixes within one file: the encoder builds both bodies for every keyframe
+  and keeps whichever compresses smaller, and packed formats (RGB555/RGB565)
+  have no planar body to filter, so they are always raw. The same data is in
+  the `--json` report (`gops` / `gop_summary`) and the one-line stderr summary
+  (`N GOP(s) [X SUB / Y raw]`). `zmbc-inspect zmbc <file> --gops` prints that
+  table as fixed-width lines on stdout and writes no report — for scanning a
+  capture (`| grep SUB`) or sorting it by ratio.
+
 - **A video keeps its watch URL when its rendition is replaced.** A
   recompression publishes new bytes, and when it changes the container
   (`.zmbc` → AV1 `.mkv`) the object key changes with it — which used to mint a
@@ -104,18 +118,51 @@ written by an older release may need to be re-encoded.
 
 ### Changed
 
-- **The upload portal uploads every capture as a `.zmbc`, and makes it quickly.**
-  The AVI transcode now defaults to zstd **level 6** with **Opus at 256 kbps**
-  instead of the delivery-grade settings, because the encode is the slow half of
-  an upload: the file the browser makes is the one that gets served, and a
-  smaller re-encode is a later server-side pass. Browser AV1 encoding is now
-  **opt-in** via `ZMBC_AV1_ENCODE` (truthy enables it, at build or serve time):
-  unset — the default — the input-bitrate rule selects nothing and the
-  over-budget switch is off, so a capture that would have needed AV1 is
-  transcoded to `.zmbc` like any other, including in a browser with no WebCodecs
-  AV1 encoder (Transcode used to be disabled there). Set it to bring both AV1 +
-  Opus Matroska paths back. A deployment that wants the smaller delivery file
-  keeps forcing settings with `ZMBC_TRANSCODE_FORCED`.
+- **Operator-forced transcode settings no longer come with a note.** When
+  `ZMBC_TRANSCODE_FORCED` hides the settings UI on `#/encode` and the upload
+  portal, the rows are simply gone; the "Settings locked by the operator"
+  paragraph is no longer rendered on either page.
+- **AV1 encoding picks 4:4:4 or the WASM encoder by capability.** The upload
+  page used to choose its AV1 video encoder from the browser's user agent. It
+  now probes the WebCodecs encoder itself, with the config it would encode
+  with: when that encoder can produce 4:4:4 (High profile, single-pixel chroma
+  preserved) it is used, and when it cannot the encode runs the bundled WASM
+  rav1e encoder instead — also 4:4:4, on the CPU and single-threaded — with
+  the upload page saying so while it runs. A browser with neither keeps the
+  4:2:0 WebCodecs fallback, and the encoding report records which encoder
+  produced the file.
+- **An upload's `.zmbc` defaults to Opus at 128 kbps.** The upload portal's
+  built-in transcode default drops from the 256 kbps ceiling to 128 kbps, the
+  same rate the encode page's Opus switch and the server-side recompress use. Set
+  `ZMBC_TRANSCODE_DEFAULTS`/`ZMBC_TRANSCODE_FORCED` with a different
+  `opusBitrate` to keep a higher rate on a deployment.
+- **The upload portal transcodes a high-bitrate capture to AV1 by default.**
+  The input-bitrate rule used to be opt-in (`ZMBC_AV1_ENCODE`) and its
+  threshold a code constant; it now applies unless a deployment turns it off,
+  and the threshold is configuration. An AVI whose source video bitrate is at
+  or above `ZMBC_AV1_THRESHOLD_BPS` (default 2 Mbps) is encoded as the HQ AV1
+  + Opus Matroska rendition, and a `.zmbc` that still comes out over
+  `ZMBC_AV1_BUDGET_BYTES` is replaced by one, as before. Set
+  `ZMBC_AV1_ENCODE=0`/`false`/`no`/`off` to go back to lossless-only: the
+  bitrate rule then selects nothing and the over-budget switch is off, so a
+  capture that AV1 would have taken is transcoded to `.zmbc` like any other —
+  including in a browser with no WebCodecs AV1 encoder, where the transcode
+  used to be disabled. The AVI transcode itself still defaults to zstd
+  **level 6** with **Opus at 128 kbps** rather than the delivery-grade
+  settings, because the encode is the slow half of an upload; a deployment
+  that wants the smaller file keeps forcing settings with
+  `ZMBC_TRANSCODE_FORCED`.
+- **The upload page keeps the original `.avi`.** A transcode can now store the
+  capture it was made from beside the rendition, so the encoding can be redone
+  later (a lower bitrate, a newer AV1 encoder) without asking the uploader for
+  the file again. The "Keep the .avi" box is on by default; for an upload
+  joined from several AVIs it keeps one object per part. The Worker signs it
+  only as a sidecar of a video the caller owns
+  (`POST /api/presign-upload` with `kind: "source"`, capped at 2 GiB rather
+  than the 1 GiB rendition cap) and `upload-complete` publishes it as
+  `<stem>-source.avi` / `<stem>-source-<n>.avi`; a replacement or a delete
+  moves it to `trash/` with the video, and the bucket sweep counts it as
+  registered rather than an orphan. Nothing serves it to a reader.
 - **The upload transcode reports audio and video progress separately.** One bar
   could not describe both passes of an AVI transcode: the Opus pre-pass runs at
   roughly playback speed while the video pass recompresses every frame, so the

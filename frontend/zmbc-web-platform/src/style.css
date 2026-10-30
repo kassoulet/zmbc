@@ -2476,19 +2476,6 @@ html.colour-rainbow {
   opacity: 0.7;
 }
 
-/* Locked-settings note (operator-forced transcode settings) */
-.encode-settings-locked-note,
-.upload-settings-locked-note {
-  font-size: 11px;
-  color: var(--text-muted);
-  background: var(--bg-elevated);
-  border: 1px dashed var(--border);
-  border-radius: 4px;
-  padding: 8px 12px;
-  margin: 0;
-  opacity: 0.8;
-}
-
 /* Toggle group */
 .toggle-group {
   display: flex;
@@ -4678,8 +4665,11 @@ html.colour-rainbow {
   vertical-align: 1px;
 }
 
-/* Pre-transcode verdict marks: green ✓ accepted, red ✗ rejected. */
+/* Pre-transcode verdict marks: green ✓ accepted, red ✗ rejected. They trail
+   the value they judge, so the reading order is value then verdict. */
 .upload-info-check {
+  display: inline-block;
+  margin-left: 6px;
   font-weight: 700;
 }
 
@@ -5164,10 +5154,6 @@ html.colour-rainbow {
 
 .upload-avi-settings .setting-row:last-child {
   margin-bottom: 0;
-}
-
-.upload-settings-locked-note {
-  margin-top: 10px;
 }
 
 .upload-avi-settings .setting-label {

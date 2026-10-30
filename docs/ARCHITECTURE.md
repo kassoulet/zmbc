@@ -326,15 +326,14 @@ domain. Routes:
   native `<video>` instead. A catalogued AV1 rendition (`mediaType:
   "av1_mkv"`) reaches this page through the same browse/watch routes as a
   `.zmbc`; it is listed only when the upload staged its thumbgrid sidecars
-- The upload portal produces the **AV1 + Opus Matroska** rendition in two cases
-  — but only in a deployment that opted in by setting `ZMBC_AV1_ENCODE`
-  (unset, which is the default, every capture is uploaded as a lossless
-  `.zmbc` transcoded at zstd level 6 with Opus at 256 kbps — quick to make in
-  the browser; a smaller delivery file is a server-side pass, not an upload):
-  when an AVI's input video bitrate is at or above 2 Mbps
-  (`AV1_MIN_VIDEO_BITRATE_BPS` — a lossless `.zmbc` is sub-optimal there, so the
-  HQ AV1 rendition is encoded up front and the pre-encode screen says so), or
-  when an AVI transcodes to a `.zmbc` over the served-size budget
+- The upload portal produces the **AV1 + Opus Matroska** rendition in two
+  cases, by default (a deployment that would ship nothing but lossless
+  `.zmbc` — transcoded at zstd level 6 with Opus at 128 kbps, quick to make in
+  the browser — turns it off with `ZMBC_AV1_ENCODE=0`): when an AVI's input
+  video bitrate is at or above the configured threshold
+  (`ZMBC_AV1_THRESHOLD_BPS`, default 2 Mbps — a lossless `.zmbc` is sub-optimal
+  there, so the HQ AV1 rendition is encoded up front and the pre-encode screen
+  names the threshold), or when an AVI transcodes to a `.zmbc` over the served-size budget
   (`ZMBC_AV1_BUDGET_BYTES`, default 200 MiB): the wasm encoder's
   `AviFrameSource` hands out RGBA frames plus their per-frame PCM, WebCodecs
   `AudioEncoder` encodes Opus in the encode worker while a pool of
@@ -349,23 +348,24 @@ domain. Routes:
   audio is Opus at 128 kbps. Decode coverage follows the browser: software
   dav1d decodes profile 1, some hardware AV1 decoders do not, and the player
   falls back to a native `<video>` when WebCodecs rejects the profile. AV1
-  Firefox's WebCodecs AV1 *encoder* is slow and 4:2:0-only, so Firefox
-  encodes with the bundled wasm rav1e encoder instead (4:4:4, same quantizer,
-  single-threaded, one `Av1GopEncoder` per GOP). Firefox's WebCodecs
-  *decoder* has no profile 1 either (it accepts `av01.0.*`, rejects
+  The upload page probes the encoder for 4:4:4 (`av1WebCodecs444Supported`)
+  and, when the browser cannot produce it, encodes with the bundled wasm
+  rav1e encoder instead (4:4:4, same quantizer, single-threaded, one
+  `Av1GopEncoder` per GOP). A WebCodecs
+  *decoder* may have no profile 1 either (it accepts `av01.0.*`, rejects
   `av01.1.*`), so for an 8-bit 4:4:4 stream the player decodes with dav1d
   compiled to wasm instead (`zmbc-web-player-shared/src/av1-wasm-video.ts`: a
   `VideoDecoder`-shaped shim over a decode worker, lazy-loaded so browsers that
   decode natively never download it; built from `wasm-dav1d/` and committed
   as `src/dav1d/dav1d.{js,wasm}` — rebuild with `npm run build:dav1d` in that
   package, which needs emsdk). The wasm path is single-threaded, 8-bit 4:4:4
-  only; any other stream still goes to the native `<video>` fallback. The
-  Firefox e2e encode test skips its in-browser decode check because the
-  browser itself cannot decode what it just encoded.
+  only; any other stream still goes to the native `<video>` fallback. A browser that cannot
+  decode profile 1 skips its in-browser decode check — it cannot decode what
+  it just encoded.
   is encoded in the browser and nowhere else — there is no server-side
   encoder — so a bitrate-selected AV1 source is transcoded only where the
-  browser has a WebCodecs AV1 encoder
-  (`av1EncodeSupported()`); everywhere else Transcode is disabled with an
+  browser can encode AV1 at all — a WebCodecs encoder, or the bundled wasm
+  rav1e encoder (`av1EncodeSupported()` / `av1WasmEncodeSupported()`); everywhere else Transcode is disabled with an
   explanation, and an over-budget `.zmbc` keeps its `.zmbc` with a warning.
   Shared decoder/renderer library in
   `frontend/zmbc-web-player-shared/`
@@ -399,6 +399,15 @@ deployment, or any S3-compatible bucket) hosts `.zmbc` files,
 - The upload portal (`#/upload`) uses presigned POST to write to the store
   in local dev (`backend/zmbc-s3-presign`); with the Worker it is a
   presigned `PUT` (§4.5)
+- A transcode can keep the capture it was made from: `<stem>-source.avi`
+  beside the video (one `<stem>-source-<n>.avi` per part for an upload joined
+  from several AVIs), so the encoding can be redone later — a lower bitrate,
+  a newer AV1 encoder — without asking the uploader for the file again. On by
+  default on the upload page (the "Keep the .avi" box), best-effort: the
+  rendition is catalogued whether or not the capture made it. Nothing serves
+  it to a reader; it is not a video kind, and the Worker signs it only as a
+  sidecar of a video the caller owns (`kind: 'source'`, capped at 2 GiB — the
+  upload page's own transcode limit — rather than the 1 GiB rendition cap).
 
 ### 4.5 API Worker — `worker-ts` (live)
 

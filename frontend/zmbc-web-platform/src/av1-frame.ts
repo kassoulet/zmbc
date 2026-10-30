@@ -51,7 +51,7 @@ export function rgbaToI444(rgba: Uint8Array, width: number, height: number): Uin
 
 /**
  * RGBA → planar I420 (BT.709 full range, 4:2:0), the fallback for browsers
- * whose AV1 encoder has no 4:4:4 support (Firefox). Dimensions must be even;
+ * whose AV1 encoder has no 4:4:4 support. Dimensions must be even;
  * `padRgba` grows odd captures first.
  */
 export function rgbaToI420(rgba: Uint8Array, width: number, height: number): Uint8Array {

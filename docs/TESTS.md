@@ -155,13 +155,22 @@ database migrated through every file in `worker-ts/migrations/` matches
 
 ## Python backends
 
-Plain `unittest` scripts — no pytest needed. Install each service's
-`requirements.txt` first.
+The suites are **standalone assertion scripts, run with plain Python** — there
+is no pytest dependency, and the encode farm's virtualenv does not have pytest
+installed (`python -m pytest` fails there). Install each service's
+`requirements.txt` first, then run each file directly; a failure exits non-zero,
+so they chain with `&&`:
 
 ```bash
 cd backend/zmbc-encode-farm && python3 test_pouet.py && python3 test_remove_job.py
 cd backend/zmbc-s3-presign  && python3 test_presign.py
 ```
+
+`test_pouet.py` prints one line per case plus `all assertions passed`;
+`test_remove_job.py` is a `unittest` module (it ends with `Ran N tests … OK`).
+Both import `app` from the service directory, so run them from there. Using the
+shared venv instead of `python3` works the same way:
+`../.venv/bin/python test_pouet.py`.
 
 ## Fixtures
 

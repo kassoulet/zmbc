@@ -18,11 +18,10 @@ import { escapeHtml } from "zmbc-web-player-shared/dom";
 import { formatSize, setupDropZone } from "zmbc-web-player-shared/dom-helpers";
 import { navigate } from "./router";
 import { apiFetch, getCurrentUser, renderAuthButton, requireAuth } from "./auth";
-import { resolveLinkUrl, resolveMediaUrl, uploadEndpoint, uploadBucket, mediaBase, linkBase, apiBase, s3UploadToken, av1BudgetBytes, av1EncodeEnabled } from "./media-base";
+import { resolveLinkUrl, resolveMediaUrl, uploadEndpoint, uploadBucket, mediaBase, linkBase, apiBase, s3UploadToken, av1BudgetBytes, av1EncodeEnabled, av1ThresholdBps } from "./media-base";
 import {
   audioCodecMode,
   compressionMode,
-  describeTranscodeSettings,
   hasForcedTranscodeSettings,
   resolveTranscodeSettings,
   type TranscodeSettings,
@@ -103,18 +102,19 @@ const MKV_HEAD_BYTES = 1024 * 1024;
 const AVI_MAX_BYTES = 2 * 1024 * 1024 * 1024;
 
 /**
- * Media-type rule for an AVI transcode: pick lossless `.zmbc` below this input
- * video bitrate, and the HQ AV1 + Opus rendition at/above it — past this the
- * capture carries enough detail that a lossless `.zmbc` stops being worth its
- * size, so the browser encodes AV1 up front instead of making one and then
- * finding it over the served-size budget. Decided at probe time in
- * `handleAviFile`; the encode worker's Phase 0 (`preferAv1`) acts on it.
+ * Media-type rule for an AVI transcode: pick lossless `.zmbc` below the
+ * configured input video bitrate, and the HQ AV1 + Opus rendition at/above it
+ * — past that the capture carries enough detail that a lossless `.zmbc` stops
+ * being worth its size, so the browser encodes AV1 up front instead of making
+ * one and then finding it over the served-size budget. Decided at probe time
+ * in `handleAviFile`; the encode worker's Phase 0 (`preferAv1`) acts on it.
  *
- * Only consulted when the deployment opted into browser AV1 encoding
- * (`av1EncodeEnabled`, `ZMBC_AV1_ENCODE`) — by default every capture ships as
- * `.zmbc` and this rule selects nothing.
+ * The threshold is delivery configuration, not a codec constant: see
+ * `media-base.ts` (`av1ThresholdBps`, `ZMBC_AV1_THRESHOLD_BPS`). A deployment
+ * that turned browser AV1 encoding off (`ZMBC_AV1_ENCODE=0`) selects nothing
+ * here and every capture ships as `.zmbc`.
  */
-const AV1_MIN_VIDEO_BITRATE_BPS = 2_000_000;
+const av1Threshold = (): number => av1ThresholdBps();
 
 // ── Types ──────────────────────────────────────────────────────────────
 
@@ -153,10 +153,21 @@ interface UploadState {
   aviFiles: File[];
   /** Each joined file's own probe result, parallel to `aviFiles`. */
   aviMetas: AviMetadata[];
-  /** Probe-time media type: the input video bitrate is at/above
-   *  `AV1_MIN_VIDEO_BITRATE_BPS`, so the encode worker produces the HQ AV1 +
-   *  Opus rendition instead of lossless `.zmbc`. */
+  /** Probe-time media type: the input video bitrate is at/above the
+   *  configured threshold (`av1ThresholdBps`), so the encode worker produces
+   *  the HQ AV1 + Opus rendition instead of lossless `.zmbc`. */
   preferAv1: boolean;
+  /** The capture(s) being transcoded, kept so the encoding can be redone
+   *  later. `state.file` is replaced by the encoded output, so the originals
+   *  have to be held here; only references are kept, never the bytes. Empty
+   *  for a `.zmbc`/`.mkv` upload, which has no AVI source. */
+  sourceFiles: File[];
+  /** Upload the source AVI(s) beside the rendition (the "Keep the original
+   *  .avi" checkbox, on by default). */
+  keepSource: boolean;
+  /** How many source parts were staged with the upload (0 when the user
+   *  opted out, or when the source PUT failed). */
+  sourceKept: number;
   /** Whether this browser can AV1-encode (WebCodecs). When the input bitrate
    *  selects AV1 and this is false there is nothing that can make the
    *  rendition — there is no server-side encoder — so transcoding is disabled
@@ -216,6 +227,9 @@ interface UploadState {
   audioCodec: TranscodeSettings["audioCodec"];
   flacLevel: number;
   opusBitrate: number;
+  /** Encode AV1 video with the bundled wasm rav1e encoder: this browser's
+   *  WebCodecs encoder cannot do 4:4:4 (probed, never from the user agent). */
+  preferWasmAv1: boolean;
   encoderWasmReady: boolean;
   // ── Pouët state ──
   pouet: PouetSearch;
@@ -235,9 +249,9 @@ interface UploadState {
 /**
  * Built-in code defaults for the AVI transcode, when no `ZMBC_TRANSCODE_*`
  * config is set: zstd at level 6 with Opus audio, chosen for upload speed —
- * level 6 encodes far faster than the level 19+ delivery setting, and the
- * audio bitrate is the Opus ceiling. A deployment that wants the smaller
- * file can raise both (see `ZMBC_TRANSCODE_FORCED`).
+ * level 6 encodes far faster than the level 19+ delivery setting. A
+ * deployment that wants a different audio bitrate can raise it (see
+ * `ZMBC_TRANSCODE_FORCED`).
  */
 const TRANSCODE_CODE_DEFAULTS: TranscodeSettings = {
   compression: "zstd",
@@ -245,7 +259,7 @@ const TRANSCODE_CODE_DEFAULTS: TranscodeSettings = {
   gopSize: 255,
   audioCodec: "opus",
   flacLevel: 5,
-  opusBitrate: 256,
+  opusBitrate: 128,
 };
 
 /** Effective transcode settings: forced > configured defaults > code defaults. */
@@ -267,6 +281,9 @@ const DEFAULT_STATE: UploadState = {
   aviFiles: [],
   aviMetas: [],
   preferAv1: false,
+  sourceFiles: [],
+  keepSource: true,
+  sourceKept: 0,
   av1EncodeSupported: false,
   encoding: false,
   encodeProgress: 0,
@@ -289,7 +306,8 @@ const DEFAULT_STATE: UploadState = {
   gopSize: 255,
   audioCodec: "opus" as TranscodeSettings["audioCodec"],
   flacLevel: 5,
-  opusBitrate: 256,
+  opusBitrate: 128,
+  preferWasmAv1: false,
   encoderWasmReady: false,
   pouet: new PouetSearch(applyUploadPouet),
   appliedPouetId: null,
@@ -511,6 +529,14 @@ export async function renderUpload(container: HTMLElement): Promise<void> {
     state.gopSize = parseInt(gopInput.value, 10) || 0;
   });
 
+  // Keep the original AVI (on by default). The bytes are never read here:
+  // `state.sourceFiles` holds the `File`s and the upload streams them from
+  // disk, exactly like the video body.
+  const keepSourceInput = document.getElementById("upload-keep-source") as HTMLInputElement | null;
+  keepSourceInput?.addEventListener("change", () => {
+    state.keepSource = keepSourceInput.checked;
+  });
+
   // Retry
   document.getElementById("upload-retry-btn")!.addEventListener("click", () => {
     state.result = "idle";
@@ -542,6 +568,7 @@ export async function renderUpload(container: HTMLElement): Promise<void> {
     state.mkvInfo = null;
     state.gopCount = 0;
     state.preferAv1 = false;
+    state.preferWasmAv1 = false;
     state.av1EncodeSupported = false;
     const mkvNote = document.getElementById("upload-mkv-note");
     if (mkvNote) mkvNote.hidden = true;
@@ -713,7 +740,20 @@ const TEMPLATE = `
           </div>
         </div>
       </div>
-      <p class="upload-settings-locked-note" id="upload-avi-settings-locked-note" hidden></p>
+      <!-- The capture is stored beside the rendition, so the encoding can be
+           redone later (a smaller bitrate, a newer AV1 encoder) without asking
+           the uploader for the file again. On by default; the size shown is
+           what it adds to the upload. Deliberately OUTSIDE the options block:
+           forced transcode settings hide that block, and this is not an
+           encoding setting. -->
+      <div class="setting-row" id="upload-keep-source-row">
+        <label class="setting-label" for="upload-keep-source">Upload the source .avi</label>
+        <div class="input-group">
+          <input type="checkbox" id="upload-keep-source" checked />
+          <span class="input-suffix" id="upload-keep-source-size"></span>
+        </div>
+        <p class="setting-note">Uploads the capture beside the video, so its encoding can be redone later.</p>
+      </div>
     </div>
 
 
@@ -1014,6 +1054,8 @@ function clearAviMeta(): void {
   for (const m of state.aviMetas) m.free?.();
   state.aviMetas = [];
   state.aviFiles = [];
+  state.sourceFiles = [];
+  state.sourceKept = 0;
   state.aviMeta?.free?.();
   state.aviMeta = null;
   // The last rendition's integer-scale detection described the last capture.
@@ -1181,6 +1223,7 @@ async function handleAviFile(file: File): Promise<void> {
   // transcoding (the drop dispatcher reuses `state.file` for the new file).
   clearAviMeta();
   state.preferAv1 = false;
+  state.preferWasmAv1 = false;
   state.av1EncodeSupported = false;
   updateAv1Note(false);
 
@@ -1237,29 +1280,23 @@ async function handleAviFile(file: File): Promise<void> {
     }
 
     state.aviMeta = meta;
+    // The original bytes stay reachable (a reference only — nothing is read
+    // here) so the upload can keep them beside the rendition.
+    state.sourceFiles = [file];
 
-    // Media type from the input (ZMBV) video bitrate: >= 2 Mbps → HQ AV1.
-    // Lossless `.zmbc` is sub-optimal there, so the encode worker produces AV1
-    // up front (Phase 0, `preferAv1`) and the pre-encode screen says so before
-    // the user clicks Transcode. The type follows the bitrate alone — but only
-    // when the deployment enabled browser AV1 encoding; otherwise the capture
-    // ships as `.zmbc` like every other one.
-    state.preferAv1 =
-      av1EncodeEnabled() && meta.video_bitrate_bps >= AV1_MIN_VIDEO_BITRATE_BPS;
+    // Media type from the input (ZMBV) video bitrate: at/above the configured
+    // threshold → HQ AV1. Lossless `.zmbc` is sub-optimal there, so the encode
+    // worker produces AV1 up front (Phase 0, `preferAv1`) and the pre-encode
+    // screen says so before the user clicks Transcode. The type follows the
+    // bitrate alone — but only when the deployment kept browser AV1 encoding
+    // on (`av1EncodeEnabled`); otherwise the capture ships as `.zmbc` like
+    // every other one.
+    state.preferAv1 = av1EncodeEnabled() && meta.video_bitrate_bps >= av1Threshold();
     // AV1 is encoded in the browser (WebCodecs) and nowhere else — no
     // server-side encoder exists — so when the bitrate selects AV1 the browser
     // must be able to make it. Probe lazily so the AV1 code stays out of this
     // page's main bundle; when unsupported, `updateUI` disables Transcode.
-    if (state.preferAv1) {
-      // Firefox uses the bundled wasm rav1e encoder (see the pre-encode note),
-      // so it needs no WebCodecs AV1 encoder.
-      if (isFirefox()) {
-        state.av1EncodeSupported = true;
-      } else {
-        const { av1EncodeSupported } = await import("./av1-encode");
-        state.av1EncodeSupported = await av1EncodeSupported();
-      }
-    }
+    if (state.preferAv1) await probeAv1Encoder();
 
     // Probing is done: release the AVI buffer. The user may spend minutes on
     // the metadata form before clicking Transcode, and holding several hundred
@@ -1309,6 +1346,7 @@ async function handleAviFiles(files: File[]): Promise<void> {
   state.encodeProgress = 0;
   clearAviMeta();
   state.preferAv1 = false;
+  state.preferWasmAv1 = false;
   state.av1EncodeSupported = false;
   updateAv1Note(false);
 
@@ -1401,16 +1439,10 @@ async function handleAviFiles(files: File[]): Promise<void> {
   state.aviFiles = files;
   state.aviMetas = metas;
   state.aviMeta = combined;
-  state.preferAv1 =
-    av1EncodeEnabled() && combined.video_bitrate_bps >= AV1_MIN_VIDEO_BITRATE_BPS;
-  if (state.preferAv1) {
-    if (isFirefox()) {
-      state.av1EncodeSupported = true;
-    } else {
-      const { av1EncodeSupported } = await import("./av1-encode");
-      state.av1EncodeSupported = await av1EncodeSupported();
-    }
-  }
+  state.preferAv1 = av1EncodeEnabled() && combined.video_bitrate_bps >= av1Threshold();
+  // Joined parts are retained one object per part, in join order.
+  state.sourceFiles = [...files];
+  if (state.preferAv1) await probeAv1Encoder();
 
   updateAviInfo(combined);
   updateAviSettings(true);
@@ -1432,8 +1464,22 @@ async function handleAviFiles(files: File[]): Promise<void> {
 
 // ── AVI Info Display ───────────────────────────────────────────────────
 
-function isFirefox(): boolean {
-  return /firefox/i.test(navigator.userAgent);
+/**
+ * Pick the AV1 video encoder this browser gets, for a source the bitrate rule
+ * selected: WebCodecs when its encoder can produce 4:4:4 (single-pixel chroma
+ * survives), the bundled wasm rav1e encoder otherwise. Sets
+ * `state.preferWasmAv1` and `state.av1EncodeSupported`.
+ *
+ * The AV1 module is imported lazily so it stays out of this page's main
+ * bundle.
+ */
+async function probeAv1Encoder(): Promise<void> {
+  const { av1EncodeSupported, av1WasmEncodeSupported, av1WebCodecs444Supported } =
+    await import("./av1-encode");
+  state.preferWasmAv1 = !(await av1WebCodecs444Supported());
+  state.av1EncodeSupported = state.preferWasmAv1
+    ? await av1WasmEncodeSupported()
+    : await av1EncodeSupported();
 }
 
 /** Input video bitrate for the media-type rule, e.g. "1.42 Mbps". */
@@ -1451,21 +1497,23 @@ function updateAv1Note(show: boolean): void {
   if (!note) return;
   note.hidden = !show;
   if (!show) return;
-  const firefoxHint = isFirefox()
-    ? ` <strong>Firefox:</strong> its built-in AV1 encoder only supports 4:2:0,
-       so this uses the bundled WASM rav1e encoder instead. That is pure
-       software encoding on the CPU — much slower than Chrome/Chromium's native
-       encoder, so expect a long wait for a long capture.`
+  const wasmHint = state.preferWasmAv1
+    ? ` <strong>WASM encoder:</strong> this browser's AV1 encoder cannot do
+       4:4:4, so the encode uses the bundled WASM rav1e encoder instead
+       (4:4:4, on the CPU) — much slower than a native encoder, so expect a
+       long wait for a long capture.`
     : "";
+  const threshold = escapeHtml(formatBitrate(av1Threshold()));
   note.innerHTML = state.av1EncodeSupported
-    ? `<strong>HQ AV1 + Opus.</strong> This capture's video bitrate is above the
-       lossless <code>.zmbc</code> threshold, where <code>.zmbc</code> is
-       sub-optimal — it will be encoded as AV1 + Opus MKV instead.${firefoxHint}`
+    ? `<strong>HQ AV1 + Opus.</strong> This capture's video bitrate is at or
+       above the ${threshold} lossless <code>.zmbc</code> threshold, where
+       <code>.zmbc</code> is sub-optimal — it will be encoded as AV1 + Opus MKV
+       instead.${wasmHint}`
     : `<strong>Cannot transcode here.</strong> This capture's video bitrate is
-       above the lossless <code>.zmbc</code> threshold, so it must ship as AV1 +
-       Opus MKV — but this browser cannot encode AV1 and there is no server-side
-       encoder. Use the <code>zmbc-encoder</code> CLI, or a browser with a
-       WebCodecs AV1 encoder.`;
+       at or above the ${threshold} lossless <code>.zmbc</code> threshold, so it
+       must ship as AV1 + Opus MKV — but this browser cannot encode AV1 and
+       there is no server-side encoder. Use the <code>zmbc-encoder</code> CLI,
+       or a browser with a WebCodecs AV1 encoder.`;
 }
 
 /** Per-file rows when several AVIs are joined: each file's own name, size,
@@ -1591,11 +1639,11 @@ function updateAviInfo(meta: AviMetadata | null): void {
     .map((r) => {
       const mark = r.ok === undefined
         ? ""
-        : `<span class="upload-info-check ${r.ok ? "ok" : "fail"}" aria-hidden="true">${r.ok ? "✓" : "✗"}</span> `;
+        : `<span class="upload-info-check ${r.ok ? "ok" : "fail"}" aria-hidden="true">${r.ok ? "✓" : "✗"}</span>`;
       return `
     <div class="upload-info-cell">
       <span class="upload-info-label">${r.label}</span>
-      <span class="upload-info-value">${mark}${r.value}</span>
+      <span class="upload-info-value">${r.value}${mark}</span>
     </div>
   `;
     })
@@ -1610,22 +1658,25 @@ function updateAviSettings(show: boolean): void {
   const el = document.getElementById("upload-avi-settings")!;
   el.hidden = !show;
   if (show) updateTranscodeSettingsVisibility(document);
+
+  // The retention row describes the capture on screen: what it adds to the
+  // upload, and the user's choice carried over from the previous file.
+  const keepRow = document.getElementById("upload-keep-source-row");
+  const keepInput = document.getElementById("upload-keep-source") as HTMLInputElement | null;
+  const keepSize = document.getElementById("upload-keep-source-size");
+  const total = state.sourceFiles.reduce((n, f) => n + f.size, 0);
+  if (keepRow) keepRow.hidden = total === 0;
+  if (keepInput) keepInput.checked = state.keepSource;
+  if (keepSize) keepSize.textContent = total > 0 ? formatSize(total) : "";
 }
 
 /**
- * Hide the transcode settings rows when the operator has forced settings,
- * replacing them with a locked note describing what will be used.
+ * Hide the transcode settings rows when the operator has forced settings.
  */
 function updateTranscodeSettingsVisibility(root: Document | HTMLElement): void {
-  const forced = hasForcedTranscodeSettings();
   const options = root.querySelector("#upload-avi-settings-options");
-  const note = root.querySelector("#upload-avi-settings-locked-note");
-  if (!options || !note) return;
-  (options as HTMLElement).hidden = forced;
-  (note as HTMLElement).hidden = !forced;
-  if (forced) {
-    note.textContent = `Settings locked by the operator: ${describeTranscodeSettings(effectiveTranscodeSettings())}`;
-  }
+  if (!options) return;
+  (options as HTMLElement).hidden = hasForcedTranscodeSettings();
 }
 
 /** Reflect the effective transcode settings onto the settings controls. */
@@ -2024,7 +2075,7 @@ async function doTranscode(): Promise<void> {
         const streams = streamProgressFor(msg as EncodeProgressMessage, {
           ...streamCodes,
           av1: msg.phase === "av1",
-          wasmAv1: msg.phase === "av1" && isFirefox(),
+          wasmAv1: msg.phase === "av1" && state.preferWasmAv1,
         });
         paintStreamProgress("upload-stream", streams);
 
@@ -2052,8 +2103,8 @@ async function doTranscode(): Promise<void> {
         progressPct.textContent = `${pct}%`;
         const eta = encodeEta.text(msg.progress);
         progressText.textContent = streams.text + (eta ? ` · ${eta}` : "");
-        if (msg.phase === "av1" && isFirefox()) {
-          progressDetail.textContent = `${progressDetailBase} · Firefox has no 4:4:4 AV1 encoder, so this runs the bundled WASM rav1e encoder on the CPU — much slower than Chrome/Chromium's native encoder.`;
+        if (msg.phase === "av1" && state.preferWasmAv1) {
+          progressDetail.textContent = `${progressDetailBase} · this browser has no 4:4:4 AV1 encoder, so this runs the bundled WASM rav1e encoder on the CPU — much slower than a native encoder.`;
         }
         // Log at milestones (every 10% plus first/last)
         if (pct >= _lastLoggedPct + 10 || pct === 0 || pct === 100) {
@@ -2165,8 +2216,9 @@ async function doTranscode(): Promise<void> {
       // Probe-time media type: high-bitrate input → HQ AV1 up front, no
       // `.zmbc` pass (encode worker Phase 0).
       preferAv1: state.preferAv1,
-      // Firefox: WebCodecs AV1 is slow; the encode worker uses rav1e wasm.
-      preferWasmAv1: isFirefox(),
+      // No 4:4:4 support in this browser's WebCodecs encoder: the encode
+      // worker uses the bundled rav1e wasm encoder.
+      preferWasmAv1: state.preferWasmAv1,
     },
     { transfer: (aviFiles ?? [aviBytes]).map((b) => b.buffer as ArrayBuffer) },
   );
@@ -2373,7 +2425,7 @@ function finishAv1Encode(
       statusEl.textContent +=
         " Note: this browser only encodes 4:2:0 AV1, which blurs single-pixel colour detail — use Chrome for near-lossless.";
     }
-    if (isFirefox()) {
+    if (state.preferWasmAv1) {
       statusEl.textContent += " Encoded with the bundled WASM AV1 encoder.";
     }
     statusEl.className = "upload-status ready";
@@ -2786,7 +2838,7 @@ async function buildMkvReportBlob(file: File): Promise<Blob | null> {
           gop_size: null,
           quantizer: encodedHere ? AV1_QUANTIZER : null,
           keyframe_interval_secs: encodedHere ? AV1_KEYFRAME_INTERVAL_SECS : null,
-          encoder: encodedHere ? (isFirefox() ? "rav1e (wasm)" : "WebCodecs") : null,
+          encoder: encodedHere ? (state.preferWasmAv1 ? "rav1e (wasm)" : "WebCodecs") : null,
           chroma: encodedHere ? state.av1Chroma : null,
         },
         audio: info.audioCodec
@@ -2840,6 +2892,63 @@ async function putEncodingReport(api: string, videoKey: string, report: Blob | n
 }
 
 /**
+ * Upload the original capture(s) beside the rendition — `<stem>-source.avi`
+ * for a single `.avi`, one `<stem>-source-<n>.avi` per part for a joined
+ * upload — so the video can be re-encoded later (a lower bitrate, a newer AV1
+ * encoder) without asking the uploader for the file again.
+ *
+ * Runs BEFORE `upload-complete`, which is what publishes the staged copies.
+ * The Worker derives the keys from the video key and the part numbers, so the
+ * client never names an object; `part`/`parts` are only there to pick the
+ * filename.
+ *
+ * Best-effort like the AVIF sidecars: the rendition is what the catalog
+ * serves, so a refused or failed source PUT is reported and skipped rather
+ * than failing the upload. The page says so afterwards, because the point of
+ * keeping the source is being able to re-encode it.
+ *
+ * @returns How many parts were staged (0 when the user opted out of keeping it).
+ */
+async function putRetainedSources(
+  api: string,
+  videoKey: string,
+  onProgress?: (fraction: number) => void,
+): Promise<number> {
+  const files = state.sourceFiles;
+  if (!state.keepSource || files.length === 0) return 0;
+
+  const total = files.reduce((n, f) => n + f.size, 0);
+  let sent = 0;
+  let staged = 0;
+  for (let i = 0; i < files.length; i++) {
+    const file = files[i];
+    try {
+      const g = await workerPost<PresignGrant>(`${api}/api/presign-upload`, {
+        filename: videoKey,
+        file_size: file.size,
+        content_type: "video/x-msvideo",
+        kind: "source",
+        part: i + 1,
+        parts: files.length,
+      });
+      const base = sent;
+      await putPresigned(g.url, g.headers, file, (f) => {
+        onProgress?.(total > 0 ? (base + f * file.size) / total : 1);
+      });
+      sent += file.size;
+      staged++;
+      dbg(`[upload] Retained source staged: ${g.key} (${formatSize(file.size)})`);
+    } catch (e: any) {
+      console.warn("[upload] Retained source upload failed (non-fatal):", e?.message ?? e);
+      break;
+    }
+  }
+  onProgress?.(1);
+  state.sourceKept = staged;
+  return staged;
+}
+
+/**
  * Worker upload of an AV1 `.mkv` rendition: rate-limit check → presign → PUT
  * the file as it is → PUT the in-pass thumbgrid/poster (when captured) →
  * upload-complete, which re-checks the container and — when a grid was staged
@@ -2878,10 +2987,19 @@ async function uploadMkvViaWorker(api: string): Promise<void> {
     );
   });
 
+  // The capture the rendition was encoded from, when the uploader kept it.
+  // A dropped-in `.mkv` has no source, so there is nothing to send.
+  if (state.keepSource && state.sourceFiles.length > 0) {
+    updateProgress(0.86, "Uploading the original .avi…");
+    await putRetainedSources(api, grant.key, (f) =>
+      updateProgress(0.86 + f * 0.04, `Uploading the original .avi… ${Math.round(f * 100)}%`),
+    );
+  }
+
   // Stage the grid (+ poster) against the still-pending `.mkv` key. The
   // presence of `<stem>-thumbgrid.avif` gives the card its thumbnail —
   // best-effort, a failure here just leaves it without one.
-  updateProgress(0.88, "Uploading thumbnails…");
+  updateProgress(0.91, "Uploading thumbnails…");
   if (state.thumbgridAvif) {
     try {
       const g = await workerPost<PresignGrant>(`${api}/api/presign-upload`, {
@@ -2978,7 +3096,16 @@ async function uploadViaWorker(api: string): Promise<void> {
     updateProgress(pct, `Uploading .zmbc… ${Math.round(pct * 100)}%${eta ? ` · ${eta}` : ""}`);
   });
 
-  updateProgress(0.88, "Uploading thumbnails…");
+  // The capture the `.zmbc` was encoded from, when the uploader kept it. A
+  // dropped-in `.zmbc` has no source, so there is nothing to send.
+  if (state.keepSource && state.sourceFiles.length > 0) {
+    updateProgress(0.86, "Uploading the original .avi…");
+    await putRetainedSources(api, grant.key, (f) =>
+      updateProgress(0.86 + f * 0.04, `Uploading the original .avi… ${Math.round(f * 100)}%`),
+    );
+  }
+
+  updateProgress(0.91, "Uploading thumbnails…");
   const grid = await clientThumbgrid;
   if (grid) {
     try {
@@ -3134,10 +3261,30 @@ function updateProgress(pct: number, text: string): void {
 
 // ── Result Display ─────────────────────────────────────────────────────
 
+/**
+ * The "and the original is kept" clause of a success card.
+ *
+ * Silent for a `.zmbc`/`.mkv` upload (there is no capture to keep) and for a
+ * user who unticked the box; a source that was meant to be kept and was not
+ * says so, because re-encoding later is the only reason it is uploaded.
+ */
+function sourceKeptNote(): string {
+  const total = state.sourceFiles.length;
+  if (total === 0) return "";
+  if (state.sourceKept >= total) {
+    return " The original .avi is stored beside it, so its encoding can be redone later.";
+  }
+  if (state.sourceKept > 0) {
+    return ` ${state.sourceKept} of ${total} original .avi parts were stored beside it.`;
+  }
+  return state.keepSource ? " The original .avi could not be uploaded — only the video is stored." : "";
+}
+
 function showResult(success: boolean): void {
   // A catalogued upload must show up in browse now, not when the cached
   // listing expires.
   if (success) invalidateCatalog();
+  const sourceNote = sourceKeptNote();
   const progressSection = document.getElementById("upload-progress-section")!;
   const resultSection = document.getElementById("upload-result-section")!;
   const resultCard = document.getElementById("upload-result-card")!;
@@ -3161,7 +3308,7 @@ function showResult(success: boolean): void {
       resultTitle.textContent = "AV1 rendition uploaded!";
       resultDetail.innerHTML =
         `${escapeHtml(state.file?.name || "")} (AV1 video + Opus audio, ${dimensions}${seconds}) ` +
-        `is in the catalog.`;
+        `is in the catalog.${sourceNote}`;
       resultActions.hidden = false;
       errorActions.hidden = true;
       document.getElementById("upload-open-watch")!.hidden = false;
@@ -3171,7 +3318,8 @@ function showResult(success: boolean): void {
       resultIcon.textContent = "✓";
       resultIcon.className = "upload-result-icon success";
       resultTitle.textContent = "Upload complete!";
-      resultDetail.innerHTML = `${escapeHtml(state.file?.name || "")} uploaded to media server.`;
+      resultDetail.innerHTML =
+        `${escapeHtml(state.file?.name || "")} uploaded to media server.${sourceNote}`;
       resultActions.hidden = false;
       errorActions.hidden = true;
       // Undo the AV1 branch's link hiding (the same card is reused).

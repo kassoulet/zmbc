@@ -8,7 +8,7 @@
  *
  * Protocol (postMessage):
  *   Parent → Worker: { type: "start", config, pixelFormat, quantizer, wasm? }
- *                    `wasm` encodes with the bundled rav1e module (Firefox,
+ *                    `wasm` encodes with the bundled rav1e module (no 4:4:4
  *                    4:4:4) instead of WebCodecs; only config.width/height
  *                    are read then.
  *   Parent → Worker: { type: "frame", rgba, timestampUs, durationUs, keyFrame,

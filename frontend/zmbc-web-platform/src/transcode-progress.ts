@@ -35,7 +35,8 @@ export interface TranscodeStreamCodes {
   compression: "zstd" | "zlib";
   /** The AV1 + Opus rendition instead of a `.zmbc` (the browser AV1 path). */
   av1?: boolean;
-  /** That rendition is encoded by the bundled WASM rav1e (Firefox). */
+  /** That rendition is encoded by the bundled WASM rav1e (no 4:4:4 in
+   *  this browser's WebCodecs encoder). */
   wasmAv1?: boolean;
 }
 

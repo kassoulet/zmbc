@@ -30,13 +30,14 @@
  * needs. The budget only decides *when* this rendition is used. 4:4:4 High
  * profile keeps single-pixel chroma; WebCodecs exposes no 10-bit AV1 encode
  * in Chrome, so 8-bit 4:4:4 is the highest-fidelity portable mode here.
- * Firefox's WebCodecs AV1 encoder only does 4:2:0, so Firefox encodes with
- * the bundled wasm rav1e encoder instead (4:4:4, same quantizer; see
- * `wasmAv1`). The WebCodecs 4:2:0 fallback below remains for other browsers
- * that lack 4:4:4. The Firefox WebCodecs encoder also ignores quantizer mode and would default to a low bitrate; the
- * config carries a 6-bits-per-pixel fallback target that Chrome ignores
- * in quantizer mode and Firefox uses as a ceiling. Firefox's encoder still
- * undershoots Chrome's q8 output, so use Chrome when fidelity matters.
+ *
+ * Chroma is a capability question, not a browser one: the upload page probes
+ * the encoder (`av1WebCodecs444Supported`) and, when it cannot produce 4:4:4,
+ * encodes with the bundled wasm rav1e encoder instead (4:4:4, same quantizer;
+ * see `wasmAv1`). The WebCodecs 4:2:0 fallback below is the last resort. An
+ * encoder that ignores quantizer mode would otherwise default to a low
+ * bitrate, so the config carries a 6-bits-per-pixel target: ignored when the
+ * quantizer is honoured, used as a ceiling when it is not.
  */
 import {
   buildAv1CodecPrivate,
@@ -289,7 +290,8 @@ export interface Av1MkvResult {
   quantizer: number;
   /** `true` when the audio track was written. */
   hasAudio: boolean;
-  /** 4:2:0 fallback (Firefox): single-pixel chroma detail is not preserved. */
+  /** 4:2:0 fallback (no 4:4:4 encoder and no wasm AV1): single-pixel chroma
+   *  detail is not preserved. */
   chroma420: boolean;}
 
 
@@ -303,6 +305,55 @@ export class Av1UnsupportedError extends Error {
 }
 
 
+
+/**
+ * Whether this browser's WebCodecs AV1 encoder can produce 4:4:4 frames
+ * (High profile) — the profile the pipeline prefers, because it keeps
+ * single-pixel chroma. Probed with the same config `pickAv1VideoConfig` would
+ * hand the encoder, so a `true` here means the 4:4:4 path will actually be
+ * taken; `false` means the upload page should encode with the wasm encoder.
+ *
+ * A browser without WebCodecs video encoding at all reports `false` too.
+ */
+export async function av1WebCodecs444Supported(env?: Partial<Av1CodecEnv>): Promise<boolean> {
+  const e = codecEnv(env);
+  if (!e.VideoEncoder) return false;
+  try {
+    const config = {
+      codec: av1CodecForSize(320, 240, 1),
+      width: 320,
+      height: 240,
+      framerate: 30,
+      latencyMode: "quality" as const,
+      bitrateMode: "quantizer" as const,
+      bitrate: 4_000_000,
+    };
+    return (await e.VideoEncoder.isConfigSupported(config))?.supported === true;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Whether the bundled wasm AV1 encoder can run here. Its video encode needs no
+ * WebCodecs video encoder — rav1e runs in wasm — but the rendition's audio
+ * track is Opus through WebCodecs `AudioEncoder`, so that must be available.
+ */
+export async function av1WasmEncodeSupported(env?: Partial<Av1CodecEnv>): Promise<boolean> {
+  const e = codecEnv(env);
+  if (!e.AudioEncoder || !e.AudioData) return false;
+  try {
+    const audio = await e.AudioEncoder.isConfigSupported({
+      codec: "opus",
+      sampleRate: OPUS_SAMPLE_RATE,
+      numberOfChannels: 2,
+      bitrate: AV1_OPUS_BITRATE_KBPS * 1000,
+    });
+    return audio?.supported === true;
+  } catch {
+    return false;
+  }
+}
 
 /** Feature check the upload page uses before offering the AV1 rendition. */
 export async function av1EncodeSupported(env?: Partial<Av1CodecEnv>): Promise<boolean> {
@@ -349,7 +400,7 @@ export async function av1EncodeSupported(env?: Partial<Av1CodecEnv>): Promise<bo
  * so this value only has to be permissive enough to encode.
  *
  * Profile 1 (High) is 4:4:4 and keeps single-pixel chroma; profile 0 (Main)
- * is 4:2:0 and is the fallback for Firefox's encoder.
+ * is 4:2:0, the fallback for an encoder with no 4:4:4 support.
  */
 export function av1CodecForSize(width: number, height: number, profile: 0 | 1 = 1): string {
   const pixels = width * height;
@@ -400,7 +451,7 @@ async function pickAv1VideoConfig(
 ,
   ];
   for (const candidate of candidates) {
-    // Firefox ignores `bitrateMode: "quantizer"` and falls back to a low
+    // An encoder that ignores `bitrateMode: "quantizer"` falls back to a low
     // default bitrate, but honors `bitrate` even in that mode. Chrome ignores
     // `bitrate` in quantizer mode. 6 bits per pixel per frame matches the q8
     // output on real captures (~29 Mbps at 320×200/70 fps, measured), clamped
@@ -465,8 +516,9 @@ export interface EncodeAv1Options {
   quantizer?: number;
   /**
    * Encode video with the bundled wasm rav1e encoder instead of WebCodecs.
-   * Used on Firefox, whose WebCodecs AV1 encoder is very slow and 4:2:0-only;
-   * the wasm path is 4:4:4 like Chrome's and single-threaded. Audio still uses WebCodecs Opus.
+   * Used when the browser's WebCodecs AV1 encoder cannot do 4:4:4 (so its
+   * output would lose single-pixel chroma); the wasm path is 4:4:4 and
+   * single-threaded. Audio still uses WebCodecs Opus.
    */
   wasmAv1?: WasmAv1Factory;
   env?: Partial<Av1CodecEnv>;}

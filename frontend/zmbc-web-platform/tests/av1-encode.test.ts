@@ -19,6 +19,8 @@ import {
   AV1_QUANTIZER,
   av1CodecForSize,
   av1EncodeSupported,
+  av1WasmEncodeSupported,
+  av1WebCodecs444Supported,
   av1PoolQueueBytes,
   av1WorkerCount,
   Av1UnsupportedError,
@@ -421,6 +423,53 @@ describe("av1EncodeSupported", () => {
     expect(FakeVideoEncoder.probes[0].codec).toBe("av01.1.01M.08");
     expect(FakeVideoEncoder.probes[0].bitrateMode).toBe("quantizer");
     expect(FakeFrame.formats).toEqual(["I444"]);
+  });
+});
+
+describe("av1WebCodecs444Supported", () => {
+  it("is false without a WebCodecs video encoder", async () => {
+    expect(await av1WebCodecs444Supported({})).toBe(false);
+  });
+
+  it("probes the High-profile 4:4:4 config the encoder would use", async () => {
+    FakeVideoEncoder.probes = [];
+    expect(await av1WebCodecs444Supported(fakeEnv())).toBe(true);
+    expect(FakeVideoEncoder.probes[0].codec).toBe("av01.1.01M.08");
+    expect(FakeVideoEncoder.probes[0].bitrateMode).toBe("quantizer");
+  });
+
+  it("is false when the encoder only accepts Main-profile 4:2:0", async () => {
+    const env = {
+      ...fakeEnv(),
+      VideoEncoder: class extends FakeVideoEncoder {
+        static async isConfigSupported(config: any) {
+          return { supported: String(config.codec).startsWith("av01.0") };
+        }
+      },
+    };
+    expect(await av1WebCodecs444Supported(env)).toBe(false);
+  });
+});
+
+describe("av1WasmEncodeSupported", () => {
+  it("needs WebCodecs audio, not a WebCodecs video encoder", async () => {
+    expect(await av1WasmEncodeSupported({ ...fakeEnv(), VideoEncoder: undefined })).toBe(true);
+  });
+
+  it("is false when the browser cannot encode Opus", async () => {
+    const env = {
+      ...fakeEnv(),
+      AudioEncoder: class {
+        static async isConfigSupported() {
+          return { supported: false };
+        }
+      },
+    };
+    expect(await av1WasmEncodeSupported(env)).toBe(false);
+  });
+
+  it("is false without WebCodecs audio at all", async () => {
+    expect(await av1WasmEncodeSupported({})).toBe(false);
   });
 });
 

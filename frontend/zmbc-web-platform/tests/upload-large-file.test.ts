@@ -27,6 +27,10 @@ vi.mock("zmbc-encoder-wasm", () => ({
 // stub the detector (default: the Chromium case).
 vi.mock("../src/av1-encode", () => ({
   av1EncodeSupported: vi.fn(async () => true),
+  // The page picks wasm only when WebCodecs cannot do 4:4:4; these tests are
+  // the Chromium case.
+  av1WebCodecs444Supported: vi.fn(async () => true),
+  av1WasmEncodeSupported: vi.fn(async () => true),
 }));
 
 // `renderUpload` is a signed-in view: without a session it renders the gate and
@@ -118,6 +122,7 @@ beforeEach(async () => {
 afterEach(() => {
   document.body.innerHTML = "";
   delete window.ZMBC_AV1_ENCODE;
+  delete window.ZMBC_AV1_THRESHOLD_BPS;
   vi.restoreAllMocks();
 });
 
@@ -324,6 +329,24 @@ describe("AVI pre-transcode checks", () => {
     expect(grid.textContent).toContain("320 × 200");
   });
 
+  it("offers to keep the original capture, showing what it adds to the upload", async () => {
+    vi.mocked(probe_avi_details).mockReturnValue(meta() as never);
+    await drop(container, avi());
+
+    const box = container.querySelector<HTMLInputElement>("#upload-keep-source")!;
+    expect(container.querySelector<HTMLElement>("#upload-keep-source-row")!.hidden).toBe(false);
+    expect(box.checked).toBe(true); // on by default: re-encoding needs the source
+    expect(container.querySelector("#upload-keep-source-size")!.textContent).toBe("1.00 MB");
+
+    // Unticking it is remembered for the next file — the row is redrawn from
+    // `state.keepSource` on every probe, so this is what proves the change
+    // listener reached the state the upload reads.
+    box.checked = false;
+    box.dispatchEvent(new Event("change"));
+    await drop(container, avi());
+    expect(container.querySelector<HTMLInputElement>("#upload-keep-source")!.checked).toBe(false);
+  });
+
   it("keeps lossless .zmbc for a sub-2 Mbps source", async () => {
     vi.mocked(probe_avi_details).mockReturnValue(meta({ video_bitrate_bps: 1_500_000 }) as never);
     await drop(container, avi());
@@ -362,10 +385,47 @@ describe("AVI pre-transcode checks", () => {
     expect(btn.disabled).toBe(true);
   });
 
-  it("keeps .zmbc for a high-bitrate source while browser AV1 encoding is off", async () => {
-    // The default deployment: `ZMBC_AV1_ENCODE` is unset, so the 2 Mbps rule
-    // selects nothing and the capture transcode stays the `.zmbc` one — even
-    // in a browser that could not encode AV1 at all.
+  it("selects AV1 for a high-bitrate source with no deployment configuration", async () => {
+    // The default: `ZMBC_AV1_ENCODE` unset means the 2 Mbps rule applies, so
+    // a 13 Mbps capture is encoded as AV1 without anyone opting in.
+    vi.mocked(av1EncodeSupported).mockResolvedValue(true);
+    vi.mocked(probe_avi_details).mockReturnValue(meta({ video_bitrate_bps: 13_000_000 }) as never);
+    await drop(container, avi());
+    const grid = container.querySelector("#upload-file-info-grid")!;
+    expect(grid.querySelector(".upload-info-target")?.textContent).toBe("AV1");
+    expect(grid.textContent).toContain("AV1 + Opus MKV (HQ)");
+    expect(container.querySelector<HTMLElement>("#upload-av1-note")!.hidden).toBe(false);
+    const btn = container.querySelector<HTMLButtonElement>("#upload-transcode-btn")!;
+    expect(btn.disabled).toBe(false);
+  });
+
+  it("honours ZMBC_AV1_THRESHOLD_BPS instead of the 2 Mbps default", async () => {
+    // A catalog of palette captures may want a higher bar: 3 Mbps keeps this
+    // 2.5 Mbps source on the lossless path, where 2 Mbps would not.
+    window.ZMBC_AV1_THRESHOLD_BPS = "3000000";
+    vi.mocked(av1EncodeSupported).mockResolvedValue(true);
+    vi.mocked(probe_avi_details).mockReturnValue(meta({ video_bitrate_bps: 2_500_000 }) as never);
+    await drop(container, avi());
+    const grid = container.querySelector("#upload-file-info-grid")!;
+    expect(grid.querySelector(".upload-info-target")?.textContent).toBe("ZMBC");
+    expect(container.querySelector<HTMLElement>("#upload-av1-note")!.hidden).toBe(true);
+  });
+
+  it("says which threshold selected AV1", async () => {
+    window.ZMBC_AV1_THRESHOLD_BPS = "1000000";
+    vi.mocked(av1EncodeSupported).mockResolvedValue(true);
+    vi.mocked(probe_avi_details).mockReturnValue(meta({ video_bitrate_bps: 1_500_000 }) as never);
+    await drop(container, avi());
+    const note = container.querySelector<HTMLElement>("#upload-av1-note")!;
+    expect(note.hidden).toBe(false);
+    expect(note.textContent).toContain("1.00 Mbps");
+  });
+
+  it("keeps .zmbc for a high-bitrate source when the deployment turns AV1 off", async () => {
+    // `ZMBC_AV1_ENCODE=0`: the bitrate rule selects nothing and the capture
+    // transcode stays the `.zmbc` one — even in a browser that could not
+    // encode AV1 at all.
+    window.ZMBC_AV1_ENCODE = "0";
     vi.mocked(av1EncodeSupported).mockResolvedValue(false);
     // Call history outlives a test (restoreAllMocks does not reset a vi.fn),
     // so count only this drop's probe.

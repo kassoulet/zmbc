@@ -57,7 +57,7 @@
 #                      gets a per-GOP AVIF grid + layout.json + card thumb)
 #   --kfN              Also encode 64/128/256-frame GOP variants (3 extra files per input)
 #   --zlib      Also encode the zlib + FLAC baseline (off by default)
-#   --opus-bitrate N   Opus bitrate in kbps (default: 96)
+#   --opus-bitrate N   Opus bitrate in kbps (default: 128)
 #  --zstd-level N          Zstd compression level (0-22, default 19) for zstd
 #   --zlib-level N     Zlib compression level (0-9, default 6) for zlib (only with --zlib)
 #   --max-jobs N, -j N
@@ -238,7 +238,7 @@ ZLIB_LEVEL=""
 ZLIB_MODE=0              # default OFF; --zlib enables mode 0 (zlib+FLAC)
 ENCODE_KF=0                # default OFF; --kfN sets this to 1
 KF_SIZES=(64 128 256)       # GOP sizes for --kfN variants
-OPUS_BITRATE="--opus-bitrate 96"  # default 96 kbps
+OPUS_BITRATE="--opus-bitrate 128"  # default 128 kbps
 GENERATE_REPORT=1        # default ON; --no-report sets this to 0
 GENERATE_THUMBGRID=1     # default ON; --no-thumbnails sets this to 0
 GENERATE_SUMMARY_REPORT=1  # default ON; --no-summary-report sets this to 0

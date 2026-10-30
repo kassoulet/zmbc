@@ -124,13 +124,14 @@ it unless you change both.
 | `VITE_SITE_TITLE` | Build-time only. Site name (§3). |
 | `ZMBC_S3_UPLOAD_URL`, `ZMBC_S3_UPLOAD_BUCKET` | Self-hosted presign relay only (`backend/zmbc-s3-presign`); not used with the Worker. |
 | `ZMBC_S3_UPLOAD_TOKEN` | **Runtime only** — the relay's write routes require `Authorization: Bearer <PRESIGN_API_TOKEN>`, which the portal sends from this global, and only to the relay's own origin. Never set it for a public build: a token baked into a published bundle is a public secret, so there is no build-time counterpart for it. |
-| `ZMBC_TRANSCODE_DEFAULTS` | Optional JSON of default transcode settings, e.g. `{"compression":"zstd","zstdLevel":19,"gopSize":255}`. Pre-fills `#/encode` and the upload portal. |
+| `ZMBC_TRANSCODE_DEFAULTS` | Optional JSON of default transcode settings, e.g. `{"compression":"zstd","zstdLevel":19,"gopSize":255,"audioCodec":"opus","opusBitrate":128}`. Pre-fills `#/encode` and the upload portal. Unset, `#/encode` uses zstd level 19 with FLAC audio, and the upload portal uses zstd level 6 with Opus audio at **128 kbps**. |
 | `ZMBC_TRANSCODE_FORCED` | Optional JSON of forced transcode settings (same shape). When any field is set, the transcode settings UI is hidden and the forced values are always used. |
 | `ZMBC_DISABLE_CRT` | Truthy (`1`/`true`/`yes`/`on`) hides the CRT-effect selector. |
 | `ZMBC_DISABLE_UPLOAD` | Truthy disables the upload portal (`#/upload` shows a notice; nav link and CTA hidden). |
 | `ZMBC_DISABLE_STUDIO` | Truthy disables the studio editor (`#/studio` shows a notice; edit links hidden). |
 | `ZMBC_DISABLE_WORKER_UPLOAD` | Truthy sends uploads through the presigned-POST relay (`ZMBC_S3_UPLOAD_URL`) instead of the Worker's presign-upload/upload-complete pair. Set by local dev stacks, where the Worker has no R2 credentials and reads a local binding. |
-| `ZMBC_AV1_ENCODE` | **Opt-in** — truthy lets the upload portal encode the **AV1 + Opus Matroska** rendition in the browser (the high-input-bitrate rule and the over-budget switch). Unset, every upload ships as a lossless `.zmbc` transcoded at zstd level 6 with Opus at 256 kbps. |
+| `ZMBC_AV1_ENCODE` | Lets the upload portal encode the **AV1 + Opus Matroska** rendition in the browser (the input-bitrate rule and the over-budget switch). **On unless explicitly falsey** (`0`/`false`/`no`/`off`); turned off, every upload ships as a lossless `.zmbc` transcoded at zstd level 6 with Opus at 128 kbps. |
+| `ZMBC_AV1_THRESHOLD_BPS` | Source video bitrate at/above which an upload is encoded as AV1 + Opus instead of a lossless `.zmbc`. Default `2000000` (2 Mbps); raise it for a catalog of palette captures, lower it to transcode more. |
 | `ZMBC_DEBUG` | **Build-time only** — truthy (`1`/`true`/`yes`/`on`) keeps the `dbg()` trace (`[upload]`, `[encode-worker]`, `[av1]`: per-GOP progress, worker count and timing) in a built bundle. It has to be the build flag rather than a runtime global: the encode runs in a Web Worker, which has no `localStorage` to opt in with. Unset = silent, except for the page-side `localStorage["zmbc-debug"] = "1"` opt-in. |
 
 These reach the browser two ways, resolved by the accessors in
@@ -466,10 +467,13 @@ upload/encode services from `backend/`. It is not built or tested by CI.
 
 - **Upload portal** (`#/upload`, with the Worker): signed-in users upload
   `.zmbc` files, or DOSBox `.avi` captures that are encoded in the browser
-  first. The Worker validates and catalogs them; admins manage the catalog at
+  first — zstd level 6 with Opus audio at 128 kbps by default, chosen so the
+  encode is quick; `ZMBC_TRANSCODE_DEFAULTS`/`ZMBC_TRANSCODE_FORCED` change it.
+  The Worker validates and catalogs them; admins manage the catalog at
   `#/admin`.
 - **In-browser encoder** (`#/encode`): AVI → `.zmbc` in a Web Worker; download
-  the result or upload it.
+  the result or upload it. Defaults to zstd level 19 with FLAC audio; the
+  Opus switch encodes at 128 kbps.
 - **CLI + direct upload**: encode with `zmbc-encoder encode` (see
   [`CLI.md`](CLI.md)), generate a thumbgrid with `zmbc-inspect thumbgrid`, and
   copy the files into the bucket under `lowres-stream/`:

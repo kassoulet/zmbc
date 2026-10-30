@@ -89,7 +89,7 @@ interface EncodeMessage {
    *  the HQ AV1 + Opus MKV rendition directly instead of lossless `.zmbc`. */
   preferAv1?: boolean;
   /** Use the bundled wasm rav1e encoder for AV1 instead of WebCodecs (set on
-   *  Firefox, whose WebCodecs AV1 encoder is very slow). */
+   *  a browser whose WebCodecs AV1 encoder cannot do 4:4:4). */
   preferWasmAv1?: boolean;
 }
 
