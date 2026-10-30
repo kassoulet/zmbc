@@ -51,6 +51,7 @@ declare global {
     ZMBC_TURNSTILE_SITE_KEY?: string;
     ZMBC_AV1_BUDGET_BYTES?: string | number;
     ZMBC_AV1_ENCODE?: string;
+    ZMBC_AV1_THRESHOLD_BPS?: string | number;
   }
 }
 
@@ -65,6 +66,7 @@ declare const __ZMBC_S3_UPLOAD_BUCKET__: string;
 declare const __ZMBC_API_BASE_URL__: string;
 declare const __ZMBC_TURNSTILE_SITE_KEY__: string;
 declare const __ZMBC_AV1_ENCODE__: string;
+declare const __ZMBC_AV1_THRESHOLD_BPS__: string;
 
 /** Runtime `window` value if set, otherwise the build-time default. */
 function setting(runtime: string | undefined, buildTime: string): string {
@@ -176,21 +178,53 @@ function isTruthy(raw: string): boolean {
 }
 
 /**
+ * Default source-video bitrate above which an upload is encoded as AV1.
+ *
+ * At and above this the capture carries enough detail that a lossless
+ * `.zmbc` stops being worth its served size, so the upload portal encodes
+ * the AV1 + Opus rendition instead. Override per deployment with
+ * `ZMBC_AV1_THRESHOLD_BPS` — it is a delivery decision, not a codec
+ * constant, and a catalog of palette-heavy 8-bit captures may well want a
+ * higher threshold than one of 32bpp demos.
+ */
+export const DEFAULT_AV1_THRESHOLD_BPS = 2_000_000;
+
+/** The configured AV1 selection threshold, in bits per second. */
+export function av1ThresholdBps(): number {
+  const buildTime =
+    typeof __ZMBC_AV1_THRESHOLD_BPS__ === "string" ? __ZMBC_AV1_THRESHOLD_BPS__ : "";
+  const runtime = window.ZMBC_AV1_THRESHOLD_BPS;
+  const raw = String(runtime ?? "") || buildTime;
+  const parsed = Number.parseInt(raw, 10);
+  return Number.isFinite(parsed) && parsed > 0 ? parsed : DEFAULT_AV1_THRESHOLD_BPS;
+}
+
+/**
  * Whether the upload portal may produce the browser-encoded AV1 + Opus
  * Matroska rendition.
  *
- * **Opt-in, and off by default.** A capture is uploaded as a lossless
- * `.zmbc` — quick to encode — unless a deployment turns the AV1 rendition
- * back on by setting `ZMBC_AV1_ENCODE` to a truthy value (`1`/`true`/`yes`/
- * `on`) at serve time (`window.ZMBC_AV1_ENCODE`) or at build time (the env
- * var, see `vite.config.ts`). While it is off, `upload.ts` never selects the
- * rendition (the input-bitrate rule is skipped) and the encode worker's
- * over-budget switch is disabled with it, so every upload ships as `.zmbc`.
+ * **On by default.** A capture whose source video bitrate is at or above
+ * {@link av1ThresholdBps} is encoded as AV1 + Opus instead of a lossless
+ * `.zmbc`, and a `.zmbc` that still comes out over the served-size budget
+ * ({@link av1BudgetBytes}) is replaced by one. A deployment that would rather
+ * ship nothing but lossless `.zmbc` turns it off by setting `ZMBC_AV1_ENCODE`
+ * to a falsey value (`0`/`false`/`no`/`off`) at serve time
+ * (`window.ZMBC_AV1_ENCODE`) or at build time (the env var, see
+ * `vite.config.ts`); `upload.ts` then skips the bitrate rule and the encode
+ * worker's over-budget switch with it.
+ *
+ * Whether this browser can actually encode AV1 is a separate question the
+ * page asks on its own (`av1EncodeSupported`): no server-side encoder exists,
+ * so an unsupported browser refuses the transcode instead of silently
+ * producing the `.zmbc` it did not promise.
  */
 export function av1EncodeEnabled(): boolean {
   const buildTime =
     typeof __ZMBC_AV1_ENCODE__ === "string" ? __ZMBC_AV1_ENCODE__ : "";
-  return isTruthy(setting(window.ZMBC_AV1_ENCODE, buildTime));
+  const raw = setting(window.ZMBC_AV1_ENCODE, buildTime).trim();
+  // Unset is the default: the bitrate rule applies. Only an explicit value
+  // decides otherwise — "0" off, "1" on.
+  return raw === "" ? true : isTruthy(raw);
 }
 
 export function s3UploadToken(): string {
