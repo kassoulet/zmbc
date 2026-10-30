@@ -937,7 +937,10 @@ export async function encodeAv1Mkv(options: EncodeAv1Options): Promise<Av1MkvRes
   }
 ;
   let currentMode = `${source.width}x${source.height}`;
-  const quantizer = options.quantizer ?? AV1_QUANTIZER;
+  const quantizer = Math.max(
+    0,
+    Math.min(255, Math.round(options.quantizer ?? AV1_QUANTIZER)),
+  );
   // Largest mode actually coded. A source that put its frames on an integer
   // scale makes the track *that* size, not the capture size: a 2× capture of
   // a 320×200 game is a 320×200 rendition, not a 320×200 picture in a

@@ -13,6 +13,14 @@ written by an older release may need to be re-encoded.
 
 ### Added
 
+- **The upload page exposes the AV1 rendition's quality settings.** Dropping an
+  AVI now shows an **AV1 + Opus** group beside the lossless `.zmbc` rows:
+  quantizer (default q8), keyframe interval (default 2 s) and the number of
+  parallel encode workers (`Auto` by default). The same values drive a
+  high-bitrate capture encoded up front and a `.zmbc` that turns out over
+  budget after the pass. In forced AV1 mode the inapplicable lossless group is
+  hidden; a deployment with browser AV1 encoding off hides the AV1 group.
+
 - **`zmbc-inspect` reports the per-GOP detail, including how each keyframe was
   stored.** The `zmbc` report gains a GOP section: a roll-up of the GOP count,
   frames per GOP, keyframe-body bytes and compression, plus one row per GOP

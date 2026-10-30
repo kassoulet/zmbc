@@ -167,10 +167,12 @@ async function runOverBudgetUpload(page: Page, wasmAv1: boolean) {
   });
 
   await expect(page.locator("#upload-transcode-btn")).toBeVisible({ timeout: 30_000 });
+  // AV1 can still take over here (the .zmbc budget decides), so both groups
+  // are offered and the AV1 quality defaults are visible.
+  await expect(page.locator("#upload-av1-settings")).toBeVisible();
+  await expect(page.locator("#upload-av1-quantizer")).toHaveValue("8");
+  await expect(page.locator("#upload-av1-keyframe")).toHaveValue("2");
   await page.locator("#upload-transcode-btn").click();
-
-  // The `.zmbc` encode runs first (that is how the budget is known), then the
-  // AV1 pass; the status line is the page's report of both.
   await expect(page.locator("#upload-status")).toContainText(/AV1 \+ Opus MKV/i, {
     timeout: 120_000,
   });
@@ -337,6 +339,11 @@ test("a 2×-scaled capture is coded at its base size and reported as such", asyn
   });
 
   await expect(page.locator("#upload-transcode-btn")).toBeVisible({ timeout: 30_000 });
+  // AV1 is selected up front, so the lossless group is hidden and the AV1
+  // quality settings are the ones on display.
+  await expect(page.locator("#upload-lossless-settings")).toBeHidden();
+  await expect(page.locator("#upload-av1-settings")).toBeVisible();
+  await expect(page.locator("#upload-av1-quantizer")).toHaveValue("8");
   await page.locator("#upload-transcode-btn").click();
 
   // The keyframe scan finds the 2× zoom, so the rendition is coded at the

@@ -528,6 +528,26 @@ describe("encodeAv1Mkv", () => {
     expect(video.filter((s) => s.keyframe).length).toBe(2);
   });
 
+  it("uses the caller's quantizer and keyframe interval", async () => {
+    FakeVideoEncoder.configs = [];
+    FakeVideoEncoder.encodes = [];
+    const result = await encodeAv1Mkv({
+      source: source(),
+      frameCount: 30,
+      quantizer: 16,
+      keyframeIntervalSecs: 1,
+      env: fakeEnv(),
+    });
+
+    expect(result.quantizer).toBe(16);
+    expect(FakeVideoEncoder.encodes[0].opts.av1.quantizer).toBe(16);
+
+    // One second at 10 fps → a keyframe every 10 frames.
+    const header = parseMkvHeader(result.bytes, result.bytes.length);
+    const video = demuxAll(result.bytes, header).filter((s) => s.trackNumber === 1);
+    expect(video.map((s, i) => (s.keyframe ? i : -1)).filter((i) => i >= 0)).toEqual([0, 10, 20]);
+  });
+
   it("encodes video with the wasm rav1e factory and no WebCodecs video", async () => {
     FakeVideoEncoder.configs = [];
     FakeVideoEncoder.encodes = [];

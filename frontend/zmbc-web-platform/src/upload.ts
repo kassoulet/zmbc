@@ -227,6 +227,12 @@ interface UploadState {
   audioCodec: TranscodeSettings["audioCodec"];
   flacLevel: number;
   opusBitrate: number;
+  /** AV1 video quantizer (lower is better); 8 is the delivery setting. */
+  av1Quantizer: number;
+  /** AV1 keyframe interval in seconds (also the GOP size). */
+  av1KeyframeSecs: number;
+  /** AV1 video encode workers; 0 = auto (pick from the core count). */
+  av1Workers: number;
   /** Encode AV1 video with the bundled wasm rav1e encoder: this browser's
    *  WebCodecs encoder cannot do 4:4:4 (probed, never from the user agent). */
   preferWasmAv1: boolean;
@@ -307,6 +313,9 @@ const DEFAULT_STATE: UploadState = {
   audioCodec: "opus" as TranscodeSettings["audioCodec"],
   flacLevel: 5,
   opusBitrate: 128,
+  av1Quantizer: AV1_QUANTIZER,
+  av1KeyframeSecs: AV1_KEYFRAME_INTERVAL_SECS,
+  av1Workers: 0,
   preferWasmAv1: false,
   encoderWasmReady: false,
   pouet: new PouetSearch(applyUploadPouet),
@@ -515,6 +524,26 @@ export async function renderUpload(container: HTMLElement): Promise<void> {
     updateAudioQualityUI(audioToggle);
   }
 
+  // AV1 quality: constant quantizer, keyframe interval and worker count. The
+  // same controls apply to a rendition produced up front for a high-bitrate
+  // capture and to the over-budget fallback after the .zmbc pass.
+  const av1Quantizer = document.getElementById("upload-av1-quantizer") as HTMLInputElement;
+  av1Quantizer.addEventListener("input", () => {
+    state.av1Quantizer = parseInt(av1Quantizer.value, 10);
+    document.getElementById("upload-av1-quantizer-val")!.textContent = `q${state.av1Quantizer}`;
+  });
+  const av1Keyframe = document.getElementById("upload-av1-keyframe") as HTMLInputElement;
+  av1Keyframe.addEventListener("input", () => {
+    state.av1KeyframeSecs = parseInt(av1Keyframe.value, 10);
+    document.getElementById("upload-av1-keyframe-val")!.textContent = `${state.av1KeyframeSecs} s`;
+  });
+  const av1Workers = document.getElementById("upload-av1-workers") as HTMLInputElement;
+  av1Workers.addEventListener("input", () => {
+    state.av1Workers = parseInt(av1Workers.value, 10);
+    document.getElementById("upload-av1-workers-val")!.textContent =
+      state.av1Workers > 0 ? String(state.av1Workers) : "Auto";
+  });
+
   // Zstd level slider
   const zstdSlider = document.getElementById("upload-zstd-level") as HTMLInputElement;
   const zstdVal = document.getElementById("upload-zstd-level-val")!;
@@ -696,48 +725,80 @@ const TEMPLATE = `
     <div id="upload-avi-settings" class="upload-avi-settings" hidden>
       <h3 class="upload-settings-title">Transcode Settings</h3>
       <div id="upload-avi-settings-options">
-        <div class="setting-row">
-          <label class="setting-label">Compression</label>
-          <div class="toggle-group" id="upload-comp-toggle">
-            <button class="toggle-btn" data-value="0">Zlib</button>
-            <button class="toggle-btn active" data-value="1">Zstd</button>
+        <div id="upload-lossless-settings">
+          <h4 class="upload-settings-subtitle">Lossless .zmbc</h4>
+          <div class="setting-row">
+            <label class="setting-label">Compression</label>
+            <div class="toggle-group" id="upload-comp-toggle">
+              <button class="toggle-btn" data-value="0">Zlib</button>
+              <button class="toggle-btn active" data-value="1">Zstd</button>
+            </div>
+          </div>
+          <div class="setting-row" id="upload-zstd-level-row">
+            <label class="setting-label" for="upload-zstd-level">Zstd level</label>
+            <div class="range-group">
+              <input type="range" id="upload-zstd-level" class="setting-range" min="1" max="22" value="1" />
+              <span class="range-value" id="upload-zstd-level-val">1</span>
+            </div>
+          </div>
+          <div class="setting-row" id="upload-audio-row">
+            <label class="setting-label">Audio codec</label>
+            <div class="toggle-group" id="upload-audio-toggle">
+              <button class="toggle-btn active" data-value="flac">FLAC</button>
+              <button class="toggle-btn" data-value="opus">Opus</button>
+            </div>
+          </div>
+          <div class="setting-row" id="upload-flac-level-row">
+            <label class="setting-label" for="upload-flac-level">FLAC quality</label>
+            <div class="range-group">
+              <input type="range" id="upload-flac-level" class="setting-range" min="0" max="8" value="5" />
+              <span class="range-value" id="upload-flac-level-val">5</span>
+            </div>
+            <p class="setting-note">Lossless at every level; higher uses more CPU for smaller files.</p>
+          </div>
+          <div class="setting-row">
+            <label class="setting-label" for="upload-gop-size">GOP size</label>
+            <div class="input-group">
+              <input type="number" id="upload-gop-size" class="setting-input" min="1" max="255" value="255" />
+              <span class="input-suffix">frames</span>
+            </div>
           </div>
         </div>
-        <div class="setting-row" id="upload-zstd-level-row">
-          <label class="setting-label" for="upload-zstd-level">Zstd level</label>
-          <div class="range-group">
-            <input type="range" id="upload-zstd-level" class="setting-range" min="1" max="22" value="1" />
-            <span class="range-value" id="upload-zstd-level-val">1</span>
-          </div>
-        </div>
-        <div class="setting-row" id="upload-audio-row">
-          <label class="setting-label">Audio codec</label>
-          <div class="toggle-group" id="upload-audio-toggle">
-            <button class="toggle-btn active" data-value="flac">FLAC</button>
-            <button class="toggle-btn" data-value="opus">Opus</button>
-          </div>
-        </div>
-        <div class="setting-row" id="upload-flac-level-row">
-          <label class="setting-label" for="upload-flac-level">FLAC quality</label>
-          <div class="range-group">
-            <input type="range" id="upload-flac-level" class="setting-range" min="0" max="8" value="5" />
-            <span class="range-value" id="upload-flac-level-val">5</span>
-          </div>
-          <p class="setting-note">Lossless at every level; higher uses more CPU for smaller files.</p>
-        </div>
-        <div class="setting-row" id="upload-opus-bitrate-row" hidden>
+        <!-- Shared by both outputs: a .zmbc encoded with Opus and every AV1
+             rendition (which always carries Opus audio). -->
+        <div class="setting-row" id="upload-opus-bitrate-row">
           <label class="setting-label" for="upload-opus-bitrate">Opus bitrate</label>
           <div class="range-group">
             <input type="range" id="upload-opus-bitrate" class="setting-range" min="32" max="256" step="8" value="128" />
             <span class="range-value" id="upload-opus-bitrate-val">128 kbps</span>
           </div>
         </div>
-        <div class="setting-row">
-          <label class="setting-label" for="upload-gop-size">GOP size</label>
-          <div class="input-group">
-            <input type="number" id="upload-gop-size" class="setting-input" min="1" max="255" value="255" />
-            <span class="input-suffix">frames</span>
+        <div id="upload-av1-settings">
+          <h4 class="upload-settings-subtitle">AV1 + Opus</h4>
+          <div class="setting-row">
+            <label class="setting-label" for="upload-av1-quantizer">AV1 quality</label>
+            <div class="range-group">
+              <input type="range" id="upload-av1-quantizer" class="setting-range" min="0" max="63" value="8" />
+              <span class="range-value" id="upload-av1-quantizer-val">q8</span>
+            </div>
           </div>
+          <div class="setting-row">
+            <label class="setting-label" for="upload-av1-keyframe">Keyframe every</label>
+            <div class="range-group">
+              <input type="range" id="upload-av1-keyframe" class="setting-range" min="1" max="10" value="2" />
+              <span class="range-value" id="upload-av1-keyframe-val">2 s</span>
+            </div>
+          </div>
+          <div class="setting-row">
+            <label class="setting-label" for="upload-av1-workers">Encode workers</label>
+            <div class="range-group">
+              <input type="range" id="upload-av1-workers" class="setting-range" min="0" max="6" value="0" />
+              <span class="range-value" id="upload-av1-workers-val">Auto</span>
+            </div>
+          </div>
+          <p class="setting-note">
+            Constant quantizer: lower is better, q8 is the delivery setting. Audio is always Opus at the bitrate above.
+          </p>
         </div>
       </div>
       <!-- The capture is stored beside the rendition, so the encoding can be
@@ -1496,6 +1557,16 @@ function updateAv1Note(show: boolean): void {
   const note = document.getElementById("upload-av1-note");
   if (!note) return;
   note.hidden = !show;
+
+  // In forced AV1 mode there is no `.zmbc` pass, so the lossless settings do
+  // not apply. Outside it both groups stay visible: an over-budget `.zmbc`
+  // still falls back to AV1, and its quality has to be settable before that
+  // is known. A deployment with browser AV1 off hides the group entirely.
+  const lossless = document.getElementById("upload-lossless-settings");
+  if (lossless) lossless.hidden = show;
+  const av1Settings = document.getElementById("upload-av1-settings");
+  if (av1Settings) av1Settings.hidden = !av1EncodeEnabled();
+
   if (!show) return;
   const wasmHint = state.preferWasmAv1
     ? ` <strong>WASM encoder:</strong> this browser's AV1 encoder cannot do
@@ -1712,15 +1783,27 @@ function syncTranscodeControls(container: HTMLElement): void {
   const opusVal = container.querySelector("#upload-opus-bitrate-val");
   if (opusSlider) opusSlider.value = String(state.opusBitrate);
   if (opusVal) opusVal.textContent = `${state.opusBitrate} kbps`;
+  const qSlider = container.querySelector("#upload-av1-quantizer") as HTMLInputElement | null;
+  const qVal = container.querySelector("#upload-av1-quantizer-val");
+  if (qSlider) qSlider.value = String(state.av1Quantizer);
+  if (qVal) qVal.textContent = `q${state.av1Quantizer}`;
+  const kfSlider = container.querySelector("#upload-av1-keyframe") as HTMLInputElement | null;
+  const kfVal = container.querySelector("#upload-av1-keyframe-val");
+  if (kfSlider) kfSlider.value = String(state.av1KeyframeSecs);
+  if (kfVal) kfVal.textContent = `${state.av1KeyframeSecs} s`;
+  const workersSlider = container.querySelector("#upload-av1-workers") as HTMLInputElement | null;
+  const workersVal = container.querySelector("#upload-av1-workers-val");
+  if (workersSlider) workersSlider.value = String(state.av1Workers);
+  if (workersVal) workersVal.textContent = state.av1Workers > 0 ? String(state.av1Workers) : "Auto";
   updateAudioQualityUI(container);
 }
 
 function updateAudioQualityUI(root: ParentNode): void {
   const flacRow = root.querySelector("#upload-flac-level-row") as HTMLElement | null;
-  const opusRow = root.querySelector("#upload-opus-bitrate-row") as HTMLElement | null;
+  // The Opus bitrate is shared by Opus .zmbc audio and every AV1 rendition,
+  // so it stays visible whichever .zmbc audio codec is selected.
   const isOpus = state.audioCodec === "opus";
   if (flacRow) flacRow.hidden = isOpus;
-  if (opusRow) opusRow.hidden = !isOpus;
 }
 
 function updateCompressionUI(): void {
@@ -2207,6 +2290,11 @@ async function doTranscode(): Promise<void> {
       audioSampleRate: meta.audio_sample_rate,
       flacLevel: state.flacLevel,
       opusBitrate: state.opusBitrate,
+      // AV1 quality: the same values drive a forced high-bitrate rendition
+      // and the over-budget fallback.
+      av1Quantizer: state.av1Quantizer,
+      av1KeyframeSecs: state.av1KeyframeSecs,
+      av1Workers: state.av1Workers,
       // Over this, the worker encodes the AV1 rendition instead of shipping
       // an unservable .zmbc (see `media-base.ts: av1BudgetBytes`). 0 disables
       // the switch entirely — the worker only replaces a `.zmbc` when the
@@ -2836,8 +2924,8 @@ async function buildMkvReportBlob(file: File): Promise<Blob | null> {
           compression: null,
           compression_level: null,
           gop_size: null,
-          quantizer: encodedHere ? AV1_QUANTIZER : null,
-          keyframe_interval_secs: encodedHere ? AV1_KEYFRAME_INTERVAL_SECS : null,
+          quantizer: encodedHere ? state.av1Quantizer : null,
+          keyframe_interval_secs: encodedHere ? state.av1KeyframeSecs : null,
           encoder: encodedHere ? (state.preferWasmAv1 ? "rav1e (wasm)" : "WebCodecs") : null,
           chroma: encodedHere ? state.av1Chroma : null,
         },

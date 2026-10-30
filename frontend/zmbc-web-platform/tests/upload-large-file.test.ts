@@ -27,6 +27,8 @@ vi.mock("zmbc-encoder-wasm", () => ({
 // stub the detector (default: the Chromium case).
 vi.mock("../src/av1-encode", () => ({
   av1EncodeSupported: vi.fn(async () => true),
+  AV1_QUANTIZER: 8,
+  AV1_KEYFRAME_INTERVAL_SECS: 2,
   // The page picks wasm only when WebCodecs cannot do 4:4:4; these tests are
   // the Chromium case.
   av1WebCodecs444Supported: vi.fn(async () => true),
@@ -355,6 +357,10 @@ describe("AVI pre-transcode checks", () => {
     expect(grid.querySelector(".upload-info-target")?.textContent).toBe("ZMBC");
     expect(grid.textContent).toContain(".zmbc");
     expect(container.querySelector<HTMLElement>("#upload-av1-note")!.hidden).toBe(true);
+    // A sub-threshold capture keeps both groups: the AV1 quality is still
+    // settable because the .zmbc may turn out over budget.
+    expect(container.querySelector<HTMLElement>("#upload-lossless-settings")!.hidden).toBe(false);
+    expect(container.querySelector<HTMLElement>("#upload-av1-settings")!.hidden).toBe(false);
   });
 
   it("selects HQ AV1 and says so for a >= 2 Mbps source when AV1 encoding is enabled", async () => {
@@ -367,6 +373,9 @@ describe("AVI pre-transcode checks", () => {
     const note = container.querySelector<HTMLElement>("#upload-av1-note")!;
     expect(note.hidden).toBe(false);
     expect(note.textContent).toContain("sub-optimal");
+    // Forced AV1: only the AV1 group applies.
+    expect(container.querySelector<HTMLElement>("#upload-lossless-settings")!.hidden).toBe(true);
+    expect(container.querySelector<HTMLElement>("#upload-av1-settings")!.hidden).toBe(false);
   });
 
   it("disables Transcode when AV1 encoding is enabled and the browser cannot encode AV1", async () => {
@@ -436,6 +445,7 @@ describe("AVI pre-transcode checks", () => {
     expect(grid.querySelector(".upload-info-target")?.textContent).toBe("ZMBC");
     expect(grid.textContent).toContain(".zmbc");
     expect(container.querySelector<HTMLElement>("#upload-av1-note")!.hidden).toBe(true);
+    expect(container.querySelector<HTMLElement>("#upload-av1-settings")!.hidden).toBe(true);
     const btn = container.querySelector<HTMLButtonElement>("#upload-transcode-btn")!;
     expect(btn.disabled).toBe(false);
     // The AV1 encoder is never even probed when the rendition is off.

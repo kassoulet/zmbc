@@ -5144,6 +5144,21 @@ html.colour-rainbow {
   letter-spacing: 0.5px;
 }
 
+.upload-settings-subtitle {
+  font-size: 10px;
+  color: var(--text-muted);
+  font-weight: normal;
+  text-transform: uppercase;
+  letter-spacing: 0.08em;
+  margin: 0 0 10px;
+}
+
+#upload-av1-settings {
+  margin-top: 14px;
+  padding-top: 12px;
+  border-top: 1px solid var(--border);
+}
+
 .upload-avi-settings .setting-row {
   display: flex;
   align-items: center;

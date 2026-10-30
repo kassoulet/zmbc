@@ -20,6 +20,8 @@ vi.mock('zmbc-encoder-wasm', () => ({
 
 vi.mock('../src/av1-encode', () => ({
   av1EncodeSupported: vi.fn(async () => true),
+  AV1_QUANTIZER: 8,
+  AV1_KEYFRAME_INTERVAL_SECS: 2,
 }));
 
 import { probe_avi_details } from 'zmbc-encoder-wasm';

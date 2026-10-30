@@ -83,6 +83,12 @@ interface EncodeMessage {
   flacLevel?: number;
   /** Opus target bitrate in kbps (32–256). */
   opusBitrate?: number;
+  /** AV1 video quantizer (lower is better); defaults to `AV1_QUANTIZER`. */
+  av1Quantizer?: number;
+  /** AV1 keyframe interval in seconds; defaults to 2. */
+  av1KeyframeSecs?: number;
+  /** AV1 encode workers; 0/undefined = auto from the core count. */
+  av1Workers?: number;
   /** Served-byte budget; a larger `.zmbc` is re-encoded as AV1 + Opus MKV. */
   av1BudgetBytes?: number;
   /** Probe-time media-type selection (input video bitrate ≥ 2 Mbps): encode
@@ -233,18 +239,26 @@ async function encodeAndPostAv1(
     // at the end, so the rendition needs no second pass and no server-side
     // ffmpeg. Best-effort: a capture failure rides along as null.
     const gopCount =
-      files.length === 1 ? av1GopCount(frameCount, fpsNum, fpsDen) : concatGopCount(metas);
+      files.length === 1
+        ? av1GopCount(frameCount, fpsNum, fpsDen, data.av1KeyframeSecs)
+        : concatGopCount(metas, data.av1KeyframeSecs);
     const gridBuilder: any = gopCount > 0 ? new mod.ThumbgridBuilder(gopCount, 0) : null;
 
     self.postMessage({ type: "progress", progress: 0, phase: "av1", phaseProgress: 0 });
     const av1Start = performance.now();
+    const softwareAv1 = data.preferWasmAv1 === true && typeof mod.Av1GopEncoder === "function";
     const av1 = await encodeAv1Mkv({
       source,
       frameCount,
       opusBitrateKbps: data.opusBitrate,
-      parallelism: av1WorkerCount(data.preferWasmAv1 === true && typeof mod.Av1GopEncoder === "function"),
+      quantizer: data.av1Quantizer,
+      keyframeIntervalSecs: data.av1KeyframeSecs,
+      parallelism:
+        data.av1Workers && data.av1Workers > 0
+          ? data.av1Workers
+          : av1WorkerCount(softwareAv1),
       wasmAv1:
-        data.preferWasmAv1 && typeof mod.Av1GopEncoder === "function"
+        softwareAv1
           ? {
               create: (width, height, fpsNum, fpsDen, quantizer) => {
                 const gop = new mod.Av1GopEncoder(width, height, fpsNum, fpsDen, quantizer);
