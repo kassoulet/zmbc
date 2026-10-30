@@ -2,7 +2,7 @@
 
 use zmbc_core::{AudioCodec, CompressionType, PixelFormat, ZmbcHeader};
 
-use crate::stats::{FrameRecord, Summary};
+use crate::stats::{FrameRecord, GopRecord, GopSummary, Summary};
 
 /// The format of the inspected file — currently only ZMBC.
 #[derive(Clone, Copy)]
@@ -46,6 +46,8 @@ pub fn render_html(
     fmt: FormatKind<'_>,
     summary: &Summary,
     records: &[FrameRecord],
+    gops: &[GopRecord],
+    gop_summary: &GopSummary,
     snapshots: &[Snapshot],
 ) -> String {
     let mut html = String::new();
@@ -67,6 +69,7 @@ pub fn render_html(
 
     html.push_str(&render_format_table(fmt));
     html.push_str(&render_summary_table(summary));
+    html.push_str(&render_gops(gops, gop_summary));
     html.push_str(&render_size_chart(records));
     if !snapshots.is_empty() {
         html.push_str(&render_snapshots(snapshots));
@@ -226,6 +229,120 @@ fn render_summary_table(s: &Summary) -> String {
     ));
 
     out.push_str("</table>\n");
+    out
+}
+
+/// How many per-GOP rows the HTML report lists. A long capture at a 255-frame
+/// GOP has thousands, and every row is a full `<tr>`; the counts above cover
+/// the whole file, and `--json` keeps every row for machine use.
+const GOP_TABLE_ROW_CAP: usize = 200;
+
+/// The GOP section: a roll-up of what the file's GOPs contain (frames,
+/// compression, and — the detail the frame-level summary cannot show — whether
+/// each GOP's keyframe body is stored PNG-Sub filtered or raw), then one row
+/// per GOP.
+fn render_gops(gops: &[GopRecord], s: &GopSummary) -> String {
+    let mut out = String::new();
+    out.push_str("<h2>GOPs</h2>\n");
+    if gops.is_empty() {
+        out.push_str("<p>No GOPs.</p>\n");
+        return out;
+    }
+
+    let row = |label: &str, value: String| {
+        format!("<tr><th>{}</th><td>{}</td></tr>\n", escape(label), value)
+    };
+    out.push_str("<table class=\"summary\">\n");
+    out.push_str(&row("GOP count", format!("{}", s.count)));
+    out.push_str(&row("Frames per GOP", format!("{:.1} avg", s.avg_frames())));
+    out.push_str(&row(
+        "Keyframe bodies",
+        format!(
+            "{} SUB-filtered, {} raw ({:.0}% SUB)",
+            s.sub_filtered,
+            s.raw,
+            if s.count > 0 {
+                s.sub_filtered as f64 / s.count as f64 * 100.0
+            } else {
+                0.0
+            }
+        ),
+    ));
+    out.push_str(&row(
+        "GOP video streams",
+        format!(
+            "{} stored / {} uncompressed ({:.2}x)",
+            s.stored_video,
+            s.uncompressed_video,
+            s.ratio()
+        ),
+    ));
+    out.push_str(&row(
+        "Keyframe body share",
+        format!(
+            "{} bytes ({:.1}% of all GOP bytes)",
+            s.keyframe_bytes,
+            if s.uncompressed_video > 0 {
+                s.keyframe_bytes as f64 / s.uncompressed_video as f64 * 100.0
+            } else {
+                0.0
+            }
+        ),
+    ));
+    out.push_str("</table>\n");
+
+    out.push_str(
+        "<p class=\"legend\">Keyframe body: <span class=\"tag tag-sub\">SUB</span> \
+        stored PNG-Sub filtered (inner flags bit 2 — per row, byte − left); \
+        <span class=\"tag tag-raw\">raw</span> stored unfiltered. The encoder builds \
+        both bodies for every keyframe and keeps whichever compresses smaller, so a \
+        file can mix them; packed formats (RGB555/RGB565) have no planar body and are \
+        always raw.</p>\n",
+    );
+
+    out.push_str(
+        "<table class=\"gops\">\n<thead><tr>\
+        <th>GOP</th><th>Frames</th><th>Pixels</th><th>Format</th>\
+        <th>Keyframe</th><th>Delta</th><th>Stored</th><th>Uncompressed</th>\
+        <th>Ratio</th><th>Keyframe body</th></tr></thead>\n<tbody>\n",
+    );
+
+    for g in gops.iter().take(GOP_TABLE_ROW_CAP) {
+        let last = g.first_frame + g.frame_count as usize;
+        out.push_str(&format!(
+            "<tr><td>{}</td><td>{}-{} ({})</td><td>{}x{}</td><td>{}</td>\
+            <td>{} ({:.0}%)</td><td>{}</td><td>{}</td><td>{}</td><td>{:.2}x</td>\
+            <td>{}</td></tr>\n",
+            g.index,
+            g.first_frame,
+            last.saturating_sub(1),
+            g.frame_count,
+            g.width,
+            g.height,
+            gop_pixel_format_name(g.pixel_format),
+            g.keyframe_body,
+            g.keyframe_share() * 100.0,
+            g.delta_bytes(),
+            g.video_stored,
+            g.video_uncompressed,
+            g.ratio(),
+            if g.keyframe_sub_filter {
+                "<span class=\"tag tag-sub\">SUB</span>"
+            } else {
+                "<span class=\"tag tag-raw\">raw</span>"
+            },
+        ));
+    }
+    out.push_str("</tbody>\n</table>\n");
+
+    if let Some(hidden) = gops.len().checked_sub(GOP_TABLE_ROW_CAP).filter(|n| *n > 0) {
+        out.push_str(&format!(
+            "<p class=\"legend\">Showing the first {GOP_TABLE_ROW_CAP} of {} GOPs; \
+            {hidden} more are in the `--json` report.</p>\n",
+            gops.len()
+        ));
+    }
+
     out
 }
 
@@ -471,6 +588,16 @@ fn size_line_pf_color(pf: u8) -> &'static str {
     }
 }
 
+/// Name a GOP's effective pixel-format byte (unknown values stay visible as
+/// hex rather than being mistaken for the header's format). Shared with the
+/// `--gops` stdout table so both name a format identically.
+pub(crate) fn gop_pixel_format_name(pf: u8) -> String {
+    match PixelFormat::try_from(pf) {
+        Ok(p) => pixel_format_name(p).to_string(),
+        Err(_) => format!("0x{pf:02X}"),
+    }
+}
+
 fn compression_name(c: CompressionType) -> &'static str {
     match c {
         CompressionType::Zlib => "Zlib",
@@ -514,6 +641,13 @@ table.summary td{font-variant-numeric:tabular-nums;}
 .swatch.size-line{background:#5af;}
 .swatch.avg-line{background:#fa5;}
 .swatch.keyframe-dot{width:8px;height:8px;background:#f55;border-radius:50%;}
+table.gops{font-variant-numeric:tabular-nums;font-size:12px;}
+table.gops th{padding:4px 12px 4px 0;}
+table.gops td{padding:3px 12px 3px 0;border-top:1px solid #222;}
+.tag{display:inline-block;padding:0 5px;border-radius:3px;font-size:11px;
+  font-variant-numeric:normal;}
+.tag-sub{background:#1d3a52;color:#8cf;}
+.tag-raw{background:#3a2a1d;color:#fb8;}
 .snapshots{display:flex;flex-wrap:wrap;gap:12px;margin-top:12px;}
 .snapshot{background:#1a1a1a;border-radius:4px;padding:8px;text-align:center;}
 .snapshot img{max-width:200px;border-radius:2px;image-rendering:pixelated;}
@@ -633,5 +767,75 @@ mod tests {
         let html = render_size_chart(&[]);
         assert!(html.contains("No frames."));
         assert!(!html.contains("<svg"), "no SVG for empty records");
+    }
+
+    fn gop(index: usize, sub: bool) -> GopRecord {
+        GopRecord {
+            index,
+            first_frame: index * 2,
+            frame_count: 2,
+            width: 320,
+            height: 200,
+            pixel_format: PixelFormat::Rgb888 as u8,
+            video_stored: 1_000,
+            video_uncompressed: 8_000,
+            keyframe_body: 2_000,
+            keyframe_flags: if sub { 0x05 } else { 0x01 },
+            keyframe_sub_filter: sub,
+            audio_stored: 0,
+        }
+    }
+
+    /// The GOP section must make the storage choice visible per GOP: the
+    /// roll-up counts the SUB/raw split and each row is tagged, because a file
+    /// can mix both and the frame-level summary cannot show it.
+    #[test]
+    fn render_gops_tags_sub_and_raw_keyframe_bodies() {
+        let gops = vec![gop(0, true), gop(1, false)];
+        let s = crate::stats::summarize_gops(&gops);
+        let html = render_gops(&gops, &s);
+        assert!(
+            html.contains("1 SUB-filtered, 1 raw"),
+            "roll-up counts the split: {html}"
+        );
+        assert!(html.contains("tag-sub\">SUB"), "SUB tag rendered");
+        assert!(html.contains("tag-raw\">raw"), "raw tag rendered");
+        assert!(html.contains("8.00x"), "per-GOP ratio rendered");
+        // No cap note when every GOP fits.
+        assert!(!html.contains("Showing the first"), "no truncation note");
+    }
+
+    /// A long capture has thousands of GOPs; the table is capped and says so,
+    /// with the counts above it still covering the whole file.
+    #[test]
+    fn render_gops_caps_the_row_list() {
+        let gops: Vec<GopRecord> = (0..GOP_TABLE_ROW_CAP + 3)
+            .map(|i| gop(i, i % 2 == 0))
+            .collect();
+        let s = crate::stats::summarize_gops(&gops);
+        let html = render_gops(&gops, &s);
+        assert_eq!(
+            html.matches("<tr><td>").count(),
+            GOP_TABLE_ROW_CAP,
+            "exactly the cap in rows"
+        );
+        assert!(
+            html.contains(&format!(
+                "Showing the first {GOP_TABLE_ROW_CAP} of {} GOPs; 3 more",
+                GOP_TABLE_ROW_CAP + 3
+            )),
+            "truncation note names the cap and the remainder"
+        );
+        assert!(
+            html.contains("GOP count</th><td>203"),
+            "the roll-up still counts every GOP"
+        );
+    }
+
+    #[test]
+    fn render_gops_handles_a_file_without_gops() {
+        let html = render_gops(&[], &crate::stats::summarize_gops(&[]));
+        assert!(html.contains("No GOPs."));
+        assert!(!html.contains("<table"), "no empty table");
     }
 }

@@ -139,7 +139,7 @@ The production API is [`worker-ts/`](worker-ts/) — a Cloudflare Worker (catalo
 
 ### Inspector (`zmbc-inspect`)
 
-Analyzer for `.zmbc` files — HTML/JSON reports with frame-size charts and decoded snapshots, fast `validate`, and per-GOP AVIF `thumbgrid` (which also renders the grid + card poster for a Matroska AV1 + Opus rendition, one cell per AV1 keyframe). `container` validates the other upload format: a Matroska file (`.mkv`) carrying AV1 video + Opus audio, checked by walking its EBML head rather than with `ffprobe`.
+Analyzer for `.zmbc` files — HTML/JSON reports with frame-size charts, a per-GOP table (frame ranges, keyframe/delta bytes, stored-vs-uncompressed ratio, and whether each keyframe body is PNG-Sub filtered or raw) and decoded snapshots — `--gops` prints that table alone to stdout for quick scanning, fast `validate`, and per-GOP AVIF `thumbgrid` (which also renders the grid + card poster for a Matroska AV1 + Opus rendition, one cell per AV1 keyframe). `container` validates the other upload format: a Matroska file (`.mkv`) carrying AV1 video + Opus audio, checked by walking its EBML head rather than with `ffprobe`.
 
 ---
 
