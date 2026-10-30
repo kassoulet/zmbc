@@ -310,6 +310,12 @@ jobs:
         working-directory: .
         run: node frontend/zmbc-web-platform/test-all-formats.mjs
 
+      - name: Install ffmpeg
+        # The AV1 and upload specs build fixtures with ffmpeg and verify the
+        # encoded output with ffmpeg/ffprobe; ubuntu-latest does not guarantee
+        # either on PATH.
+        run: sudo apt-get update && sudo apt-get install -y ffmpeg
+
       - name: Install Playwright browsers
         # Critical-journey browser tests must run in CI, not
         # only locally. The 9 self-contained specs (route-intercepted

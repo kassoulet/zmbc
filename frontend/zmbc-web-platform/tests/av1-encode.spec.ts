@@ -237,8 +237,13 @@ async function runOverBudgetUpload(page: Page, wasmAv1: boolean) {
   expect(video.flatMap((s, i) => (s.keyframe ? [i] : []))).toEqual([0, 20]);
 
   // The upload page's encode worker asked for one per-GOP encoder per GOP.
-  // The wasm path runs in-process in the single encode worker, so no pool.
-  expect(av1Workers.length).toBe(wasmAv1 ? 0 : 2);
+  // The wasm path runs in-process in the single encode worker, so no pool;
+  // a runner with under four cores leaves `av1WorkerCount` at one (two cores
+  // are reserved for the page and Opus), so the pool cannot start there. The
+  // GOP split itself is covered by av1-encode-parallel.spec.ts, which asks for
+  // three workers explicitly.
+  const cores = await page.evaluate(() => navigator.hardwareConcurrency);
+  expect(av1Workers.length).toBe(wasmAv1 || cores < 4 ? 0 : 2);
 
   // 4 s of Opus: 200 packets of 20 ms, give or take the encoder's lookahead.
   expect(audio.length).toBeGreaterThanOrEqual(195);
