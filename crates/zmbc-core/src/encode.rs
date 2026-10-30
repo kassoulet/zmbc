@@ -1319,6 +1319,107 @@ mod tests {
         );
     }
 
+    // ── SUB trial: the emitted flag follows the smaller body ─────────────
+    //
+    // `keyframe_body` builds both candidates (plain and PNG-Sub filtered) and
+    // `smaller_after_trial` keeps whichever compresses smaller at
+    // `SUB_TRIAL_ZSTD_LEVEL`; a tie keeps the plain body. The round-trip tests
+    // above force the sub branch but never pin those rules, so a regression
+    // that always kept (or always dropped) the filter would still pass them.
+
+    /// The trial's contract in one call: smallest compressed body wins, and
+    /// the winner is returned verbatim — including the flag the caller set.
+    #[test]
+    fn sub_trial_keeps_the_plain_body_when_it_compresses_smaller() {
+        let mut enc = ZmbzEncoder::new(16, 16, PixelFormat::Rgb888, CompressionType::Zstd);
+        // Plain: one constant byte, a few bytes compressed. Sub: incompressible
+        // noise, flagged as the sub candidate.
+        let plain = vec![0u8; 16 * 16 * 3];
+        let mut sub = vec![0u8; plain.len()];
+        let mut x: u32 = 0x1234_5678;
+        for b in sub.iter_mut() {
+            x = x.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            *b = (x >> 24) as u8;
+        }
+        sub[0] |= SUB_FILTER_FLAG;
+
+        let chosen = enc.smaller_after_trial(plain.clone(), sub).unwrap();
+        assert_eq!(
+            chosen, plain,
+            "a sub body that compresses larger must be discarded, not emitted"
+        );
+        assert_eq!(
+            chosen[0] & SUB_FILTER_FLAG,
+            0,
+            "the chosen plain body carries no SUB_FILTER_FLAG"
+        );
+    }
+
+    #[test]
+    fn sub_trial_takes_the_sub_body_when_it_compresses_smaller() {
+        let mut enc = ZmbzEncoder::new(16, 16, PixelFormat::Rgb888, CompressionType::Zstd);
+        // Mirror image: incompressible plain, constant sub body.
+        let mut plain = vec![0u8; 16 * 16 * 3];
+        let mut x: u32 = 0x9E37_79B9;
+        for b in plain.iter_mut() {
+            x = x.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            *b = (x >> 24) as u8;
+        }
+        let mut sub = vec![0u8; plain.len()];
+        sub[0] |= SUB_FILTER_FLAG;
+
+        let chosen = enc.smaller_after_trial(plain, sub.clone()).unwrap();
+        assert_eq!(
+            chosen, sub,
+            "the sub body must be emitted when it compresses smaller"
+        );
+        assert_eq!(
+            chosen[0] & SUB_FILTER_FLAG,
+            SUB_FILTER_FLAG,
+            "the emitted sub body is flagged"
+        );
+    }
+
+    /// Both bodies compress identically (two constant runs, different bytes),
+    /// so the trial must keep the plain one and leave the flag clear.
+    #[test]
+    fn sub_trial_keeps_the_plain_body_on_a_tie() {
+        let mut enc = ZmbzEncoder::new(16, 16, PixelFormat::Rgb888, CompressionType::Zstd);
+        let plain = vec![0x77u8; 16 * 16 * 3];
+        let mut sub = vec![0x99u8; plain.len()];
+        sub[0] |= SUB_FILTER_FLAG;
+        assert_eq!(
+            zstd::bulk::compress(&plain, SUB_TRIAL_ZSTD_LEVEL)
+                .unwrap()
+                .len(),
+            zstd::bulk::compress(&sub, SUB_TRIAL_ZSTD_LEVEL)
+                .unwrap()
+                .len(),
+            "the tie this test needs: identical trial sizes"
+        );
+
+        let chosen = enc.smaller_after_trial(plain.clone(), sub).unwrap();
+        assert_eq!(chosen, plain, "a tie keeps the plain body");
+    }
+
+    /// End to end: a strict-gradient RGB888 keyframe compresses smaller
+    /// sub-filtered, so `encode_keyframe` must emit the flagged body.
+    #[test]
+    fn gradient_keyframe_is_emitted_sub_filtered() {
+        let (w, h) = (32u16, 32u16);
+        let n = w as usize * h as usize * 3;
+        let f0: Vec<u8> = (0..n).map(|i| (i & 0xFF) as u8).collect();
+
+        let mut enc = ZmbzEncoder::new(w, h, PixelFormat::Rgb888, CompressionType::Zstd);
+        let kf = enc.encode_keyframe(&f0, None).unwrap();
+        let body = zstd::stream::decode_all(&kf[..]).unwrap();
+        assert_eq!(
+            body[0] & SUB_FILTER_FLAG,
+            SUB_FILTER_FLAG,
+            "a constant-diff plane compresses smallest sub-filtered, so the flag must be set"
+        );
+    }
+
     // ── FH.6: planar + sub keyframe round-trip tests ────────────────────
 
     #[test]
