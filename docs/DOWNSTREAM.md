@@ -107,6 +107,7 @@ deploy, replace them:
 | `worker-ts/src/report.ts` | Digest sender name/domain (or set `DIGEST_FROM`) |
 | `.github/workflows/deploy-worker.yml` | The D1 database name in the `d1 migrations list/apply` steps |
 | `.github/workflows/deploy-web-platform.yml` | The R2 S3 endpoint appended to `ZMBC_CSP_EXTRA_SOURCES` (browser upload PUTs go there) |
+| `frontend/zmbc-web-platform/wrangler.toml` | The **staging** Pages project's config (source of truth for its Functions): project `name`, `[[d1_databases]]` + `[[r2_buckets]]`, `[vars]` `R2_ENDPOINT`/`R2_BUCKET_NAME`/`R2_PUBLIC_URL`, `compatibility_date`. Delete the file — and the staging workflow that deploys it — if your fork runs no staging API. Its R2 secrets are set with `wrangler pages secret put`, never here |
 
 The object-key prefix `lowres-stream/` is shared by the SPA
 (`MANIFEST_PATH` in `src/media-base.ts`) and the Worker (`R2_PREFIX`); leave

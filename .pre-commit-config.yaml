@@ -136,6 +136,18 @@ repos:
         language: script
         pass_filenames: false
 
+      # The staging Pages project's bindings and vars live in
+      # frontend/zmbc-web-platform/wrangler.toml (a Pages deploy never reads
+      # worker-ts/wrangler.toml), which duplicates settings the Worker owns.
+      # This keeps the shared ones identical and catches a credential that
+      # was pasted into the file instead of set with `pages secret put`.
+      - id: check-pages-config
+        name: check-pages-config (staging Pages config vs worker-ts)
+        entry: scripts/check-pages-config.sh
+        language: script
+        files: ^(worker-ts/wrangler\.toml|frontend/zmbc-web-platform/wrangler\.toml)$
+        pass_filenames: false
+
       # Static guard that every getElementById("...") call in the frontend
       # has a matching id="..." attribute in the file's template. Catches
       # the orphaned-lookup class of bug (removed from the template but not

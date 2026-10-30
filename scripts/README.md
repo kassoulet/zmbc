@@ -28,6 +28,7 @@ Shell and Python helpers for working with the ZMBC pipeline.
 | `check-doc-drift.sh` | Wire-format constants in the Rust sources must appear in `docs/FORMAT.md` / `docs/ARCHITECTURE.md`; also fails on any `zmbc-encoder pack` reference (the subcommand is `encode`) |
 | `check-mermaid.sh` | Mermaid diagrams must render on GitHub (contiguous `packet-beta` ranges, valid types) |
 | `check-element-ids.sh` | Every `getElementById("…")` has a matching `id=` in the same file's template |
+| `check-pages-config.sh` | The staging Pages config (`frontend/zmbc-web-platform/wrangler.toml`) agrees with `worker-ts/wrangler.toml` on the shared storage settings, names the same bucket in `R2_BUCKET_NAME` and its R2 binding, and carries no credential |
 | `large-fixture-guard.sh` | Pre-push hook: reject files > 50 MiB |
 
 ## Fixtures and benchmarks

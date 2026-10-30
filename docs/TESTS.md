@@ -291,5 +291,6 @@ prek run --all-files                 # commit-stage hooks on the whole tree
 
 Commit stage: rustfmt, `scripts/check-doc-drift.sh` (code constants vs docs),
 `scripts/check-element-ids.sh` (`getElementById` vs template ids),
-`scripts/check-mermaid.sh`, `bash -n` on scripts. Push stage: clippy,
+`scripts/check-mermaid.sh`, `scripts/check-pages-config.sh` (staging Pages
+config vs `worker-ts/wrangler.toml`), `bash -n` on scripts. Push stage: clippy,
 `cargo audit`, `tsc --noEmit`, and the 50 MiB fixture guard.
