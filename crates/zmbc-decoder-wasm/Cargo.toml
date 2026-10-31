@@ -27,4 +27,4 @@ wasm-bindgen-test = "0.3"
 # module (cfg-gated in decoder.rs) to synthesise raw Opus packet
 # payloads, so it is scoped to non-wasm targets only.
 [target.'cfg(not(target_arch = "wasm32"))'.dev-dependencies]
-opus = "0.3"
+opus = "0.4"
