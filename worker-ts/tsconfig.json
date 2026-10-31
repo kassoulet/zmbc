@@ -11,10 +11,13 @@
     "allowSyntheticDefaultImports": true,
     "forceConsistentCasingInFileNames": true,
     "resolveJsonModule": true,
-    // Only the Workers runtime types — adding `@types/node` collides with
-    // them (both declare EventTarget/EventListener) and produces a wall of
-    // errors inside vitest's own .d.ts files.
-    "types": ["@cloudflare/workers-types"],
+    // The Workers runtime types, plus Node for the vitest suite: the tests
+    // read fixtures through `node:fs`, load `node:sqlite` via
+    // `createRequire(import.meta.url)` and resolve `docs/schema.sql` against
+    // it. The two sets both declare the DOM-ish globals, so `skipLibCheck`
+    // below (not the `types` list) is what keeps their .d.ts files from
+    // fighting — dropping it brings back a wall of node_modules errors.
+    "types": ["@cloudflare/workers-types", "node"],
     // Skip type-checking of dependency .d.ts files. vitest's bundled types
     // reference NodeJS globals this project deliberately does not install;
     // without this, `tsc --noEmit` reports errors in node_modules only.
