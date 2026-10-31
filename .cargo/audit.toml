@@ -13,4 +13,11 @@ ignore = [
     "RUSTSEC-2024-0436",
     # ttf-parser unmaintained; no safe upgrade.
     "RUSTSEC-2026-0192",
+    # zbus_names / zvariant / zvariant_derive unmaintained. Pinned by the
+    # accessibility stack eframe -> egui-winit -> accesskit_winit ->
+    # accesskit_unix, which is at its latest release and still builds on
+    # zbus 5 (no crates.io version accepts zbus 6 yet).
+    "RUSTSEC-2026-0370",
+    "RUSTSEC-2026-0371",
+    "RUSTSEC-2026-0372",
 ]

@@ -34,6 +34,14 @@ ignore = [
     # time; upgrade blocked until winit is bumped.
     { id = "RUSTSEC-2026-0194", reason = "build-time wayland protocol parsing only; upgrade blocked by winit 0.30 -> wayland-scanner pin" },
     { id = "RUSTSEC-2026-0195", reason = "build-time wayland protocol parsing only; upgrade blocked by winit 0.30 -> wayland-scanner pin" },
+    # zbus_names / zvariant / zvariant_derive (Linux accessibility stack:
+    # eframe -> egui-winit -> accesskit_winit -> accesskit_unix -> atspi ->
+    # zbus). All three are unmaintained notices, not vulnerabilities, and the
+    # latest accesskit_unix still requires atspi 0.29 / zbus 5 — zbus 6 is not
+    # selectable until accesskit ports to it.
+    { id = "RUSTSEC-2026-0370", reason = "unmaintained notice; zvariant 5 pinned by accesskit_unix 0.24.1 (latest), no zbus 6 port exists" },
+    { id = "RUSTSEC-2026-0371", reason = "unmaintained notice; zbus_names 4 pinned by accesskit_unix 0.24.1 (latest), no zbus 6 port exists" },
+    { id = "RUSTSEC-2026-0372", reason = "unmaintained notice; zvariant_derive 5 pinned by accesskit_unix 0.24.1 (latest), no zbus 6 port exists" },
 ]
 
 [licenses]

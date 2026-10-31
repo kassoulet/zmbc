@@ -135,6 +135,10 @@ safe upgrade:
 - `ttf-parser` unmaintained — font parsing in the desktop player only.
 - `quick-xml` DoS advisories — build-time Wayland protocol parsing only;
   the upgrade is blocked by the winit → wayland-scanner pin.
+- `zbus_names`, `zvariant`, `zvariant_derive` unmaintained — the Linux
+  accessibility path (eframe → egui-winit → accesskit → atspi → zbus).
+  `accesskit_unix` is at its latest release and still requires atspi 0.29 /
+  zbus 5, so zbus 6 is not selectable until accesskit ports to it.
 
 When adding an ignore, add it to **both** files with a reason in `deny.toml`.
 
