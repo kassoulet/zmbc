@@ -13,14 +13,18 @@ benchmark-output/
 /crates/zmbc-core/fuzz/corpus/
 /crates/zmbc-core/fuzz/seeds/
 /crates/zmbc-core/fuzz/artifacts/
+# ── Local scratch / one-shot artifacts ────────────────────────────────────
+# Repo-local dumps and captures, as opposed to /tmp outside the checkout:
+# incoming test media, one-off API responses, npm debug logs.
 incoming/
-# Local encoding test data
-# Local scratch / one-shot artifacts
+/scratch_pal8/
+tmp/
+
+# ── Dependencies, build outputs and caches ─────────────────────────────────
 node_modules/
 pouet/dump/
 *.pyc
 __pycache__/
-/scratch_pal8/
 target/
 # TypeScript lock files — the repo uses npm (see commit 78c6cec);
 # pnpm-lock.yaml files from stray pnpm runs are ignored, while
@@ -91,6 +95,3 @@ scripts/dev/.env
 
 # dav1d wasm build tree (the built dav1d.js/.wasm are committed; see wasm-dav1d/)
 **/wasm-dav1d/build/
-
-# Repo-local scratch: npm debug logs and one-off API dumps. Never tracked.
-tmp/
