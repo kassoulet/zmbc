@@ -60,7 +60,12 @@ export async function serveZmbcWithRangeSupport(
   page: import("@playwright/test").Page,
   body: Buffer,
 ): Promise<void> {
-  await page.route("**/*.zmbc", async (route) => {
+  // Match the pathname, not the raw URL: a `**/*.zmbc` glob also matches the
+  // *page* URL when a spec passes the media path in the query
+  // (`/watch?url=/media/x.zmbc`). The navigation itself would then be
+  // fulfilled with the binary body and the browser downloads the page
+  // ("page.goto: Download is starting") instead of rendering the watch view.
+  await page.route((u) => u.pathname.endsWith(".zmbc"), async (route) => {
     const req = route.request();
     const rangeHeader = req.headers()["range"];
     if (rangeHeader) {
