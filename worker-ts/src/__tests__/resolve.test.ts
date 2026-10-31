@@ -16,7 +16,9 @@ async function resolve(rows: Row[], lenient = false) {
   const d1 = new FakeD1({
     routes: [
       {
-        match: /SELECT object_key, media_type FROM catalog WHERE short_id = \?1/,
+        // `catalog_public`, not `catalog`: the view is what hides moderated
+        // and non-public rows from this public endpoint.
+        match: /SELECT object_key, media_type FROM catalog_public WHERE short_id = \?1/,
         rows,
       },
     ],

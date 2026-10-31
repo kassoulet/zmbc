@@ -24,7 +24,7 @@ from urllib.parse import urlparse
 
 import jinja2
 import yaml
-from fastapi import FastAPI, Request
+from fastapi import FastAPI, HTTPException, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse
 from fastapi.staticfiles import StaticFiles
@@ -996,7 +996,12 @@ def extract_avi_metadata(filepath: str) -> dict:
         duration_str = format_info.get("duration")
         if duration_str:
             try:
-                meta["duration_seconds"] = float(duration_str)
+                dur = float(duration_str)
+                # ffprobe prints "N/A" or inf for a damaged header; a non-finite
+                # float is not JSON-serialisable, and the encode report it lands
+                # in would 500 on serialisation instead of encoding.
+                if math.isfinite(dur):
+                    meta["duration_seconds"] = dur
             except (ValueError, TypeError):
                 pass
         # Stream-level metadata — prefer the first video stream

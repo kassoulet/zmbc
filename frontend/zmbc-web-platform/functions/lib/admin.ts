@@ -391,6 +391,11 @@ function resolvedVideo(
   });
 }
 
+/// Resolve a short ID or video slug to the full video URL (public endpoint).
+/// Security: every lookup reads `catalog_public`, whose view hides moderated
+/// and non-public rows (`hidden < 2`, `visibility IN ('public','unlisted')`).
+/// Querying `catalog`/`catalog_meta` directly let a hidden video be resolved
+/// by short id, slug, object key or title.
 export async function resolveShortId(req: Request, env: Env): Promise<Response> {
   const url = new URL(req.url);
   const v = url.searchParams.get('v');
@@ -404,46 +409,41 @@ export async function resolveShortId(req: Request, env: Env): Promise<Response> 
   // First try: exact short_id match (8-char base62)
   if (v.length <= 8) {
     const row = await db
-      .prepare('SELECT object_key, media_type FROM catalog WHERE short_id = ?1 AND status IN (?, ?, ?, ?)')
-      .bind(v, 'done', 'validated', 'thumbnailed', 'processing')
+      .prepare('SELECT object_key, media_type FROM catalog_public WHERE short_id = ?1')
+      .bind(v)
       .first<Row>();
     if (row) return resolvedVideo(env, row);
   }
 
-  // Fallback 1: exact catalog_meta.id match (video slug like "deus-ex-machina-7ae6")
+  // Fallback 1: exact catalog id match (video slug like "deus-ex-machina-7ae6")
   let row = await db
-    .prepare('SELECT c.object_key, c.media_type FROM catalog c JOIN catalog_meta m ON m.object_key = c.object_key WHERE m.id = ?1 AND c.status IN (?, ?, ?, ?)')
-    .bind(v, 'done', 'validated', 'thumbnailed', 'processing')
-    .first<Row>();
-  if (row) return resolvedVideo(env, row);
-
-  // Fallback 2: try without status filter (in case status differs)
-  row = await db
-    .prepare('SELECT c.object_key, c.media_type FROM catalog c JOIN catalog_meta m ON m.object_key = c.object_key WHERE m.id = ?1')
+    .prepare('SELECT object_key, media_type FROM catalog_public WHERE id = ?1')
     .bind(v)
     .first<Row>();
   if (row) return resolvedVideo(env, row);
 
-  // Fallback 3: if v looks like an object_key, try direct lookup
+  // Fallback 2: if v looks like an object_key, try direct lookup
   if (v.includes('/') || v.endsWith('.zmbc') || v.endsWith('.mkv')) {
     row = await db
-      .prepare('SELECT object_key, media_type FROM catalog WHERE object_key = ?1 AND status IN (?, ?, ?, ?)')
-      .bind(v, 'done', 'validated', 'thumbnailed', 'processing')
+      .prepare('SELECT object_key, media_type FROM catalog_public WHERE object_key = ?1')
+      .bind(v)
       .first<Row>();
     if (row) return resolvedVideo(env, row);
   }
 
-  // Fallback 4: compute expected slug from title + media URL (for legacy entries)
+  // Fallback 3: compute expected slug from title + media URL (for legacy entries)
   // Frontend uses media URL for FNV-1a hash; we replicate that here
   const mediaBase = (env.R2_PUBLIC_URL || env.R2_ENDPOINT || `https://${env.R2_BUCKET_NAME || 'zmbc-media'}.r2.cloudflarestorage.com`).replace(/\/$/, '');
   const prefix = env.R2_PREFIX || 'lowres-stream/';
   const rows = await db
-    .prepare('SELECT c.object_key, c.media_type, m.title FROM catalog c JOIN catalog_meta m ON m.object_key = c.object_key WHERE c.status IN (?, ?, ?, ?)')
-    .bind('done', 'validated', 'thumbnailed', 'processing')
-    .all<Row & { title: string }>();
+    .prepare('SELECT object_key, media_type, title FROM catalog_public')
+    .all<Row & { title: string | null }>();
 
   for (const r of rows.results || []) {
-    const expectedSlug = r.title.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '').slice(0, 48).replace(/-+$/g, '') || 'video';
+    // A null title is a real row: it cannot match a slug, and dereferencing it
+    // used to 500 the whole endpoint instead of falling through to 404.
+    const title = r.title || '';
+    const expectedSlug = title.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '').slice(0, 48).replace(/-+$/g, '') || 'video';
     // Frontend uses media URL for FNV-1a hash (mediaBase + object_key WITHOUT prefix)
     // object_key includes R2_PREFIX (e.g. "lowres-stream/..."), strip it for media URL
     const objectKeyForMedia = r.object_key.startsWith(prefix) ? r.object_key.slice(prefix.length) : r.object_key;
@@ -454,14 +454,10 @@ export async function resolveShortId(req: Request, env: Env): Promise<Response> 
     if (expectedId === v) return resolvedVideo(env, r);
   }
 
-  // Fallback 5: also try with object_key (legacy Worker makeMediaId)
-  const rows2 = await db
-    .prepare('SELECT c.object_key, c.media_type, m.title FROM catalog c JOIN catalog_meta m ON m.object_key = c.object_key WHERE c.status IN (?, ?, ?, ?)')
-    .bind('done', 'validated', 'thumbnailed', 'processing')
-    .all<Row & { title: string }>();
-
-  for (const r of rows2.results || []) {
-    const expectedSlug = r.title.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '').slice(0, 48).replace(/-+$/g, '') || 'video';
+  // Fallback 4: also try with object_key (legacy Worker makeMediaId)
+  for (const r of rows.results || []) {
+    const title = r.title || '';
+    const expectedSlug = title.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '').slice(0, 48).replace(/-+$/g, '') || 'video';
     // Legacy Worker makeMediaId uses object_key
     let h = 0x811c9dc5;
     for (const b of new TextEncoder().encode(r.object_key)) h = Math.imul(h ^ b, 0x01000193) >>> 0;
@@ -469,10 +465,10 @@ export async function resolveShortId(req: Request, env: Env): Promise<Response> 
     if (expectedId === v) return resolvedVideo(env, r);
   }
 
-  // Fallback 6: fuzzy title match
+  // Fallback 5: fuzzy title match
   row = await db
-    .prepare('SELECT c.object_key, c.media_type FROM catalog c JOIN catalog_meta m ON m.object_key = c.object_key WHERE m.title = ?1 AND c.status IN (?, ?, ?, ?)')
-    .bind(v, 'done', 'validated', 'thumbnailed', 'processing')
+    .prepare('SELECT object_key, media_type FROM catalog_public WHERE title = ?1')
+    .bind(v)
     .first<Row>();
   if (row) return resolvedVideo(env, row);
 

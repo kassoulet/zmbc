@@ -10,7 +10,7 @@ import { generateJWT, authenticate, getJWTSecret } from '../auth';
 import { register, login, logout } from '../login';
 import { uploadComplete } from '../upload_complete';
 import { getCatalog } from '../catalog';
-import { updateVideoVisibility, deleteVideo, toggleAdmin, backfillShortIds } from '../admin';
+import { updateVideoVisibility, deleteVideo, toggleAdmin, backfillShortIds, resolveShortId } from '../admin';
 import { updateMetadata } from '../update_metadata';
 import { metadataError } from '../metadata';
 import { rateLimit } from '../ratelimit';
@@ -444,6 +444,74 @@ describe('admin toggles', () => {
     expect(await w.set('u-a', USER_A, null)).toBe(400);
     expect(await w.set('u-a', USER_A, { admin: true })).toBe(200);
     expect(w.adminCount()).toBe(2);
+  });
+});
+
+/**
+ * `resolveShortId` is a PUBLIC endpoint: it must never resolve a video the
+ * catalog hides. The security boundary is the `catalog_public` view
+ * (`hidden < 2`, `visibility IN ('public','unlisted')`); querying `catalog`
+ * or `catalog_meta` directly bypasses it, which is exactly what the
+ * "try without status filter" fallback used to do.
+ */
+describe('resolve short IDs', () => {
+  async function world(
+    rows: Array<{
+      key: string;
+      shortId?: string | null;
+      hidden?: number;
+      title?: string;
+      visibility?: string;
+    }>,
+  ) {
+    const db = new DatabaseSync(':memory:');
+    db.exec(sql('../../../docs/schema.sql'));
+    for (const r of rows) {
+      db.prepare(
+        "INSERT INTO catalog (object_key, status, short_id, hidden) VALUES (?, 'done', ?, ?)",
+      ).run(r.key, r.shortId ?? null, r.hidden ?? 0);
+      if (r.title !== undefined) {
+        db.prepare('INSERT INTO catalog_meta (object_key, title, visibility) VALUES (?, ?, ?)').run(
+          r.key,
+          r.title,
+          r.visibility ?? 'public',
+        );
+      }
+    }
+    const env = makeEnv({ d1: sqliteD1(db) as unknown as FakeD1 });
+    const resolve = (v: string) =>
+      resolveShortId(
+        new Request(`https://api.lowres.stream/api/resolve?v=${encodeURIComponent(v)}`),
+        env,
+      );
+    return { resolve };
+  }
+
+  it('resolves a published video by its short id', async () => {
+    const { resolve } = await world([
+      { key: 'public.zmbc', shortId: 'pub12345', title: 'Public Video' },
+    ]);
+    const res = await resolve('pub12345');
+    expect(res.status).toBe(200);
+    expect(((await res.json()) as { key: string }).key).toBe('public.zmbc');
+  });
+
+  it('never resolves a moderated/hidden video, by any lookup path', async () => {
+    const { resolve } = await world([
+      { key: 'hidden.zmbc', shortId: 'hid12345', hidden: 2, title: 'Hidden Video' },
+    ]);
+    // Short id, slug, object key and title are all public entry points.
+    expect((await resolve('hid12345')).status).toBe(404);
+    expect((await resolve('hidden-video-0000')).status).toBe(404);
+    expect((await resolve('hidden.zmbc')).status).toBe(404);
+    expect((await resolve('Hidden Video')).status).toBe(404);
+  });
+
+  it('never resolves a private/unlisted-only video by its short id', async () => {
+    const { resolve } = await world([
+      { key: 'private.zmbc', shortId: 'prv12345', title: 'Private Video', visibility: 'private' },
+    ]);
+    expect((await resolve('prv12345')).status).toBe(404);
   });
 });
 
