@@ -268,6 +268,15 @@ jobs:
         with:
           node-version: 22
 
+      - name: Upgrade npm to 11
+        # npm 10.9.8 (the one bundled with Node 22) cannot resolve these
+        # trees at all: arborist crashes in #loadPeerSet on jsdom's optional
+        # `canvas` peer ("Cannot read properties of null (reading
+        # 'edgesOut')"). `npm ci` happens to survive it, but `npm install`,
+        # `npm update` and `npm audit fix` do not, so any future dependency
+        # bump would fail here in a way that looks like a broken manifest.
+        run: npm install -g npm@11 --no-fund --no-audit
+
       - name: Install Rust toolchain (1.97.0 + wasm32, per rust-toolchain.toml)
         # dtolnay/rust-toolchain requires the `toolchain` input — it does
         # NOT read rust-toolchain.toml. Keep in sync with that file. The
