@@ -344,7 +344,7 @@ domain. Routes:
   encoder), and
   `zmbc-web-player-shared/src/mkv-writer.ts` muxes the file (SeekHead, Info,
   Tracks, keyframe-aligned Clusters, Cues). Video is 8-bit 4:4:4 High profile
-  at quantizer 8 (`AV1_QUANTIZER`), so single-pixel pixel-art chroma survives;
+  at quantizer 12 (`AV1_QUANTIZER`), so single-pixel pixel-art chroma survives;
   audio is Opus at 128 kbps. Decode coverage follows the browser: software
   dav1d decodes profile 1, some hardware AV1 decoders do not, and the player
   falls back to a native `<video>` when WebCodecs rejects the profile. AV1

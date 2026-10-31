@@ -227,7 +227,7 @@ interface UploadState {
   audioCodec: TranscodeSettings["audioCodec"];
   flacLevel: number;
   opusBitrate: number;
-  /** AV1 video quantizer (lower is better); 8 is the delivery setting. */
+  /** AV1 video quantizer (lower is better); see `AV1_QUANTIZER`. */
   av1Quantizer: number;
   /** AV1 keyframe interval in seconds (also the GOP size). */
   av1KeyframeSecs: number;
@@ -778,15 +778,15 @@ const TEMPLATE = `
           <div class="setting-row">
             <label class="setting-label" for="upload-av1-quantizer">AV1 quality</label>
             <div class="range-group">
-              <input type="range" id="upload-av1-quantizer" class="setting-range" min="0" max="63" value="8" />
-              <span class="range-value" id="upload-av1-quantizer-val">q8</span>
+              <input type="range" id="upload-av1-quantizer" class="setting-range" min="0" max="63" value="${AV1_QUANTIZER}" />
+              <span class="range-value" id="upload-av1-quantizer-val">q${AV1_QUANTIZER}</span>
             </div>
           </div>
           <div class="setting-row">
             <label class="setting-label" for="upload-av1-keyframe">Keyframe every</label>
             <div class="range-group">
-              <input type="range" id="upload-av1-keyframe" class="setting-range" min="1" max="10" value="2" />
-              <span class="range-value" id="upload-av1-keyframe-val">2 s</span>
+              <input type="range" id="upload-av1-keyframe" class="setting-range" min="1" max="10" value="${AV1_KEYFRAME_INTERVAL_SECS}" />
+              <span class="range-value" id="upload-av1-keyframe-val">${AV1_KEYFRAME_INTERVAL_SECS} s</span>
             </div>
           </div>
           <div class="setting-row">
@@ -797,7 +797,7 @@ const TEMPLATE = `
             </div>
           </div>
           <p class="setting-note">
-            Constant quantizer: lower is better, q8 is the delivery setting. Audio is always Opus at the bitrate above.
+            Constant quantizer: lower is better, q${AV1_QUANTIZER} is the delivery setting. Audio is always Opus at the bitrate above.
           </p>
         </div>
       </div>
@@ -1357,7 +1357,11 @@ async function handleAviFile(file: File): Promise<void> {
     // server-side encoder exists — so when the bitrate selects AV1 the browser
     // must be able to make it. Probe lazily so the AV1 code stays out of this
     // page's main bundle; when unsupported, `updateUI` disables Transcode.
-    if (state.preferAv1) await probeAv1Encoder();
+    // Probe whenever a rendition could be produced, not only when the input
+  // bitrate rules `.zmbc` out: an over-budget `.zmbc` falls back to AV1 after
+  // the pass, and by then the source is consumed — the encoder choice has to
+  // be right before the worker starts.
+  if (av1EncodeEnabled()) await probeAv1Encoder();
 
     // Probing is done: release the AVI buffer. The user may spend minutes on
     // the metadata form before clicking Transcode, and holding several hundred
@@ -1503,7 +1507,11 @@ async function handleAviFiles(files: File[]): Promise<void> {
   state.preferAv1 = av1EncodeEnabled() && combined.video_bitrate_bps >= av1Threshold();
   // Joined parts are retained one object per part, in join order.
   state.sourceFiles = [...files];
-  if (state.preferAv1) await probeAv1Encoder();
+  // Probe whenever a rendition could be produced, not only when the input
+  // bitrate rules `.zmbc` out: an over-budget `.zmbc` falls back to AV1 after
+  // the pass, and by then the source is consumed — the encoder choice has to
+  // be right before the worker starts.
+  if (av1EncodeEnabled()) await probeAv1Encoder();
 
   updateAviInfo(combined);
   updateAviSettings(true);
@@ -2496,6 +2504,8 @@ function finishAv1Encode(
   showMetaSection();
   prefillMetaTitle(mkvFileName);
   updateUI();
+  // The rendition is `state.file`, so it can be saved before it is uploaded.
+  showAv1DownloadResult(mkvBytes, mkvFileName, durationMs);
 
   const statusEl = document.getElementById("upload-status");
   if (statusEl) {
@@ -3725,6 +3735,79 @@ async function renderThumbgridForUpload(): Promise<Blob | null> {
 
 // ── Transcode Result (Download-only mode) ────────────────────────────
 
+/**
+ * Show the download result card after an AV1 encode.
+ *
+ * The `.mkv` the browser just produced is `state.file` — exactly what
+ * `downloadZmbc()` streams — so the same card and button save the rendition
+ * before (or instead of) uploading it. The `.zmbc + .meta.json` action is
+ * hidden: `buildMetaPayload()` describes a `.zmbc`, and there are none.
+ */
+function showAv1DownloadResult(
+  mkvBytes: Uint8Array,
+  mkvFileName: string,
+  durationMs: number,
+): void {
+  const transcodeResult = document.getElementById("upload-transcode-result");
+  if (!transcodeResult) return;
+  transcodeResult.hidden = false;
+
+  const seconds = durationMs > 0 ? durationMs / 1000 : 0;
+  const infoEl = document.getElementById("upload-transcode-info");
+  if (infoEl) {
+    const rows: { label: string; value: string }[] = [
+      { label: "Format", value: "AV1 + Opus (.mkv)" },
+      { label: "Size", value: formatSize(mkvBytes.length) },
+      {
+        label: "Resolution",
+        value: state.av1Width > 0 ? `${state.av1Width} × ${state.av1Height}` : "?",
+      },
+      { label: "Duration", value: `${seconds.toFixed(1)} s` },
+      { label: "Keyframes", value: String(state.gopCount) },
+      { label: "Chroma", value: state.av1Chroma ?? "?" },
+    ];
+    infoEl.innerHTML = rows
+      .map(
+        (r) => `
+      <div class="upload-transcode-info-cell">
+        <span class="upload-transcode-info-label">${r.label}</span>
+        <span class="upload-transcode-info-value">${r.value}</span>
+      </div>
+    `,
+      )
+      .join("");
+  }
+
+  const detailEl = document.getElementById("upload-transcode-detail");
+  if (detailEl) {
+    detailEl.textContent =
+      `${mkvFileName} · ${formatSize(mkvBytes.length)} · ${seconds.toFixed(1)}s`;
+  }
+
+  // The primary button saves `state.file`; only its label is format-specific.
+  const downloadText = document
+    .getElementById("upload-download-btn")
+    ?.querySelector<HTMLElement>(".upload-btn-text");
+  if (downloadText) downloadText.textContent = "Download .mkv";
+  const metaBtn = document.getElementById("upload-download-meta-btn");
+  if (metaBtn) metaBtn.hidden = true;
+
+  // The grid was captured from the encoded keyframes, so it is the rendition's
+  // own contact sheet.
+  const preview = document.getElementById("upload-thumbgrid-preview");
+  const previewImg = document.getElementById("upload-thumbgrid-img") as HTMLImageElement | null;
+  const previewCaption = document.getElementById("upload-thumbgrid-caption");
+  if (preview && previewImg && state.thumbgridAvif) {
+    state.thumbgridPreviewUrl = URL.createObjectURL(state.thumbgridAvif);
+    previewImg.src = state.thumbgridPreviewUrl;
+    if (previewCaption) {
+      previewCaption.textContent =
+        `${state.gopCount} keyframe thumbnail${state.gopCount === 1 ? "" : "s"}`;
+    }
+    preview.hidden = false;
+  }
+}
+
 /** Show the transcode download result card after AVI encoding completes. */
 function showTranscodeResult(
   zmbcBytes: Uint8Array,
@@ -3738,6 +3821,15 @@ function showTranscodeResult(
 
   progressSection.hidden = true;
   transcodeResult.hidden = false;
+
+  // An AV1 rendition earlier in this session relabelled the shared download
+  // button and hid the sidecar action; this card is a `.zmbc` again.
+  const downloadText = document
+    .getElementById("upload-download-btn")
+    ?.querySelector<HTMLElement>(".upload-btn-text");
+  if (downloadText) downloadText.textContent = "Download .zmbc";
+  const metaBtn = document.getElementById("upload-download-meta-btn");
+  if (metaBtn) metaBtn.hidden = false;
 
   // Re-read header from encoded bytes (already done in finishAviTranscode)
   // Populate the info grid

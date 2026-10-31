@@ -85,7 +85,7 @@ interface EncodeMessage {
   opusBitrate?: number;
   /** AV1 video quantizer (lower is better); defaults to `AV1_QUANTIZER`. */
   av1Quantizer?: number;
-  /** AV1 keyframe interval in seconds; defaults to 2. */
+  /** AV1 keyframe interval in seconds; defaults to `AV1_KEYFRAME_INTERVAL_SECS`. */
   av1KeyframeSecs?: number;
   /** AV1 encode workers; 0/undefined = auto from the core count. */
   av1Workers?: number;
@@ -247,6 +247,10 @@ async function encodeAndPostAv1(
     self.postMessage({ type: "progress", progress: 0, phase: "av1", phaseProgress: 0 });
     const av1Start = performance.now();
     const softwareAv1 = data.preferWasmAv1 === true && typeof mod.Av1GopEncoder === "function";
+    dbg(
+      `[av1] encoder choice: preferWasmAv1=${String(data.preferWasmAv1)} ` +
+        `Av1GopEncoder=${typeof mod.Av1GopEncoder} -> ${softwareAv1 ? "wasm rav1e" : "WebCodecs"}`,
+    );
     const av1 = await encodeAv1Mkv({
       source,
       frameCount,

@@ -85,6 +85,66 @@ class FakeVideoEncoder {
   close() {}
 }
 
+/**
+ * The fixture's keyframe re-labelled as a High-profile (4:4:4) stream.
+ *
+ * `seq_profile` is the first three bits of the sequence header's payload, and
+ * that is all the probe reads — patching them is what lets a fake model an
+ * encoder that really does produce 4:4:4, without inventing a bitstream.
+ */
+function highProfileKeyframe(): Uint8Array {
+  const bytes = realKeyframe().slice();
+  let pos = 0;
+  while (pos < bytes.length) {
+    const header = bytes[pos];
+    const type = (header >> 3) & 0x0f;
+    const hasSize = (header >> 1) & 1;
+    let at = pos + 1 + ((header >> 2) & 1 ? 1 : 0);
+    let size = bytes.length - at;
+    if (hasSize) {
+      size = 0;
+      let shift = 0;
+      for (;;) {
+        const b = bytes[at++];
+        size |= (b & 0x7f) << shift;
+        if ((b & 0x80) === 0) break;
+        shift += 7;
+      }
+    }
+    if (type === 1) {
+      bytes[at] = (bytes[at] & 0x1f) | (1 << 5);
+      return bytes;
+    }
+    pos = at + size;
+  }
+  throw new Error("the AV1 fixture has no sequence header");
+}
+
+/** A WebCodecs encoder that really produces 4:4:4 (profile 1). */
+class HighProfileVideoEncoder {
+  static probes: any[] = [];
+  static async isConfigSupported(config: any) {
+    HighProfileVideoEncoder.probes.push(config);
+    return { supported: String(config.codec).startsWith("av01") };
+  }
+  encodeQueueSize = 0;
+  constructor(private readonly init: { output: (c: any) => void; error: (e: unknown) => void }) {}
+  configure() {}
+  encode() {
+    const data = highProfileKeyframe();
+    Promise.resolve().then(() =>
+      this.init.output({
+        byteLength: data.length,
+        copyTo: (dest: Uint8Array) => dest.set(data),
+        timestamp: 0,
+        type: "key",
+      }),
+    );
+  }
+  async flush() {}
+  close() {}
+}
+
 class FakeFrame {
   static formats: string[] = [];
   closed = false;
@@ -432,10 +492,42 @@ describe("av1WebCodecs444Supported", () => {
   });
 
   it("probes the High-profile 4:4:4 config the encoder would use", async () => {
-    FakeVideoEncoder.probes = [];
-    expect(await av1WebCodecs444Supported(fakeEnv())).toBe(true);
-    expect(FakeVideoEncoder.probes[0].codec).toBe("av01.1.01M.08");
-    expect(FakeVideoEncoder.probes[0].bitrateMode).toBe("quantizer");
+    HighProfileVideoEncoder.probes = [];
+    expect(await av1WebCodecs444Supported({ ...fakeEnv(), VideoEncoder: HighProfileVideoEncoder })).toBe(
+      true,
+    );
+    expect(HighProfileVideoEncoder.probes[0].codec).toBe("av01.1.01M.08");
+    expect(HighProfileVideoEncoder.probes[0].bitrateMode).toBe("quantizer");
+  });
+
+  it("is false when the encoder accepts 4:4:4 but emits no High-profile stream", async () => {
+    // `isConfigSupported` is a promise an encoder does not always keep, so
+    // the probe reads the profile it actually produced. This fake accepts the
+    // config and returns bytes with no sequence header the parser can read —
+    // the answer must be "no", which sends the upload page to the wasm
+    // encoder instead of silently losing 4:4:4.
+    class AcceptsButEncodesNoProfile {
+      static async isConfigSupported() {
+        return { supported: true };
+      }
+      encodeQueueSize = 0;
+      constructor(private readonly init: { output: (c: any) => void; error: (e: unknown) => void }) {}
+      configure() {}
+      encode() {
+        Promise.resolve().then(() =>
+          this.init.output({
+            byteLength: 4,
+            copyTo: (dest: Uint8Array) => dest.set([0x32, 0x01, 0x00, 0x00]),
+            timestamp: 0,
+            type: "key",
+          }),
+        );
+      }
+      async flush() {}
+      close() {}
+    }
+    const env = { ...fakeEnv(), VideoEncoder: AcceptsButEncodesNoProfile };
+    expect(await av1WebCodecs444Supported(env)).toBe(false);
   });
 
   it("is false when the encoder only accepts Main-profile 4:2:0", async () => {
@@ -524,8 +616,8 @@ describe("encodeAv1Mkv", () => {
     const samples = demuxAll(result.bytes, header);
     const video = samples.filter((s) => s.trackNumber === 1);
     expect(video.length).toBe(30);
-    // Two seconds at 10 fps → keyframes on frames 0 and 20.
-    expect(video.filter((s) => s.keyframe).length).toBe(2);
+    // 3 s at 10 fps with a keyframe every 5 s: only the first frame.
+    expect(video.filter((s) => s.keyframe).length).toBe(1);
   });
 
   it("uses the caller's quantizer and keyframe interval", async () => {
@@ -583,14 +675,14 @@ describe("encodeAv1Mkv", () => {
 
     expect(FakeVideoEncoder.configs).toEqual([]);
     expect(FakeVideoEncoder.encodes).toEqual([]);
-    expect(gops.length).toBe(3);
+    expect(gops.length).toBe(2);
     expect(gops[0]).toMatchObject({ width: 320, height: 240, fpsNum: 10, fpsDen: 1, quantizer: AV1_QUANTIZER });
     expect(result.chroma420).toBe(false);
 
     const header = parseMkvHeader(result.bytes, result.bytes.length);
     const video = demuxAll(result.bytes, header).filter((s) => s.trackNumber === header.video!.trackNumber);
     expect(video.length).toBe(60);
-    expect(video.filter((s) => s.keyframe).length).toBe(3);
+    expect(video.filter((s) => s.keyframe).length).toBe(2);
     expect(video.map((s) => s.timestampNs)).toEqual([...video.map((s) => s.timestampNs)].sort((a, b) => a - b));
   });
 
@@ -607,6 +699,7 @@ describe("encodeAv1Mkv", () => {
         source: source(60),
         frameCount: 60,
         parallelism: 2,
+        keyframeIntervalSecs: 2,
         env: fakeEnv(),
       });
 
@@ -674,6 +767,9 @@ describe("encodeAv1Mkv", () => {
         source: source(80),
         frameCount: 80,
         parallelism: 4,
+        // 80 frames at 10 fps is 8 s: four 2-second GOPs, so all four
+        // requested workers really are built and each fails its handshake.
+        keyframeIntervalSecs: 2,
         env: fakeEnv(),
       });
 
@@ -703,6 +799,7 @@ describe("encodeAv1Mkv", () => {
         source: source(60),
         frameCount: 60,
         parallelism: 3,
+        keyframeIntervalSecs: 2,
         env: fakeEnv(),
       });
 
@@ -868,7 +965,7 @@ describe("encodeAv1Mkv", () => {
           };
         },
       };
-      await encodeAv1Mkv({ source: multi, frameCount: 60, parallelism: 2, env: fakeEnv() });
+      await encodeAv1Mkv({ source: multi, frameCount: 60, parallelism: 2, keyframeIntervalSecs: 2, env: fakeEnv() });
 
       const keys = frames.filter((f) => f.keyFrame);
       expect(keys.map((f) => f.gopIndex)).toEqual([0, 1, 2]);
@@ -905,7 +1002,7 @@ describe("encodeAv1Mkv", () => {
     (globalThis as any).Worker = HoldingWorker;
     try {
       // 40 frames at 10 fps, keyframe every 20: two GOPs, one per worker.
-      await encodeAv1Mkv({ source: source(40), frameCount: 40, parallelism: 2, env: fakeEnv() });
+      await encodeAv1Mkv({ source: source(40), frameCount: 40, parallelism: 2, keyframeIntervalSecs: 2, env: fakeEnv() });
       expect([...postedBeforeFlush.values()].sort()).toEqual([20, 20]);
     } finally {
       (globalThis as any).Worker = previousWorker;

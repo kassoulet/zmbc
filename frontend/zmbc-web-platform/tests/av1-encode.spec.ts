@@ -170,8 +170,8 @@ async function runOverBudgetUpload(page: Page, wasmAv1: boolean) {
   // AV1 can still take over here (the .zmbc budget decides), so both groups
   // are offered and the AV1 quality defaults are visible.
   await expect(page.locator("#upload-av1-settings")).toBeVisible();
-  await expect(page.locator("#upload-av1-quantizer")).toHaveValue("8");
-  await expect(page.locator("#upload-av1-keyframe")).toHaveValue("2");
+  await expect(page.locator("#upload-av1-quantizer")).toHaveValue("12");
+  await expect(page.locator("#upload-av1-keyframe")).toHaveValue("5");
   await page.locator("#upload-transcode-btn").click();
   await expect(page.locator("#upload-status")).toContainText(/AV1 \+ Opus MKV/i, {
     timeout: 120_000,
@@ -181,6 +181,11 @@ async function runOverBudgetUpload(page: Page, wasmAv1: boolean) {
   // rendition's own size is the capture's.
   await expect(page.locator("#upload-file-info-grid")).toContainText("320 × 240");
   await expect(page.locator("#upload-file-info-grid")).not.toContainText("integer scale");
+  // The rendition is downloadable before it is uploaded, like the `.zmbc`
+  // card: the same button, labelled for the format it will save.
+  await expect(page.locator("#upload-download-btn")).toBeVisible();
+  await expect(page.locator("#upload-download-btn")).toContainText("Download .mkv");
+  await expect(page.locator("#upload-download-meta-btn")).toBeHidden();
   await expect(page.locator("#upload-start-btn")).toBeEnabled({ timeout: 15_000 });
 
   await page.locator("#upload-start-btn").click();
@@ -229,23 +234,18 @@ async function runOverBudgetUpload(page: Page, wasmAv1: boolean) {
   const audio = samples.filter((s) => s.trackNumber === header.audio!.trackNumber);
   expect(video.length).toBe(40); // the AVI's 40 frames at 10 fps
 
-  // Two 2-second GOPs encoded on two workers, muxed back into source order:
-  // the frames arrive in time order and each worker's stream starts exactly on
-  // a keyframe, which is the only thing that makes the split legal.
+  // 4 s at the default 5 s keyframe interval: a single GOP, so the only
+  // keyframe is the first frame (the GOP split the pool relies on is covered
+  // by av1-encode-parallel.spec.ts, which asks for three workers explicitly).
   const timestamps = video.map((s) => s.timestampNs);
   expect(timestamps).toEqual([...timestamps].sort((a, b) => a - b));
   expect(video[0].timestampNs).toBe(0);
   expect(video[video.length - 1].timestampNs).toBe(3900 * 1e6);
-  expect(video.flatMap((s, i) => (s.keyframe ? [i] : []))).toEqual([0, 20]);
+  expect(video.flatMap((s, i) => (s.keyframe ? [i] : []))).toEqual([0]);
 
-  // The upload page's encode worker asked for one per-GOP encoder per GOP.
-  // The wasm path runs in-process in the single encode worker, so no pool;
-  // a runner with under four cores leaves `av1WorkerCount` at one (two cores
-  // are reserved for the page and Opus), so the pool cannot start there. The
-  // GOP split itself is covered by av1-encode-parallel.spec.ts, which asks for
-  // three workers explicitly.
-  const cores = await page.evaluate(() => navigator.hardwareConcurrency);
-  expect(av1Workers.length).toBe(wasmAv1 || cores < 4 ? 0 : 2);
+  // One GOP is one worker's worth of work, so the pool was not started and
+  // the encode ran in the single encode worker (the wasm path always does).
+  expect(av1Workers.length).toBe(0);
 
   // 4 s of Opus: 200 packets of 20 ms, give or take the encoder's lookahead.
   expect(audio.length).toBeGreaterThanOrEqual(195);
@@ -343,7 +343,7 @@ test("a 2×-scaled capture is coded at its base size and reported as such", asyn
   // quality settings are the ones on display.
   await expect(page.locator("#upload-lossless-settings")).toBeHidden();
   await expect(page.locator("#upload-av1-settings")).toBeVisible();
-  await expect(page.locator("#upload-av1-quantizer")).toHaveValue("8");
+  await expect(page.locator("#upload-av1-quantizer")).toHaveValue("12");
   await page.locator("#upload-transcode-btn").click();
 
   // The keyframe scan finds the 2× zoom, so the rendition is coded at the

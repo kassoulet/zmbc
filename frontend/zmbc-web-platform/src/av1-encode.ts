@@ -26,7 +26,7 @@
  * thread, which then muxes the timestamp-ordered chunks into one stream.
  *
  * Quality is constant-quantizer, not bitrate: every frame asks for
- * `AV1_QUANTIZER` (8), and the encoder is free to spend whatever the content
+ * `AV1_QUANTIZER` (12), and the encoder is free to spend whatever the content
  * needs. The budget only decides *when* this rendition is used. 4:4:4 High
  * profile keeps single-pixel chroma; WebCodecs exposes no 10-bit AV1 encode
  * in Chrome, so 8-bit 4:4:4 is the highest-fidelity portable mode here.
@@ -75,16 +75,16 @@ export { rgbaToI420, rgbaToI444 }
 /** Opus bitrate written into the rendition (matches the `.zmbc` default). */
 export const AV1_OPUS_BITRATE_KBPS = 128;
 
-/** One keyframe every two seconds: short enough for cheap seeking, long
+/** One keyframe every five seconds: short enough for cheap seeking, long
  *  enough that the Cues index stays small. */
-export const AV1_KEYFRAME_INTERVAL_SECS = 2;
+export const AV1_KEYFRAME_INTERVAL_SECS = 5;
 
 /**
- * Per-frame AV1 quantizer (0–255, lower is better). 8 is the delivery
+ * Per-frame AV1 quantizer (0–255, lower is better). 12 is the delivery
  * setting: visually indistinguishable from 0 on these captures at a fraction
  * of the size.
  */
-export const AV1_QUANTIZER = 8;
+export const AV1_QUANTIZER = 12;
 
 /**
  * Frames per AV1 keyframe for a framerate — the `keyframeEvery` the encode
@@ -306,32 +306,102 @@ export class Av1UnsupportedError extends Error {
 
 
 
+/** How long the profile probe waits for one encoded frame. */
+const PROFILE_PROBE_TIMEOUT_MS = 3_000;
+
+/**
+ * The AV1 profile of the stream this encoder actually produces for `config`.
+ *
+ * `isConfigSupported` is a promise the encoder does not always keep: Firefox
+ * accepts the High-profile 4:4:4 config and then emits a Main-profile 4:2:0
+ * stream, so asking is not evidence. Encoding one frame and reading the
+ * sequence header it returned is — that header is the truth the `av1C` record
+ * and every decoder will be built from.
+ *
+ * `null` when no usable sequence header arrived (an error, an encoder that
+ * emits nothing, or the timeout).
+ */
+async function encodedProfile(e: Av1CodecEnv, config: any): Promise<number | null> {
+  return await new Promise<number | null>((resolve) => {
+    let settled = false;
+    let timer: ReturnType<typeof setTimeout> | null = null;
+    let encoder: any = null;
+    const finish = (value: number | null) => {
+      if (settled) return;
+      settled = true;
+      if (timer !== null) clearTimeout(timer);
+      try {
+        encoder?.close?.();
+      } catch {
+        // Closing a failed encoder may throw; the answer is already decided.
+      }
+      resolve(value);
+    };
+    timer = setTimeout(() => finish(null), PROFILE_PROBE_TIMEOUT_MS);
+    try {
+      encoder = new e.VideoEncoder({
+        output: (chunk: any) => {
+          const data = new Uint8Array(chunk.byteLength);
+          chunk.copyTo(data);
+          // The keyframe's first OBU carries the sequence header.
+          const info = parseAv1Obus(data);
+          if (info) finish(info.profile);
+        },
+        error: () => finish(null),
+      });
+      encoder.configure(config);
+      const { width, height } = config;
+      const frame = new e.VideoFrame(new Uint8Array(width * height * 3), {
+        format: "I444",
+        codedWidth: width,
+        codedHeight: height,
+        timestamp: 0,
+        colorSpace: AV1_COLOR_SPACE,
+      });
+      encoder.encode(frame, { keyFrame: true });
+      frame.close?.();
+      // An encoder that accepted the frame but says nothing more is not 4:4:4.
+      Promise.resolve(encoder.flush?.())
+        .then(() => finish(null))
+        .catch(() => finish(null));
+    } catch {
+      finish(null);
+    }
+  });
+}
+
 /**
  * Whether this browser's WebCodecs AV1 encoder can produce 4:4:4 frames
  * (High profile) — the profile the pipeline prefers, because it keeps
  * single-pixel chroma. Probed with the same config `pickAv1VideoConfig` would
- * hand the encoder, so a `true` here means the 4:4:4 path will actually be
- * taken; `false` means the upload page should encode with the wasm encoder.
+ * hand the encoder, and then **verified**: the encoder has to return a
+ * High-profile sequence header, because some builds (Firefox) accept the
+ * 4:4:4 config and encode 4:2:0 anyway. A `true` here means the 4:4:4 path
+ * will actually be taken; `false` means the upload page should encode with the
+ * wasm encoder.
  *
  * A browser without WebCodecs video encoding at all reports `false` too.
  */
 export async function av1WebCodecs444Supported(env?: Partial<Av1CodecEnv>): Promise<boolean> {
   const e = codecEnv(env);
-  if (!e.VideoEncoder) return false;
+  if (!e.VideoEncoder || !e.VideoFrame) return false;
+  const config = {
+    codec: av1CodecForSize(320, 240, 1),
+    width: 320,
+    height: 240,
+    framerate: 30,
+    latencyMode: "quality" as const,
+    bitrateMode: "quantizer" as const,
+    bitrate: 4_000_000,
+  };
   try {
-    const config = {
-      codec: av1CodecForSize(320, 240, 1),
-      width: 320,
-      height: 240,
-      framerate: 30,
-      latencyMode: "quality" as const,
-      bitrateMode: "quantizer" as const,
-      bitrate: 4_000_000,
-    };
-    return (await e.VideoEncoder.isConfigSupported(config))?.supported === true;
+    if ((await e.VideoEncoder.isConfigSupported(config))?.supported !== true) return false;
   } catch {
     return false;
   }
+  const profile = await encodedProfile(e, config);
+  dbg(`[av1] WebCodecs 4:4:4 probe: encoder emitted profile ${profile}`);
+  return profile === 1;
 }
 
 /**
@@ -1333,6 +1403,3 @@ function message(error: unknown): string {
 
 function yieldToEventLoop(): Promise<void> {  return new Promise((resolve) => setTimeout(resolve, 0));
 }
-
-
-

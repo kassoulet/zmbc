@@ -47,7 +47,7 @@ function demuxAll(bytes: Uint8Array, header: MkvHeader): MkvSample[] {
   return out;
 }
 
-/** 60 frames at 10 fps: 3 GOPs on the module's 2-second keyframe interval. */
+/** 60 frames at 10 fps: 3 GOPs at the 2-second interval both runs ask for. */
 const FRAMES = 60;
 const FPS = 10;
 const KEYFRAME_EVERY = 20;
@@ -120,7 +120,14 @@ function makeSource() {
 
 async function run(parallelism) {
   const started = performance.now();
-  const encoded = await encodeAv1Mkv({ source: makeSource(), frameCount: FRAMES, parallelism });
+  const encoded = await encodeAv1Mkv({
+    source: makeSource(),
+    frameCount: FRAMES,
+    parallelism,
+    // Pinned: the module's default is 5 s, which would make this 6 s clip a
+    // single GOP and leave the pool nothing to split.
+    keyframeIntervalSecs: 2,
+  });
   return { ms: performance.now() - started, bytes: encoded.bytes };
 }
 

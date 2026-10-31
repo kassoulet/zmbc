@@ -130,10 +130,10 @@ describe("renderUpload — forced transcode settings wiring", () => {
   it("shows the AV1 quality defaults when the rendition is possible", async () => {
     const container = await renderUploadIntoDocument();
 
-    expect((container.querySelector("#upload-av1-quantizer") as HTMLInputElement).value).toBe("8");
-    expect(container.querySelector("#upload-av1-quantizer-val")?.textContent).toBe("q8");
-    expect((container.querySelector("#upload-av1-keyframe") as HTMLInputElement).value).toBe("2");
-    expect(container.querySelector("#upload-av1-keyframe-val")?.textContent).toBe("2 s");
+    expect((container.querySelector("#upload-av1-quantizer") as HTMLInputElement).value).toBe("12");
+    expect(container.querySelector("#upload-av1-quantizer-val")?.textContent).toBe("q12");
+    expect((container.querySelector("#upload-av1-keyframe") as HTMLInputElement).value).toBe("5");
+    expect(container.querySelector("#upload-av1-keyframe-val")?.textContent).toBe("5 s");
     // 0 = auto: the encoder derives the worker count from the core count.
     expect((container.querySelector("#upload-av1-workers") as HTMLInputElement).value).toBe("0");
     expect(container.querySelector("#upload-av1-workers-val")?.textContent).toBe("Auto");

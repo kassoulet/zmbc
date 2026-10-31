@@ -27,8 +27,8 @@ vi.mock("zmbc-encoder-wasm", () => ({
 // stub the detector (default: the Chromium case).
 vi.mock("../src/av1-encode", () => ({
   av1EncodeSupported: vi.fn(async () => true),
-  AV1_QUANTIZER: 8,
-  AV1_KEYFRAME_INTERVAL_SECS: 2,
+  AV1_QUANTIZER: 12,
+  AV1_KEYFRAME_INTERVAL_SECS: 5,
   // The page picks wasm only when WebCodecs cannot do 4:4:4; these tests are
   // the Chromium case.
   av1WebCodecs444Supported: vi.fn(async () => true),

@@ -4899,6 +4899,13 @@ html.colour-rainbow {
   border: none;
 }
 
+/* An author `display` beats the UA `[hidden]` rule, and this rule sits after
+   the one above (equal specificity, later wins): the secondary
+   `.zmbc + .meta.json` action is hidden when the card saves an AV1 `.mkv`. */
+.upload-transcode-actions .upload-btn[hidden] {
+  display: none;
+}
+
 .upload-transcode-actions .upload-btn-primary {
   background: var(--accent);
   color: #0a0a0a;
