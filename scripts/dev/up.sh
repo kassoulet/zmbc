@@ -587,7 +587,19 @@ setup_web_deps() {
     if [ ! -d node_modules ] || [ ! -f node_modules/.package-lock.json ] \
         || [ package-lock.json -nt node_modules/.package-lock.json ]; then
         info "  Installing/updating npm dependencies…"
-        npm install
+        # npm 10.9.8 (bundled with Node 22) crashes re-resolving this tree: a
+        # "Cannot read properties of null (reading 'edgesOut')" stack from
+        # arborist's #loadPeerSet on jsdom's optional `canvas` peer. Use npm 11
+        # through npx when the installed one is older. Keep in sync with
+        # scripts/dev/setup.sh install_web.
+        local -a npm_cmd=(npm)
+        local npm_major
+        npm_major="$(npm --version 2>/dev/null | cut -d. -f1)"
+        if [ "${npm_major:-0}" -lt 11 ]; then
+            npm_cmd=(npx --yes npm@11)
+            info "  npm ${npm_major:-?} cannot resolve this tree — using npm 11 via npx"
+        fi
+        "${npm_cmd[@]}" install
         ok "  npm dependencies up to date"
     else
         ok "  npm dependencies already current"

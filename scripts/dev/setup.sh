@@ -354,30 +354,44 @@ install_web() {
     fi
     info "Package manager: npm ($(npm --version 2>&1))"
 
+    # npm 10.9.8 — the version bundled with Node 22 — cannot re-resolve these
+    # trees: arborist throws "Cannot read properties of null (reading
+    # 'edgesOut')" in #loadPeerSet while handling jsdom's optional `canvas`
+    # peer. `npm ci` survives it, but `npm install` does not, so an older npm
+    # is routed through npm 11 via npx instead of dying on an unreadable stack
+    # trace. Keep in sync with scripts/dev/up.sh setup_web_deps.
+    local -a npm_cmd=(npm)
+    local npm_major
+    npm_major="$(npm --version 2>/dev/null | cut -d. -f1)"
+    if [ "${npm_major:-0}" -lt 11 ]; then
+        npm_cmd=(npx --yes npm@11)
+        info "npm ${npm_major:-?} cannot resolve these trees — using npm 11 via npx"
+    fi
+
     # ── 5a. zmbc-web-player-shared ─────────────────────────────────────────
     info "Installing zmbc-web-player-shared deps…"
     if $MODE_CHECK; then
-        info "Would run: cd frontend/zmbc-web-player-shared && npm install"
+        info "Would run: cd frontend/zmbc-web-player-shared && ${npm_cmd[*]} install"
     else
-        (cd "$PROJECT_ROOT/frontend/zmbc-web-player-shared" && run npm install)
+        (cd "$PROJECT_ROOT/frontend/zmbc-web-player-shared" && run "${npm_cmd[@]}" install)
         ok "zmbc-web-player-shared deps installed."
     fi
 
     # ── 5b. zmbc-web-platform (the main Vite SPA) ───────────────────────────
     info "Installing zmbc-web-platform deps…"
     if $MODE_CHECK; then
-        info "Would run: cd frontend/zmbc-web-platform && npm install"
+        info "Would run: cd frontend/zmbc-web-platform && ${npm_cmd[*]} install"
     else
-        (cd "$PROJECT_ROOT/frontend/zmbc-web-platform" && run npm install)
+        (cd "$PROJECT_ROOT/frontend/zmbc-web-platform" && run "${npm_cmd[@]}" install)
         ok "zmbc-web-platform deps installed."
     fi
 
     # ── 5c. Vite production build ──────────────────────────────────────────
     info "Building frontend (tsc + vite build)…"
     if $MODE_CHECK; then
-        info "Would run: cd frontend/zmbc-web-platform && npm run build"
+        info "Would run: cd frontend/zmbc-web-platform && ${npm_cmd[*]} run build"
     else
-        (cd "$PROJECT_ROOT/frontend/zmbc-web-platform" && run npm run build)
+        (cd "$PROJECT_ROOT/frontend/zmbc-web-platform" && run "${npm_cmd[@]}" run build)
         ok "Frontend built → frontend/zmbc-web-platform/dist/"
     fi
 
