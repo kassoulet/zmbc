@@ -91,3 +91,6 @@ scripts/dev/.env
 
 # dav1d wasm build tree (the built dav1d.js/.wasm are committed; see wasm-dav1d/)
 **/wasm-dav1d/build/
+
+# Repo-local scratch: npm debug logs and one-off API dumps. Never tracked.
+tmp/
