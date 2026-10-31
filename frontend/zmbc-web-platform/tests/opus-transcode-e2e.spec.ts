@@ -14,9 +14,6 @@
  * @probe chromium-only (WebCodecs AudioEncoder)
  */
 
-/** The encoder-wasm module, resolved through the vite dev server so the
- *  page imports the real graph (node_modules file: dep → pkg-encoder). */
-const WASM_MODULE_URL = "http://localhost:5173/@id/zmbc-encoder-wasm";
 import { test, expect } from "@playwright/test";
 import { buildAviWithAudio } from "./_avi-fixtures";
 import { demuxAviStreams, computePcmFrameOffsets, cumulativeSamples } from "../src/opus-encode";
@@ -33,7 +30,10 @@ test("opus transcode: two-phase pipeline produces an Opus .zmbc file", async ({ 
   // page-relative module specifiers — the pre-encode math it relies on is
   // unit-tested separately (tests/opus-encode.test.ts) and mirrored in the
   // second test below.
-  await page.goto("http://localhost:5173/");
+  // Derived from `baseURL`, not hardcoded: the pre-push hook runs the dev
+  // server on a different port to dodge a running `up.sh` stack.
+  const base = new URL(testInfo.project.use.baseURL!).origin;
+  await page.goto(`${base}/`);
   const result = await page.evaluate(
     async ({ avi: aviList, wasmUrl }) => {
     const avi = new Uint8Array(aviList);
@@ -309,7 +309,9 @@ test("opus transcode: two-phase pipeline produces an Opus .zmbc file", async ({ 
     );
     return { gopCount: gopEntries.length, preSkip, zmbc: Array.from(out) };
     },
-    { avi: Array.from(buildAviWithAudio()), wasmUrl: WASM_MODULE_URL },
+    // The encoder-wasm module, resolved through the vite dev server so the
+    // page imports the real graph (node_modules file: dep → pkg-encoder).
+    { avi: Array.from(buildAviWithAudio()), wasmUrl: `${base}/@id/zmbc-encoder-wasm` },
   );
 
   expect(result.gopCount).toBeGreaterThan(0);

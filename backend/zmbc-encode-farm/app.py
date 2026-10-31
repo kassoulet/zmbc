@@ -94,10 +94,15 @@ DEFAULT_CONFIG = {
     "mkv_command": os.path.join(os.path.dirname(os.path.abspath(__file__)), "avi-to-mkv.sh {input}"),
     "zmbc_command": os.path.join(os.path.dirname(os.path.abspath(__file__)), "avi-to-zmbc.sh {input}"),
     "av1_command": os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "scripts", "zmbv-to-av1.sh {input}"),
-    "av1_encoder": "libaom-av1",
+    # libsvtav1 is the default: ~4x faster than libaom-av1 for a given CRF,
+    # at the cost of 4:2:0-only colour (see av1_pix_fmt). libaom-av1 remains
+    # selectable from the settings page for 4:4:4 pixel art.
+    "av1_encoder": "libsvtav1",
     "av1_crf": 20,
     "av1_cpu_used": 6,
-    "av1_pix_fmt": "yuv444p",
+    # 10-bit 4:2:0 — libsvtav1's highest-quality 4:2:0 mode; the extra two bits
+    # cut banding on the gradients a lossy AV1 pass introduces on pixel art.
+    "av1_pix_fmt": "yuv420p10le",
     "av1_keyint_seconds": 10,
     "av1_opus_bitrate": "128k",
     "av1_half_res": False,
@@ -992,6 +997,9 @@ def extract_avi_metadata(filepath: str) -> dict:
         if duration_str:
             try:
                 dur = float(duration_str)
+                # ffprobe prints "N/A" or inf for a damaged header; a non-finite
+                # float is not JSON-serialisable, and the encode report it lands
+                # in would 500 on serialisation instead of encoding.
                 if math.isfinite(dur):
                     meta["duration_seconds"] = dur
             except (ValueError, TypeError):
@@ -1662,7 +1670,7 @@ async def worker_loop(state: AppState, config: dict, worker_id: str, task_type: 
         state.log_event(filename, task_type, "started")
 
         input_dir = Path(config["incoming_dir"]) if config.get("incoming_dir") else data_dir_path / "incoming"
-        input_path = str(input_dir / filename.lstrip("/"))
+        input_path = str(input_dir / filename)
         # The command templates are shell scripts (`avi-to-mkv.sh {input}`),
         # so the filename lands inside a shell string — quote it or a file
         # named `x; rm -rf ~ .avi` would execute.
@@ -1687,10 +1695,10 @@ async def worker_loop(state: AppState, config: dict, worker_id: str, task_type: 
             subprocess_env["ZMBC_FARM_EXTRACT_THUMBNAILS"] = str(config.get("extract_thumbnails", True)).lower()
             subprocess_env["ZMBC_FARM_THUMB_INTERVAL"] = str(config.get("thumb_interval", 1))
             # AV1-specific environment variables
-            subprocess_env["AV1_ENCODER"] = config.get("av1_encoder", "libaom-av1")
+            subprocess_env["AV1_ENCODER"] = config.get("av1_encoder", "libsvtav1")
             subprocess_env["AV1_CRF"] = str(config.get("av1_crf", 20))
             subprocess_env["AV1_CPU_USED"] = str(config.get("av1_cpu_used", 6))
-            subprocess_env["AV1_PIX_FMT"] = config.get("av1_pix_fmt", "yuv444p")
+            subprocess_env["AV1_PIX_FMT"] = config.get("av1_pix_fmt", "yuv420p10le")
             subprocess_env["AV1_KEYINT_SECONDS"] = str(config.get("av1_keyint_seconds", 10))
             subprocess_env["OPUS_BITRATE"] = config.get("av1_opus_bitrate", "128k")
             subprocess_env["AV1_HALF_RES"] = "1" if config.get("av1_half_res", False) else "0"
@@ -2208,7 +2216,7 @@ async def concat_worker_loop(
         # Build list of source AVI input paths from incoming dir
         input_paths = []
         for m in group.member_files:
-            avi_path = incoming_dir / m.lstrip("/")
+            avi_path = incoming_dir / m
             if avi_path.exists():
                 input_paths.append(str(avi_path))
 
@@ -2481,7 +2489,7 @@ async def mkv_concat_worker_loop(
         # Build list of source AVI input paths from incoming dir
         input_paths = []
         for m in group.member_files:
-            avi_path = incoming_dir / m.lstrip("/")
+            avi_path = incoming_dir / m
             if avi_path.exists():
                 input_paths.append(str(avi_path))
 
@@ -2709,7 +2717,7 @@ async def av1_concat_worker_loop(
         # Build list of source AVI input paths from incoming dir
         input_paths = []
         for m in group.member_files:
-            avi_path = incoming_dir / m.lstrip("/")
+            avi_path = incoming_dir / m
             if avi_path.exists():
                 input_paths.append(str(avi_path))
 
@@ -2741,10 +2749,10 @@ async def av1_concat_worker_loop(
 
         # Build AV1 concat + transcode command
         # Use ffmpeg to concat + transcode to AV1+Opus in one pass
-        encoder = config.get("av1_encoder", "libaom-av1")
+        encoder = config.get("av1_encoder", "libsvtav1")
         crf = config.get("av1_crf", 20)
         cpu_used = config.get("av1_cpu_used", 6)
-        pix_fmt = config.get("av1_pix_fmt", "yuv444p")
+        pix_fmt = config.get("av1_pix_fmt", "yuv420p10le")
         keyint = config.get("av1_keyint_seconds", 10)
         opus_bitrate = config.get("av1_opus_bitrate", "128k")
 
@@ -2763,6 +2771,11 @@ async def av1_concat_worker_loop(
                 "-aom-params", "tune-content=screen",
             ])
         else:
+            # libsvtav1 encodes 4:2:0 only; a configured 4:4:4/RGB format
+            # would make ffmpeg reject the job, so downgrade it here (the
+            # zmbv-to-av1.sh path does the same for single-file encodes).
+            if pix_fmt not in ("yuv420p", "yuv420p10le"):
+                pix_fmt = "yuv420p"
             cmd.extend([
                 "-c:v", "libsvtav1",
                 "-crf", str(crf),
@@ -3316,7 +3329,7 @@ def create_app(state: AppState, config: dict) -> FastAPI:
             config.get("incoming_dir") or Path(config["data_dir"]) / "incoming"
         ).resolve()
         try:
-            src = (incoming_dir / filename.lstrip("/")).resolve()
+            src = (incoming_dir / filename).resolve()
             if src.is_relative_to(incoming_dir) and src.is_file():
                 src.unlink()
         except (OSError, ValueError):

@@ -130,7 +130,7 @@ Nearest-neighbor rendering, keyboard-driven. No CLI args needed — everything t
 
 `frontend/zmbc-web-platform/` — a Vite + TypeScript browser app that streams `.zmbc` files over HTTP range requests (header + at-start index → keyframe → forward decode, in a WASM decoder). No full download, no server-side decode. Includes:
 
-- **Browse grid** — reads the catalog `manifest.json` from a media server
+- **Browse grid** — reads the catalog from the Worker API (D1)
 - **Watch page** — WASM decoder + WebGL renderer, with three viewport scaling modes (Padding / Integer + Smooth / Subpixel Grid AA) and stable video ids (`#/watch?id=…`) that survive file renames
 - **In-browser encoder** — AVI → ZMBC conversion in a Web Worker
 - **Upload portal** and **Studio** (Pouët metadata search, thumbnail picker) — optional, per deployment
@@ -139,7 +139,7 @@ The production API is [`worker-ts/`](worker-ts/) — a Cloudflare Worker (catalo
 
 ### Inspector (`zmbc-inspect`)
 
-Analyzer for `.zmbc` files — HTML/JSON reports with frame-size charts and decoded snapshots, fast `validate`, and per-GOP AVIF `thumbgrid`.
+Analyzer for `.zmbc` files — HTML/JSON reports with frame-size charts, a per-GOP table (frame ranges, keyframe/delta bytes, stored-vs-uncompressed ratio, and whether each keyframe body is PNG-Sub filtered or raw) and decoded snapshots — `--gops` prints that table alone to stdout for quick scanning, fast `validate`, and per-GOP AVIF `thumbgrid` (which also renders the grid + card poster for a Matroska AV1 + Opus rendition, one cell per AV1 keyframe). `container` validates the other upload format: a Matroska file (`.mkv`) carrying AV1 video + Opus audio, checked by walking its EBML head rather than with `ffprobe`.
 
 ---
 
@@ -172,7 +172,7 @@ Video is always lossless — bit-identical to source. Full breakdown: [`docs/COM
 | `zmbv-decoder` | `crates/zmbv-decoder` | Self-contained ZMBV bitstream decoder (DOSBox captures) |
 | `zmbc-encoder` | `crates/zmbc-encoder` | CLI transcoder: `encode` / `info` / `verify` / `tags` |
 | `zmbc-player` | `crates/zmbc-player` | Desktop viewer (`egui`/`eframe`) |
-| `zmbc-inspect` | `crates/zmbc-inspect` | Analyzer for `.zmbc` (`zmbc` / `validate` / `thumbgrid`) |
+| `zmbc-inspect` | `crates/zmbc-inspect` | Analyzer for `.zmbc` (`zmbc` / `validate` / `thumbgrid`) and the AV1 MKV upload check (`container`); `thumbgrid` also renders an AV1 MKV's grid + poster |
 | `zmbc-integer-zoom` | `crates/zmbc-integer-zoom` | Standalone integer-zoom detector CLI (ffmpeg-based) |
 | `zmbc-decoder-wasm` | `crates/zmbc-decoder-wasm` | `wasm-bindgen` browser decoder |
 | `zmbc-encoder-wasm` | `crates/zmbc-encoder-wasm` | `wasm-bindgen` browser encoder (outside the Cargo workspace) |

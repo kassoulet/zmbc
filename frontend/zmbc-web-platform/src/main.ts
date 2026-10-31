@@ -2,17 +2,19 @@
  * Entry point for the browse-and-watch web player.
  *
  * The app uses a tiny hash router. The default route renders the browse
- * grid from `manifest.json`; `#/watch?url=...` opens the player for a
+ * grid from the catalog API; `#/watch?url=...` opens the player for a
  * single capture. `#/watch?id=...` (or `#/studio?id=...`) opens by the
  * entry's stable video id, resolving through the catalog manifest.
  */
 
 import "./style.css";
+import "./signal.css";
 import { router, navigate, beginNavigation } from "./router";
 import { loadEntryById } from "./manifest";
 import { renderBrowse, type BrowseUrlFilters } from "./browse";
 import { renderWatch } from "./watch";
 import { Player } from "./simple-player";
+import { isAv1MatroskaUrl } from "./av1-probe";
 import { toggleTheme, getCurrentTheme } from "zmbc-web-player-shared/theme";
 import { resolveFetchPolicy } from "zmbc-web-player-shared/fetch-policy";
 import { initColour, getCurrentColour, setColour, VALID_PRESETS, PRESET_LABELS, PRESET_SWATCH } from "zmbc-web-player-shared/colour";
@@ -129,6 +131,24 @@ if (!app) {
 // Non-null root for use in closures where TS can't narrow.
 const root = app;
 
+/** Drop the inline boot splash (index.html) once the first route has painted
+ *  into #app. If JS never runs, the splash simply stays up. */
+function hideBootSplashWhenReady(): void {
+  const splash = document.getElementById("boot-splash");
+  if (!splash) return;
+  if (root.childElementCount > 0) {
+    splash.remove();
+    return;
+  }
+  const observer = new MutationObserver(() => {
+    if (root.childElementCount > 0) {
+      observer.disconnect();
+      splash.remove();
+    }
+  });
+  observer.observe(root, { childList: true });
+}
+
 /** Render a friendly "not available" notice for a disabled feature route. */
 function renderFeatureDisabled(
   container: HTMLElement,
@@ -148,18 +168,43 @@ function renderFeatureDisabled(
 /** Render the standalone simple-player view (playlist, drag-drop, PNG export).
  *  Accepts an optional `?url=` query to auto-load a capture on startup
  *  (used by the landing page's embedded player demo). */
-function renderSimplePlayer(query: URLSearchParams): void {
+async function renderSimplePlayer(
+  query: URLSearchParams,
+  isCurrent: () => boolean,
+): Promise<void> {
+  const url = query.get("url");
+  // An AV1 + Opus Matroska rendition is not a `.zmbc` and the wasm decoder
+  // cannot open one, so the route splits on the container's magic bytes before
+  // anything is built. The probe is one small range request; the AV1 view then
+  // re-reads that same range from the HTTP cache. Anything that is not EBML
+  // keeps the `.zmbc` path below, unchanged.
+  if (url && (await isAv1MatroskaUrl(url))) {
+    if (!isCurrent()) return;
+    const { renderAv1Player } = await import("./av1-player");
+    if (!isCurrent()) return;
+    renderAv1Player(root, url);
+    return;
+  }
+  if (!isCurrent()) return;
+
   root.innerHTML = SIMPLE_PLAYER_HTML;
   root.className = "simple-player";
   // The Player constructor grabs DOM elements by ID from the template above.
   // Pass the session fetch policy (URL params + saved preference) so the
   // embedded player honours `?gops=`/`?floor=` like the watch view does.
   activeSimplePlayer = new Player(resolveFetchPolicy(query));
-  const url = query.get("url");
   if (url) {
     // Auto-load the requested capture (bundled demo for the landing page;
     // any URL works). Loading happens after the decoder worker spawns.
     activeSimplePlayer.loadUrl(url);
+  }
+}
+
+/** Tear down the AV1 `/player` view, when that is what the route mounted. */
+function destroyAv1Player(): void {
+  if ((root as any).__av1Cleanup) {
+    (root as any).__av1Cleanup();
+    delete (root as any).__av1Cleanup;
   }
 }
 
@@ -231,6 +276,7 @@ router.onRoute(async (path, query) => {
     }
   };
   destroySimplePlayer();
+  destroyAv1Player();
   // Call cleanup for any view that registered one (browse, encode, studio,
   // upload, watch, about, stress).
   if ((root as any).__browseCleanup) (root as any).__browseCleanup();
@@ -240,6 +286,7 @@ router.onRoute(async (path, query) => {
   if ((root as any).__watchCleanup) (root as any).__watchCleanup();
   if ((root as any).__aboutCleanup) (root as any).__aboutCleanup();
   if ((root as any).__adminCleanup) (root as any).__adminCleanup();
+  if ((root as any).__adminVideoCleanup) (root as any).__adminVideoCleanup();
   if ((root as any).__stressCleanup) (root as any).__stressCleanup();
   if ((root as any).__landingCleanup) (root as any).__landingCleanup();
   root.innerHTML = "";
@@ -254,7 +301,7 @@ router.onRoute(async (path, query) => {
     }
     root.classList.add("watch");
     // renderWatch handles all three cases (url, id, v) internally
-    renderWatch(root, url || "", query);
+    renderWatch(root, url || "", query, isCurrent);
   } else if (path === "/encode") {
     root.classList.add("encode-page");
     const m = await lazy(loadEncode);
@@ -329,13 +376,19 @@ router.onRoute(async (path, query) => {
     const m = await lazy(loadAbout);
     if (!m) return;
     m.renderAbout(root);
+  } else if (path === "/admin/video") {
+    // Admin-only, single video: `#/admin/video?key=<object key>`.
+    root.classList.add("admin");
+    const m = await lazy(loadAdmin);
+    if (!m) return;
+    m.renderAdminVideo(root, query.get("key") || "");
   } else if (path === "/admin") {
     root.classList.add("admin");
     const m = await lazy(loadAdmin);
     if (!m) return;
     m.renderAdmin(root);
   } else if (path === "/player") {
-    renderSimplePlayer(query);
+    void renderSimplePlayer(query, isCurrent);
   } else if (path === "/browse") {
     // Explicit browse route — the canonical URL for a shareable page link
     // (#/browse?page=N keeps the paged grid position).
@@ -423,6 +476,7 @@ router.onRoute(() => {
  *  at build time (virtual:zmbc-versions) and linked to its commit page when
  *  the repo URL resolves — mirroring the About page footer. */
 renderFooterBuildInfo();
+hideBootSplashWhenReady();
 
 function renderFooterBuildInfo(): void {
   const el = document.getElementById("site-footer-build");

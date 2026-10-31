@@ -57,11 +57,39 @@ It rebuilds the WASM packages first, creates the media and upload buckets
 To run the Worker locally against the dev SPA:
 
 ```bash
-cd worker-ts && npx wrangler dev --var ENVIRONMENT:development
+cd worker-ts
+node scripts/dev-seed-admin.mjs                     # local D1: migrations + an admin account
+npx wrangler dev --var ENVIRONMENT:development      # then, on :8787
 ```
 
 `ENVIRONMENT=development` adds the `localhost:5173` origins to the Worker's
-CORS/origin allowlist; they are never valid otherwise.
+CORS/origin allowlist; they are never valid otherwise. Point the SPA at it
+with `ZMBC_API_BASE_URL=http://localhost:8787` (set it before `npm run dev` —
+`vite.config.ts` injects it as a runtime `window.ZMBC_*` global).
+
+`dev-seed-admin.mjs` applies the migrations to the local SQLite database
+`wrangler dev` uses and upserts one `admin = 1` account (`dev@lowres.test` /
+`devpassword` by default, overridable with `DEV_ADMIN_*` env vars), so a fresh
+local API has somebody to log in as — the alternative is a hand-run
+`wrangler d1 execute --remote` against production. It writes nothing outside
+`worker-ts/.wrangler/` and `worker-ts/.dev.vars` (both gitignored; the latter
+only if missing, with a random dev-only `JWT_SECRET`).
+
+The database is the catalog: the SPA always reads `GET /api/catalog` (the
+Worker's D1) and never a `manifest.json`. Uploads go through the Worker too
+(`POST /api/presign-upload` → PUT → `/api/upload-complete`, which writes the
+catalog row), so an uploaded video is listed in browse as soon as it is
+accepted.
+
+Objects live in the bucket in both cases. Production signs the browser's PUT
+against Cloudflare R2 through the bound bucket; local development points the
+same code at an S3-compatible server (`worker-ts/src/s3.ts`) — the dev stack's
+RustFS — so `presign-upload`, `upload-complete`, admin deletes and the staging
+sweep all read and write the bucket catalog-sync mirrors. Give `wrangler dev`
+`ENVIRONMENT=development` plus `R2_ENDPOINT`, `R2_BUCKET_NAME`,
+`R2_ACCESS_KEY_ID` and `R2_SECRET_ACCESS_KEY` (see `lowres-platform/up.sh`);
+without them uploads answer `503`, since there is no local store to fall back
+on. The dev server proxies `/lowres-stream/*` to that bucket for playback.
 
 ---
 
@@ -79,6 +107,7 @@ deploy, replace them:
 | `worker-ts/src/report.ts` | Digest sender name/domain (or set `DIGEST_FROM`) |
 | `.github/workflows/deploy-worker.yml` | The D1 database name in the `d1 migrations list/apply` steps |
 | `.github/workflows/deploy-web-platform.yml` | The R2 S3 endpoint appended to `ZMBC_CSP_EXTRA_SOURCES` (browser upload PUTs go there) |
+| `frontend/zmbc-web-platform/wrangler.toml` | The **staging** Pages project's config (source of truth for its Functions): project `name`, `[[d1_databases]]` + `[[r2_buckets]]`, `[vars]` `R2_ENDPOINT`/`R2_BUCKET_NAME`/`R2_PUBLIC_URL`, `compatibility_date`. Delete the file — and the staging workflow that deploys it — if your fork runs no staging API. Its R2 secrets are set with `wrangler pages secret put`, never here |
 
 The object-key prefix `lowres-stream/` is shared by the SPA
 (`MANIFEST_PATH` in `src/media-base.ts`) and the Worker (`R2_PREFIX`); leave
@@ -89,17 +118,22 @@ it unless you change both.
 | Variable / global | Purpose |
 |---|---|
 | `ZMBC_MEDIA_BASE_URL` | Public base URL the browser reads media from (§5.1). Empty = same-origin (reverse-proxy setups only). |
-| `ZMBC_API_BASE_URL` | Base URL of the Worker API. Enables the D1-backed catalog, accounts, uploads and admin. Unset = read-only site that loads the static `manifest.json` from the media base. |
+| `ZMBC_API_BASE_URL` | Base URL of the Worker API. Origin of the D1-backed catalog, accounts, uploads and admin. Unset = same-origin `/api` (the dev server proxies it; on Pages, a Pages Function). |
 | `ZMBC_CDN_BASE_URL` | Base for watch/studio links generated after an upload. Defaults to `ZMBC_MEDIA_BASE_URL`. |
 | `ZMBC_TURNSTILE_SITE_KEY` | Cloudflare Turnstile site key for the register form; pairs with the Worker secret `TURNSTILE_SECRET`. Unset = no captcha. |
 | `ZMBC_CSP_EXTRA_SOURCES` | Build-time only. Space-separated extra origins for the CSP `img-src`/`media-src`/`connect-src` (the configured base URLs are added automatically). |
 | `VITE_SITE_TITLE` | Build-time only. Site name (§3). |
-| `ZMBC_S3_UPLOAD_URL`, `ZMBC_S3_UPLOAD_BUCKET`, `ZMBC_S3_UPLOAD_TOKEN` | Self-hosted presign relay only (`backend/zmbc-s3-presign`); not used with the Worker. |
-| `ZMBC_TRANSCODE_DEFAULTS` | Optional JSON of default transcode settings, e.g. `{"compression":"zstd","zstdLevel":19,"gopSize":255}`. Pre-fills `#/encode` and the upload portal. |
+| `ZMBC_S3_UPLOAD_URL`, `ZMBC_S3_UPLOAD_BUCKET` | Self-hosted presign relay only (`backend/zmbc-s3-presign`); not used with the Worker. |
+| `ZMBC_S3_UPLOAD_TOKEN` | **Runtime only** — the relay's write routes require `Authorization: Bearer <PRESIGN_API_TOKEN>`, which the portal sends from this global, and only to the relay's own origin. Never set it for a public build: a token baked into a published bundle is a public secret, so there is no build-time counterpart for it. |
+| `ZMBC_TRANSCODE_DEFAULTS` | Optional JSON of default transcode settings, e.g. `{"compression":"zstd","zstdLevel":19,"gopSize":255,"audioCodec":"opus","opusBitrate":128}`. Pre-fills `#/encode` and the upload portal. Unset, `#/encode` uses zstd level 19 with FLAC audio, and the upload portal uses zstd level 6 with Opus audio at **128 kbps**. |
 | `ZMBC_TRANSCODE_FORCED` | Optional JSON of forced transcode settings (same shape). When any field is set, the transcode settings UI is hidden and the forced values are always used. |
 | `ZMBC_DISABLE_CRT` | Truthy (`1`/`true`/`yes`/`on`) hides the CRT-effect selector. |
 | `ZMBC_DISABLE_UPLOAD` | Truthy disables the upload portal (`#/upload` shows a notice; nav link and CTA hidden). |
 | `ZMBC_DISABLE_STUDIO` | Truthy disables the studio editor (`#/studio` shows a notice; edit links hidden). |
+| `ZMBC_DISABLE_WORKER_UPLOAD` | Truthy sends uploads through the presigned-POST relay (`ZMBC_S3_UPLOAD_URL`) instead of the Worker's presign-upload/upload-complete pair. Set by local dev stacks, where the Worker has no R2 credentials and reads a local binding. |
+| `ZMBC_AV1_ENCODE` | Lets the upload portal encode the **AV1 + Opus Matroska** rendition in the browser (the input-bitrate rule and the over-budget switch). **On unless explicitly falsey** (`0`/`false`/`no`/`off`); turned off, every upload ships as a lossless `.zmbc` transcoded at zstd level 6 with Opus at 128 kbps. |
+| `ZMBC_AV1_THRESHOLD_BPS` | Source video bitrate at/above which an upload is encoded as AV1 + Opus instead of a lossless `.zmbc`. Default `2000000` (2 Mbps); raise it for a catalog of palette captures, lower it to transcode more. |
+| `ZMBC_DEBUG` | **Build-time only** — truthy (`1`/`true`/`yes`/`on`) keeps the `dbg()` trace (`[upload]`, `[encode-worker]`, `[av1]`: per-GOP progress, worker count and timing) in a built bundle. It has to be the build flag rather than a runtime global: the encode runs in a Web Worker, which has no `localStorage` to opt in with. Unset = silent, except for the page-side `localStorage["zmbc-debug"] = "1"` opt-in. |
 
 These reach the browser two ways, resolved by the accessors in
 `frontend/zmbc-web-platform/src/media-base.ts` (URLs),
@@ -129,6 +163,9 @@ environments:
   // Read-only deployment: hide the upload portal and studio editor.
   window.ZMBC_DISABLE_UPLOAD = "1";
   window.ZMBC_DISABLE_STUDIO = "1";
+  // Self-hosted presign-relay deployment: must match the relay's
+  // PRESIGN_API_TOKEN, or every upload is `401 missing bearer token`.
+  window.ZMBC_S3_UPLOAD_TOKEN = "…";
 </script>
 ```
 
@@ -178,8 +215,6 @@ Still hardcoded — edit by hand:
 
 | File | Field |
 |---|---|
-| `frontend/zmbc-web-platform/public/manifest.json` | Placeholder catalog title |
-| `frontend/zmbc-web-platform/public/manifest.schema.json` | Schema `$id` URI and title |
 | `backend/zmbc-encode-farm/templates/index.html` | Farm dashboard studio link |
 | `scripts/dev/up.sh` | Default bucket names |
 | `README.md`, `CHANGELOG.md` | Project description and titles |
@@ -197,7 +232,6 @@ One public media bucket. Everything lives under the `lowres-stream/` key
 prefix (§2.1):
 
 ```
-lowres-stream/manifest.json          ← static catalog (read when no Worker API is configured)
 lowres-stream/<name>.zmbc            ← videos, plus sidecars/thumbgrids
 lowres-stream/u/<user>/…             ← uploads accepted by the Worker
 lowres-stream/incoming/…             ← Worker upload staging (validated, then moved)
@@ -206,6 +240,22 @@ lowres-stream/incoming/…             ← Worker upload staging (validated, the
 With the Worker, browser uploads are presigned PUTs straight to R2 under
 `incoming/`; `upload-complete` validates the container server-side (nothing
 the browser uploads is trusted) before cataloguing it in D1.
+
+A video's sidecars sit beside it, sharing its stem:
+
+```
+<name>-thumbgrid.avif   ← per-GOP contact sheet (the browse/watch thumbnail)
+<name>.thumb.avif       ← 320×240 browse-card poster
+<name>.report.json      ← encoding report, written by the upload page
+<name>.meta.json        ← descriptive metadata (studio)
+```
+
+The **encoding report** records what the upload page had to work with (source
+file(s), probe results), the codecs and compression settings it encoded with,
+and one entry per GOP — offset, size, frames, duration, bitrate and share of
+the file — plus a summary. It is client-written documentation only: the Worker
+publishes it when present (capped at 4 MiB) and never reads it back for
+catalog fields, so a missing report costs nothing.
 
 ### 4.2 CORS Configuration
 
@@ -306,10 +356,8 @@ credentialed and is **not** the URL to give the browser.
 The SPA must be told where media lives: build it with **`ZMBC_MEDIA_BASE_URL`
 set to the public base URL of your media bucket** — the R2 custom domain
 from §4.3, e.g. `https://media.my-site.example`, *not* the S3 API endpoint
-(§4.5). On a static host there is no proxy to fall back on; with the variable
-empty, the SPA reads the placeholder `public/manifest.json` bundled into
-`dist/` and shows an empty or stale catalog with no error. The deploy
-workflow therefore fails when it is unset.
+(§4.5). On a static host there is no proxy to fall back on, so the deploy
+workflow fails when it is unset.
 
 Both workflows run only from the **`Cloudflare Prod`** GitHub environment
 (Settings → Environments); without its variables and secrets they fail at
@@ -420,10 +468,13 @@ upload/encode services from `backend/`. It is not built or tested by CI.
 
 - **Upload portal** (`#/upload`, with the Worker): signed-in users upload
   `.zmbc` files, or DOSBox `.avi` captures that are encoded in the browser
-  first. The Worker validates and catalogs them; admins manage the catalog at
+  first — zstd level 6 with Opus audio at 128 kbps by default, chosen so the
+  encode is quick; `ZMBC_TRANSCODE_DEFAULTS`/`ZMBC_TRANSCODE_FORCED` change it.
+  The Worker validates and catalogs them; admins manage the catalog at
   `#/admin`.
 - **In-browser encoder** (`#/encode`): AVI → `.zmbc` in a Web Worker; download
-  the result or upload it.
+  the result or upload it. Defaults to zstd level 19 with FLAC audio; the
+  Opus switch encodes at 128 kbps.
 - **CLI + direct upload**: encode with `zmbc-encoder encode` (see
   [`CLI.md`](CLI.md)), generate a thumbgrid with `zmbc-inspect thumbgrid`, and
   copy the files into the bucket under `lowres-stream/`:
@@ -432,38 +483,20 @@ upload/encode services from `backend/`. It is not built or tested by CI.
   npx wrangler r2 object put my-site-media/lowres-stream/demo.zmbc --file demo.zmbc --remote
   ```
 
-  Without the Worker API, list the files in `lowres-stream/manifest.json`
-  (§7) yourself.
+  The Worker's catalog (D1) is what lists them: upload through the site, or
+  insert the `catalog` / `catalog_meta` rows yourself.
 - **Encode farm** (`backend/zmbc-encode-farm/`): optional batch pipeline with
   Pouët metadata lookup; see its README.
 
 ---
 
-## 7. Content Manifest
+## 7. Catalog
 
-Without `ZMBC_API_BASE_URL`, the browse grid reads
-`{ZMBC_MEDIA_BASE_URL}/lowres-stream/manifest.json`. With the Worker, the
-catalog comes from `/api/catalog` (D1), and the static manifest is only a
-fallback. The schema is
-[`frontend/zmbc-web-platform/public/manifest.schema.json`](../frontend/zmbc-web-platform/public/manifest.schema.json):
-
-```json
-{
-  "version": 1,
-  "title": "My Archive",
-  "entries": [
-    {
-      "url": "lowres-stream/demo.zmbc",
-      "title": "My Demo"
-    }
-  ]
-}
-```
-
-`version` and `entries` are required; each entry needs `url` and `title`
-(relative URLs resolve against the manifest). See the schema for the optional
-fields (id, dimensions, duration, thumbgrid, Pouët id, …). If the grid is
-empty, validate the file against the schema first.
+The catalog is the Worker's database (D1 `catalog` + `catalog_meta`, schema in
+`docs/schema.sql`), served by `GET /api/catalog` and read by browse, watch and
+the admin panel. There is no static manifest file: a video is listed when its
+row is written (`upload-complete`, or the admin tooling), and removed when the
+row is.
 
 ---
 
@@ -477,8 +510,7 @@ empty, validate the file against the schema first.
 - [ ] Media host hardened (`cf-media-hardening.sh`, §4.3).
 - [ ] No credentials in the repo: `.env` is gitignored; Worker secrets via
       `wrangler secret put`; deploy tokens as GitHub environment secrets.
-- [ ] Read-only site? Build with `ZMBC_DISABLE_UPLOAD=1 ZMBC_DISABLE_STUDIO=1`
-      and leave `ZMBC_API_BASE_URL` unset.
+- [ ] Read-only site? Build with `ZMBC_DISABLE_UPLOAD=1 ZMBC_DISABLE_STUDIO=1`.
 
 ---
 
@@ -488,12 +520,13 @@ empty, validate the file against the schema first.
 |---|---|---|
 | Plays from the start but seeking does nothing, no console error | Bucket CORS lacks `ExposeHeaders` | Add all three headers from §4.2 |
 | "Range-request streaming is not available" | Server ignores `Range` or hides its headers | §4.2; check any proxy/CDN forwards `Range` |
-| Browse grid empty or shows placeholder content | `ZMBC_MEDIA_BASE_URL` unset or wrong, so the bundled placeholder `manifest.json` is used | §5 |
-| Browse grid empty with the Worker | API unreachable or CORS-refused (origin not in `getAllowedOrigins()`) | §2.1; the SPA logs the API failure and falls back to the static manifest |
+| Browse grid empty | No `catalog` rows in D1, or `ZMBC_MEDIA_BASE_URL` wrong so thumbnails/videos 404 | §4, §5 |
+| "Catalog offline" | API unreachable, or refused by CORS/CSP (origin not in `getAllowedOrigins()` / `ZMBC_CSP_EXTRA_SOURCES`) | §2.1; the SPA reads the catalog from `ZMBC_API_BASE_URL` (same-origin `/api` when unset) |
 | `window.ZMBC_*` in a `<script>` has no effect | Code read the global directly instead of through the accessors | §2.2 |
 | Login works but writes return 403 | Request origin not allowlisted | §2.1 |
 | Deploy workflow fails at "Require …" | Environment variables/secrets missing | §5.2, §5.3 |
 | Upload PUT blocked by CSP | R2 S3 endpoint not in `ZMBC_CSP_EXTRA_SOURCES` | §2.1 |
+| Upload transcode stalls with nothing in the console | The served bundle has no debug trace (built without `ZMBC_DEBUG`, and the worker cannot read `localStorage`) | Rebuild with `ZMBC_DEBUG=1` (§2.2) |
 
 ---
 

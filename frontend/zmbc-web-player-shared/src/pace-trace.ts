@@ -26,6 +26,12 @@
  *    tick entirely. Counted separately from `late` because it says the cost
  *    is downstream (decode/render), not in the loop.
  *
+ *  - **`display`** — a skip the display forced: when the screen refreshes
+ *    slower than the video's frame rate (70 fps on 60 Hz), the loop can only
+ *    run at the refresh rate, so frames must be dropped to stay on the
+ *    timeline. Counted apart from `late` — it is expected, not a fault — and
+ *    never logged per tick.
+ *
  * Together these answer "is the player keeping up, and if not, what is it
  * doing about it" — the question that separates a browser being slow from the
  * player mishandling a browser being slow.
@@ -41,7 +47,7 @@
  */
 
 export interface PaceTraceEntry {
-  kind: "late" | "resync" | "blocked";
+  kind: "late" | "resync" | "blocked" | "display";
   /** Frame the loop was showing when the event happened. */
   frame?: number;
   /** `resync`: where the picture was snapped to. */
@@ -87,7 +93,39 @@ let _blocked = 0;
 let _resyncs = 0;
 let _resyncFramesTotal = 0;
 let _resyncMaxJump = 0;
+let _displayDrops = 0;
 let _summarized = false;
+
+/** Recent rAF-to-rAF gaps, ms: the display's refresh period. Survives
+ *  `tracePaceReset` — the display does not change when playback restarts. */
+const _vsync: number[] = [];
+const VSYNC_SAMPLES = 30;
+/** Gaps outside this are stalls or a hidden tab, not the refresh period. */
+const VSYNC_MIN_MS = 2;
+const VSYNC_MAX_MS = 50;
+
+/** Feed one gap between consecutive play-loop rAF callbacks. */
+export function tracePaceVsync(gapMs: number): void {
+  if (gapMs < VSYNC_MIN_MS || gapMs > VSYNC_MAX_MS) return;
+  _vsync.push(gapMs);
+  if (_vsync.length > VSYNC_SAMPLES) _vsync.shift();
+}
+
+/** Median refresh period in ms (robust to the odd long frame), 0 until a
+ *  handful of samples are in. */
+export function paceVsyncMs(): number {
+  if (_vsync.length < 10) return 0;
+  const sorted = [..._vsync].sort((a, b) => a - b);
+  return sorted[sorted.length >> 1];
+}
+
+/** Whether `missed` skipped intervals are fully explained by the display:
+ *  it refreshes slower than the video (by more than rAF jitter) and one
+ *  refresh spans at most `missed + 1` video intervals. */
+export function isDisplayLimitedSkip(missed: number, intervalMs: number): boolean {
+  const v = paceVsyncMs();
+  return v > intervalMs * 1.05 && missed <= Math.ceil(v / intervalMs) - 1;
+}
 
 function fmtMs(n: number): string {
   return n >= 100 ? `${n.toFixed(0)}ms` : `${n.toFixed(1)}ms`;
@@ -103,6 +141,7 @@ export function tracePaceReset(label = ""): void {
   _resyncs = 0;
   _resyncFramesTotal = 0;
   _resyncMaxJump = 0;
+  _displayDrops = 0;
   _summarized = false;
 }
 
@@ -143,6 +182,9 @@ export function tracePace(entry: PaceTraceEntry): void {
       );
       return;
     }
+    case "display":
+      _displayDrops += entry.frames ?? 1;
+      return;
     case "blocked":
       _blocked++;
       // eslint-disable-next-line no-console
@@ -168,6 +210,10 @@ export interface PaceTraceStats {
   resyncFrames: number;
   /** Largest single snap, in frames. */
   maxResyncJump: number;
+  /** Frames the display's refresh rate forced the loop to skip (expected). */
+  displayDrops: number;
+  /** Measured display refresh in Hz, 0 until known. */
+  displayHz: number;
 }
 
 export function paceTraceStats(): PaceTraceStats {
@@ -185,7 +231,15 @@ export function paceTraceStats(): PaceTraceStats {
     resyncs: _resyncs,
     resyncFrames: _resyncFramesTotal,
     maxResyncJump: _resyncMaxJump,
+    displayDrops: _displayDrops,
+    displayHz: paceVsyncMs() > 0 ? 1000 / paceVsyncMs() : 0,
   };
+}
+
+function displayNote(s: PaceTraceStats): string {
+  return s.displayDrops > 0
+    ? ` · ${s.displayDrops} frames dropped by the ${s.displayHz.toFixed(0)} Hz display (expected)`
+    : "";
 }
 
 /** Print the session summary. Idempotent per session unless `force`. */
@@ -197,7 +251,9 @@ export function tracePaceSummary(force = false): void {
   const head = `[zm-pace] summary${_label ? ` ${_label}` : ""}`;
   if (s.late === 0 && s.resyncs === 0) {
     // eslint-disable-next-line no-console
-    console.log(`${head}: kept up — 0 late ticks, 0 resyncs (${s.blocked} blocked)`);
+    console.log(
+      `${head}: kept up — 0 late ticks, 0 resyncs (${s.blocked} blocked)${displayNote(s)}`,
+    );
     return;
   }
   // eslint-disable-next-line no-console
@@ -205,7 +261,7 @@ export function tracePaceSummary(force = false): void {
     `${head}: ${s.late} late ticks (${s.lateFrames} intervals missed,` +
       ` p95 ${fmtMs(s.p95LateMs)}, max ${fmtMs(s.maxLateMs)}) ·` +
       ` ${s.resyncs} resyncs (${s.resyncFrames} frames skipped,` +
-      ` max jump ${s.maxResyncJump}) · ${s.blocked} blocked`,
+      ` max jump ${s.maxResyncJump}) · ${s.blocked} blocked${displayNote(s)}`,
   );
 }
 

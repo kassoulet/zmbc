@@ -15,6 +15,7 @@
  * Run with: npx playwright test tests/e2e-studio-gop-selector.spec.ts
  */
 
+import { mockCatalog } from "./helpers/catalog-api";
 import { test, expect, type Route } from "@playwright/test";
 import { createHmac } from "crypto";
 import { readFileSync } from "fs";
@@ -105,13 +106,7 @@ async function setupRoutes(page: import("@playwright/test").Page): Promise<void>
   });
 
   // Test manifest.
-  await page.route("**/manifest.json", async (route: Route) => {
-    await route.fulfill({
-      status: 200,
-      contentType: "application/json",
-      body: JSON.stringify(FAKE_MANIFEST),
-    });
-  });
+  await mockCatalog(page, FAKE_MANIFEST.entries as any, { title: FAKE_MANIFEST.title });
 
   // Pouët API calls (avoid CORS noise).
   await page.route("**/api.pouet.net/**", async (route: Route) => {

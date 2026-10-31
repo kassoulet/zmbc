@@ -44,8 +44,12 @@ describe("cookie session", () => {
   });
 
   it("login sends credentials and stores no token anywhere", async () => {
-    fetchMock.mockResolvedValueOnce(Response.json({ user: { id: "u1", name: "Alice", email: "a@x.test" } }));
     const { loginWithWorker, getCurrentUser } = await auth();
+    // The module resolves the cookie session on load; let that `/me` settle
+    // before the login mock takes over.
+    await getCurrentUser();
+    fetchMock.mockClear();
+    fetchMock.mockResolvedValueOnce(Response.json({ user: { id: "u1", name: "Alice", email: "a@x.test" } }));
     expect(await loginWithWorker("a@x.test", "pw-long-enough")).toMatchObject({ id: "u1", name: "Alice" });
     expect(calls()[0][1].credentials).toBe("include");
     expect(localStorage.length + sessionStorage.length).toBe(0);

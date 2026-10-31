@@ -3,6 +3,7 @@ import "./simple-player.css";
  * ZMBC web player — state machine tying the decoder, renderer, and UI.
  */
 
+import { attachChromeIdle } from "./chrome-idle";
 import { setupDropZone } from "zmbc-web-player-shared/dom-helpers";
 import { Decoder, HeaderInfo } from "zmbc-web-player-shared/decoder";
 import { Renderer } from "zmbc-web-player-shared/renderer";
@@ -39,6 +40,8 @@ export class Player {
   private renderer: Renderer;
   private header: HeaderInfo | null = null;
 
+  /** Detaches the chrome idle-fade listeners (called from `destroy`). */
+  private _chromeIdleDetach: (() => void) | null = null;
   /** Bound resize handler so `destroy()` can detach it. */
   private readonly _onResize = (): void => this.renderer.resize();
   /** Losing window focus must not be an implicit pause command. If the
@@ -195,6 +198,8 @@ export class Player {
     this.decoder = new Decoder(decodeWorker, fetchPolicy);
     this.timeline = new AudioTimeline(this._audioHost());
     const player = this;
+    const appRoot = document.getElementById("app");
+    if (appRoot) this._chromeIdleDetach = attachChromeIdle(appRoot, () => player.playing);
     this._perfConsole = new PerfConsole(
       () => player._perfSnapshot(),
       perfConsoleEnabled(typeof location === "undefined" ? null : new URLSearchParams(location.search)),
@@ -416,13 +421,20 @@ export class Player {
     // Pin viewport to the header's max dimensions so multi-res files
     // don't cause the canvas to resize between GOPs of different sizes.
     this.renderer.setViewport(this.header.width, this.header.height);
+    // Each GOP is shown at its own size and aspect (multi-resolution files).
+    this.renderer.followFrameSize = true;
     this.display.setVideo(this.header.width, this.header.height, this.header.display_aspect_ratio);
 
     this.currentFrame = 0;
     const fc = this.decoder.frameCount;
     this.scrubber.max = String(fc > 0 ? fc - 1 : 0);
     this.scrubber.value = "0";
-    this.resInfo.textContent = `${this.header.width}×${this.header.height} | ${this.header.framerate_num}/${this.header.framerate_den} Hz (${(this.header.framerate_num / this.header.framerate_den).toFixed(4)} Hz) | ${fc} fr`;
+    const resSuffix = ` | ${this.header.framerate_num}/${this.header.framerate_den} Hz (${(this.header.framerate_num / this.header.framerate_den).toFixed(4)} Hz) | ${fc} fr`;
+    this.resInfo.textContent = `${this.header.width}×${this.header.height}${resSuffix}`;
+    // Multi-resolution files: show the mode currently on screen.
+    this.renderer.onFrameSizeChange = (w, h) => {
+      this.resInfo.textContent = `${w}×${h}${resSuffix}`;
+    };
     this.setStatus("Loaded");
     await this.showFrame(0);
     this.renderer.resize();
@@ -1046,6 +1058,7 @@ export class Player {
     document.removeEventListener("visibilitychange", this._onVisibilityChange);
     document.removeEventListener("fullscreenchange", this._onFullscreenChange);
     this.display.destroy();
+    this._chromeIdleDetach?.();
     if (this._audioTraceCleanup) {
       this._audioTraceCleanup();
       this._audioTraceCleanup = null;

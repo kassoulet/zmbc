@@ -155,6 +155,167 @@ export function buildZmbc(spec: ZmbcSpec = {}): Uint8Array {
   ]);
 }
 
+// ── Matroska (`.mkv`) builder ──────────────────────────────────────────────
+//
+// A minimal EBML writer, so the AV1 accept/reject table needs no binary
+// fixtures and no ffmpeg. `testdata/av1/*.mkv` (real ffmpeg output, also read
+// by the Rust suite) covers the other direction: the parser must accept a
+// file a real muxer wrote, not only one this builder wrote.
+
+export interface MkvSpec {
+  docType?: string;
+  /** `V_AV1`, `V_MPEG4/ISO/AVC`, … */
+  videoCodec?: string;
+  audioCodec?: string;
+  width?: number;
+  height?: number;
+  channels?: number;
+  sampleRateHz?: number;
+  timestampScale?: number;
+  /** `Info > Duration` in ticks; `null` omits the element. */
+  durationTicks?: number | null;
+  /** Declare a Segment size other than the real payload length. */
+  segmentSizeOverride?: number;
+  /** Write `Tracks` after `Cluster` (a malformed stream). */
+  clusterBeforeTracks?: boolean;
+  /** Extra `TrackEntry` codec IDs (e.g. a subtitle track). */
+  extraTracks?: { trackType: number; codecId: string }[];
+  /** Omit the video track entirely. */
+  noVideo?: boolean;
+  /** Omit the audio track entirely. */
+  noAudio?: boolean;
+  /** PixelWidth/PixelHeight as written (0 = a geometry-free video track). */
+  widthOverride?: number;
+  heightOverride?: number;
+}
+
+/** EBML size prefix (1–8 bytes, marker bit included). */
+function vintSize(n: number): Uint8Array {
+  for (let len = 1; len <= 8; len++) {
+    const bits = 7 * len;
+    if (n < 2 ** bits) {
+      const value = BigInt(n) | (1n << BigInt(bits));
+      const out = new Uint8Array(len);
+      for (let i = len - 1; i >= 0; i--) {
+        out[i] = Number(value >> BigInt(8 * (len - 1 - i))) & 0xff;
+      }
+      return out;
+    }
+  }
+  throw new Error(`size ${n} does not fit an EBML vint`);
+}
+
+function bigEndian(value: number, bytes: number): Uint8Array {
+  const out = new Uint8Array(bytes);
+  for (let i = bytes - 1; i >= 0; i--) {
+    out[i] = value % 256;
+    value = Math.floor(value / 256);
+  }
+  return out;
+}
+
+function mkvElem(id: number[], payload: Uint8Array): Uint8Array {
+  return concat([new Uint8Array(id), vintSize(payload.length), payload]);
+}
+
+const idBytes = (id: number): number[] => {
+  const out: number[] = [];
+  for (let shift = 24; shift >= 0; shift -= 8) {
+    const b = (id >>> shift) & 0xff;
+    if (out.length || b) out.push(b);
+  }
+  return out.length ? out : [0];
+};
+
+const mkvUint = (id: number, value: number, bytes = 4) => mkvElem(idBytes(id), bigEndian(value, bytes));
+const mkvStr = (id: number, value: string) => mkvElem(idBytes(id), te.encode(value));
+function mkvFloat(id: number, value: number): Uint8Array {
+  const buf = new Uint8Array(8);
+  new DataView(buf.buffer).setFloat64(0, value, false);
+  return mkvElem(idBytes(id), buf);
+}
+
+/**
+ * Build a Matroska file the checker should accept, unless a spec field asks
+ * for one specific defect. Mirrors the Rust `Fixture` builder in
+ * `crates/zmbc-inspect/src/container.rs`.
+ */
+export function buildMkv(spec: MkvSpec = {}): Uint8Array {
+  const {
+    docType = 'matroska',
+    videoCodec = 'V_AV1',
+    audioCodec = 'A_OPUS',
+    width = 320,
+    height = 240,
+    channels = 2,
+    sampleRateHz = 48000,
+    timestampScale = 1_000_000,
+    durationTicks = 1000,
+    segmentSizeOverride,
+    clusterBeforeTracks = false,
+    extraTracks = [],
+    noVideo = false,
+    noAudio = false,
+    widthOverride,
+    heightOverride,
+  } = spec;
+
+  const header = mkvElem(idBytes(0x1a45dfa3), concat([
+    mkvUint(0x4286, 1, 1), // EBMLVersion
+    mkvUint(0x42f7, 1, 1), // EBMLReadVersion
+    mkvStr(0x4282, docType), // DocType
+    mkvUint(0x4287, 4, 1), // DocTypeVersion
+    mkvUint(0x4285, 2, 1), // DocTypeReadVersion
+  ]));
+
+  const infoPayload: Uint8Array[] = [mkvUint(0x2ad7b1, timestampScale, 4)];
+  if (durationTicks !== null) infoPayload.push(mkvFloat(0x4489, durationTicks));
+  const info = mkvElem(idBytes(0x1549a966), concat(infoPayload));
+
+  const trackEntries: Uint8Array[] = [];
+  if (!noVideo) {
+    trackEntries.push(mkvElem(idBytes(0xae), concat([
+      mkvUint(0x83, 1, 1), // TrackType: video
+      mkvStr(0x86, videoCodec),
+      mkvElem(idBytes(0xe0), concat([
+        mkvUint(0xb0, widthOverride ?? width),
+        mkvUint(0xba, heightOverride ?? height),
+      ])),
+    ])));
+  }
+  if (!noAudio) {
+    trackEntries.push(mkvElem(idBytes(0xae), concat([
+      mkvUint(0x83, 2, 1), // TrackType: audio
+      mkvStr(0x86, audioCodec),
+      mkvElem(idBytes(0xe1), concat([
+        mkvFloat(0xb5, sampleRateHz),
+        mkvUint(0x9f, channels, 1),
+      ])),
+    ])));
+  }
+  for (const extra of extraTracks) {
+    trackEntries.push(mkvElem(idBytes(0xae), concat([
+      mkvUint(0x83, extra.trackType, 1),
+      mkvStr(0x86, extra.codecId),
+    ])));
+  }
+  const tracks = mkvElem(idBytes(0x1654ae6b), concat(trackEntries));
+  const cluster = mkvElem(idBytes(0x1f43b675), new Uint8Array([0, 0, 0, 0]));
+
+  const children = clusterBeforeTracks
+    ? concat([info, cluster, tracks])
+    : concat([info, tracks, cluster]);
+
+  const declaredSize = segmentSizeOverride ?? children.length;
+  const segment = concat([
+    new Uint8Array(idBytes(0x18538067)),
+    vintSize(declaredSize),
+    children,
+  ]);
+
+  return concat([header, segment]);
+}
+
 // ── Fake D1 ────────────────────────────────────────────────────────────────
 
 export type Row = Record<string, unknown>;
@@ -285,8 +446,16 @@ export class FakeR2 {
   readonly reads: string[] = [];
 
   /** Sync so test setup can seed objects; the Worker awaits it like R2's. */
-  put(key: string, body: Uint8Array | ArrayBuffer, etagOrOpts: string | object = 'etag-1'): { httpEtag: string } {
+  put(
+    key: string,
+    body: Uint8Array | ArrayBuffer | ReadableStream,
+    etagOrOpts: string | object = 'etag-1'
+  ): { httpEtag: string } | Promise<{ httpEtag: string }> {
     const etag = typeof etagOrOpts === 'string' ? etagOrOpts : `etag-copy-${key}`;
+    // A streamed body (a request passed straight through) is read before it is stored.
+    if (body instanceof ReadableStream) {
+      return new Response(body).arrayBuffer().then((buf) => this.put(key, buf, etagOrOpts) as { httpEtag: string });
+    }
     this.objects.set(key, { body: body instanceof Uint8Array ? body : new Uint8Array(body), etag });
     return { httpEtag: etag };
   }
@@ -316,8 +485,45 @@ export class FakeR2 {
     };
   }
 
+  /** Metadata only, like R2's head(): no body, and no entry in `reads`. */
+  async head(key: string): Promise<unknown> {
+    const stored = this.objects.get(key);
+    if (!stored) return null;
+    const etag = stored.etag ?? 'etag-1';
+    return {
+      key,
+      size: stored.body.byteLength,
+      etag,
+      httpEtag: etag,
+      httpMetadata: { contentType: 'application/octet-stream' },
+      customMetadata: {},
+    };
+  }
+
   async delete(key: string): Promise<void> {
     this.objects.delete(key);
+  }
+
+  /** Prefix listing, like R2's `list()`: ascending keys, page-limited, with an
+   *  opaque cursor for the next page. */
+  async list(
+    opts: { prefix?: string; cursor?: string; limit?: number } = {}
+  ): Promise<{ objects: { key: string; size: number; etag: string }[]; truncated: boolean; cursor?: string }> {
+    const all = [...this.objects.keys()]
+      .filter((k) => !opts.prefix || k.startsWith(opts.prefix))
+      .sort();
+    const start = opts.cursor ? Number(opts.cursor) : 0;
+    const limit = opts.limit ?? 1000;
+    const page = all.slice(start, start + limit);
+    const next = start + page.length;
+    return {
+      objects: page.map((key) => {
+        const stored = this.objects.get(key)!;
+        return { key, size: stored.body.byteLength, etag: stored.etag ?? 'etag-1' };
+      }),
+      truncated: next < all.length,
+      cursor: next < all.length ? String(next) : undefined,
+    };
   }
 }
 
@@ -336,6 +542,33 @@ export interface TestEnvOptions {
   /** Omit to exercise the "R2 credentials not configured" fail-closed path. */
   r2Credentials?: { accessKeyId: string; secretAccessKey: string } | null;
   environment?: string;
+}
+
+/**
+ * A D1 binding over a real `node:sqlite` database.
+ *
+ * For the few things a SQL router cannot prove — a view's WHERE clause, a
+ * UNIQUE constraint, a cascade, a trigger — run `docs/schema.sql` into an
+ * in-memory SQLite and hand this wrapper to `makeEnv`. It implements exactly
+ * the surface the handlers use: `prepare().bind().first()/all()/run()` and
+ * `batch()`.
+ */
+export function sqliteD1(db: any): FakeD1 {
+  const tick = () => new Promise((r) => setTimeout(r, 0));
+  const stmt = (q: string, params: unknown[] = []): any => ({
+    bind: (...p: unknown[]) => stmt(q, p),
+    first: async () => ((await tick()), db.prepare(q).get(...params) ?? null),
+    all: async () => ((await tick()), { results: db.prepare(q).all(...params) }),
+    run: async () => {
+      await tick();
+      if (/^\s*SELECT/i.test(q)) return { success: true, results: db.prepare(q).all(...params) };
+      return { success: true, results: [], meta: { changes: Number(db.prepare(q).run(...params).changes) } };
+    },
+  });
+  return {
+    prepare: (q: string) => stmt(q),
+    batch: async (ss: any[]) => Promise.all(ss.map((x) => x.run())),
+  } as unknown as FakeD1;
 }
 
 export function makeEnv(opts: TestEnvOptions): Env {
@@ -392,8 +625,13 @@ export function jsonRequest(path: string, opts: AuthedRequestOptions = {}): Requ
 }
 
 /** The per-user key namespace presign issues and upload-complete demands. */
-export function keyFor(userId: string, stem = 'clip', hash = 'a1b2c3'): string {
-  return `lowres-stream/u/${userId}/${hash}-${stem}.zmbc`;
+export function keyFor(
+  userId: string,
+  stem = 'clip',
+  hash = 'a1b2c3',
+  extension: '.zmbc' | '.mkv' = '.zmbc'
+): string {
+  return `lowres-stream/u/${userId}/${hash}-${stem}${extension}`;
 }
 
 /** A row as `pending_uploads` stores it. */
@@ -417,12 +655,19 @@ export const SQL = {
   keyTaken: /SELECT 1 FROM pending_uploads WHERE key = \?1 UNION ALL SELECT 1 FROM catalog/,
   pendingConsume: /UPDATE pending_uploads SET consumed = 1 WHERE key = \?1/,
   catalogOwner: /SELECT owner_id FROM catalog WHERE object_key = \?1/,
+  /** The video a `replace_id` names, with the fields a replacement inherits. */
+  catalogMetaById:
+    /SELECT c\.object_key, c\.owner_id, c\.short_id, m\.uploader, m\.visibility/,
   catalogDuplicate: /SELECT object_key FROM catalog WHERE owner_id = \?1 AND etag = \?2/,
   catalogInsert: /INSERT INTO catalog /,
   catalogMetaInsert: /INSERT INTO catalog_meta/,
+  catalogDelete: /DELETE FROM catalog WHERE object_key = \?1/,
+  catalogMetaDelete: /DELETE FROM catalog_meta WHERE object_key = \?1/,
   shortIdCheck: /SELECT 1 FROM catalog WHERE short_id = \?1/,
   hourlyQuota: /INSERT INTO rate_limits .*'upload',/,
   dailyQuota: /INSERT INTO rate_limits .*'upload_daily',/,
+  /** The read-only pre-flight (`checkUploadQuota`) — a SELECT, no upsert. */
+  uploadQuotaRead: /SELECT action, count, window_start FROM rate_limits/,
 } as const;
 
 /** Rate-limit rows the presign path needs (both quotas report a low count). */

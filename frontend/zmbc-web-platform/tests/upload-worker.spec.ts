@@ -33,6 +33,15 @@ test("uploads through the Worker presign + upload-complete API", async ({ page }
     });
   });
 
+  // The dev server runs with VITE_MOCK_AUTH=true (playwright.config.ts), so
+  // the signed-in identity comes from the mock session, not /api/auth/me.
+  await page.addInitScript(() => {
+    sessionStorage.setItem(
+      "zmbc-mock-user",
+      JSON.stringify({ id: "user_x", name: "Tester", username: "t@x.test", email: "t@x.test", avatar: "👤" }),
+    );
+  });
+
   const calls: string[] = [];
   await page.route("https://api.example/**", async (route) => {
     const req = route.request();
@@ -41,7 +50,14 @@ test("uploads through the Worker presign + upload-complete API", async ({ page }
     if (path === "/api/presign-upload") {
       calls.push(`presign:${body.content_type}${body.kind ? `:${body.kind}` : ""}`);
       const avif = body.content_type === "image/avif";
-      const target = !avif ? "zmbc" : body.kind === "poster" ? "poster" : "grid";
+      const target =
+        !avif
+          ? body.content_type === "application/json"
+            ? "report"
+            : "zmbc"
+          : body.kind === "poster"
+            ? "poster"
+            : "grid";
       return route.fulfill({
         status: 200,
         contentType: "application/json",
@@ -74,7 +90,7 @@ test("uploads through the Worker presign + upload-complete API", async ({ page }
     await route.fulfill({ status: 200, body: "" });
   });
 
-  await page.goto("/#/upload");
+  await page.goto("/upload");
   await page.waitForLoadState("networkidle");
   await page.locator("#upload-file-input").setInputFiles({
     name: "tiny_opus_8gops.zmbc",
@@ -94,6 +110,135 @@ test("uploads through the Worker presign + upload-complete API", async ({ page }
     // the 320×240 card poster rides the same grant.
     "presign:image/avif:poster",
     "PUT:/poster",
+    // The encoding report rides it too (kind: 'report', application/json).
+    "presign:application/json:report",
+    "PUT:/report",
     `complete:${KEY}`,
   ]);
+});
+
+// ── Failure reporting ───────────────────────────────────────────────────
+
+/**
+ * The failure half of the same contract: an upload app talks to two origins
+ * (the API and the storage host the presign names), and when it dies it must
+ * say WHICH one and HOW — a bare "network error" sends the operator to debug
+ * their own connection while the API sits there answering fine.
+ *
+ * These are the three shapes the browser can produce:
+ *   - no response at all (`xhr.onerror`, status 0) — a host that does not
+ *     resolve here, a closed port, or a CORS refusal;
+ *   - an HTTP refusal from a host that did answer (expired/mis-signed URL);
+ *   - the API itself unreachable before any bytes move.
+ */
+test.describe("upload failures name the host that failed", () => {
+  const MOCK_USER = { id: "user_x", name: "Tester", username: "t@x.test", email: "t@x.test", avatar: "👤" };
+
+  /** Open `#/upload` signed in, pointed at a mocked API origin. */
+  async function openUpload(page: import("@playwright/test").Page): Promise<void> {
+    await page.addInitScript((user) => {
+      Object.defineProperty(window as any, "ZMBC_API_BASE_URL", {
+        value: "https://api.example",
+        writable: false,
+        configurable: false,
+      });
+      sessionStorage.setItem("zmbc-mock-user", JSON.stringify(user));
+    }, MOCK_USER);
+    await page.goto("/upload");
+    await page.waitForLoadState("networkidle");
+    await page.locator("#upload-file-input").setInputFiles({
+      name: "tiny_opus_8gops.zmbc",
+      mimeType: "application/octet-stream",
+      buffer: FIXTURE_BYTES,
+    });
+    await expect(page.locator("#upload-start-btn")).toBeEnabled({ timeout: 10_000 });
+  }
+
+  /** Presign answers with `storageUrl`; `/api/upload-complete` is recorded. */
+  async function mockPresign(
+    page: import("@playwright/test").Page,
+    storageUrl: string,
+  ): Promise<{ completed: () => boolean }> {
+    let completed = false;
+    await page.route("https://api.example/**", async (route) => {
+      const path = new URL(route.request().url()).pathname;
+      if (path === "/api/presign-upload") {
+        return route.fulfill({
+          status: 200,
+          contentType: "application/json",
+          body: JSON.stringify({
+            url: storageUrl,
+            method: "PUT",
+            key: KEY,
+            headers: { "Content-Type": "application/octet-stream" },
+          }),
+        });
+      }
+      if (path === "/api/upload-complete") {
+        completed = true;
+        return route.fulfill({ status: 200, contentType: "application/json", body: "{}" });
+      }
+      if (path === "/api/auth/me") {
+        return route.fulfill({
+          status: 200,
+          contentType: "application/json",
+          body: JSON.stringify({ id: "user_x", name: "Tester", email: "t@x.test", admin: false }),
+        });
+      }
+      return route.fulfill({ status: 200, contentType: "application/json", body: "{}" });
+    });
+    return { completed: () => completed };
+  }
+
+  test("a presigned host that never answers is named, with what to check", async ({ page }) => {
+    test.setTimeout(60_000);
+    const state = await mockPresign(page, "https://storage.invalid:9444/lowres-stream/x.zmbc");
+    // Nothing listens there: the browser reports this as an XHR error with
+    // status 0 — the exact symptom a `PUBLIC_HOST` that resolves nowhere gives.
+    await page.route("https://storage.invalid:9444/**", (route) => route.abort("connectionrefused"));
+
+    await openUpload(page);
+    await page.locator("#upload-start-btn").click();
+
+    await expect(page.locator("#upload-result-title")).toHaveText("Upload failed", { timeout: 30_000 });
+    const detail = page.locator("#upload-result-detail");
+    await expect(detail).toContainText("No response from the storage host storage.invalid:9444");
+    // The cause the operator can act on, not "check your internet".
+    await expect(detail).toContainText(/does not resolve|refuses the connection|does not allow this page's origin/);
+    // The old wording must not come back.
+    await expect(detail).not.toContainText("Network error");
+    // Nothing was catalogued, and the upload stays retryable.
+    expect(state.completed()).toBe(false);
+    await expect(page.locator("#upload-retry-btn")).toBeVisible();
+  });
+
+  test("a storage host that answers and refuses reports its HTTP status", async ({ page }) => {
+    test.setTimeout(60_000);
+    await mockPresign(page, "https://storage.invalid:9444/lowres-stream/x.zmbc");
+    await page.route("https://storage.invalid:9444/**", (route) =>
+      route.fulfill({ status: 403, contentType: "text/plain", body: "denied" }),
+    );
+
+    await openUpload(page);
+    await page.locator("#upload-start-btn").click();
+
+    await expect(page.locator("#upload-result-title")).toHaveText("Upload failed", { timeout: 30_000 });
+    const detail = page.locator("#upload-result-detail");
+    await expect(detail).toContainText("storage.invalid:9444 rejected the upload (HTTP 403");
+    await expect(detail).not.toContainText("No response");
+  });
+
+  test("an unreachable API is reported as the API, not as the storage", async ({ page }) => {
+    test.setTimeout(60_000);
+    // Every API call dies: the presign never even mints a URL.
+    await page.route("https://api.example/**", (route) => route.abort("connectionrefused"));
+
+    await openUpload(page);
+    await page.locator("#upload-start-btn").click();
+
+    await expect(page.locator("#upload-result-title")).toHaveText("Upload failed", { timeout: 30_000 });
+    const detail = page.locator("#upload-result-detail");
+    await expect(detail).toContainText("/api/presign-upload got no response from the API at api.example");
+    await expect(detail).not.toContainText("storage host");
+  });
 });

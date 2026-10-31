@@ -7,8 +7,8 @@
   --border: #c0b8ae;
   --text: #1a1a1a;
   --text-muted: #706860;
-  --accent: #d4943a;
-  --accent-hover: #e0a84c;
+  --accent: var(--accent);
+  --accent-hover: var(--accent-hover);
   --error: #cc4444;
   --backdrop: rgba(0, 0, 0, 0.55);
   --shadow-modal: rgba(0, 0, 0, 0.35);
@@ -24,8 +24,8 @@
   --border: #222222;
   --text: #cccccc;
   --text-muted: #888888;
-  --accent: #d4943a;
-  --accent-hover: #e0a84c;
+  --accent: var(--accent);
+  --accent-hover: var(--accent-hover);
   --backdrop: rgba(0, 0, 0, 0.7);
   --shadow-modal: rgba(0, 0, 0, 0.5);
 }
@@ -60,7 +60,7 @@
 }
 
 .settings-btn.active {
-  box-shadow: 0 0 0 1px rgba(212, 148, 58, 0.15);
+  box-shadow: 0 0 0 1px color-mix(in srgb, var(--accent) 15%, transparent);
 }
 
 .settings-btn-float {
@@ -144,7 +144,7 @@
 
 .settings-popup-close:hover {
   color: var(--accent);
-  background: rgba(212, 148, 58, 0.08);
+  background: color-mix(in srgb, var(--accent) 8%, transparent);
 }
 
 /* ── Menu popup sections ───────────────────────────────────────────── */
@@ -531,8 +531,8 @@ html.colour-rainbow {
   html.colour-rainbow {
     animation: none;
     /* Fall back to static gold when motion is disabled */
-    --accent: #d4943a;
-    --accent-hover: #e0a84c;
+    --accent: var(--accent);
+    --accent-hover: var(--accent-hover);
   }
 }
 
@@ -559,14 +559,14 @@ html.colour-rainbow {
 .nav-link:hover {
   color: var(--accent);
   border-color: var(--accent);
-  background: rgba(212, 148, 58, 0.05);
+  background: color-mix(in srgb, var(--accent) 5%, transparent);
 }
 
 /* Accent variant — makes the Upload link stand out */
 .nav-link-accent {
   color: var(--accent);
-  border-color: rgba(212, 148, 58, 0.3);
-  background: rgba(212, 148, 58, 0.04);
+  border-color: color-mix(in srgb, var(--accent) 30%, transparent);
+  background: color-mix(in srgb, var(--accent) 4%, transparent);
 }
 
 .nav-link-accent:hover {
@@ -680,7 +680,7 @@ html.colour-rainbow {
 .card:focus {
   transform: translateY(-2px);
   border-color: var(--accent);
-  box-shadow: 0 4px 12px rgba(212, 148, 58, 0.15);
+  box-shadow: 0 4px 12px color-mix(in srgb, var(--accent) 15%, transparent);
   outline: none;
 }
 
@@ -800,12 +800,12 @@ html.colour-rainbow {
 .drop-zone-mini:hover {
   border-color: var(--accent);
   color: var(--text);
-  background: rgba(212, 148, 58, 0.04);
+  background: color-mix(in srgb, var(--accent) 4%, transparent);
 }
 
 .drop-zone-mini.drag-active {
   border-color: var(--accent);
-  background: rgba(212, 148, 58, 0.08);
+  background: color-mix(in srgb, var(--accent) 8%, transparent);
   color: var(--accent);
 }
 
@@ -842,8 +842,8 @@ html.colour-rainbow {
 
 .browse-import-status.progress {
   color: var(--accent);
-  background: rgba(212, 148, 58, 0.06);
-  border: 1px solid rgba(212, 148, 58, 0.2);
+  background: color-mix(in srgb, var(--accent) 6%, transparent);
+  border: 1px solid color-mix(in srgb, var(--accent) 20%, transparent);
 }
 
 .browse-import-status.success {
@@ -862,7 +862,7 @@ html.colour-rainbow {
   display: inline-block;
   width: 12px;
   height: 12px;
-  border: 2px solid rgba(212, 148, 58, 0.2);
+  border: 2px solid color-mix(in srgb, var(--accent) 20%, transparent);
   border-top-color: var(--accent);
   border-radius: 50%;
   animation: importSpinner 0.6s linear infinite;
@@ -1001,7 +1001,7 @@ html.colour-rainbow {
 }
 
 .card-edit:hover {
-  background: rgba(212, 148, 58, 0.7);
+  background: color-mix(in srgb, var(--accent) 70%, transparent);
   color: #fff;
   border-color: var(--accent);
 }
@@ -1059,7 +1059,7 @@ html.colour-rainbow {
 .studio-btn-header:hover {
   color: var(--accent);
   border-color: var(--accent);
-  background: rgba(212, 148, 58, 0.05);
+  background: color-mix(in srgb, var(--accent) 5%, transparent);
 }
 
 /* ── Empty / loading / error states ──────────────────────────────────────── */
@@ -1307,6 +1307,22 @@ html.colour-rainbow {
   padding: 12px 16px;
   background: var(--bg-elevated);
   border-top: 1px solid var(--border);
+}
+
+/* Operator-written notes under the transport bar. `pre-wrap` keeps the
+   author's line breaks; long notes scroll instead of pushing the video out. */
+.watch-notes {
+  flex: 0 0 auto;
+  max-height: 8em;
+  overflow-y: auto;
+  padding: 10px 16px;
+  background: var(--bg-elevated);
+  border-top: 1px solid var(--border);
+  color: var(--text-muted);
+  font-size: 12px;
+  line-height: 1.45;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
 }
 
 .control-btn {
@@ -1595,15 +1611,16 @@ html.colour-rainbow {
   }
 }
 
-/* ── Fullscreen chrome (labels + controls over the video, auto-hide) ─────
-   Fullscreen targets the whole `#watch-app` (header + controls + video).
-   The header and controls float over the video as translucent overlays —
+/* ── Player chrome (labels + controls over the video, auto-hide) ─────────
+   The whole `#watch-app` (header + controls + video) is the video surface, in
+   and out of fullscreen. The header and controls float over the video — see
+   signal.css for their look. Older note:
    the absolutely-positioned rows drop out of the flex flow, so the viewport
    fills the fullscreen height — and fade out after the mouse goes idle
    (`.chrome-hidden`, toggled by the same mousemove timer as the kbd-hints). */
 
-#watch-app:fullscreen .watch-header,
-#watch-app:fullscreen .controls {
+#watch-app .watch-header,
+#watch-app .controls {
   position: absolute;
   left: 0;
   right: 0;
@@ -1613,19 +1630,24 @@ html.colour-rainbow {
   transition: opacity 0.3s ease;
 }
 
-#watch-app:fullscreen .watch-header {
+#watch-app .watch-header {
   top: 0;
 }
 
-#watch-app:fullscreen .controls {
+#watch-app .controls {
   bottom: 0;
   border-top: none;
 }
 
-#watch-app:fullscreen.chrome-hidden .watch-header,
-#watch-app:fullscreen.chrome-hidden .controls {
+#watch-app.chrome-hidden .watch-header,
+#watch-app.chrome-hidden .controls {
   opacity: 0;
   pointer-events: none;
+}
+
+/* Notes are page chrome, not playback UI: keep them out of fullscreen. */
+#watch-app .watch-notes {
+  display: none;
 }
 
 /* ── Responsive tweaks ───────────────────────────────────────────────────── */
@@ -1700,7 +1722,7 @@ html.colour-rainbow {
 
 .filter-search-input:focus {
   border-color: var(--accent);
-  box-shadow: 0 0 0 2px rgba(212, 148, 58, 0.12);
+  box-shadow: 0 0 0 2px color-mix(in srgb, var(--accent) 12%, transparent);
 }
 
 .filter-clear-btn {
@@ -1811,7 +1833,7 @@ html.colour-rainbow {
 }
 
 .filter-option:hover {
-  background: rgba(212, 148, 58, 0.08);
+  background: color-mix(in srgb, var(--accent) 8%, transparent);
 }
 
 .filter-option span {
@@ -1840,8 +1862,8 @@ html.colour-rainbow {
   gap: 5px;
   padding: 4px 8px;
   font-size: 11px;
-  background: rgba(212, 148, 58, 0.1);
-  border: 1px solid rgba(212, 148, 58, 0.3);
+  background: color-mix(in srgb, var(--accent) 10%, transparent);
+  border: 1px solid color-mix(in srgb, var(--accent) 30%, transparent);
   border-radius: 4px;
   color: var(--accent);
   animation: fadeSlideIn 0.12s ease;
@@ -2028,8 +2050,8 @@ html.colour-rainbow {
 }
 
 .details-tab.active {
-  color: #d4943a;
-  background: rgba(212, 148, 58, 0.15);
+  color: var(--accent);
+  background: color-mix(in srgb, var(--accent) 15%, transparent);
 }
 
 .details-tab-panel {
@@ -2054,12 +2076,12 @@ html.colour-rainbow {
 }
 
 .details-platform-chip {
-  background: rgba(212, 148, 58, 0.12);
-  border: 1px solid rgba(212, 148, 58, 0.35);
+  background: color-mix(in srgb, var(--accent) 12%, transparent);
+  border: 1px solid color-mix(in srgb, var(--accent) 35%, transparent);
   border-radius: 3px;
   padding: 1px 7px;
   font-size: 10px;
-  color: #d4943a;
+  color: var(--accent);
   white-space: nowrap;
 }
 
@@ -2072,6 +2094,25 @@ html.colour-rainbow {
   border-radius: 2px;
   margin-top: 4px;
   image-rendering: pixelated;
+}
+
+/* ── Buffer-health block (AV1 details overlay) ─────────────────── */
+.details-plot {
+  margin-top: 4px;
+  padding-top: 4px;
+  border-top: 1px dashed rgba(255, 255, 255, 0.12);
+}
+
+.details-plot-title {
+  color: #888888;
+  font-size: 10px;
+  margin-bottom: 2px;
+}
+
+.details-plot-legend {
+  color: #666666;
+  font-size: 9px;
+  margin-top: 2px;
 }
 
 /* ── Cached scrubber overlay canvas (behind the range input) ─── */
@@ -2205,13 +2246,13 @@ html.colour-rainbow {
 
 .drop-zone:hover {
   border-color: var(--accent);
-  background: rgba(212, 148, 58, 0.04);
+  background: color-mix(in srgb, var(--accent) 4%, transparent);
 }
 
 .drop-zone.drag-active {
   border-color: var(--accent);
-  background: rgba(212, 148, 58, 0.08);
-  box-shadow: 0 0 24px rgba(212, 148, 58, 0.12);
+  background: color-mix(in srgb, var(--accent) 8%, transparent);
+  box-shadow: 0 0 24px color-mix(in srgb, var(--accent) 12%, transparent);
   transform: scale(1.01);
 }
 
@@ -2367,7 +2408,7 @@ html.colour-rainbow {
 }
 
 .settings-section:hover {
-  border-color: rgba(212, 148, 58, 0.3);
+  border-color: color-mix(in srgb, var(--accent) 30%, transparent);
 }
 
 .settings-section-header {
@@ -2435,19 +2476,6 @@ html.colour-rainbow {
   opacity: 0.7;
 }
 
-/* Locked-settings note (operator-forced transcode settings) */
-.encode-settings-locked-note,
-.upload-settings-locked-note {
-  font-size: 11px;
-  color: var(--text-muted);
-  background: var(--bg-elevated);
-  border: 1px dashed var(--border);
-  border-radius: 4px;
-  padding: 8px 12px;
-  margin: 0;
-  opacity: 0.8;
-}
-
 /* Toggle group */
 .toggle-group {
   display: flex;
@@ -2473,7 +2501,7 @@ html.colour-rainbow {
 }
 
 .toggle-btn:hover {
-  background: rgba(212, 148, 58, 0.06);
+  background: color-mix(in srgb, var(--accent) 6%, transparent);
   color: var(--text);
 }
 
@@ -2573,7 +2601,7 @@ html.colour-rainbow {
 .encode-btn:hover:not(:disabled) {
   background: var(--accent-hover);
   transform: translateY(-1px);
-  box-shadow: 0 6px 20px rgba(212, 148, 58, 0.25);
+  box-shadow: 0 6px 20px color-mix(in srgb, var(--accent) 25%, transparent);
 }
 
 .encode-btn:active:not(:disabled) {
@@ -2710,7 +2738,7 @@ html.colour-rainbow {
 .download-btn:hover {
   background: var(--accent);
   color: #0a0a0a;
-  box-shadow: 0 4px 16px rgba(212, 148, 58, 0.2);
+  box-shadow: 0 4px 16px color-mix(in srgb, var(--accent) 20%, transparent);
 }
 
 .download-icon {
@@ -2768,7 +2796,7 @@ html.colour-rainbow {
 .save-to-collection-btn:hover:not(:disabled) {
   background: var(--accent);
   color: #0a0a0a;
-  box-shadow: 0 4px 16px rgba(212, 148, 58, 0.2);
+  box-shadow: 0 4px 16px color-mix(in srgb, var(--accent) 20%, transparent);
 }
 
 .save-to-collection-btn:disabled {
@@ -3273,7 +3301,7 @@ html.colour-rainbow {
 }
 
 .studio-card:hover {
-  border-color: rgba(212, 148, 58, 0.2);
+  border-color: color-mix(in srgb, var(--accent) 20%, transparent);
 }
 
 .studio-card-header {
@@ -3341,7 +3369,7 @@ html.colour-rainbow {
 
 .studio-input:focus {
   border-color: var(--accent);
-  box-shadow: 0 0 0 2px rgba(212, 148, 58, 0.12);
+  box-shadow: 0 0 0 2px color-mix(in srgb, var(--accent) 12%, transparent);
 }
 
 .studio-input::placeholder {
@@ -3371,7 +3399,7 @@ html.colour-rainbow {
 
 .studio-select:focus {
   border-color: var(--accent);
-  box-shadow: 0 0 0 2px rgba(212, 148, 58, 0.12);
+  box-shadow: 0 0 0 2px color-mix(in srgb, var(--accent) 12%, transparent);
 }
 
 .studio-row {
@@ -3411,7 +3439,7 @@ html.colour-rainbow {
 
 .studio-btn-primary:hover {
   background: var(--accent-hover);
-  box-shadow: 0 2px 8px rgba(212, 148, 58, 0.2);
+  box-shadow: 0 2px 8px color-mix(in srgb, var(--accent) 20%, transparent);
 }
 
 .studio-btn-primary:disabled {
@@ -3620,7 +3648,7 @@ html.colour-rainbow {
   border-radius: 4px;
   border: 1px solid var(--border);
   scrollbar-width: thin;
-  scrollbar-color: rgba(212, 148, 58, 0.5) transparent;
+  scrollbar-color: color-mix(in srgb, var(--accent) 50%, transparent) transparent;
 }
 
 .studio-thumb-grid-scroll::-webkit-scrollbar {
@@ -3628,7 +3656,7 @@ html.colour-rainbow {
 }
 
 .studio-thumb-grid-scroll::-webkit-scrollbar-thumb {
-  background: rgba(212, 148, 58, 0.5);
+  background: color-mix(in srgb, var(--accent) 50%, transparent);
   border-radius: 4px;
 }
 
@@ -3668,7 +3696,7 @@ html.colour-rainbow {
   left: 0;
   box-sizing: border-box;
   border: 2px solid var(--accent);
-  background: rgba(212, 148, 58, 0.12);
+  background: color-mix(in srgb, var(--accent) 12%, transparent);
   box-shadow: inset 0 0 0 1px rgba(0, 0, 0, 0.6);
   pointer-events: none;
 }
@@ -3719,7 +3747,7 @@ html.colour-rainbow {
 
 .thumbnail-option.selected {
   border-color: var(--accent);
-  box-shadow: 0 0 6px rgba(212, 148, 58, 0.3);
+  box-shadow: 0 0 6px color-mix(in srgb, var(--accent) 30%, transparent);
 }
 
 .thumbnail-img {
@@ -3816,7 +3844,7 @@ html.colour-rainbow {
 }
 
 .pouet-candidate:hover {
-  border-color: rgba(212, 148, 58, 0.3);
+  border-color: color-mix(in srgb, var(--accent) 30%, transparent);
 }
 
 .pouet-candidate-header {
@@ -3840,7 +3868,7 @@ html.colour-rainbow {
   margin-left: auto;
   font-size: 10px;
   color: var(--accent);
-  background: rgba(212, 148, 58, 0.08);
+  background: color-mix(in srgb, var(--accent) 8%, transparent);
   padding: 1px 6px;
   border-radius: 3px;
 }
@@ -4234,7 +4262,7 @@ html.colour-rainbow {
 }
 
 .featured-arrow:hover {
-  background: rgba(212, 148, 58, 0.7);
+  background: color-mix(in srgb, var(--accent) 70%, transparent);
   border-color: var(--accent);
   transform: translateY(-50%) scale(1.1);
 }
@@ -4329,13 +4357,13 @@ html.colour-rainbow {
 
 .upload-drop-zone:hover {
   border-color: var(--accent);
-  background: rgba(212, 148, 58, 0.04);
+  background: color-mix(in srgb, var(--accent) 4%, transparent);
 }
 
 .upload-drop-zone.drag-active {
   border-color: var(--accent);
-  background: rgba(212, 148, 58, 0.08);
-  box-shadow: 0 0 24px rgba(212, 148, 58, 0.12);
+  background: color-mix(in srgb, var(--accent) 8%, transparent);
+  box-shadow: 0 0 24px color-mix(in srgb, var(--accent) 12%, transparent);
   transform: scale(1.01);
 }
 
@@ -4348,7 +4376,7 @@ html.colour-rainbow {
 .upload-drop-zone.has-file {
   border-style: solid;
   border-color: var(--accent);
-  background: rgba(212, 148, 58, 0.06);
+  background: color-mix(in srgb, var(--accent) 6%, transparent);
   padding: 24px;
 }
 
@@ -4406,13 +4434,13 @@ html.colour-rainbow {
 .upload-drop-zone:hover .avi-note {
   color: var(--accent);
   opacity: 1;
-  text-shadow: 0 0 8px rgba(212, 148, 58, 0.25);
+  text-shadow: 0 0 8px color-mix(in srgb, var(--accent) 25%, transparent);
 }
 
 .upload-drop-zone.drag-active .avi-note {
   color: var(--accent);
   opacity: 1;
-  text-shadow: 0 0 12px rgba(212, 148, 58, 0.35);
+  text-shadow: 0 0 12px color-mix(in srgb, var(--accent) 35%, transparent);
 }
 
 @media (prefers-reduced-motion: reduce) {
@@ -4551,6 +4579,51 @@ html.colour-rainbow {
   font-variant-numeric: tabular-nums;
 }
 
+.upload-file-list {
+  border-bottom: 1px solid var(--border);
+  background: var(--bg-card);
+}
+
+.upload-file-list-title {
+  padding: 8px 16px 4px;
+  font-size: 10px;
+  color: var(--text-muted);
+  text-transform: uppercase;
+  letter-spacing: 0.8px;
+}
+
+.upload-file-row {
+  padding: 8px 16px;
+  border-top: 1px solid var(--border);
+}
+
+.upload-file-row-head {
+  display: flex;
+  align-items: baseline;
+  gap: 10px;
+}
+
+.upload-file-row-name {
+  flex: 1;
+  font-size: 12px;
+  color: var(--text);
+  word-break: break-all;
+}
+
+.upload-file-row-size {
+  font-size: 10px;
+  color: var(--text-muted);
+  white-space: nowrap;
+  font-variant-numeric: tabular-nums;
+}
+
+.upload-file-row-details {
+  margin-top: 2px;
+  font-size: 11px;
+  color: var(--text-muted);
+  font-variant-numeric: tabular-nums;
+}
+
 .upload-file-info-grid {
   display: grid;
   grid-template-columns: 1fr 1fr;
@@ -4577,6 +4650,35 @@ html.colour-rainbow {
   font-size: 13px;
   color: var(--text);
   font-variant-numeric: tabular-nums;
+}
+
+/* The media type the input picks (ZMBC or AV1), shown beside the bitrate. */
+.upload-info-target {
+  display: inline-block;
+  margin-left: 6px;
+  padding: 1px 6px;
+  border: 1px solid var(--border);
+  border-radius: 3px;
+  font-size: 10px;
+  letter-spacing: 0.5px;
+  color: var(--text-muted);
+  vertical-align: 1px;
+}
+
+/* Pre-transcode verdict marks: green ✓ accepted, red ✗ rejected. They trail
+   the value they judge, so the reading order is value then verdict. */
+.upload-info-check {
+  display: inline-block;
+  margin-left: 6px;
+  font-weight: 700;
+}
+
+.upload-info-check.ok {
+  color: #44aa66;
+}
+
+.upload-info-check.fail {
+  color: var(--error);
 }
 
 /* ── Upload Actions ────────────────────────────────────────────────── */
@@ -4617,7 +4719,7 @@ html.colour-rainbow {
 
 .upload-btn-primary:hover:not(:disabled) {
   background: var(--accent-hover);
-  box-shadow: 0 2px 8px rgba(212, 148, 58, 0.2);
+  box-shadow: 0 2px 8px color-mix(in srgb, var(--accent) 20%, transparent);
 }
 
 .upload-btn-primary:disabled {
@@ -4797,6 +4899,13 @@ html.colour-rainbow {
   border: none;
 }
 
+/* An author `display` beats the UA `[hidden]` rule, and this rule sits after
+   the one above (equal specificity, later wins): the secondary
+   `.zmbc + .meta.json` action is hidden when the card saves an AV1 `.mkv`. */
+.upload-transcode-actions .upload-btn[hidden] {
+  display: none;
+}
+
 .upload-transcode-actions .upload-btn-primary {
   background: var(--accent);
   color: #0a0a0a;
@@ -4805,7 +4914,7 @@ html.colour-rainbow {
 .upload-transcode-actions .upload-btn-primary:hover {
   background: var(--accent-hover);
   transform: translateY(-1px);
-  box-shadow: 0 4px 16px rgba(212, 148, 58, 0.25);
+  box-shadow: 0 4px 16px color-mix(in srgb, var(--accent) 25%, transparent);
 }
 
 .upload-transcode-actions .upload-btn-secondary {
@@ -4815,7 +4924,7 @@ html.colour-rainbow {
 }
 
 .upload-transcode-actions .upload-btn-secondary:hover {
-  background: rgba(212, 148, 58, 0.08);
+  background: color-mix(in srgb, var(--accent) 8%, transparent);
   transform: translateY(-1px);
 }
 
@@ -4873,6 +4982,60 @@ html.colour-rainbow {
   font-size: 11px;
   color: var(--text-muted);
   margin-top: 4px;
+}
+
+/* Per-pass transcode readouts. The Opus pre-pass and the video pass run at
+   rates that differ by orders of magnitude, so each gets its own bar instead
+   of one blended percentage that the fast pass fills to the halfway mark. */
+.stream-progress {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  margin-top: 10px;
+}
+
+.stream-row {
+  display: grid;
+  grid-template-columns: minmax(0, 13rem) 1fr auto;
+  align-items: center;
+  gap: 10px;
+  font-size: 11px;
+}
+
+.stream-label {
+  color: var(--text-muted);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.stream-track {
+  height: 5px;
+  background: var(--bg-elevated);
+  border-radius: 3px;
+  overflow: hidden;
+  border: 1px solid var(--border);
+}
+
+.stream-fill {
+  height: 100%;
+  width: 0%;
+  border-radius: 3px;
+  background: linear-gradient(90deg, var(--accent), var(--accent-hover));
+  transition: width 0.3s ease;
+}
+
+/* The fast pass: same shape, quieter colour, so the eye stays on the video. */
+.stream-fill-audio {
+  background: var(--accent);
+  opacity: 0.55;
+}
+
+.stream-pct {
+  color: var(--text-muted);
+  font-variant-numeric: tabular-nums;
+  min-width: 3ch;
+  text-align: right;
 }
 
 /* ── Upload Result ─────────────────────────────────────────────────── */
@@ -4953,6 +5116,24 @@ html.colour-rainbow {
 
 /* ── Upload AVI Settings (Transcode) ────────────────────────────────── */
 
+/* Phase A note on the AV1 `.mkv` flow (checked + stored, not yet playable). */
+.upload-mkv-note {
+  margin-top: 16px;
+  background: var(--bg-card);
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  padding: 14px;
+  font-size: 12px;
+  line-height: 1.6;
+  color: var(--text-muted);
+  animation: fadeSlideIn 0.3s ease;
+}
+
+.upload-mkv-note strong {
+  color: var(--text);
+  font-weight: normal;
+}
+
 .upload-avi-settings {
   margin-top: 16px;
   background: var(--bg-card);
@@ -4970,6 +5151,21 @@ html.colour-rainbow {
   letter-spacing: 0.5px;
 }
 
+.upload-settings-subtitle {
+  font-size: 10px;
+  color: var(--text-muted);
+  font-weight: normal;
+  text-transform: uppercase;
+  letter-spacing: 0.08em;
+  margin: 0 0 10px;
+}
+
+#upload-av1-settings {
+  margin-top: 14px;
+  padding-top: 12px;
+  border-top: 1px solid var(--border);
+}
+
 .upload-avi-settings .setting-row {
   display: flex;
   align-items: center;
@@ -4980,10 +5176,6 @@ html.colour-rainbow {
 
 .upload-avi-settings .setting-row:last-child {
   margin-bottom: 0;
-}
-
-.upload-settings-locked-note {
-  margin-top: 10px;
 }
 
 .upload-avi-settings .setting-label {
@@ -5016,7 +5208,7 @@ html.colour-rainbow {
 }
 
 .upload-avi-settings .toggle-btn:hover {
-  background: rgba(212, 148, 58, 0.06);
+  background: color-mix(in srgb, var(--accent) 6%, transparent);
   color: var(--text);
 }
 
@@ -5178,6 +5370,16 @@ html.colour-rainbow {
     flex-direction: column;
     gap: 2px;
   }
+
+  /* Stack the caption above its bar: 13rem of label leaves no room for one. */
+  .stream-row {
+    grid-template-columns: 1fr auto;
+    row-gap: 3px;
+  }
+
+  .stream-label {
+    grid-column: 1 / -1;
+  }
 }
 
 @media (max-width: 400px) {
@@ -5236,7 +5438,7 @@ html.colour-rainbow {
 
 .visibility-option:hover {
   border-color: var(--accent);
-  background: rgba(212, 148, 58, 0.04);
+  background: color-mix(in srgb, var(--accent) 4%, transparent);
 }
 
 .visibility-option input[type="radio"] {
@@ -5392,7 +5594,7 @@ html.colour-rainbow {
 }
 
 .stress-card:hover {
-  border-color: rgba(212, 148, 58, 0.3);
+  border-color: color-mix(in srgb, var(--accent) 30%, transparent);
 }
 
 .stress-card-header {
@@ -5531,7 +5733,7 @@ html.colour-rainbow {
   inset: 0;
   background: radial-gradient(
     ellipse 80% 50% at 50% 40%,
-    rgba(212, 148, 58, 0.06) 0%,
+    color-mix(in srgb, var(--accent) 6%, transparent) 0%,
     transparent 70%
   );
   pointer-events: none;
@@ -5550,7 +5752,7 @@ html.colour-rainbow {
   width: 320px;
   height: 320px;
   border-radius: 50%;
-  background: radial-gradient(circle, rgba(212, 148, 58, 0.08) 0%, transparent 70%);
+  background: radial-gradient(circle, color-mix(in srgb, var(--accent) 8%, transparent) 0%, transparent 70%);
   animation: aboutPulse 4s ease-in-out infinite;
   pointer-events: none;
 }
@@ -5679,8 +5881,8 @@ html.colour-rainbow {
 
   html.colour-rainbow {
     animation: none;
-    --accent: #d4943a;
-    --accent-hover: #e0a84c;
+    --accent: var(--accent);
+    --accent-hover: var(--accent-hover);
   }
 }
 
@@ -5716,7 +5918,7 @@ html.colour-rainbow {
 }
 
 .about-card:hover {
-  border-color: rgba(212, 148, 58, 0.2);
+  border-color: color-mix(in srgb, var(--accent) 20%, transparent);
 }
 
 .about-card-title {
@@ -5760,7 +5962,7 @@ html.colour-rainbow {
 }
 
 .about-feature:hover {
-  border-color: rgba(212, 148, 58, 0.25);
+  border-color: color-mix(in srgb, var(--accent) 25%, transparent);
   transform: translateX(4px);
 }
 
@@ -5819,7 +6021,7 @@ html.colour-rainbow {
 }
 
 .about-version-row:hover {
-  background: rgba(212, 148, 58, 0.04);
+  background: color-mix(in srgb, var(--accent) 4%, transparent);
 }
 
 .about-version-header {
@@ -5862,7 +6064,7 @@ html.colour-rainbow {
 }
 
 [data-theme="dark"] .about-version-row:hover {
-  background: rgba(212, 148, 58, 0.06);
+  background: color-mix(in srgb, var(--accent) 6%, transparent);
 }
 
 /* Responsive: stack columns vertically on narrow screens */
@@ -5902,7 +6104,7 @@ html.colour-rainbow {
 .about-btn-primary:hover {
   background: var(--accent-hover);
   transform: translateY(-2px);
-  box-shadow: 0 6px 20px rgba(212, 148, 58, 0.25);
+  box-shadow: 0 6px 20px color-mix(in srgb, var(--accent) 25%, transparent);
 }
 
 .about-btn-secondary {
@@ -5925,7 +6127,7 @@ html.colour-rainbow {
   background: var(--accent);
   color: #0a0a0a;
   transform: translateY(-2px);
-  box-shadow: 0 4px 16px rgba(212, 148, 58, 0.2);
+  box-shadow: 0 4px 16px color-mix(in srgb, var(--accent) 20%, transparent);
 }
 
 /* ── Catalog offline page ────────────────────────────────────────────
@@ -6014,7 +6216,7 @@ html.colour-rainbow {
 }
 
 .about-demo:hover {
-  border-color: rgba(212, 148, 58, 0.25);
+  border-color: color-mix(in srgb, var(--accent) 25%, transparent);
 }
 
 .about-demo-header {
@@ -6064,7 +6266,7 @@ html.colour-rainbow {
   image-rendering: pixelated;
   image-rendering: crisp-edges;
   border-radius: 2px;
-  box-shadow: 0 0 20px rgba(212, 148, 58, 0.08);
+  box-shadow: 0 0 20px color-mix(in srgb, var(--accent) 8%, transparent);
   position: relative;
   z-index: 1;
 }
@@ -6186,7 +6388,7 @@ html.colour-rainbow {
   display: inline-block;
   width: 10px;
   height: 10px;
-  border: 2px solid rgba(212, 148, 58, 0.15);
+  border: 2px solid color-mix(in srgb, var(--accent) 15%, transparent);
   border-top-color: var(--accent);
   border-radius: 50%;
   animation: demoSpinner 0.6s linear infinite;
@@ -6535,7 +6737,7 @@ html.colour-rainbow {
 
 .auth-user-card:hover {
   border-color: var(--accent);
-  background: rgba(212, 148, 58, 0.06);
+  background: color-mix(in srgb, var(--accent) 6%, transparent);
   transform: translateX(2px);
 }
 
@@ -6616,7 +6818,7 @@ html.colour-rainbow {
 
 .auth-input:focus {
   border-color: var(--accent);
-  box-shadow: 0 0 0 2px rgba(212, 148, 58, 0.12);
+  box-shadow: 0 0 0 2px color-mix(in srgb, var(--accent) 12%, transparent);
 }
 
 .auth-btn {
@@ -6643,7 +6845,7 @@ html.colour-rainbow {
 
 .auth-btn-primary:hover {
   background: var(--accent-hover);
-  box-shadow: 0 2px 8px rgba(212, 148, 58, 0.2);
+  box-shadow: 0 2px 8px color-mix(in srgb, var(--accent) 20%, transparent);
 }
 
 .auth-btn-primary:disabled {
@@ -6976,7 +7178,7 @@ html.colour-rainbow {
 }
 
 .gop-info-table tbody tr:hover {
-  background: rgba(212, 148, 58, 0.04);
+  background: color-mix(in srgb, var(--accent) 4%, transparent);
 }
 
 .gop-info-table tr.gop-info-changed {
@@ -7002,7 +7204,7 @@ html.colour-rainbow {
 }
 
 [data-theme="dark"] .gop-info-table tbody tr:hover {
-  background: rgba(212, 148, 58, 0.06);
+  background: color-mix(in srgb, var(--accent) 6%, transparent);
 }
 
 /* ════════════════════════════════════════════════════════════════════════
@@ -7209,7 +7411,7 @@ html.colour-rainbow {
 }
 
 .admin-table tbody tr:hover {
-  background: rgba(212, 148, 58, 0.04);
+  background: color-mix(in srgb, var(--accent) 4%, transparent);
 }
 
 .admin-table td:first-child,
@@ -7296,6 +7498,127 @@ html.colour-rainbow {
   color: var(--text-muted);
 }
 
+/* Activity tab (the modification trail): a caption under the panel header and
+   the account an admin action was about, under the actor. */
+.admin-note {
+  margin: 0 0 12px;
+  color: var(--text-muted);
+  font-size: 13px;
+}
+
+.admin-note-sm {
+  color: var(--text-muted);
+  font-size: 12px;
+}
+
+/* Activity tab filters: action type and a video-key substring. Kept outside
+   the table's scroll box so the row never scrolls or clips with it. */
+.admin-filters {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 12px;
+  width: 100%;
+  margin-bottom: 12px;
+}
+
+.admin-filter {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  color: var(--text-muted);
+  font-size: 13px;
+}
+
+.admin-filter select,
+.admin-filter input {
+  padding: 4px 8px;
+  border: 1px solid var(--border, rgba(255, 255, 255, 0.15));
+  border-radius: 6px;
+  background: var(--surface, transparent);
+  color: var(--text);
+  font-size: 13px;
+}
+
+.admin-filter input {
+  min-width: 200px;
+}
+
+.admin-filter-count {
+  flex: 0 0 auto;
+  margin-left: auto;
+  color: var(--text-muted);
+  font-size: 12px;
+  white-space: nowrap;
+}
+
+/* Admin → one video (`#/admin/video?key=`): facts beside the object links. */
+.admin-section-title {
+  margin: 24px 0 10px;
+  font-size: 16px;
+  font-weight: 600;
+}
+
+.admin-video-grid {
+  display: grid;
+  grid-template-columns: minmax(0, 2fr) minmax(0, 1fr);
+  gap: 24px;
+  align-items: start;
+}
+
+@media (max-width: 900px) {
+  .admin-video-grid {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}
+
+.admin-kv th {
+  width: 40%;
+  color: var(--text-muted);
+  font-weight: 500;
+  text-align: left;
+}
+
+.admin-link-list {
+  margin: 0;
+  padding-left: 18px;
+}
+
+.admin-link-list li {
+  margin-bottom: 6px;
+  word-break: break-all;
+}
+
+.admin-link {
+  color: var(--accent);
+  text-decoration: none;
+}
+
+.admin-link:hover {
+  text-decoration: underline;
+}
+
+/* The inline encoding report's GOP table: numbers, compact, scrolls sideways
+   rather than reflowing into unreadable columns. */
+.admin-gop-table {
+  display: block;
+  max-width: 100%;
+  overflow-x: auto;
+  font-size: 12px;
+}
+
+.admin-gop-table th,
+.admin-gop-table td {
+  padding: 4px 10px;
+  white-space: nowrap;
+  text-align: right;
+}
+
+.admin-gop-table th:first-child,
+.admin-gop-table td:first-child {
+  text-align: left;
+}
+
 .admin-error {
   color: #dc2626;
 }
@@ -7364,7 +7687,7 @@ html.colour-rainbow {
 
 /* Dark theme tweaks */
 [data-theme="dark"] .admin-table tbody tr:hover {
-  background: rgba(212, 148, 58, 0.06);
+  background: color-mix(in srgb, var(--accent) 6%, transparent);
 }
 
 [data-theme="dark"] .admin-btn-toggle-admin:hover {

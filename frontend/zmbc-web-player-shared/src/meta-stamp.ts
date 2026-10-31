@@ -38,6 +38,21 @@ import { parseGopStats } from "./gop-stats";
 /** A `name=value` metadata pair (order is preserved, as in the encoder). */
 export type MetaPair = [key: string, value: string];
 
+/** A canonical trailing `"META"` chunk located inside a `.zmbc` blob. */
+export interface TrailingMeta {
+  /** File offset of the chunk's 12-byte envelope (the GOP stream end). */
+  start: number;
+  /** Parsed `name=value` pairs, in file order (last occurrence wins). */
+  pairs: MetaPair[];
+}
+
+/** One scan of the file tail: the chunk when present, otherwise the reason
+ *  the file could not be scanned (`error`) or `null` for "no chunk". */
+interface TrailingMetaScan {
+  meta: TrailingMeta | null;
+  error: string | null;
+}
+
 /** Head bytes read to locate the GOP stream end: header + complete
  *  at-start ZIDX (5 bytes per entry; 8 MiB covers > 1.6 M GOPs). */
 const HEAD_BYTES = 8 * 1024 * 1024;
@@ -125,18 +140,14 @@ export function metaEntriesFromPayload(payload: Record<string, unknown>): MetaPa
 }
 
 /**
- * Return `file` with its trailing `"META"` chunk written (merged over an
- * existing one, appended otherwise). Returns the original blob unchanged
- * when `entries` is empty, the file cannot be parsed, or no GOP stream end
- * can be derived — and warns on the unparseable paths so uploads don't go
- * tag-less silently.
+ * Locate the canonical trailing `"META"` chunk. Reads only the header +
+ * at-start ZIDX (8 MiB cap) and the bytes past the derived GOP stream end
+ * (1 MiB cap), so a multi-gigabyte file is never materialised.
  */
-export async function withMetaChunk(file: Blob, entries: MetaPair[]): Promise<Blob> {
-  if (entries.length === 0) return file;
+async function scanTrailingMeta(file: Blob): Promise<TrailingMetaScan> {
   if (file.size < 44 + CHUNK_HEADER_SIZE) {
-    // Can't hold a header + a chunk; upload unchanged, sidecar still carries meta.
-    console.warn("[meta-stamp] file too small to stamp a META chunk", file.size);
-    return file;
+    // Can't hold a header + a chunk.
+    return { meta: null, error: `file too small to hold a META chunk (${file.size} B)` };
   }
 
   // 1. Locate the GOP stream end from the at-start ZIDX (head only).
@@ -145,40 +156,72 @@ export async function withMetaChunk(file: Blob, entries: MetaPair[]): Promise<Bl
   const stats = parseGopStats(head, file.size);
   const last = stats?.gops.at(-1);
   if (!stats || !last) {
-    console.warn("[meta-stamp] cannot parse GOP stream; META chunk not stamped");
-    return file;
+    return { meta: null, error: "cannot parse GOP stream" };
   }
   const streamEnd = last.offset + last.chunkSize;
   if (streamEnd <= 44 || streamEnd > file.size) {
-    console.warn("[meta-stamp] implausible stream end; META chunk not stamped", streamEnd);
+    return { meta: null, error: `implausible stream end (${streamEnd})` };
+  }
+
+  // 2. Canonical layout puts META last, so [streamEnd, file.size) is exactly
+  //    one META chunk when present.
+  const tailLen = file.size - streamEnd;
+  if (tailLen < CHUNK_HEADER_SIZE || tailLen > TAIL_BYTES) {
+    return { meta: null, error: null };
+  }
+  const tail = new Uint8Array(await file.slice(streamEnd, file.size).arrayBuffer());
+  if (
+    tail[0] !== 0x4d || // "M"
+    tail[1] !== 0x45 || // "E"
+    tail[2] !== 0x54 || // "T"
+    tail[3] !== 0x41 // "A"
+  ) {
+    return { meta: null, error: null };
+  }
+  const len = new DataView(tail.buffer, tail.byteOffset, tail.byteLength).getUint32(4, true);
+  if (CHUNK_HEADER_SIZE + len !== tail.length) {
+    return { meta: null, error: null };
+  }
+  return {
+    meta: { start: streamEnd, pairs: parseMetaContent(tail.subarray(CHUNK_HEADER_SIZE)) },
+    error: null,
+  };
+}
+
+/**
+ * Read the trailing `"META"` chunk's pairs, or `[]` when the file carries
+ * none (or cannot be scanned). Never throws — a report or UI that asks a
+ * file what it says about itself must not fail on a malformed tail.
+ */
+export async function readMetaPairs(file: Blob): Promise<MetaPair[]> {
+  return (await scanTrailingMeta(file)).meta?.pairs ?? [];
+}
+
+/**
+ * Return `file` with its trailing `"META"` chunk written (merged over an
+ * existing one, appended otherwise). Returns the original blob unchanged
+ * when `entries` is empty, the file cannot be parsed, or no GOP stream end
+ * can be derived — and warns on the unparseable paths so uploads don't go
+ * tag-less silently.
+ */
+export async function withMetaChunk(file: Blob, entries: MetaPair[]): Promise<Blob> {
+  if (entries.length === 0) return file;
+
+  const scan = await scanTrailingMeta(file);
+  if (scan.error !== null) {
+    console.warn(`[meta-stamp] ${scan.error}; META chunk not stamped`);
     return file;
   }
 
-  // 2. Existing META chunk? Canonical layout puts it last, so [streamEnd,
-  //    file.size) is exactly one META chunk when present.
-  let existingStart: number | null = null;
-  let existingContent: Uint8Array | null = null;
-  const tailLen = file.size - streamEnd;
-  if (tailLen > 0 && tailLen <= TAIL_BYTES) {
-    const tail = new Uint8Array(await file.slice(streamEnd, file.size).arrayBuffer());
-    if (
-      tail.length >= CHUNK_HEADER_SIZE &&
-      tail[0] === 0x4d && tail[1] === 0x45 && tail[2] === 0x54 && tail[3] === 0x41
-    ) {
-      const len = new DataView(tail.buffer, tail.byteOffset, tail.byteLength).getUint32(4, true);
-      if (CHUNK_HEADER_SIZE + len === tail.length) {
-        existingStart = streamEnd;
-        existingContent = tail.subarray(CHUNK_HEADER_SIZE);
-      }
-    }
-  }
-
-  // 3. Lazy blob composition: never materialise the video bytes. When an
-  //    existing META chunk is present, merge the new entries over it so
-  //    keys the form doesn't carry (e.g. the farm's `capture_date`) survive.
-  if (existingStart !== null && existingContent !== null) {
-    const existing = parseMetaContent(existingContent);
-    return new Blob([file.slice(0, existingStart), buildMetaChunk(mergeMeta(existing, entries))]);
+  // Lazy blob composition: never materialise the video bytes. When an
+  // existing META chunk is present, merge the new entries over it so keys
+  // the form doesn't carry (e.g. the farm's `capture_date`) survive.
+  const existing = scan.meta;
+  if (existing) {
+    return new Blob([
+      file.slice(0, existing.start),
+      buildMetaChunk(mergeMeta(existing.pairs, entries)),
+    ]);
   }
   return new Blob([file, buildMetaChunk(entries)]);
 }

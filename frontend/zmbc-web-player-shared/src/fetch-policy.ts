@@ -157,3 +157,33 @@ export function planGopBatchEnd(
   if (endIndex >= entries.length) endIndex = entries.length - 1;
   return endIndex;
 }
+
+/** Floor and ceiling for the compressed-GOP cache (bytes). */
+const GOP_BUFFER_MIN_BYTES = 24 * 1024 * 1024;
+const GOP_BUFFER_CEIL_BYTES = 256 * 1024 * 1024;
+
+/**
+ * Byte budget for the decoder's compressed-GOP cache, sized from the file.
+ *
+ * A fixed 24 MiB holds ~24 blocks of a 1 MB-GOP file but less than ONE block
+ * of a 50 Mbps file (a 10 s GOP is ~60 MB), so the LRU evicted blocks the
+ * prefetch had just fetched. The budget is the depth the pipeline keeps
+ * ahead plus the block being played, times the largest GOP in the file,
+ * clamped to [24 MiB, 256 MiB] so a pathological index cannot claim the heap.
+ * Uses the same exact per-GOP sizes as `planGopBatchEnd`.
+ */
+export function gopBufferBudget(
+  entries: { offset: number }[],
+  frameRegionEnd: number,
+  fileSize: number,
+  policy: Required<DecoderFetchPolicy>,
+): number {
+  let largest = 0;
+  for (let i = 0; i < entries.length; i++) {
+    const end =
+      i + 1 < entries.length ? entries[i + 1].offset : frameRegionEnd > 0 ? frameRegionEnd : fileSize;
+    largest = Math.max(largest, end - entries[i].offset);
+  }
+  const want = (policy.minUndecodedGops + 1) * largest;
+  return Math.min(GOP_BUFFER_CEIL_BYTES, Math.max(GOP_BUFFER_MIN_BYTES, want));
+}

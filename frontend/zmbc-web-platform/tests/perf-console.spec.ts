@@ -13,7 +13,7 @@
  */
 import { test, expect } from "@playwright/test";
 
-const FIXTURE = "/#/watch?url=/tests/fixtures/tiny_opus_8gops.zmbc";
+const FIXTURE = "/watch?url=/tests/fixtures/tiny_opus_8gops.zmbc";
 
 test.describe("console performance reporting", () => {
   test("logs the session profile once the first frame is up", async ({ page }) => {

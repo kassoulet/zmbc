@@ -34,7 +34,7 @@ function withPar43(src: Buffer): Buffer {
 }
 
 async function serve(page: Page, body: Buffer): Promise<void> {
-  await page.route("**/*.zmbc", async (route) => {
+  await page.route((u) => !u.pathname.startsWith("/api/") && u.pathname.endsWith(".zmbc"), async (route) => {
     const range = route.request().headers()["range"];
     const m = range?.match(/bytes=(\d+)-(\d*)/);
     if (m) {
@@ -57,7 +57,7 @@ async function serve(page: Page, body: Buffer): Promise<void> {
 }
 
 async function load(page: Page): Promise<{ w: number; h: number }> {
-  await page.goto("/#/player");
+  await page.goto("/player");
   await page.waitForLoadState("networkidle");
   await page.locator("#url-input").fill("/fixtures/par43.zmbc");
   await page.locator("#btn-load-url").click();

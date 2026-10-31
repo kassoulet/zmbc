@@ -3,8 +3,7 @@
  *
  * When the operator forces transcode settings (via `ZMBC_TRANSCODE_FORCED`,
  * read through `src/transcode-config.ts`), `renderEncode()` must:
- *   - hide `.encode-settings-options` (the Compression / GOP sections), and
- *   - show `.encode-settings-locked-note` describing the effective settings.
+ *   - hide `.encode-settings-options` (the Compression / GOP sections).
  *
  * The encode page's `#settings-panel` stays hidden until a valid AVI file is
  * dropped (that flow is covered by the Playwright E2E in
@@ -51,12 +50,6 @@ function optionsEl(container: HTMLElement): HTMLElement {
   return el as HTMLElement;
 }
 
-function noteEl(container: HTMLElement): HTMLElement {
-  const el = container.querySelector(".encode-settings-locked-note");
-  expect(el).not.toBeNull();
-  return el as HTMLElement;
-}
-
 /** Clear every runtime global, tear down the view's listeners, restore mocks,
  *  and clear the DOM between tests — so the window-level keydown listener
  *  registered by bindEvents doesn't leak across cases. */
@@ -71,7 +64,7 @@ afterEach(() => {
 
 // ═══════════════════════════════════════════════════════════════════
 describe("renderEncode — forced transcode settings wiring", () => {
-  it("hides the options and shows the locked note when settings are forced", async () => {
+  it("hides the options when settings are forced", async () => {
     window.ZMBC_TRANSCODE_FORCED = {
       compression: "zstd",
       zstdLevel: 19,
@@ -80,21 +73,14 @@ describe("renderEncode — forced transcode settings wiring", () => {
 
     const container = await renderEncodeIntoDocument();
 
-    // Options (Compression + GOP sections) hidden…
+    // Options (Compression + GOP sections) hidden.
     expect(optionsEl(container).hidden).toBe(true);
-    // …and the locked note visible with the effective settings.
-    const note = noteEl(container);
-    expect(note.hidden).toBe(false);
-    expect(note.textContent).toBe(
-      "Settings locked by the operator: Zstd · level 19 · 256 frames · FLAC level 5",
-    );
   });
 
-  it("keeps the options visible and the note hidden when nothing is forced", async () => {
+  it("keeps the options visible when nothing is forced", async () => {
     const container = await renderEncodeIntoDocument();
 
     expect(optionsEl(container).hidden).toBe(false);
-    expect(noteEl(container).hidden).toBe(true);
   });
 
   it("hides the options for a partial forced config (one field only)", async () => {
@@ -104,18 +90,6 @@ describe("renderEncode — forced transcode settings wiring", () => {
     const container = await renderEncodeIntoDocument();
 
     expect(optionsEl(container).hidden).toBe(true);
-    expect(noteEl(container).hidden).toBe(false);
-  });
-
-  it("shows the note with the effective forced values, not the defaults", async () => {
-    window.ZMBC_TRANSCODE_DEFAULTS = { zstdLevel: 6 };
-    window.ZMBC_TRANSCODE_FORCED = { compression: "zlib", zstdLevel: 3, gopSize: 64 };
-
-    const container = await renderEncodeIntoDocument();
-
-    expect(noteEl(container).textContent).toBe(
-      "Settings locked by the operator: Zlib · level 3 · 64 frames · FLAC level 5",
-    );
   });
 
   it("pre-fills the settings controls from ZMBC_TRANSCODE_DEFAULTS when not forced", async () => {
@@ -125,7 +99,6 @@ describe("renderEncode — forced transcode settings wiring", () => {
 
     // Options stay visible when nothing is forced.
     expect(optionsEl(container).hidden).toBe(false);
-    expect(noteEl(container).hidden).toBe(true);
 
     // The controls reflect the configured defaults (slider + GOP input).
     const zstdSlider = container.querySelector("#zstd-level") as HTMLInputElement;

@@ -28,7 +28,12 @@ import { test, expect } from "@playwright/test";
 import { readFileSync } from "fs";
 import { resolve } from "path";
 import { fileURLToPath } from "url";
-import { fixHeaderCrc } from "./e2e-helpers";
+import {
+  catalogEntry,
+  fixHeaderCrc,
+  mockCatalog,
+  useSameOriginApi,
+} from "./e2e-helpers";
 
 const __dirname = fileURLToPath(new URL(".", import.meta.url));
 
@@ -93,7 +98,7 @@ async function serveZmbcWithRangeSupport(
   page: import("@playwright/test").Page,
   body: Buffer,
 ): Promise<void> {
-  await page.route("**/*.zmbc", async (route) => {
+  await page.route((u) => !u.pathname.startsWith("/api/") && u.pathname.endsWith(".zmbc"), async (route) => {
     const req = route.request();
     const rangeHeader = req.headers()["range"];
     if (rangeHeader) {
@@ -147,7 +152,7 @@ test.describe("watch page — audio pause/resume", () => {
     test.setTimeout(60_000);
 
     await serveZmbcWithRangeSupport(page, ZMBC_AUDIO_BODY_SLOW);
-    await page.goto("/#/watch?url=/fixtures/tiny_audio.zmbc");
+    await page.goto("/watch?url=/fixtures/tiny_audio.zmbc");
     await waitForWatchLoaded(page);
 
     // The details overlay exposes live AudioPlayer state in the "Audio ctx"
@@ -202,31 +207,13 @@ test.describe("browse page — filter chip removal", () => {
 
     // Values containing HTML-special characters (the regression trigger).
     // `thumbnail` is set so no WASM decoder is spun up for card previews.
-    await page.route("**/manifest.json", async (route) => {
-      await route.fulfill({
-        status: 200,
-        contentType: "application/json",
-        body: JSON.stringify({
-          version: 1,
-          entries: [
-            {
-              url: "a.zmbc",
-              title: "A",
-              platform: "D&B",
-              thumbnail: "/thumbs/a.png",
-            },
-            {
-              url: "b.zmbc",
-              title: "B",
-              platform: "O'Reilly",
-              thumbnail: "/thumbs/b.png",
-            },
-          ],
-        }),
-      });
-    });
+    await useSameOriginApi(page);
+    await mockCatalog(page, [
+      catalogEntry({ id: "a", object_key: "a.zmbc", title: "A", platform: "D&B", thumbnail: "thumbs/a.png" }),
+      catalogEntry({ id: "b", object_key: "b.zmbc", title: "B", platform: "O'Reilly", thumbnail: "thumbs/b.png" }),
+    ]);
 
-    await page.goto("/#/");
+    await page.goto("/");
     await page.waitForLoadState("networkidle");
     await expect(page.locator(".card").first()).toBeVisible({ timeout: 10_000 });
 
@@ -311,7 +298,7 @@ test.describe("watch page — WebGL context disposal", () => {
     await serveZmbcWithRangeSupport(page, ZMBC_BODY);
 
     // ── First watch visit ───────────────────────────────────────────
-    await page.goto("/#/watch?url=/fixtures/one.zmbc");
+    await page.goto("/watch?url=/fixtures/one.zmbc");
     await waitForWatchLoaded(page);
 
     const contextsAfterFirst = await page.evaluate(
@@ -320,9 +307,10 @@ test.describe("watch page — WebGL context disposal", () => {
     // The watch renderer is the only WebGL2 user on this page.
     expect(contextsAfterFirst).toBe(1);
 
-    // ── Second watch visit (same window — SPA hash navigation). ─────
+    // ── Second watch visit (same window — SPA history navigation). ──
     await page.evaluate(() => {
-      window.location.hash = "#/watch?url=/fixtures/two.zmbc";
+      history.pushState({}, "", "/watch?url=/fixtures/two.zmbc");
+      window.dispatchEvent(new PopStateEvent("popstate"));
     });
     await waitForWatchLoaded(page);
 

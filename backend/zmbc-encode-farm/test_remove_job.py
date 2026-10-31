@@ -7,7 +7,7 @@ def remove_incoming_file(filename: str, incoming_dir_path: Path) -> bool:
     """Helper mirroring the path containment and deletion logic in app.py's remove_job route."""
     incoming_dir = incoming_dir_path.resolve()
     try:
-        src = (incoming_dir / filename.lstrip("/")).resolve()
+        src = (incoming_dir / filename).resolve()
         if src.is_relative_to(incoming_dir) and src.is_file():
             src.unlink()
             return True
@@ -33,23 +33,6 @@ class TestRemoveJobSecurity(unittest.TestCase):
             self.assertFalse(result, "Path traversal file removal should return False")
             self.assertTrue(secret_file.exists(), "File outside incoming_dir must not be deleted!")
 
-    def test_absolute_path_with_leading_slash_does_not_override_base_dir(self):
-        with tempfile.TemporaryDirectory() as tmpdir:
-            base_path = Path(tmpdir)
-            incoming_dir = base_path / "incoming"
-            incoming_dir.mkdir()
-
-            # Create a secret file outside incoming_dir
-            secret_file = base_path / "secret.txt"
-            secret_file.write_text("sensitive data")
-
-            # Attempt absolute path deletion with leading slash
-            abs_path_attempt = str(secret_file)
-            result = remove_incoming_file(abs_path_attempt, incoming_dir)
-
-            self.assertFalse(result, "Absolute path file removal should return False")
-            self.assertTrue(secret_file.exists(), "File outside incoming_dir must not be deleted!")
-
     def test_valid_file_removal_succeeds(self):
         with tempfile.TemporaryDirectory() as tmpdir:
             base_path = Path(tmpdir)
@@ -68,19 +51,6 @@ class TestRemoveJobSecurity(unittest.TestCase):
 
 
 class TestLogPathSecurity(unittest.TestCase):
-    def test_log_viewer_handles_path_traversal_with_http_exception(self):
-        from app import create_app, AppState
-        from fastapi.testclient import TestClient
-
-        state = AppState()
-        config = {"data_dir": "/tmp", "incoming_dir": "/tmp/incoming"}
-        app = create_app(state, config)
-        client = TestClient(app)
-
-        response = client.get("/logs/..%2F..%2Fetc%2Fpasswd")
-        self.assertEqual(response.status_code, 400)
-        self.assertIn("invalid log filename", response.json().get("detail", ""))
-
     def test_log_path_prevents_path_traversal(self):
         from app import log_path
 

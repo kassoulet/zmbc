@@ -9,7 +9,7 @@ force_integer_zoom: true
 zstd_level: 1
 extract_thumbnails: true
 concat_audio_codec: opus
-concat_opus_bitrate: 160
+concat_opus_bitrate: 128
 mkv_command: ./avi-to-mkv.sh {input}
 zmbc_command: ./avi-to-zmbc.sh {input}
 data_dir: ./data-test

@@ -11,7 +11,7 @@
 
 import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
 
-import { loadManifest, resetManifestCache, entryPlatforms, entryGroups, entryId, titleSlug, loadEntryById } from "../src/manifest";
+import { invalidateCatalog, loadManifest, resetManifestCache, entryPlatforms, entryGroups, entryId, titleSlug, loadEntryById } from "../src/manifest";
 
 // ── fetch stub ───────────────────────────────────────────────────────
 
@@ -25,9 +25,8 @@ function stubFetch(body: unknown): void {
 
 beforeEach(() => {
   vi.unstubAllGlobals();
-  // loadManifest memoizes per resolved URL — many tests reuse
-  // "/manifest.json" with different fetch bodies, so drop the cache between
-  // tests or a stale entry would be served.
+  // loadManifest memoizes — tests use different fetch bodies, so drop the
+  // cache between tests or a stale entry would be served.
   resetManifestCache();
 });
 
@@ -36,80 +35,70 @@ afterEach(() => {
 });
 
 // ═══════════════════════════════════════════════════════════════════
+/** The Worker's catalog response, which is the only catalog there is. */
+function catalog(...rows: Array<Record<string, unknown>>) {
+  return {
+    total: rows.length,
+    limit: 5000,
+    offset: 0,
+    catalog_version: 1,
+    entries: rows.map((r) => ({ status: "done", visibility: "public", ...r })),
+  };
+}
+
 describe("loadManifest", () => {
-  it("propagates title and description to the returned manifest", async () => {
-    stubFetch({
-      version: 1,
-      title: "My Archive",
-      description: "Best captures",
-      entries: [],
-    });
-
-    const manifest = await loadManifest("/manifest.json");
-    expect(manifest.title).toBe("My Archive");
-    expect(manifest.description).toBe("Best captures");
+  afterEach(() => {
+    delete window.ZMBC_MEDIA_BASE_URL;
+    delete (window as any).ZMBC_API_BASE_URL;
   });
 
-  it("leaves title/description undefined when the manifest omits them", async () => {
-    stubFetch({ version: 1, entries: [] });
+  it("reads the database-backed catalog API — never a manifest.json", async () => {
+    stubFetch(catalog({ object_key: "lowres-stream/a.zmbc", title: "A" }));
 
-    const manifest = await loadManifest("/manifest.json");
-    expect(manifest.title).toBeUndefined();
-    expect(manifest.description).toBeUndefined();
+    const manifest = await loadManifest();
+
+    expect(manifest.entries.map((e) => e.title)).toEqual(["A"]);
+    const urls = (fetch as any).mock.calls.map((c: unknown[]) => String(c[0]));
+    expect(urls).toEqual(["/api/catalog?all=1"]);
+    expect(urls.join()).not.toContain("manifest.json");
   });
 
-  it("keeps entry fields intact alongside title/description", async () => {
-    stubFetch({
-      version: 1,
-      title: "A",
-      entries: [{ url: "https://media.example.com/a.zmbc", title: "Entry A" }],
-    });
-
-    const manifest = await loadManifest("https://media.example.com/manifest.json");
-    expect(manifest.title).toBe("A");
-    expect(manifest.entries).toHaveLength(1);
-    expect(manifest.entries[0].title).toBe("Entry A");
+  it("talks to the configured API origin", async () => {
+    (window as any).ZMBC_API_BASE_URL = "https://api.example";
+    stubFetch(catalog());
+    await loadManifest();
+    expect(fetch).toHaveBeenCalledWith("https://api.example/api/catalog?all=1", expect.anything());
   });
 
-  it("throws on unsupported manifest version", async () => {
-    stubFetch({ version: 99, entries: [] });
+  it("keeps cross-origin media absolute", async () => {
+    window.ZMBC_MEDIA_BASE_URL = "https://media.example.org";
+    stubFetch(catalog({ object_key: "lowres-stream/a.zmbc", title: "A", thumbnail: "lowres-stream/a.avif" }));
 
-    await expect(loadManifest("/manifest.json")).rejects.toThrow(
-      /Unsupported manifest version/,
-    );
+    const [entry] = (await loadManifest()).entries;
+
+    expect(entry.url).toBe("https://media.example.org/lowres-stream/a.zmbc");
+    expect(entry.thumbnail).toBe("https://media.example.org/lowres-stream/a.avif");
   });
 
-  it("throws on missing entries array", async () => {
-    stubFetch({ version: 1 });
+  it("memoizes — a second call reuses the first fetch", async () => {
+    stubFetch(catalog());
 
-    await expect(loadManifest("/manifest.json")).rejects.toThrow(
-      /missing the 'entries' array/,
-    );
-  });
-
-  it("memoizes per resolved URL — a second call reuses the first fetch", async () => {
-    stubFetch({ version: 1, entries: [] });
-
-    const first = await loadManifest("/manifest.json");
-    const second = await loadManifest("/manifest.json");
+    const first = await loadManifest();
+    const second = await loadManifest();
 
     expect(fetch).toHaveBeenCalledTimes(1);
     expect(second).toBe(first);
   });
 
-  it("dedupes concurrent calls to the same URL into one fetch", async () => {
+  it("dedupes concurrent calls into one fetch", async () => {
     // watch.ts fires _loadSidecar + _loadServerThumbgrid back-to-back at
-    // init — both call loadManifest() before either resolves. The in-flight
-    // promise must be shared, not started twice.
+    // init — both call loadManifest() before either resolves.
     const fetchMock = vi.fn().mockResolvedValue({
-      ok: true, status: 200, json: async () => ({ version: 1, entries: [] }),
+      ok: true, status: 200, json: async () => catalog(),
     });
     vi.stubGlobal("fetch", fetchMock);
 
-    const [a, b] = await Promise.all([
-      loadManifest("/manifest.json"),
-      loadManifest("/manifest.json"),
-    ]);
+    const [a, b] = await Promise.all([loadManifest(), loadManifest()]);
 
     expect(fetchMock).toHaveBeenCalledTimes(1);
     expect(a).toBe(b);
@@ -118,77 +107,14 @@ describe("loadManifest", () => {
   it("does not cache failures — the next call retries the fetch", async () => {
     const fetchMock = vi.fn()
       .mockResolvedValueOnce({ ok: false, status: 500 })
-      .mockResolvedValueOnce({
-        ok: true, status: 200, json: async () => ({ version: 1, entries: [] }),
-      });
+      .mockResolvedValueOnce({ ok: true, status: 200, json: async () => catalog() });
     vi.stubGlobal("fetch", fetchMock);
 
-    await expect(loadManifest("/manifest.json")).rejects.toThrow(/HTTP 500/);
-    const manifest = await loadManifest("/manifest.json");
+    await expect(loadManifest()).rejects.toThrow(/HTTP 500/);
+    const manifest = await loadManifest();
 
     expect(manifest.entries).toEqual([]);
     expect(fetchMock).toHaveBeenCalledTimes(2);
-  });
-});
-
-// ═══════════════════════════════════════════════════════════════════
-// Default manifest URL — same-origin vs. static host + object store.
-describe("loadManifest default URL", () => {
-  afterEach(() => {
-    delete window.ZMBC_MEDIA_BASE_URL;
-  });
-
-  it("resolves the catalog key relative to the page when media is same-origin", async () => {
-    stubFetch({ version: 1, entries: [] });
-
-    await loadManifest();
-
-    expect(fetch).toHaveBeenCalledWith(
-      "./lowres-stream/manifest.json",
-      expect.anything(),
-    );
-  });
-
-  it("fetches the catalog key from the media base when one is configured", async () => {
-    // Without this the bundled public/manifest.json copy would be served by
-    // the static host and silently shadow the real catalog. The manifest is
-    // a bucket object under the media prefix, so it is fetched at its key
-    // (lowres-stream/manifest.json), never at the store root.
-    window.ZMBC_MEDIA_BASE_URL = "https://media.example.org/";
-    stubFetch({ version: 1, entries: [] });
-
-    await loadManifest();
-
-    expect(fetch).toHaveBeenCalledWith(
-      "https://media.example.org/lowres-stream/manifest.json",
-      expect.anything(),
-    );
-  });
-
-  it("keeps cross-origin entry URLs absolute", async () => {
-    // Mirrors what the catalog pipeline writes: baseUrl "/" (store root)
-    // with root-relative entry URLs, so entries resolve against the store
-    // root even though the manifest itself lives under the media prefix.
-    window.ZMBC_MEDIA_BASE_URL = "https://media.example.org";
-    stubFetch({
-      version: 1,
-      baseUrl: "/",
-      entries: [
-        { url: "lowres-stream/a.zmbc", title: "A", thumbnail: "lowres-stream/a.avif" },
-      ],
-    });
-
-    const manifest = await loadManifest();
-
-    // toRelative() strips the origin only for same-origin URLs, so these must
-    // survive intact — a relative path would hit the static host, not the
-    // object store.
-    expect(manifest.entries[0].url).toBe(
-      "https://media.example.org/lowres-stream/a.zmbc",
-    );
-    expect(manifest.entries[0].thumbnail).toBe(
-      "https://media.example.org/lowres-stream/a.avif",
-    );
   });
 });
 
@@ -254,23 +180,23 @@ describe("entryId", () => {
 });
 
 describe("loadEntryById", () => {
-  it("finds an entry by its persisted id", async () => {
-    stubFetch({ version: 1, entries: [{ url: "https://media.example.org/a.zmbc", title: "A", id: "vid-a" }] });
+  it("asks the API for that one id", async () => {
+    stubFetch(catalog({ object_key: "lowres-stream/a.zmbc", title: "A", id: "vid-a" }));
     const entry = await loadEntryById("vid-a");
-    expect(entry?.url).toBe("https://media.example.org/a.zmbc");
+    expect(entry?.title).toBe("A");
+    expect(String((fetch as any).mock.calls[0][0])).toBe("/api/catalog?id=vid-a&limit=1");
   });
 
-  it("finds an entry via the deterministic fallback id (legacy manifest)", async () => {
-    // Absolute URL: the loader keeps cross-origin URLs unchanged, so the
-    // fallback id derives from the same url the lookup is computed against.
-    const entry = { url: "https://media.example.org/lowres-stream/demo.zmbc", title: "My Demo" };
-    stubFetch({ version: 1, entries: [entry] });
-    const found = await loadEntryById(entryId(entry));
+  it("finds an entry via the deterministic fallback id (row without a persisted id)", async () => {
+    stubFetch(catalog({ object_key: "lowres-stream/demo.zmbc", title: "My Demo" }));
+    const [listed] = (await loadManifest()).entries;
+    resetManifestCache();
+    const found = await loadEntryById(entryId(listed));
     expect(found?.title).toBe("My Demo");
   });
 
   it("returns undefined for an unknown id", async () => {
-    stubFetch({ version: 1, entries: [{ url: "a.zmbc", title: "A", id: "vid-a" }] });
+    stubFetch(catalog({ object_key: "a.zmbc", title: "A", id: "vid-a" }));
     expect(await loadEntryById("nope-0000")).toBeUndefined();
   });
 });
@@ -335,6 +261,38 @@ describe("loadManifest (Worker catalog)", () => {
     const [entry] = (await loadManifest()).entries;
     expect(entry.url).toBe("https://media.example/lowres-stream/u/user_a/x.zmbc");
     expect(entry.thumbnail).toBe("https://media.example/lowres-stream/u/user_a/x-thumbgrid.avif");
+  });
+
+  it("shows a just-uploaded video: invalidateCatalog refetches past every cache, once", async () => {
+    (window as any).ZMBC_API_BASE_URL = "https://api.example";
+    const body = (n: number) => ({
+      total: n,
+      limit: 5000,
+      catalog_version: n,
+      entries: Array.from({ length: n }, (_, i) => ({
+        object_key: `v${i}.zmbc`, title: `v${i}`, visibility: "public",
+      })),
+    });
+    const bodies = [body(1), body(2), body(2)];
+    const urls: string[] = [];
+    vi.stubGlobal("fetch", vi.fn(async (url: string) => {
+      urls.push(url);
+      return { ok: true, status: 200, json: async () => bodies.shift() };
+    }));
+
+    expect((await loadManifest()).entries).toHaveLength(1);
+    // Memoized: the browse page re-entered after an upload would still see 1.
+    expect((await loadManifest()).entries).toHaveLength(1);
+    expect(urls).toHaveLength(1);
+
+    invalidateCatalog();
+    expect((await loadManifest()).entries).toHaveLength(2);
+    expect(urls[1]).toMatch(/\?all=1&fresh=\d+$/);
+
+    // One-shot: later loads are ordinary cacheable ones again.
+    resetManifestCache();
+    await loadManifest();
+    expect(urls[2]).toBe("https://api.example/api/catalog?all=1");
   });
 
   it("maps the catalog's `type` field (not `type_`)", async () => {

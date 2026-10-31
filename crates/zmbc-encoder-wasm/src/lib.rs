@@ -4,13 +4,26 @@
 //! function that takes raw AVI bytes (from a file picker or drag-drop) and
 //! returns the .zmbc bytes ready for download.
 
+mod av1;
 mod encoder;
+mod frame_source;
 mod thumbgrid;
+
+pub use frame_source::AviFrameSource;
 
 use zmbc_avi::avi;
 use zmbc_core::AudioCodec as CoreAudioCodec;
 
 use wasm_bindgen::prelude::*;
+
+/// Zlib level the web encoder always uses (there is no UI control for it).
+/// Stamped into the META chunk as provenance — see [`encode_avi_impl`].
+const ZLIB_LEVEL: i32 = 6;
+/// Zstd level used when the caller passes `0` ("encoder default"), matching
+/// `zmbc_core`'s mapping in `ZmbzEncoder::compress`.
+const ZSTD_DEFAULT_LEVEL: i32 = 19;
+/// Highest FLAC effort `flacenc` accepts; larger values are clamped.
+const FLAC_MAX_LEVEL: u8 = 8;
 
 /// Audio codec for the AVI → .zmbc transcode, exposed to JavaScript.
 #[wasm_bindgen]
@@ -65,7 +78,7 @@ pub fn encode_avi(
     metadata_json: Option<String>,
 ) -> Result<Vec<u8>, JsValue> {
     encode_avi_impl(
-        avi_bytes,
+        &[avi_bytes],
         compression_mode,
         zstd_level,
         gop_size,
@@ -74,14 +87,18 @@ pub fn encode_avi(
         0,
         None,
         5,
+        false,
     )
+    .map(|(zmbc, _)| zmbc)
 }
 
 /// Encode an AVI file with per-GOP progress reporting.
 ///
 /// Same parameters as `encode_avi`, plus:
 /// - `progress_callback`: A JS function called after each GOP with the
-///   progress fraction (0.0–1.0) as the first argument.
+///   progress fraction (0.0–1.0) as the first argument and that GOP's
+///   compressed bitrate in kbps as the second (0.0 on the initial
+///   pre-work tick).
 #[wasm_bindgen]
 pub fn encode_avi_with_progress(
     avi_bytes: &[u8],
@@ -92,7 +109,7 @@ pub fn encode_avi_with_progress(
     metadata_json: Option<String>,
 ) -> Result<Vec<u8>, JsValue> {
     encode_avi_impl(
-        avi_bytes,
+        &[avi_bytes],
         compression_mode,
         zstd_level,
         gop_size,
@@ -101,7 +118,9 @@ pub fn encode_avi_with_progress(
         0,
         None,
         5,
+        false,
     )
+    .map(|(zmbc, _)| zmbc)
 }
 
 /// Audio codec (0 = FLAC, 1 = Opus) for `encode_avi_with_audio_codec`.
@@ -178,6 +197,133 @@ pub fn encode_avi_with_audio_codec_quality(
     opus_audio_json: Option<String>,
     flac_level: u8,
 ) -> Result<Vec<u8>, JsValue> {
+    encode_avi_with_audio_codec_quality_inner(
+        &[avi_bytes],
+        compression_mode,
+        zstd_level,
+        gop_size,
+        progress_callback,
+        metadata_json,
+        audio_codec,
+        opus_audio_json,
+        flac_level,
+        false,
+    )
+    .map(|(zmbc, _)| zmbc)
+}
+
+/// Encode an AVI exactly like [`encode_avi_with_audio_codec_quality`], but
+/// also render the AVIF thumbgrid + poster *during* the encode pass and
+/// return them alongside the `.zmbc` bytes — no second pass over the file.
+///
+/// Returns a JS object `{ zmbcBytes, thumbgridBytes, posterBytes }`, where
+/// `thumbgridBytes` / `posterBytes` are `Uint8Array` or `null`. Artifacts are
+/// best-effort: a render failure yields `null` rather than failing the encode.
+#[allow(clippy::too_many_arguments)]
+#[wasm_bindgen]
+pub fn encode_avi_with_audio_codec_quality_and_thumbgrid(
+    avi_bytes: &[u8],
+    compression_mode: u8,
+    zstd_level: i32,
+    gop_size: u32,
+    progress_callback: js_sys::Function,
+    metadata_json: Option<String>,
+    audio_codec: u8,
+    opus_audio_json: Option<String>,
+    flac_level: u8,
+) -> Result<JsValue, JsValue> {
+    let (zmbc, grid) = encode_avi_with_audio_codec_quality_inner(
+        &[avi_bytes],
+        compression_mode,
+        zstd_level,
+        gop_size,
+        progress_callback,
+        metadata_json,
+        audio_codec,
+        opus_audio_json,
+        flac_level,
+        true,
+    )?;
+    grid_capture_to_js(zmbc, grid)
+}
+
+/// Like [`encode_avi_with_audio_codec_quality_and_thumbgrid`], but for several
+/// AVIs joined into one `.zmbc` in array order. `avis` is a JS array of
+/// `Uint8Array`. Each input keeps its own resolution (and pixel format /
+/// framerate); see `encoder::encode_avis_with_opus_captured`. For Opus,
+/// `opus_audio_json.gops` is every input's GOP tables concatenated in order.
+#[allow(clippy::too_many_arguments)]
+#[wasm_bindgen]
+pub fn encode_avis_with_audio_codec_quality_and_thumbgrid(
+    avis: js_sys::Array,
+    compression_mode: u8,
+    zstd_level: i32,
+    gop_size: u32,
+    progress_callback: js_sys::Function,
+    metadata_json: Option<String>,
+    audio_codec: u8,
+    opus_audio_json: Option<String>,
+    flac_level: u8,
+) -> Result<JsValue, JsValue> {
+    let owned: Vec<Vec<u8>> = avis
+        .iter()
+        .map(|v| js_sys::Uint8Array::new(&v).to_vec())
+        .collect();
+    let refs: Vec<&[u8]> = owned.iter().map(|v| v.as_slice()).collect();
+    let (zmbc, grid) = encode_avi_with_audio_codec_quality_inner(
+        &refs,
+        compression_mode,
+        zstd_level,
+        gop_size,
+        progress_callback,
+        metadata_json,
+        audio_codec,
+        opus_audio_json,
+        flac_level,
+        true,
+    )?;
+    grid_capture_to_js(zmbc, grid)
+}
+
+/// Build the `{ zmbcBytes, thumbgridBytes, posterBytes }` object returned by
+/// [`encode_avi_with_audio_codec_quality_and_thumbgrid`].
+fn grid_capture_to_js(zmbc: Vec<u8>, grid: encoder::CapturedGrid) -> Result<JsValue, JsValue> {
+    let obj = js_sys::Object::new();
+    set_u8_prop(&obj, "zmbcBytes", &zmbc)?;
+    set_opt_u8_prop(&obj, "thumbgridBytes", grid.thumbgrid.as_deref())?;
+    set_opt_u8_prop(&obj, "posterBytes", grid.poster.as_deref())?;
+    Ok(obj.into())
+}
+
+fn set_u8_prop(obj: &js_sys::Object, key: &str, bytes: &[u8]) -> Result<(), JsValue> {
+    let arr = js_sys::Uint8Array::from(bytes);
+    js_sys::Reflect::set(obj.as_ref(), &JsValue::from_str(key), &arr.into()).map(|_| ())
+}
+
+fn set_opt_u8_prop(obj: &js_sys::Object, key: &str, bytes: Option<&[u8]>) -> Result<(), JsValue> {
+    match bytes {
+        Some(bytes) => set_u8_prop(obj, key, bytes),
+        None => {
+            js_sys::Reflect::set(obj.as_ref(), &JsValue::from_str(key), &JsValue::NULL).map(|_| ())
+        }
+    }
+}
+
+/// Shared body for the audio-codec-quality entry points. `capture_grid` asks
+/// the encoder to render the in-pass thumbgrid + poster.
+#[allow(clippy::too_many_arguments)]
+fn encode_avi_with_audio_codec_quality_inner(
+    avis: &[&[u8]],
+    compression_mode: u8,
+    zstd_level: i32,
+    gop_size: u32,
+    progress_callback: js_sys::Function,
+    metadata_json: Option<String>,
+    audio_codec: u8,
+    opus_audio_json: Option<String>,
+    flac_level: u8,
+    capture_grid: bool,
+) -> Result<(Vec<u8>, encoder::CapturedGrid), JsValue> {
     let codec = audio_codec_from_mode(audio_codec)?;
 
     // ── Parse the per-GOP Opus packet tables (base64, no serde-b64 dep) ──
@@ -280,7 +426,7 @@ pub fn encode_avi_with_audio_codec_quality(
     };
 
     encode_avi_impl(
-        avi_bytes,
+        avis,
         compression_mode,
         zstd_level,
         gop_size,
@@ -289,6 +435,7 @@ pub fn encode_avi_with_audio_codec_quality(
         audio_codec,
         opus_input.as_ref(),
         flac_level,
+        capture_grid,
     )
 }
 
@@ -463,7 +610,7 @@ fn parse_metadata_from_json(json: &str) -> Result<Vec<(String, String)>, JsValue
 
 #[allow(clippy::too_many_arguments)]
 fn encode_avi_impl(
-    avi_bytes: &[u8],
+    avis: &[&[u8]],
     compression_mode: u8,
     zstd_level: i32,
     gop_size: u32,
@@ -472,7 +619,8 @@ fn encode_avi_impl(
     audio_codec: u8,
     opus_input: Option<&encoder::OpusGopsInput>,
     flac_level: u8,
-) -> Result<Vec<u8>, JsValue> {
+    capture_grid: bool,
+) -> Result<(Vec<u8>, encoder::CapturedGrid), JsValue> {
     let compression = match compression_mode {
         0 => zmbc_core::CompressionType::Zlib,
         1 => zmbc_core::CompressionType::Zstd,
@@ -484,7 +632,7 @@ fn encode_avi_impl(
     };
 
     // Parse metadata JSON into key-value pairs.
-    let metadata = match metadata_json {
+    let mut metadata = match metadata_json {
         Some(ref json) if !json.is_empty() => parse_metadata_from_json(json)?,
         _ => Vec::new(),
     };
@@ -498,26 +646,58 @@ fn encode_avi_impl(
         gop_size.min(255)
     };
     let audio_codec = audio_codec_from_mode(audio_codec)?;
+
+    // Stamp the compression settings this encode actually applies into the
+    // META chunk, so the `.zmbc` carries its own encoding provenance. The
+    // upload portal reads `compression_level` back for a directly uploaded
+    // file (its report cannot otherwise know which level produced it); the
+    // level is resolved here because this is where `zstd_level == 0` means
+    // the project default and zlib is pinned to [`ZLIB_LEVEL`].
+    let (compression_name, compression_level) = match compression {
+        zmbc_core::CompressionType::Zstd => (
+            "zstd",
+            if zstd_level == 0 {
+                ZSTD_DEFAULT_LEVEL
+            } else {
+                zstd_level
+            },
+        ),
+        zmbc_core::CompressionType::Zlib => ("zlib", ZLIB_LEVEL),
+    };
+    metadata.retain(|(key, _)| key != "compression" && key != "compression_level");
+    metadata.push(("compression".to_string(), compression_name.to_string()));
+    metadata.push((
+        "compression_level".to_string(),
+        compression_level.to_string(),
+    ));
+
     let options = encoder::EncodeOptions {
         compression,
         zstd_level,
-        zlib_level: 6,
+        zlib_level: ZLIB_LEVEL,
         gop_size,
         audio_codec,
-        flac_level: flac_level.min(8),
+        flac_level: flac_level.min(FLAC_MAX_LEVEL),
         metadata,
     };
 
-    // Wrap the optional JS callback into a Rust closure.
+    // Wrap the optional JS callback into a Rust closure. The second
+    // argument is the GOP's compressed bitrate in kbps (0.0 on the
+    // initial pre-work tick) — see `encode_avi_with_progress`.
     let mut wrapped_cb = progress_callback.map(|cb| {
-        move |progress: f64| {
-            let _ = cb.call1(&JsValue::null(), &JsValue::from_f64(progress));
+        move |progress: f64, gop_kbps: f64| {
+            let _ = cb.call2(
+                &JsValue::null(),
+                &JsValue::from_f64(progress),
+                &JsValue::from_f64(gop_kbps),
+            );
         }
     });
 
-    let cb_ref: Option<&mut dyn FnMut(f64)> = wrapped_cb.as_mut().map(|f| f as &mut dyn FnMut(f64));
+    let cb_ref: Option<&mut dyn FnMut(f64, f64)> =
+        wrapped_cb.as_mut().map(|f| f as &mut dyn FnMut(f64, f64));
 
-    encoder::encode_avi_with_opus(avi_bytes, &options, opus_input, cb_ref)
+    encoder::encode_avis_with_opus_captured(avis, &options, opus_input, cb_ref, capture_grid)
         .map_err(|e| JsValue::from_str(&e))
 }
 
@@ -548,6 +728,72 @@ pub fn render_zmbc_poster(zmbc_bytes: &[u8], gop: u32) -> Result<Vec<u8>, JsValu
     thumbgrid::render_zmbc_poster(zmbc_bytes, gop).map_err(|e| JsValue::from_str(&e))
 }
 
+/// Render the AVIF thumbgrid + poster for an **AV1** rendition from the
+/// keyframes captured during its browser encode — the AV1 mirror of the
+/// `.zmbc` in-pass capture, with no `.zmbc` and no second pass.
+///
+/// The AV1 encoder (`av1-encode.ts`, WebCodecs) already has each decoded
+/// keyframe in hand, so it feeds them here as it encodes:
+///
+/// ```js
+/// const b = new ThumbgridBuilder(gopCount, 0);
+/// b.push_keyframe(gopIndex, rgba, width, height); // per encoded keyframe
+/// const { thumbgridBytes, posterBytes } = b.finish();
+/// ```
+///
+/// Only the ≤ 64 sampled keyframes (the fixed 8-column geometry — every
+/// keyframe up to 64, else every Nth, always ending on the last) are
+/// resampled and kept; the rest are ignored. `finish()` returns a JS object
+/// `{ thumbgridBytes, posterBytes }`; `posterBytes` is `null` when the poster
+/// keyframe was never fed, and an empty cell set is an error.
+#[wasm_bindgen]
+pub struct ThumbgridBuilder {
+    inner: thumbgrid::KeyframeGridBuilder,
+}
+
+#[wasm_bindgen]
+impl ThumbgridBuilder {
+    #[wasm_bindgen(constructor)]
+    pub fn new(gop_count: u32, poster_gop: u32) -> ThumbgridBuilder {
+        ThumbgridBuilder {
+            inner: thumbgrid::KeyframeGridBuilder::new(gop_count, poster_gop),
+        }
+    }
+
+    /// Feed one encoded keyframe. `gop_index` is its 0-based ordinal and
+    /// `rgba` is `width × height × 4` at the source resolution.
+    pub fn push_keyframe(
+        &mut self,
+        gop_index: u32,
+        rgba: &[u8],
+        width: u32,
+        height: u32,
+    ) -> Result<(), JsValue> {
+        self.inner
+            .observe(gop_index, rgba, width, height)
+            .map_err(|e| JsValue::from_str(&e))
+    }
+
+    /// `true` once every sampled keyframe has been captured.
+    pub fn is_complete(&self) -> bool {
+        self.inner.is_complete()
+    }
+
+    /// Cells the finished grid will hold.
+    pub fn cell_count(&self) -> u32 {
+        self.inner.cell_count() as u32
+    }
+
+    /// Compose the artifacts → `{ thumbgridBytes, posterBytes }`.
+    pub fn finish(&self) -> Result<JsValue, JsValue> {
+        let (grid, poster) = self.inner.finish().map_err(|e| JsValue::from_str(&e))?;
+        let obj = js_sys::Object::new();
+        set_u8_prop(&obj, "thumbgridBytes", &grid)?;
+        set_opt_u8_prop(&obj, "posterBytes", poster.as_deref())?;
+        Ok(obj.into())
+    }
+}
+
 /// Quick check whether the supplied bytes appear to be a valid
 /// ZMBV-encoded AVI file. Returns `true` if the AVI header is readable
 /// and the video stream uses the ZMBV fourcc.
@@ -575,6 +821,11 @@ pub struct AviMetadata {
     pub audio_channels: u8,
     pub audio_sample_rate: u32,
     pub audio_bits_per_sample: u8,
+    /// Average video-stream bitrate in bits per second (video chunk bytes over
+    /// the capture's duration). The upload page uses it to pick the media type:
+    /// lossless `.zmbc` below `AV1_MIN_VIDEO_BITRATE_BPS`, HQ AV1 above. 0.0
+    /// when the duration is unknown (no frames or a zero framerate).
+    pub video_bitrate_bps: f64,
 }
 
 /// Get detailed metadata from an AVI file without encoding it.
@@ -590,15 +841,30 @@ pub fn probe_avi_details(avi_bytes: &[u8]) -> Result<Option<AviMetadata>, JsValu
 
     let is_zmbv = avi::is_zmbv_fourcc(&info.codec_fourcc);
 
-    // Count frames
+    // Count frames and sum the video payload, both from the same walk.
     let mut frame_count: u32 = 0;
+    let mut video_bytes: u64 = 0;
     while let Some((tag, payload)) = reader.next_chunk().map_err(|e| JsValue::from_str(&e))? {
         // Skip zero-length chunks (DOSBox "screen unchanged" markers) so
         // the reported count matches what encode_avi actually produces.
         if (&tag == b"00dc" || &tag == b"00db") && !payload.is_empty() {
             frame_count += 1;
+            video_bytes += payload.len() as u64;
         }
     }
+
+    // Average video bitrate over the capture duration. fps_num/fps_den is the
+    // framerate, so duration = frames / fps = frames * fps_den / fps_num.
+    let video_bitrate_bps = if frame_count > 0 && info.fps_num > 0 && info.fps_den > 0 {
+        let duration_secs = frame_count as f64 * info.fps_den as f64 / info.fps_num as f64;
+        if duration_secs > 0.0 {
+            video_bytes as f64 * 8.0 / duration_secs
+        } else {
+            0.0
+        }
+    } else {
+        0.0
+    };
 
     Ok(Some(AviMetadata {
         width: info.width as u32,
@@ -611,6 +877,7 @@ pub fn probe_avi_details(avi_bytes: &[u8]) -> Result<Option<AviMetadata>, JsValu
         audio_channels: audio.as_ref().map(|a| a.channels).unwrap_or(0),
         audio_sample_rate: audio.as_ref().map(|a| a.sample_rate).unwrap_or(0),
         audio_bits_per_sample: audio.as_ref().map(|a| a.bits_per_sample).unwrap_or(0),
+        video_bitrate_bps,
     }))
 }
 
@@ -787,6 +1054,17 @@ mod tests {
         palette: &[u8; 768],
         frames: &[Vec<u8>],
     ) -> Vec<u8> {
+        build_pal8_avi_at_rate(width, height, palette, frames, 6000)
+    }
+
+    /// Same, at `rate`/100 frames per second (strh rate/scale).
+    fn build_pal8_avi_at_rate(
+        width: u16,
+        height: u16,
+        palette: &[u8; 768],
+        frames: &[Vec<u8>],
+        rate: u32,
+    ) -> Vec<u8> {
         let mut movi_content = Vec::new();
         for pixels in frames {
             let mut logical = Vec::with_capacity(768 + pixels.len());
@@ -805,7 +1083,7 @@ mod tests {
         strh[0..4].copy_from_slice(b"vids");
         strh[4..8].copy_from_slice(b"ZMBV");
         strh[20..24].copy_from_slice(&100u32.to_le_bytes());
-        strh[24..28].copy_from_slice(&6000u32.to_le_bytes());
+        strh[24..28].copy_from_slice(&rate.to_le_bytes());
 
         let mut strf = vec![0u8; 40];
         strf[0..4].copy_from_slice(&40u32.to_le_bytes());
@@ -883,6 +1161,8 @@ mod tests {
         assert_eq!(meta.height, 1);
         assert!(meta.is_zmbv);
         assert_eq!(meta.frame_count, 1);
+        // One non-empty video chunk → a finite positive bitrate.
+        assert!(meta.video_bitrate_bps > 0.0);
     }
 
     #[test]
@@ -908,6 +1188,57 @@ mod tests {
         assert_eq!(header.pixel_format, zmbc_core::PixelFormat::Pal8);
         assert_eq!(header.frame_count, 1);
         assert_eq!(header.gop_count, 1);
+    }
+
+    #[test]
+    fn test_progress_callback_reports_initial_tick_and_per_gop_kbps() {
+        use crate::encoder::EncodeOptions;
+
+        // 4 frames @ gop_size 2 → 2 sealed GOPs, plus the initial
+        // pre-work tick: the contract is (progress, gop_kbps) per tick.
+        let frame = vec![0u8; 4]; // 4×1 pal8 pixels
+        let avi = build_pal8_multi_keyframe_avi(
+            4,
+            1,
+            &gray_palette(),
+            &[frame.clone(), frame.clone(), frame.clone(), frame],
+        );
+        let opts = EncodeOptions {
+            compression: zmbc_core::CompressionType::Zlib,
+            gop_size: 2,
+            ..Default::default()
+        };
+
+        let mut ticks: Vec<(f64, f64)> = Vec::new();
+        let mut collect = |progress: f64, kbps: f64| ticks.push((progress, kbps));
+        let zmbc = crate::encoder::encode_avi(&avi, &opts, Some(&mut collect)).unwrap();
+        assert!(!zmbc.is_empty());
+
+        assert_eq!(
+            ticks.len(),
+            3,
+            "expected the initial tick + one tick per sealed GOP: {ticks:?}"
+        );
+
+        // Initial pre-work tick: 1% progress, nothing written yet → 0.0 kbps.
+        assert_eq!(ticks[0], (0.01, 0.0));
+
+        // Every real GOP tick reports a positive compressed bitrate
+        // (this is the "kbps is always zero" regression fence).
+        for &(progress, kbps) in &ticks[1..] {
+            assert!(progress > 0.0 && progress <= 1.0, "bad progress {progress}");
+            assert!(
+                kbps > 0.0,
+                "per-GOP kbps must be > 0, got {kbps} (ticks: {ticks:?})"
+            );
+            assert!(
+                kbps < 100_000.0,
+                "kbps implausible for a tiny fixture: {kbps} (ticks: {ticks:?})"
+            );
+        }
+
+        // Progress ends at exactly 1.0 on the last GOP.
+        assert_eq!(ticks.last().unwrap().0, 1.0);
     }
 
     #[test]
@@ -1519,6 +1850,60 @@ mod tests {
         );
     }
 
+    /// A `factor`× nearest-neighbour upscale of a gradient framebuffer: every
+    /// `factor × factor` block is uniform, so the detector reads back `factor`.
+    fn scaled_pal8_frame(width: u16, height: u16, factor: u16) -> Vec<u8> {
+        let mut frame = Vec::with_capacity((width as usize) * (height as usize));
+        for y in 0..height as usize {
+            for x in 0..width as usize {
+                let (bx, by) = (x as u16 / factor, y as u16 / factor);
+                frame.push(((bx * 31 + by * 17) % 256) as u8);
+            }
+        }
+        frame
+    }
+
+    /// The AV1 encoders' keyframe-only scan (the wasm `AviFrameSource::scanIntegerScale`):
+    /// every keyframe is inspected, and the file is coded at the smallest
+    /// factor any of them exposes. A 640×400 capture of a 320×200 game is 2×;
+    /// flat keyframes that would read 4× on their own cannot shrink it below
+    /// that, and a native capture has no factor at all.
+    #[test]
+    fn test_avi_frame_source_scan_keeps_the_smallest_keyframe_scale() {
+        const W: u16 = 640;
+        const H: u16 = 400;
+
+        let palette = gray_palette();
+        // A 4× upscale of 160×100 is also 2×-uniform, so on its own it reads
+        // 4×; the detailed true-2× keyframe pulls the file back to 2×.
+        let scaled_4x = scaled_pal8_frame(W, H, 4);
+        let scaled_2x = scaled_pal8_frame(W, H, 2);
+
+        let avi = build_pal8_multi_keyframe_avi(
+            W,
+            H,
+            &palette,
+            &[scaled_4x, scaled_2x, vec![9u8; (W as usize) * (H as usize)]],
+        );
+        let mut source = crate::AviFrameSource::new(avi).unwrap();
+        assert_eq!(
+            source.scan_integer_scale(None).unwrap(),
+            2,
+            "the smallest factor wins; the solid keyframe abstains"
+        );
+
+        // Native content: no keyframe is uniform at 2×, so the file stays put.
+        let mut native = Vec::with_capacity((W as usize) * (H as usize));
+        for y in 0..H as usize {
+            for x in 0..W as usize {
+                native.push((((x * 17 + y * 31) & 0xFF) as u8).wrapping_add((x % 3) as u8));
+            }
+        }
+        let avi = build_pal8_multi_keyframe_avi(W, H, &palette, &[native]);
+        let mut source = crate::AviFrameSource::new(avi).unwrap();
+        assert_eq!(source.scan_integer_scale(None).unwrap(), 0);
+    }
+
     /// Full round-trip: encode an AVI, then decode the resulting .zmbc
     /// through zmbc_core's reader and verify frame count + pixel output.
     #[test]
@@ -1553,5 +1938,75 @@ mod tests {
             "must decode at least 1 frame, got {}",
             block.frame_count()
         );
+    }
+
+    /// Two inputs of different size / frame rate become one file: each input
+    /// starts its own GOPs, every GOP carries its own dimensions and frame
+    /// rate, and the header states the largest size and the first rate.
+    #[test]
+    fn test_encode_avis_multi_resolution_concat() {
+        use crate::encoder::{encode_avis_with_opus_captured, EncodeOptions};
+        use zmbc_core::SeekableZmbcReader;
+
+        let pal = gray_palette();
+        let frame = |w: u16, h: u16, v: u8| vec![v; w as usize * h as usize];
+        // 3 frames of 8×8 @ 60 fps; 2 frames of 16×12 @ 30 fps. gop_size 2 →
+        // GOPs: [2, 1] from the first input, [2] from the second.
+        let a = build_pal8_avi_at_rate(
+            8,
+            8,
+            &pal,
+            &[frame(8, 8, 1), frame(8, 8, 2), frame(8, 8, 3)],
+            6000,
+        );
+        let b = build_pal8_avi_at_rate(16, 12, &pal, &[frame(16, 12, 4), frame(16, 12, 5)], 3000);
+        let opts = EncodeOptions {
+            compression: zmbc_core::CompressionType::Zlib,
+            gop_size: 2,
+            ..Default::default()
+        };
+        let (zmbc, _) =
+            encode_avis_with_opus_captured(&[&a, &b], &opts, None, None, false).unwrap();
+
+        let mut reader = SeekableZmbcReader::new(Cursor::new(zmbc)).expect("open");
+        let header = reader.header().clone();
+        assert_eq!((header.width, header.height), (16, 12));
+        assert_eq!(header.frame_count, 5);
+        assert_eq!((header.framerate.num, header.framerate.den), (6000, 100));
+        assert!(header.flags.has_per_gop_variants());
+        assert!(header.flags.has_per_gop_time_audio_block());
+
+        let stats = reader.gop_stats().unwrap();
+        let got: Vec<_> = stats
+            .iter()
+            .map(|g| {
+                (
+                    g.frame_count,
+                    g.gop_width,
+                    g.gop_height,
+                    g.gop_framerate_num,
+                )
+            })
+            .collect();
+        assert_eq!(
+            got,
+            vec![(2, 8, 8, 6000), (1, 8, 8, 6000), (2, 16, 12, 3000)]
+        );
+    }
+
+    #[test]
+    fn test_encode_avis_rejects_bad_input_with_its_number() {
+        use crate::encoder::{encode_avis_with_opus_captured, EncodeOptions};
+        let good = build_minimal_avi();
+        let err = encode_avis_with_opus_captured(
+            &[&good, b"not an avi"],
+            &EncodeOptions::default(),
+            None,
+            None,
+            false,
+        )
+        .err()
+        .unwrap();
+        assert!(err.starts_with("input 2: "), "got: {err}");
     }
 }

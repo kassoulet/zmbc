@@ -25,17 +25,26 @@ Environment variables:
   PRESIGN_API_TOKEN   — bearer token required on POST / and POST /upload
                         (required — no default; unset = write routes 503)
   CORS_ALLOW_ORIGINS  — comma-separated allowed origins     [default: http://localhost:5173]
-  MAX_UPLOAD_BYTES    — max `.zmbc` payload the relay accepts [default: 8 GiB]
+  MAX_UPLOAD_BYTES    — max video payload the relay accepts   [default: 8 GiB]
   RELAY_PUBLIC_URL    — public URL of POST /upload returned by POST /
                         [default: derived from the request's Host header]
   MAX_CONCURRENT_ZMBC — `.zmbc` uploads validated at once    [default: 2]
 
-Object policy: the relay writes exactly three kinds of object under the
-prefix — `<stem>.zmbc`, `<stem>-thumbgrid.avif`, `<stem>.meta.json` —
-with server-chosen Content-Type / Cache-Control (client values are
-ignored). An existing `.zmbc` is never overwritten (409). A thumbgrid is
-only accepted with the upload grant returned by that stem's `.zmbc`
-upload, so a token holder cannot replace another video's grid.
+Object policy: the relay writes these object kinds under the prefix —
+`<stem>.zmbc`, `<stem>.mkv` (an AV1 + Opus rendition), 
+`<stem>-thumbgrid.avif`, `<stem>.meta.json` — with server-chosen
+Content-Type / Cache-Control (client values are ignored). An existing
+video is never overwritten (409). A thumbgrid is only accepted with the
+upload grant returned by that stem's `.zmbc` upload, so a token holder
+cannot replace another video's grid.
+
+An `.mkv` is validated on the way in (`zmbc-inspect container`: a
+Matroska file with AV1 video + Opus audio, real geometry and duration)
+and stored, but deliberately NOT catalogued: no META stamp, no thumbgrid,
+no manifest entry. It stays invisible until the playback work lands — a
+card that cannot play is worse than no card. The poller in `catalog-sync`
+only ever looks at `.zmbc` keys, so such an object cannot leak into the
+catalogue either.
 
 Usage:
   python app.py
@@ -118,9 +127,9 @@ except ValueError:
 # ── Object policy ────────────────────────────────────────────────────────────
 # The upload token ships in the public JS bundle (the upload page is
 # anonymous), so the token alone must not be enough to damage the catalog.
-# The relay therefore writes only these three kinds of object, sets their
-# headers itself, never overwrites a video, and requires a per-upload grant
-# (below) to replace a thumbgrid. `manifest.json`, `.html` or any other
+# The relay therefore writes only these kinds of object, sets their headers
+# itself, never overwrites a video, and requires a per-upload grant (below)
+# to replace a thumbgrid or poster. `manifest.json`, `.html` or any other
 # name is refused: a client-chosen key + Content-Type used to let a token
 # holder replace the public catalog or plant `text/html` on the site origin
 # (media is proxied same-origin).
@@ -130,7 +139,15 @@ _FILENAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,159}$")
 _OBJECT_KINDS: tuple[tuple[str, str, str, str, int], ...] = (
     (".zmbc", "zmbc", "application/octet-stream",
      "public, max-age=31536000, immutable", MAX_UPLOAD_BYTES),
+    # AV1 renditions: a Matroska file carrying AV1 video + Opus audio, for
+    # captures too large or too noisy for the lossless `.zmbc` budget.
+    # Catalogued like a `.zmbc` once it has a grid: the uploader may stage the
+    # in-pass grid/poster, otherwise the relay renders the grid server-side.
+    (".mkv", "mkv", "video/x-matroska",
+     "public, max-age=31536000, immutable", MAX_UPLOAD_BYTES),
     ("-thumbgrid.avif", "thumbgrid", "image/avif",
+     "public, max-age=31536000, immutable", 32 * 1024 * 1024),
+    (".thumb.avif", "poster", "image/avif",
      "public, max-age=31536000, immutable", 32 * 1024 * 1024),
     (".meta.json", "meta", "application/json",
      "public, max-age=86400, stale-while-revalidate=3600", 256 * 1024),
@@ -140,7 +157,7 @@ _OBJECT_KINDS: tuple[tuple[str, str, str, str, int], ...] = (
 # Content-Length before the body is read.
 _FORM_OVERHEAD_BYTES = 64 * 1024
 
-# Lifetime of the grant a `.zmbc` upload returns for its own sidecars.
+# Lifetime of the grant a video upload returns for its own sidecars.
 GRANT_TTL_S = 3600
 
 # ── Server-side upload validation + thumbnails ─────────────────────────────
@@ -312,8 +329,8 @@ def spool_temp_zmbc(src: BinaryIO) -> tuple[str, int]:
         return tf.name, tf.tell()
 
 
-def validate_zmbc(path: str) -> tuple[bool, str]:
-    """Run `zmbc-inspect validate` on the uploaded temp file.
+def _run_validator(subcommand: str, label: str, path: str) -> tuple[bool, str]:
+    """Run one `zmbc-inspect <subcommand>` check on an uploaded temp file.
 
     Returns ``(ok, detail)`` — ``detail`` carries the validator's reason
     on rejection (first failed check) or the VALID summary on success.
@@ -324,7 +341,7 @@ def validate_zmbc(path: str) -> tuple[bool, str]:
     """
     try:
         proc = subprocess.run(
-            [ZMBC_INSPECT_BIN, "validate", path],
+            [ZMBC_INSPECT_BIN, subcommand, path],
             capture_output=True,
             text=True,
             timeout=VALIDATE_TIMEOUT_S,
@@ -333,10 +350,11 @@ def validate_zmbc(path: str) -> tuple[bool, str]:
             return True, (proc.stdout or "").strip()
         reason = (proc.stderr or proc.stdout or "").strip()
         # Log the exit code so a misconfigured/stale validator binary
-        # (e.g. one without the `validate` subcommand, exit 2) is
-        # distinguishable from a genuinely invalid file (exit 1).
+        # (e.g. one without the subcommand, exit 2) is distinguishable
+        # from a genuinely invalid file (exit 1).
         log.warning(
-            "Validator rejected key: exit=%d reason=%s",
+            "Validator rejected %s upload: exit=%d reason=%s",
+            label,
             proc.returncode,
             reason.splitlines()[0] if reason else "(no output)",
         )
@@ -349,17 +367,32 @@ def validate_zmbc(path: str) -> tuple[bool, str]:
         )
         raise HTTPException(status_code=503, detail="upload validator unavailable")
     except subprocess.TimeoutExpired:
-        log.error("zmbc-inspect validate timed out after %.0fs", VALIDATE_TIMEOUT_S)
+        log.error("zmbc-inspect %s timed out after %.0fs", subcommand, VALIDATE_TIMEOUT_S)
         raise HTTPException(status_code=503, detail="upload validator timed out")
 
 
-def generate_thumbgrid(src_path: str) -> bytes | None:
-    """Render the per-GOP keyframe grid for the validated temp `.zmbc`.
+def validate_zmbc(path: str) -> tuple[bool, str]:
+    """`zmbc-inspect validate` — header chunk + ZIDX walk + CRC spot-check."""
+    return _run_validator("validate", ".zmbc", path)
 
-    Runs ``zmbc-inspect thumbgrid`` on the given temp file (reused from
-    validation — the body is never written to disk twice) and returns the
-    AVIF grid bytes (8 columns × N rows of 160×120 cells, every GOP
-    rendered — no layout.json sidecar). Best-effort: returns ``None``
+
+def validate_container(path: str) -> tuple[bool, str]:
+    """`zmbc-inspect container` — an AV1-rendition check on an MKV upload:
+    EBML magic + DocType, the Segment size rule, `Info` (Duration,
+    TimestampScale) and `Tracks` (AV1 video + Opus audio, real geometry).
+    A few hundred bytes off the front, so multi-gigabyte renditions are
+    checked without reading them.
+    """
+    return _run_validator("container", ".mkv", path)
+
+
+def generate_thumbgrid(src_path: str) -> bytes | None:
+    """Render the per-GOP keyframe grid for the validated temp video.
+
+    Runs ``zmbc-inspect thumbgrid`` (both containers) on the given temp file
+    (reused from validation — the body is never written to disk twice) and
+    returns the AVIF grid bytes (8 columns × N rows of 160×120 cells, every
+    GOP rendered — no layout.json sidecar). Best-effort: returns ``None``
     (with a logged error) on any failure — the caller has already
     validated the file, so thumbnails are supplementary and must never
     block the upload.
@@ -426,8 +459,7 @@ def _sidecar_const_fields(sidecar: dict) -> list[tuple[str, str]]:
         if isinstance(value, (str, int, float)) and not isinstance(value, bool):
             if isinstance(value, float) and not math.isfinite(value):
                 return
-            # Strip control characters (\0, CR, LF, etc.) to prevent control injection
-            s = re.sub(r"[\x00-\x1f\x7f-\x9f]", "", str(value)).strip()
+            s = str(value).strip()
             if s and s.lower() not in ("nan", "inf", "-inf"):
                 fields.append((key, s))
 
@@ -450,10 +482,10 @@ def _sidecar_const_fields(sidecar: dict) -> list[tuple[str, str]]:
     # Prefer the full `platforms` list; fall back to the legacy single
     # `platform` field (META stores the primary platform).
     add("platform", first_string(sidecar.get("platforms")) or first_string(sidecar.get("platform")))
-    add("type", sidecar.get("type") if sidecar.get("type") is not None else sidecar.get("type_"))
+    add("type", sidecar.get("type"))
     add("pouet_id", sidecar.get("pouet_id"))
-    add("release_date", sidecar.get("releaseDate") if sidecar.get("releaseDate") is not None else sidecar.get("release_date"))
-    add("release_party", sidecar.get("releaseParty") if sidecar.get("releaseParty") is not None else sidecar.get("release_party"))
+    add("release_date", sidecar.get("releaseDate"))
+    add("release_party", sidecar.get("releaseParty"))
     add("compo", sidecar.get("compo"))
     add("ranked", sidecar.get("ranked"))
     add("popularity", sidecar.get("popularity"))
@@ -754,17 +786,9 @@ async def _update_manifest_in_s3_locked(
 
 _SIDECAR_MANIFEST_FIELDS = (
     "title", "description", "tags", "group", "groups", "pouet_id",
-    "platform", "platforms", "type", "type_", "releaseDate", "release_date",
-    "releaseParty", "release_party", "compo", "ranked", "rankStatus", "rank_status",
-    "popularity", "visibility", "uploader",
+    "platform", "platforms", "type", "releaseDate", "releaseParty",
+    "compo", "ranked", "rankStatus", "popularity", "visibility", "uploader",
 )
-
-_SIDECAR_KEY_MAP = {
-    "type_": "type",
-    "release_date": "releaseDate",
-    "release_party": "releaseParty",
-    "rank_status": "rankStatus",
-}
 
 
 _SIDECAR_LIST_FIELDS = {"tags", "groups", "platforms"}
@@ -786,7 +810,7 @@ def _sidecar_field_value(field: str, value):
     if field in _SIDECAR_LIST_FIELDS:
         if not isinstance(value, list):
             return None
-        items = [re.sub(r"[\x00-\x1f\x7f-\x9f]", "", v).strip()[:200] for v in value if isinstance(v, str) and re.sub(r"[\x00-\x1f\x7f-\x9f]", "", v).strip()]
+        items = [v.strip()[:200] for v in value if isinstance(v, str) and v.strip()]
         return items[:_SIDECAR_MAX_LIST] or None
     if field in _SIDECAR_INT_FIELDS:
         if isinstance(value, bool):
@@ -797,6 +821,9 @@ def _sidecar_field_value(field: str, value):
             return int(value.strip())
         return None
     if field in _SIDECAR_FLOAT_FIELDS:
+        # A bool is an int in Python, and a numeric *string* arrives from the
+        # studio's form fields — both used to be dropped (or accepted, for the
+        # bool), so a legitimate popularity was silently lost.
         if isinstance(value, bool):
             return None
         if isinstance(value, (int, float, str)):
@@ -810,10 +837,7 @@ def _sidecar_field_value(field: str, value):
     if field == "visibility":
         return value if value in _SIDECAR_VISIBILITY else None
     if isinstance(value, str):
-        if field == "description":
-            v = re.sub(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f]", "", value).strip()
-        else:
-            v = re.sub(r"[\x00-\x1f\x7f-\x9f]", "", value).strip()
+        v = value.strip()
         return v[:_SIDECAR_MAX_STR] or None
     return None
 
@@ -833,12 +857,9 @@ def _sidecar_manifest_fields(sidecar: dict) -> dict:
         value = sidecar.get(field)
         if value is None:
             continue
-        target_field = _SIDECAR_KEY_MAP.get(field, field)
-        if target_field in out:
-            continue
-        clean = _sidecar_field_value(target_field, value)
+        clean = _sidecar_field_value(field, value)
         if clean is not None:
-            out[target_field] = clean
+            out[field] = clean
     return out
 
 
@@ -985,30 +1006,44 @@ def _object_kind(key: str) -> tuple[str, str, str, int]:
             return kind, ctype, cache, max_bytes
     raise HTTPException(
         status_code=400,
-        detail="only <name>.zmbc, <name>-thumbgrid.avif and <name>.meta.json can be uploaded",
+        detail=(
+            "only <name>.zmbc, <name>.mkv, <name>-thumbgrid.avif, "
+            "<name>.thumb.avif and <name>.meta.json can be uploaded"
+        ),
     )
 
 
-def _zmbc_key_for(key: str, kind: str) -> str:
-    """The `.zmbc` key a sidecar belongs to (the key itself for a video)."""
-    if kind == "thumbgrid":
-        return key[: -len("-thumbgrid.avif")] + ".zmbc"
-    if kind == "meta":
-        return key[: -len(".meta.json")] + ".zmbc"
-    return key
+_SIDECAR_SUFFIX = {
+    "thumbgrid": "-thumbgrid.avif",
+    "poster": ".thumb.avif",
+}
 
 
-def _make_grant(zmbc_key: str, now: float | None = None) -> str:
-    """HMAC grant for the sidecars of a `.zmbc` this relay just stored:
+def _video_keys_for(key: str, kind: str) -> tuple[str, ...]:
+    """Video keys a sidecar belongs to (the key itself for a video).
+
+    A grid/poster is derived from the stem, so it may belong to either a
+    `.zmbc` or an AV1 `.mkv` rendition of the same capture. Both are valid
+    grant targets; the caller accepts any one of them.
+    """
+    suffix = _SIDECAR_SUFFIX.get(kind)
+    if suffix is None:
+        return (key,)
+    stem = key[: -len(suffix)]
+    return (f"{stem}.zmbc", f"{stem}.mkv")
+
+
+def _make_grant(video_key: str, now: float | None = None) -> str:
+    """HMAC grant for the sidecars of a video this relay just stored:
     `<expiry>.<hex mac>`, keyed on the relay token (server-side secret —
     the grant cannot be forged from the public bundle, only obtained by
     uploading a NEW video)."""
     exp = int((now if now is not None else time.time()) + GRANT_TTL_S)
-    mac = hmac.new(PRESIGN_API_TOKEN.encode(), f"{zmbc_key}\n{exp}".encode(), hashlib.sha256)
+    mac = hmac.new(PRESIGN_API_TOKEN.encode(), f"{video_key}\n{exp}".encode(), hashlib.sha256)
     return f"{exp}.{mac.hexdigest()}"
 
 
-def _grant_valid(zmbc_key: str, grant: str, now: float | None = None) -> bool:
+def _grant_valid(video_key: str, grant: str, now: float | None = None) -> bool:
     try:
         exp_s, mac = grant.split(".", 1)
         exp = int(exp_s)
@@ -1016,7 +1051,7 @@ def _grant_valid(zmbc_key: str, grant: str, now: float | None = None) -> bool:
         return False
     if exp < (now if now is not None else time.time()):
         return False
-    want = hmac.new(PRESIGN_API_TOKEN.encode(), f"{zmbc_key}\n{exp}".encode(), hashlib.sha256)
+    want = hmac.new(PRESIGN_API_TOKEN.encode(), f"{video_key}\n{exp}".encode(), hashlib.sha256)
     return hmac.compare_digest(mac, want.hexdigest())
 
 
@@ -1107,7 +1142,11 @@ async def upload_file(
     kind, content_type, cache_control, max_bytes = _object_kind(key)
     client = get_s3_client()
 
+    # `zmbc` = the lossless container; `mkv` = an AV1 + Opus rendition of a
+    # capture that does not fit it. Both are videos: spooled to disk, size
+    # capped, validated — but only `.zmbc` is catalogued (phase A).
     is_zmbc = kind == "zmbc"
+    is_video = kind in ("zmbc", "mkv")
 
     # Per-kind size cap, checked on the spooled upload before anything is
     # read into memory (sidecars used to be read whole, up to 8 GiB).
@@ -1118,16 +1157,15 @@ async def upload_file(
             detail=f"{kind} upload exceeds {max_bytes} bytes",
         )
 
-    # Never overwrite a video; replacing a thumbgrid needs this stem's grant.
-    zmbc_key = _zmbc_key_for(key, kind)
-    if is_zmbc:
+    # Never overwrite a video; replacing a grid/poster needs this stem's grant.
+    if is_video:
         if await asyncio.to_thread(_object_exists, client, key):
             raise HTTPException(status_code=409, detail="a video with this name already exists")
-    elif kind == "thumbgrid":
-        if not _grant_valid(zmbc_key, grant):
+    elif kind in _SIDECAR_SUFFIX:
+        if not any(_grant_valid(video_key, grant) for video_key in _video_keys_for(key, kind)):
             raise HTTPException(
                 status_code=403,
-                detail="thumbgrid uploads need the grant returned by the video upload",
+                detail=f"{kind} uploads need the grant returned by the video upload",
             )
 
     # `.zmbc` payloads are spooled to disk and never held in memory: they are the
@@ -1137,7 +1175,7 @@ async def upload_file(
     # memory — the META-stamp step below parses the JSON.
     tmp_path = None
     body = b""
-    if is_zmbc:
+    if is_video:
         # Bounded concurrency: validation + thumbgrid run up to 60 + 120 s
         # each in the thread pool; unbounded parallel uploads starved it.
         await _zmbc_slots.acquire()
@@ -1163,7 +1201,7 @@ async def upload_file(
     # before this check — the cap bounds how far that can go).
     if size > max_bytes:
         _unlink_quietly(tmp_path)
-        if is_zmbc:
+        if is_video:
             _zmbc_slots.release()
         log.warning("Upload rejected: too large key=%s size=%d > %d",
                     key, size, MAX_UPLOAD_BYTES)
@@ -1175,22 +1213,25 @@ async def upload_file(
     log.info("Relay upload: key=%s filename=%r content-type=%s size=%.1f KB",
              key, (file.filename or "?")[:200], content_type, size / 1024)
 
-    if is_zmbc and size == 0:
+    if is_video and size == 0:
         _unlink_quietly(tmp_path)
         _zmbc_slots.release()
         raise HTTPException(status_code=422, detail="empty upload")
     thumb_key: str | None = None
     try:
         # ── Server-side validation before the object hits S3 ──
-        # Only `.zmbc` payloads are validated; sidecars (.meta.json,
-        # thumbnails) pass through as before. The temp file spooled above is
-        # reused by validation AND thumbgrid, so the payload is only written to
-        # disk once.
-        if VALIDATE_UPLOADS and is_zmbc:
-            ok, detail = await asyncio.to_thread(validate_zmbc, tmp_path)
+        # Only video payloads are validated (`.zmbc` by `validate`, an AV1
+        # `.mkv` by `container`); sidecars (.meta.json, thumbnails) pass
+        # through as before. The temp file spooled above is reused by
+        # validation AND thumbgrid, so the payload is only written to disk
+        # once.
+        if VALIDATE_UPLOADS and is_video:
+            validator = validate_zmbc if is_zmbc else validate_container
+            extension = ".zmbc" if is_zmbc else ".mkv"
+            ok, detail = await asyncio.to_thread(validator, tmp_path)
             if not ok:
                 log.warning("Upload rejected by validator: key=%s reason=%s", key, detail)
-                raise HTTPException(status_code=422, detail=f"invalid .zmbc: {detail}")
+                raise HTTPException(status_code=422, detail=f"invalid {extension}: {detail}")
             log.info("Upload validated: key=%s — %s", key,
                      detail.splitlines()[0] if detail else "OK")
 
@@ -1201,7 +1242,7 @@ async def upload_file(
         # switches to multipart on its own for large objects. `put_object` would
         # have to hold the whole body in memory and is capped at 5 GB per object.
         try:
-            if is_zmbc:
+            if is_video:
                 await asyncio.to_thread(
                     client.upload_file,
                     tmp_path,
@@ -1309,13 +1350,17 @@ async def upload_file(
         # failure must never fail the upload (logged above/below). Grid
         # key follows the CLI naming: `<stem>-thumbgrid.avif` (fixed
         # 8-col geometry, no layout.json).
-        if GENERATE_THUMBGRID and VALIDATE_UPLOADS and is_zmbc:
-            # tmp_path is guaranteed set here: every `.zmbc` upload is
-            # spooled to it, independently of this block's gate.
+        #
+        # Both formats: a browser-produced `.mkv` normally stages its in-pass
+        # grid, but a direct upload has none. The grid is the signal that
+        # catalog-sync lists the rendition, so render it when it is missing.
+        if is_video and GENERATE_THUMBGRID and VALIDATE_UPLOADS:
+            # Only video payloads are spooled; a sidecar (grid/poster/meta) has
+            # no temp file and must not reach the server-side grid renderer.
             assert tmp_path is not None
             avif_bytes = await asyncio.to_thread(generate_thumbgrid, tmp_path)
             if avif_bytes is not None:
-                stem = key[: -len(".zmbc")]
+                stem = key.rsplit(".", 1)[0]
                 thumb_key = f"{stem}-thumbgrid.avif"
                 try:
                     await asyncio.to_thread(
@@ -1332,6 +1377,8 @@ async def upload_file(
                               thumb_key, exc)
 
         # ── Update manifest.json so the web player sees the new video ──
+        # `.zmbc` only: an AV1 `.mkv` has no ZMBC header to read the counts
+        # from; catalog-sync adds it to the manifest on its next poll.
         if UPLOAD_MANIFEST and is_zmbc:
             # Read just the header off the spooled file. `body` is empty for a
             # `.zmbc` now that the payload is streamed to disk instead of held
@@ -1347,13 +1394,13 @@ async def upload_file(
                 )
     finally:
         _unlink_quietly(tmp_path)
-        if is_zmbc:
+        if is_video:
             _zmbc_slots.release()
 
     log.info("S3 upload complete: key=%s size=%.1f KB", key, size / 1024)
     result: dict = {"status": "ok", "key": key, "size": size}
-    if is_zmbc:
-        # Lets the uploader replace this video's thumbgrid (client render).
+    if is_video:
+        # Lets the uploader stage/replace this video's grid and poster.
         result["grant"] = _make_grant(key)
     return result
 

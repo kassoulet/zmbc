@@ -44,9 +44,9 @@ export function list(listType: Uint8Array, content: Uint8Array): Uint8Array {
 
 // ── Common AVI header structures ─────────────────────────────────────
 
-/** Build the AVI header section (avih + strh + strf) for a 4×1 ZMBV video
- *  at 60 fps. Returns the raw bytes of the full `hdrl` LIST. */
-export function buildAviHdrl(): Uint8Array {
+/** Build the AVI header section (avih + strh + strf) for a ZMBV video at
+ *  60 fps, 4×1 by default. Returns the raw bytes of the full `hdrl` LIST. */
+export function buildAviHdrl(width = 4, height = 1): Uint8Array {
   const avih = new Uint8Array(56);
   new DataView(avih.buffer).setUint32(0, 25_000, true); // microsec_per_frame
 
@@ -58,8 +58,8 @@ export function buildAviHdrl(): Uint8Array {
 
   const strf = new Uint8Array(40);
   new DataView(strf.buffer).setUint32(0, 40, true);    // biSize
-  new DataView(strf.buffer).setInt32(4, 4, true);       // biWidth = 4
-  new DataView(strf.buffer).setInt32(8, 1, true);       // biHeight = 1
+  new DataView(strf.buffer).setInt32(4, width, true);   // biWidth
+  new DataView(strf.buffer).setInt32(8, height, true);  // biHeight
   new DataView(strf.buffer).setUint16(14, 8, true);     // biBitCount = 8
   strf.set([0x5a, 0x4d, 0x42, 0x56], 16);              // biCompression = "ZMBV"
 
@@ -134,6 +134,59 @@ export function buildAviHdrlBitcount32(): Uint8Array {
   return list(TYPE_HDRL, new Uint8Array([...chunk(TAG_AVIH, avih), ...strlList]));
 }
 
+/** An integer-scaled pal8 capture: `width × height` frames that are a
+ *  `scale`× nearest-neighbour upscale of a `width/scale × height/scale`
+ *  framebuffer.
+ *
+ *  The base varies per pixel (a seven-shade diagonal weave), so every
+ *  `scale`-sized block is uniform while any larger block is not: the content
+ *  detector reads exactly `scale`, which is what a capture of a 2×/3×/4×-zoomed
+ *  DOS screen looks like. The weave is deliberately not a column stripe — the
+ *  solid-frame check samples with a stride that can alias against a striped
+ *  pattern. Frames are uncompressed ZMBV keyframes, each its own GOP.
+ */
+export function buildScaledAvi(
+  width: number,
+  height: number,
+  scale: number,
+  frames = 2,
+): Uint8Array {
+  const palette = new Uint8Array(768);
+  for (let i = 0; i < 7; i++) {
+    palette[i * 3] = i * 36;      // seven distinguishable greys
+    palette[i * 3 + 1] = i * 36;
+    palette[i * 3 + 2] = i * 36;
+  }
+
+  const pixels = new Uint8Array(width * height);
+  for (let y = 0; y < height; y++) {
+    for (let x = 0; x < width; x++) {
+      const bx = Math.floor(x / scale);
+      const by = Math.floor(y / scale);
+      pixels[y * width + x] = (bx + 3 * by) % 7;
+    }
+  }
+
+  // keyframe, v0.1, uncompressed, fmt 4 (8 bpp), 8×8 blocks.
+  const header = new Uint8Array([0x01, 0, 1, 0, 4, 8, 8]);
+  const payload = new Uint8Array(header.length + palette.length + pixels.length);
+  payload.set(header, 0);
+  payload.set(palette, header.length);
+  payload.set(pixels, header.length + palette.length);
+
+  const frameChunk = chunk(TAG_00DC, payload);
+  const moviContent = new Uint8Array(frameChunk.length * frames);
+  for (let i = 0; i < frames; i++) moviContent.set(frameChunk, i * frameChunk.length);
+
+  const hdrl = buildAviHdrl(width, height);
+  const movi = list(TYPE_MOVI, moviContent);
+  const form = new Uint8Array(4 + hdrl.length + movi.length);
+  form.set(TAG_AVI, 0);
+  form.set(hdrl, 4);
+  form.set(movi, 4 + hdrl.length);
+  return chunk(TAG_RIFF, form);
+}
+
 // ── Complete AVI fixture builders ────────────────────────────────────
 
 /** Build a minimal valid AVI with a single uncompressed ZMBV keyframe
@@ -161,6 +214,72 @@ export function buildMultiFrameAvi(count: number): Uint8Array {
   const moviContent = new Uint8Array(frameChunk.length * count);
   for (let i = 0; i < count; i++) {
     moviContent.set(frameChunk, i * frameChunk.length);
+  }
+
+  const movi = list(TYPE_MOVI, moviContent);
+  const form = new Uint8Array(4 + hdrl.length + movi.length);
+  form.set(TAG_AVI, 0);
+  form.set(hdrl, 4);
+  form.set(movi, 4 + hdrl.length);
+
+  return chunk(TAG_RIFF, form);
+}
+
+/** `buildMultiFrameAvi(count)` plus a PCM audio stream: every video chunk is
+ *  followed by a short `01wb` chunk of 44.1 kHz stereo silence.
+ *
+ * The silent fixtures drive the no-audio encode path, which has no separate
+ * audio pass — testing the upload portal's per-pass progress needs a capture
+ * whose audio is actually encoded (`AudioEncoder` for the Opus path).
+ */
+export function buildMultiFrameAviWithAudio(count: number, samplesPerChunk = 441): Uint8Array {
+  const vStrh = new Uint8Array(56);
+  vStrh.set([0x76, 0x69, 0x64, 0x73], 0);
+  vStrh.set([0x5a, 0x4d, 0x42, 0x56], 4);
+  new DataView(vStrh.buffer).setUint32(20, 1, true);
+  new DataView(vStrh.buffer).setUint32(24, 60, true);
+
+  const vStrf = new Uint8Array(40);
+  new DataView(vStrf.buffer).setUint32(0, 40, true);
+  new DataView(vStrf.buffer).setInt32(4, 4, true);
+  new DataView(vStrf.buffer).setInt32(8, 1, true);
+  new DataView(vStrf.buffer).setUint16(14, 8, true);
+  vStrf.set([0x5a, 0x4d, 0x42, 0x56], 16);
+
+  const aStrh = new Uint8Array(56);
+  aStrh.set([0x61, 0x75, 0x64, 0x73], 0);
+  aStrh.set([0x01, 0x00, 0x00, 0x00], 4);
+  new DataView(aStrh.buffer).setUint32(20, 1, true);
+  new DataView(aStrh.buffer).setUint32(24, 44100, true);
+
+  const aStrf = new Uint8Array(18);
+  new DataView(aStrf.buffer).setUint16(0, 1, true);
+  new DataView(aStrf.buffer).setUint16(2, 2, true);
+  new DataView(aStrf.buffer).setUint32(4, 44100, true);
+  new DataView(aStrf.buffer).setUint32(8, 176400, true);
+  new DataView(aStrf.buffer).setUint16(12, 4, true);
+  new DataView(aStrf.buffer).setUint16(14, 16, true);
+
+  const avih = new Uint8Array(56);
+  new DataView(avih.buffer).setUint32(0, 25_000, true);
+
+  const vStrl = list(TYPE_STRL, new Uint8Array([
+    ...chunk(TAG_STRH, vStrh), ...chunk(TAG_STRF, vStrf),
+  ]));
+  const aStrl = list(TYPE_STRL, new Uint8Array([
+    ...chunk(TAG_STRH, aStrh), ...chunk(TAG_STRF, aStrf),
+  ]));
+  const hdrl = list(TYPE_HDRL, new Uint8Array([
+    ...chunk(TAG_AVIH, avih), ...vStrl, ...aStrl,
+  ]));
+
+  const frameChunk = chunk(TAG_00DC, buildZmbvKeyframe());
+  const audioChunk = chunk(TAG_01WB, new Uint8Array(samplesPerChunk * 4));
+  const perFrame = frameChunk.length + audioChunk.length;
+  const moviContent = new Uint8Array(perFrame * count);
+  for (let i = 0; i < count; i++) {
+    moviContent.set(frameChunk, i * perFrame);
+    moviContent.set(audioChunk, i * perFrame + frameChunk.length);
   }
 
   const movi = list(TYPE_MOVI, moviContent);

@@ -16,9 +16,19 @@ object store via `put_object` with SigV4.
 > they require `Authorization: Bearer <token>` where the token is
 > `PRESIGN_API_TOKEN`. Fail-closed: when `PRESIGN_API_TOKEN` is unset the
 > write routes return `503 PRESIGN_API_TOKEN is not configured` — the relay
-> never silently accepts unauthenticated writes. The upload portal sends
-> this token from its `ZMBC_S3_UPLOAD_TOKEN` config (`window.ZMBC_S3_UPLOAD_TOKEN`
-> or the build-time env var — see `frontend/zmbc-web-platform/src/media-base.ts`).
+> never silently accepts unauthenticated writes.
+>
+> The upload portal sends it as `Authorization: Bearer <window.ZMBC_S3_UPLOAD_TOKEN>`,
+> and **only to the relay's own origin** (`src/upload.ts` → `relayAuthHeaders`),
+> so a deployment whose relay hands out a real presigned S3 POST leaves that
+> request's signature untouched. The value is **runtime-only**: there is no
+> build-time counterpart, because a token baked into a published bundle is a
+> public secret (see `s3UploadToken` in `frontend/zmbc-web-platform/src/media-base.ts`).
+> The local dev stack injects it from the dev server's environment
+> (`up.sh` exports `ZMBC_S3_UPLOAD_TOKEN=$PRESIGN_API_TOKEN`, Vite's
+> `devWindowInjection` puts it on `window`); a self-hosted studio deployment
+> adds the same line to its own `zmbc-config.js`. Without it every upload is
+> `401 missing bearer token`.
 
 ## Environment variables
 
@@ -33,13 +43,13 @@ object store via `put_object` with SigV4.
 | `PORT`                 | `8001`                  | HTTP listen port                                       |
 | `PRESIGN_API_TOKEN`    | — (required)            | Bearer token required on both POST routes; unset = write routes 503 |
 | `CORS_ALLOW_ORIGINS`   | `http://localhost:5173` | Comma-separated origins allowed to call the relay       |
-| `MAX_UPLOAD_BYTES`     | `8589934592` (8 GiB)    | Max `.zmbc` payload; checked from `Content-Length` before the body is read (411 / 413) |
+| `MAX_UPLOAD_BYTES`     | `8589934592` (8 GiB)    | Max video payload (`.zmbc` / `.mkv`); checked from `Content-Length` before the body is read (411 / 413) |
 | `RELAY_PUBLIC_URL`     | derived from `Host`     | Public URL of `POST /upload` returned by `POST /` — set it in production |
-| `MAX_CONCURRENT_ZMBC`  | `2`                     | `.zmbc` uploads validated / thumbnailed at once        |
+| `MAX_CONCURRENT_ZMBC`  | `2`                     | Video uploads validated / thumbnailed at once          |
 | `MANIFEST_KEY`         | `{OBJECT_KEY_PREFIX}manifest.json` | S3 key of the global catalog manifest (see below) |
 | `UPLOAD_MANIFEST`      | `1`                     | `0` disables the post-upload manifest update           |
 | `ZMBC_INSPECT_BIN`     | `zmbc-inspect`          | Path to the `zmbc-inspect` binary used for validation  |
-| `VALIDATE_UPLOADS`     | `1`                     | `0` disables server-side `.zmbc` validation (dev escape hatch) |
+| `VALIDATE_UPLOADS`     | `1`                     | `0` disables server-side validation (dev escape hatch): `.zmbc` → `zmbc-inspect validate`, `.mkv` → `zmbc-inspect container` |
 | `ZMBC_ENCODER_BIN`     | `zmbc-encoder`          | Path to the `zmbc-encoder` binary used to stamp META chunks (`tags set`) |
 | `STAMP_META`           | `1`                     | `0` disables stamping `.meta.json` metadata into the sibling `.zmbc` |
 | `STAMP_TIMEOUT_S`      | `60`                    | Per-file META-stamp timeout (seconds)                 |
@@ -48,27 +58,52 @@ object store via `put_object` with SigV4.
 
 ## Object policy
 
-The upload token ships in the public frontend bundle (the upload page is
-anonymous), so the relay itself limits what a token holder can write:
+Whoever holds the upload token can write, and the token is handed to an
+anonymous upload page — so the relay itself limits what a token holder can
+write (a *published* bundle carries no token at all; deployments that use
+the relay inject it at serve time, per the Auth note above):
 
 | Object | Content-Type (set by the relay) | Size cap | Overwrite |
 |---|---|---|---|
 | `<name>.zmbc` | `application/octet-stream` | `MAX_UPLOAD_BYTES` | never — an existing key is `409` |
-| `<name>-thumbgrid.avif` | `image/avif` | 32 MiB | only with the `grant` returned by `<name>.zmbc`'s upload (`403` otherwise) |
+| `<name>.mkv` | `video/x-matroska` | `MAX_UPLOAD_BYTES` | never — an existing key is `409` |
+| `<name>-thumbgrid.avif` | `image/avif` | 32 MiB | only with the `grant` returned by the `<name>.zmbc` / `<name>.mkv` upload (`403` otherwise) |
+| `<name>.thumb.avif` | `image/avif` | 32 MiB | only with the same `grant` (browse-card poster) |
 | `<name>.meta.json` | `application/json` | 256 KiB, must be a JSON object | allowed (studio edits) |
 
 - Any other name — `manifest.json`, `.html`, … — is `400`. File names are
   `[A-Za-z0-9._-]`, starting with a letter or digit, ≤ 160 characters.
 - The client's `Content-Type` / `Cache-Control` form fields are ignored.
-- A successful `.zmbc` upload returns `{"grant": "<expiry>.<hmac>"}`
-  (HMAC-SHA256 keyed on `PRESIGN_API_TOKEN`, valid 1 h); the upload page
-  sends it as the `grant` form field with the client-rendered thumbgrid.
+- A successful `.zmbc` or `.mkv` upload returns
+  `{"grant": "<expiry>.<hmac>"}` (HMAC-SHA256 keyed on `PRESIGN_API_TOKEN`,
+  valid 1 h); the upload page sends it as the `grant` form field with the
+  client-rendered thumbgrid/poster.
 - Sidecar values merged into the manifest are type-checked (strings ≤ 2000
   chars, lists ≤ 64 strings, numeric `pouet_id` / `ranked` / `popularity`,
   `visibility` ∈ public / unlisted / private).
 
-Residual risk, pending per-user auth: anyone with the public token can
-upload new videos and edit any video's `.meta.json`.
+### AV1 renditions (`.mkv`)
+
+An `.mkv` is a Matroska file carrying **AV1 video + Opus audio** — the
+rendition for a capture whose lossless `.zmbc` runs past the upload budget.
+Before it is relayed, `zmbc-inspect container` checks it (EBML magic +
+`DocType`, the Segment size rule, `Info` duration, `Tracks`: AV1 video with
+real geometry, an Opus audio track) and a rejection is `422` with the
+validator's own reason; the bytes never reach the bucket. The check reads a
+few hundred bytes off the front, so a multi-gigabyte rendition is not read
+into memory and no `ffprobe`/ffmpeg is needed in the relay image.
+
+The upload gets the same sidecar `grant` as a `.zmbc`, so a browser-produced
+rendition can stage its in-pass `<name>-thumbgrid.avif` and
+`<name>.thumb.avif`. When no grid is staged the relay renders one
+(`zmbc-inspect thumbgrid`, which handles both containers); `catalog-sync`
+then lists the `.mkv` as `av1_mkv` and the watch page plays it. A `.mkv`
+therefore enters the catalogue the same way a `.zmbc` does.
+
+Residual risk, pending per-user auth: anyone who obtains the token can
+upload new videos and edit any video's `.meta.json`. On the Cloudflare
+deployment the upload path is the Worker's presign + upload-complete API
+(session-authenticated), so no token exists in the browser at all.
 
 ## Catalog manifest location
 

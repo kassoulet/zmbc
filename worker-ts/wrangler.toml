@@ -56,6 +56,10 @@ namespace_id = "1004"
 limit = 3
 period = 60
 
+# No admin binding: the exemption is the `users.admin` flag `authenticate()`
+# reads on each upload request (utils.ts `checkUploadRateLimit`), so it needs
+# no extra rate-limit namespace and cannot drift from the role it encodes.
+
 # R2: read the uploaded .zmbc + write sheets and layout descriptors
 [[r2_buckets]]
 binding = "ZMBC_BUCKET"

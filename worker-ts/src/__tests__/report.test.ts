@@ -23,6 +23,13 @@ describe('registeredKeys', () => {
     }
     expect(keys.has(`${P}u/ua1/zzzzzz-stray.zmbc`)).toBe(false);
   });
+
+  it('uses the same stem for an AV1 .mkv sidecar', () => {
+    const mkv = `${P}u/ua1/abc123-demo.mkv`;
+    const keys = registeredKeys([mkv], [], [], P);
+    expect(keys.has(`${P}u/ua1/abc123-demo-thumbgrid.avif`)).toBe(true);
+    expect(keys.has(`${P}u/ua1/abc123-demo.thumb.avif`)).toBe(true);
+  });
 });
 
 /** A report world: these bucket objects, one catalogued video, no changes
@@ -68,17 +75,41 @@ describe('digest watermark', () => {
 });
 
 describe('pruneD1', () => {
-  it('drops ended rate-limit windows and long-dead grants', async () => {
-    const d1 = new FakeD1({ routes: [{ match: /^DELETE FROM (rate_limits|pending_uploads)/, rows: [] }] });
+  it('drops ended rate-limit windows, long-dead grants and stale audit rows', async () => {
+    const d1 = new FakeD1({ routes: [{ match: /^DELETE FROM (rate_limits|pending_uploads|audit_log)/, rows: [] }] });
     await pruneD1(makeEnv({ d1 }), 1_000_000);
     expect(d1.batches[0].map((s) => [s.sql, s.params[0]])).toEqual([
       ['DELETE FROM rate_limits WHERE window_start < ?1', 1_000_000 - 2 * 86400],
       ['DELETE FROM pending_uploads WHERE expires_at < ?1', 1_000_000 - 7 * 86400],
+      // Half a year of trail, then it goes.
+      ['DELETE FROM audit_log WHERE created_at < ?1', 1_000_000 - 180 * 86400],
     ]);
   });
 });
 
 describe('buildReport', () => {
+  it('does not report trashed objects as orphans', async () => {
+    const { env } = reportEnv([
+      { key: VIDEO, size: 10 },
+      { key: `${P}trash/u/ua1/abc123-demo.zmbc`, size: 10 },
+    ]);
+    const r = await buildReport(env, 5000);
+    expect(r.orphan_count).toBe(0);
+  });
+
+  it('counts retained source captures as registered, not orphans', async () => {
+    const { env } = reportEnv([
+      { key: VIDEO, size: 10 },
+      // One capture kept for the video, and one part of a joined upload.
+      { key: `${P}u/ua1/abc123-demo-source.avi`, size: 40 },
+      { key: `${P}u/ua1/abc123-demo-source-2.avi`, size: 30 },
+      // Same suffix, no video of that stem: that one is an orphan.
+      { key: `${P}u/ua1/zzzzzz-other-source.avi`, size: 20 },
+    ]);
+    const r = await buildReport(env, 5000);
+    expect(r.orphans).toEqual([{ key: `${P}u/ua1/zzzzzz-other-source.avi`, size: 20 }]);
+  });
+
   it('finds orphans across pages, missing objects and what changed since the last run', async () => {
     const pages = [
       { objects: [{ key: VIDEO, size: 10 }, { key: `${P}u/ua1/dead00-lost.zmbc`, size: 7 }], truncated: true, cursor: 'c1' },

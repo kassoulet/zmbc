@@ -8,7 +8,7 @@ description = "WASM encoder: AVI (ZMBV) → .zmbc conversion in the browser"
 rust-version = "1.97.0"
 
 [lib]
-crate-type = ["cdylib"]
+crate-type = ["cdylib", "rlib"]
 
 [dependencies]
 zmbv-decoder = { path = "../zmbv-decoder" }
@@ -22,6 +22,8 @@ zstd = { version = "0.13", features = ["wasm"] }
 js-sys = "0.3"
 serde_json = "1"
 ravif = { version = "0.13", default-features = false }
+rav1e = { version = "0.8.1", default-features = false, features = ["wasm"] }
+console_error_panic_hook = "0.1"
 rgb = "0.8"
 
 [package.metadata.docs.rs]
@@ -33,3 +35,9 @@ default-target = "wasm32-unknown-unknown"
 [profile.release]
 lto = true
 codegen-units = 1
+
+# Build target for WASM with threads support (enables pthreads via
+# wasm-bindgen-rayon for a pool of Web Workers acting as a thread pool).
+# Use: `cargo build --target wasm32-wasip1-threads ...`
+# NOTE: Ensure the JS worker code also supports spawning a thread pool
+# over these workers (per GOP or per-file).

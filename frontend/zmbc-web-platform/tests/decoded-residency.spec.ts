@@ -72,7 +72,7 @@ test.describe("decoded residency (window bound)", () => {
     });
 
     await serveZmbcWithRangeSupport(page, ZMBC_BODY);
-    await page.goto("/#/watch?url=/media/astral_blur_004.zmbc");
+    await page.goto("/watch?url=/media/astral_blur_004.zmbc");
 
     await page.waitForLoadState("networkidle");
     // The status bar is gone (replaced by an on-error popup); the watch

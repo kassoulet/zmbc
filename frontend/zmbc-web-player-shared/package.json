@@ -7,6 +7,11 @@
     "./audio": "./src/audio.ts",
     "./audio-sync": "./src/audio-sync.ts",
     "./opus-webcodecs": "./src/opus-webcodecs.ts",
+    "./mkv-demux": "./src/mkv-demux.ts",
+    "./av1-codec": "./src/av1-codec.ts",
+    "./mkv-writer": "./src/mkv-writer.ts",
+    "./av1-mkv-player": "./src/av1-mkv-player.ts",
+    "./av1-wasm-video": "./src/av1-wasm-video.ts",
     "./decoder": "./src/decoder.ts",
     "./details-overlay": "./src/details-overlay.ts",
     "./format-helpers": "./src/format-helpers.ts",
@@ -37,6 +42,7 @@
     "vitest": "^4.1.10"
   },
   "scripts": {
+    "build:dav1d": "bash wasm-dav1d/build-dav1d-wasm.sh",
     "test": "vitest run"
   }
 }

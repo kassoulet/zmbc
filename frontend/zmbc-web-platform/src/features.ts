@@ -20,7 +20,6 @@
  *                          renders a notice, the Studio nav link, the
  *                          card ✏️ edit button and the watch-header Edit
  *                          link are all hidden.
- *
  *   ZMBC_LANDING          — opt-IN landing mode: the default `#/` route
  *                          renders the ZMBC presentation page (hero +
  *                          embedded web player + in-browser encoder)

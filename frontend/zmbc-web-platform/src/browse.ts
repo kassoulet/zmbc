@@ -1,7 +1,7 @@
 /**
  * Browse view — landing page that lists available captures as cards.
  *
- * Draws from `manifest.json` entries served by the CMS.
+ * Draws from the catalog API entries (the Worker database).
  *
  * Features: text search, category filters (platform, type, group, uploader,
  * party, year), active filter chips, result count.
@@ -295,9 +295,11 @@ function idle(fn: () => void): void {
 /** The view's prefetcher (set by renderBrowse, stopped by its cleanup). */
 let _prefetcher: SheetPrefetcher | null = null;
 
-/** Browse-card poster URL: `<stem>.thumb.avif` beside the `.zmbc`. */
+/** Browse-card poster URL: `<stem>.thumb.avif` beside the `.zmbc` or `.mkv`. */
 function posterUrl(entry: ManifestEntry): string | null {
-  return /\.zmbc$/i.test(entry.url) ? entry.url.replace(/\.zmbc$/i, ".thumb.avif") : null;
+  return /\.(?:zmbc|mkv)$/i.test(entry.url)
+    ? entry.url.replace(/\.(?:zmbc|mkv)$/i, ".thumb.avif")
+    : null;
 }
 
 /** CSS `background-size` (percent) so each cell fills the element exactly. */

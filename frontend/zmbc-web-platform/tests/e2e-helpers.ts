@@ -108,3 +108,60 @@ export async function seekToFrame(
     timeout: 15_000,
   });
 }
+
+// ── Catalog / mock-auth helpers (route-intercepted specs) ───────────────
+
+/** Mock identity the dev-only mock auth reads from sessionStorage. */
+export const MOCK_USER = {
+  id: "user_editor_1",
+  name: "Editor User",
+  username: "editor",
+  email: "editor@zmbc.test",
+  avatar: "✏️",
+};
+
+/** A Worker catalog row (bucket-relative `object_key`/`thumbnail`). */
+export function catalogEntry(over: Record<string, unknown> = {}): Record<string, unknown> {
+  return {
+    id: "vid1",
+    object_key: "lowres-stream/u/x/demo.zmbc",
+    status: "ready",
+    size: 1000,
+    moderated: false,
+    catalog_version: 1,
+    title: "Demo",
+    featured: false,
+    visibility: "public",
+    ...over,
+  };
+}
+
+/** Serve `entries` for `GET /api/catalog` (the `?all=1` browse load and the
+ *  `?key=`/`?id=` single lookups). Not the per-key PATCH path. */
+export async function mockCatalog(
+  page: import("@playwright/test").Page,
+  entries: Record<string, unknown>[],
+): Promise<void> {
+  await page.route(
+    (u) => u.pathname === "/api/catalog",
+    (route) =>
+      route.fulfill({
+        status: 200,
+        contentType: "application/json",
+        body: JSON.stringify({
+          entries,
+          total: entries.length,
+          limit: 200,
+          offset: 0,
+          catalog_version: 1,
+        }),
+      }),
+  );
+}
+
+/** Make the SPA talk to a same-origin Worker API (set before every load). */
+export async function useSameOriginApi(page: import("@playwright/test").Page): Promise<void> {
+  await page.addInitScript(() => {
+    (window as any).ZMBC_API_BASE_URL = location.origin;
+  });
+}

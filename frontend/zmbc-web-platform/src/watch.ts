@@ -6,6 +6,7 @@
  * "Stats for nerds" overlay has been absorbed into details.
  */
 
+import { attachChromeIdle } from "./chrome-idle";
 import { Decoder, HeaderInfo } from "zmbc-web-player-shared/decoder";
 import { resolveFetchPolicy } from "zmbc-web-player-shared/fetch-policy";
 import { Renderer } from "zmbc-web-player-shared/renderer";
@@ -15,7 +16,9 @@ import { installFetchTraceHook, traceFetch } from "zmbc-web-player-shared/fetch-
 import { installGopTraceHook, gopTraceStats } from "zmbc-web-player-shared/gop-trace";
 import {
   installPaceTraceHook,
+  isDisplayLimitedSkip,
   tracePace,
+  tracePaceVsync,
   tracePaceReset,
   tracePaceSummary,
   paceTraceStats,
@@ -27,7 +30,7 @@ import { escapeHtml } from "zmbc-web-player-shared/dom";
 import { PerfConsole, perfConsoleEnabled, type PerfSnapshot } from "zmbc-web-player-shared/perf-console";
 import { pixelFormatLabel, audioLabel, compressionLabel } from "zmbc-web-player-shared/format-helpers";
 import { navigate } from "./router";
-import { loadManifest } from "./manifest";
+import { loadEntryById, loadManifest } from "./manifest";
 import { getGridCell, loadServerThumbgrid, type ThumbnailGrid } from "zmbc-web-player-shared/thumbnail-grid";
 import { markWatched } from "zmbc-web-player-shared/user-preferences";
 import { TIMEOUT_META_SIDECAR } from "zmbc-web-player-shared/timeouts";
@@ -88,8 +91,42 @@ function formatTimeParam(seconds: number): string {
   return `${m}:${String(s).padStart(2, "0")}`;
 }
 
+/** True for an AV1 Matroska rendition: the `.zmbc` watch UI cannot open one,
+ *  the AV1 view can. Catalogued renditions keep their `.mkv` key. */
+const MKV_URL = /\.mkv(?:[?#]|$)/i;
+
+/** The catalog's container for a video (`catalog.media_type`, migration 0009). */
+type MediaType = "zmbc" | "av1_mkv" | null | undefined;
+
+/**
+ * Which player a video needs.
+ *
+ * `media_type` decides, and the URL suffix only breaks the tie when there is
+ * no type to read. That order is the whole point: a video's rendition can be
+ * replaced with a different container under the same id (a `.zmbc`
+ * recompressed to an AV1 `.mkv`), so the extension describes today's bytes but
+ * is not the contract. A direct media URL — no catalog row — still has only
+ * its suffix to go on, and a row that predates `media_type` answers null.
+ */
+function isAv1Rendition(url: string, mediaType: MediaType): boolean {
+  if (mediaType === "av1_mkv") return true;
+  if (mediaType === "zmbc") return false;
+  return MKV_URL.test(url);
+}
+
+/** Mount the AV1 view in place of the `.zmbc` watch UI. */
+async function renderAv1InWatch(
+  container: HTMLElement,
+  url: string,
+  isCurrent: () => boolean,
+): Promise<void> {
+  const { renderAv1Player } = await import("./av1-player");
+  if (!isCurrent()) return;
+  renderAv1Player(container, url);
+}
+
 /** Resolve a short ID via the Worker API and render the watch page. */
-async function resolveShortIdAndRender(container: HTMLElement, shortId: string, query?: URLSearchParams | null): Promise<void> {
+async function resolveShortIdAndRender(container: HTMLElement, shortId: string, query?: URLSearchParams | null, isCurrent: () => boolean = () => true): Promise<void> {
   try {
     const api = apiBase();
     if (!api) throw new Error('Worker API not configured (ZMBC_API_BASE_URL)');
@@ -107,6 +144,14 @@ async function resolveShortIdAndRender(container: HTMLElement, shortId: string, 
     const normalizedUrl = data.url.replace(/([^:])\/+/g, "$1/").replace(/\/$/, "");
     if (!/^https?:\/\//i.test(normalizedUrl) && !/^\/?lowres-stream\//.test(normalizedUrl)) {
       throw new Error(`Resolve returned an unexpected URL shape: ${data.url}`);
+    }
+
+    // An AV1 rendition is not a `.zmbc`; mount the view that can play it.
+    // The resolve answer carries the container, so the decision does not
+    // depend on what the URL happens to end with.
+    if (isAv1Rendition(normalizedUrl, data.media_type)) {
+      await renderAv1InWatch(container, normalizedUrl, isCurrent);
+      return;
     }
 
     // Now render with the resolved URL, preserving the t= param if present
@@ -172,6 +217,7 @@ async function resolveShortIdAndRender(container: HTMLElement, shortId: string, 
           <div id="crt-panel" class="crt-panel" hidden></div>` : ""}
           <button id="fullscreen" class="control-btn" title="Toggle Fullscreen (F)" aria-label="Toggle Fullscreen">⛶</button>
         </div>
+        <div class="watch-notes" id="watch-notes" hidden></div>
         <div class="watch-thumb-grid" id="watch-thumb-grid" style="display:none"
              title="Click a GOP cell to seek"></div>
         <div id="details-overlay" class="details-overlay" style="display:none"></div>
@@ -212,12 +258,55 @@ async function resolveShortIdAndRender(container: HTMLElement, shortId: string, 
   }
 }
 
+/**
+ * Open a video by its stable id (`#/watch?id=`).
+ *
+ * This is the link that survives a rendition replacement — the video keeps its
+ * id while its object key (and container) can change — so the id is resolved
+ * to whatever the catalog lists now, and the player is chosen from that row's
+ * `media_type` rather than from the URL.
+ */
+async function resolveIdAndRender(
+  container: HTMLElement,
+  id: string,
+  query?: URLSearchParams | null,
+  isCurrent: () => boolean = () => true,
+): Promise<void> {
+  try {
+    const entry = await loadEntryById(id);
+    if (!isCurrent()) return;
+    if (!entry) {
+      container.innerHTML = `<div class="watch"><div class="studio-status error">Video not found: ${escapeHtml(id)}</div></div>`;
+      return;
+    }
+    if (isAv1Rendition(entry.url, entry.mediaType as MediaType)) {
+      await renderAv1InWatch(container, entry.url, isCurrent);
+      return;
+    }
+    // Re-enter the `.zmbc` render with the resolved URL (the id is dropped so
+    // this branch cannot run twice, `t=` is kept).
+    renderWatch(container, entry.url, query ?? undefined, isCurrent);
+  } catch (e: any) {
+    container.innerHTML = `<div class="watch"><div class="studio-status error">Failed to resolve video: ${escapeHtml(e.message)}</div></div>`;
+  }
+}
+
 /** A single metadata chip for the watch header's metadata line. When the
  *  field maps to a browse filter, `href` links the tag to the filtered
  *  browse view (e.g. a group name → `#/browse?group=Fairlight`) so a click
  *  on the group opens every other production from that group. Only the
  *  competition-result parts (rank, disqualified / n/a / not shown) carry
  *  no href. */
+/** The Signal accent as an `rgba()` string for canvas drawing, which cannot
+ *  resolve CSS variables. */
+function accentRgba(alpha: number): string {
+  const hex = getComputedStyle(document.documentElement).getPropertyValue("--signal-accent").trim();
+  const m = /^#([0-9a-f]{6})$/i.exec(hex);
+  if (!m) return `rgba(95, 139, 255, ${alpha})`;
+  const v = parseInt(m[1], 16);
+  return `rgba(${(v >> 16) & 255}, ${(v >> 8) & 255}, ${v & 255}, ${alpha})`;
+}
+
 export interface SubtitleTag {
   text: string;
   /** Browse URL carrying this tag's filter (#/browse?key=value). */
@@ -350,12 +439,27 @@ function toggleWatchFullscreen(): void {
   }
 }
 
-export function renderWatch(container: HTMLElement, url: string, query?: URLSearchParams): void {
+export function renderWatch(container: HTMLElement, url: string, query?: URLSearchParams, isCurrent: () => boolean = () => true): void {
   // Handle short ID (v=XXXX) — resolve to full URL first
   const shortId = query?.get("v");
   if (shortId) {
     // Resolve short ID asynchronously, then render
-    resolveShortIdAndRender(container, shortId, query);
+    resolveShortIdAndRender(container, shortId, query, isCurrent);
+    return;
+  }
+
+  // A stable video id: resolve the video's current rendition first, because
+  // its container may have changed since the link was written.
+  const stableId = query?.get("id");
+  if (!url && stableId) {
+    void resolveIdAndRender(container, stableId, query, isCurrent);
+    return;
+  }
+
+  // A direct `.mkv` URL is an AV1 rendition, not a `.zmbc`. This is the one
+  // case with no catalog row to read a `media_type` from.
+  if (isAv1Rendition(url, null)) {
+    void renderAv1InWatch(container, url, isCurrent);
     return;
   }
 
@@ -433,6 +537,7 @@ export function renderWatch(container: HTMLElement, url: string, query?: URLSear
         <div id="crt-panel" class="crt-panel" hidden></div>` : ""}
         <button id="fullscreen" class="control-btn" title="Toggle Fullscreen (F)" aria-label="Toggle Fullscreen">⛶</button>
       </div>
+      <div class="watch-notes" id="watch-notes" hidden></div>
       <div id="details-overlay" class="details-overlay" style="display:none"></div>
     </div>
   `;
@@ -473,6 +578,8 @@ class WatchApp {
   private playing = false;
   private currentFrame = 0;
   private lastFrameTime = 0;
+  /** Timestamp of the previous play-loop rAF callback (0 = none yet). */
+  private _lastRafTs = 0;
   private animId = 0;
   private header: HeaderInfo | null = null;
   // ── Audio ──────────────────────────────────────────────────────────
@@ -549,6 +656,8 @@ class WatchApp {
   private _hintsShow: (() => void) | null = null;
   /** Cancels the kbd-hints idle timer (called from `destroy`). */
   private _hintsIdleTimer: (() => void) | null = null;
+  /** Detaches the chrome idle-fade listeners (called from `destroy`). */
+  private _chromeIdleDetach: (() => void) | null = null;
 
   /** Bound handlers so `destroy()` can detach the window/document listeners. */
   private readonly _onResize = (): void => this.renderer.resize();
@@ -727,6 +836,8 @@ class WatchApp {
     // Pin viewport to the header's max dimensions so multi-res files
     // don't cause the canvas to resize between GOPs of different sizes.
     this.renderer.setViewport(this.header.width, this.header.height);
+    // Each GOP is shown at its own size and aspect (multi-resolution files).
+    this.renderer.followFrameSize = true;
     const fc = this.decoder.frameCount;
     const scrubber = getEl<HTMLInputElement>("scrubber");
     scrubber.max = String(fc > 0 ? fc - 1 : 0);
@@ -834,6 +945,14 @@ class WatchApp {
       if (pouetLink && pouetId > 0) {
         pouetLink.href = `https://www.pouet.net/prod.php?which=${pouetId}`;
         pouetLink.hidden = false;
+      }
+
+      // Free-form notes published with the production (catalog-admin).
+      // textContent, never innerHTML: this is operator-supplied prose.
+      const notesEl = document.getElementById("watch-notes");
+      if (notesEl && typeof meta.notes === "string" && meta.notes.trim()) {
+        notesEl.textContent = meta.notes;
+        notesEl.hidden = false;
       }
 
       // Show subtitle with group/platform description
@@ -1008,13 +1127,13 @@ class WatchApp {
     let hintsIdleTimer: ReturnType<typeof setTimeout> | null = null;
     const showHints = (): void => {
       hints.classList.remove("hidden");
-      appRoot.classList.remove("chrome-hidden");
       if (hintsIdleTimer !== null) clearTimeout(hintsIdleTimer);
       hintsIdleTimer = setTimeout(() => {
         hints.classList.add("hidden");
-        appRoot.classList.add("chrome-hidden");
       }, 2500);
     };
+    // The header + transport float over the video and fade while it plays.
+    this._chromeIdleDetach = attachChromeIdle(appRoot, () => this.playing);
     showHints();
     document.addEventListener("mousemove", showHints);
     document.addEventListener("fullscreenchange", this._onFullscreenChange);
@@ -1063,6 +1182,7 @@ class WatchApp {
    *  the gate explicitly via `timeline.openGate()`. */
   private startPlayLoop(): void {
     this.lastFrameTime = performance.now();
+    this._lastRafTs = 0;
     tracePaceReset(`${this.header?.width}x${this.header?.height}@${this._intervalMs().toFixed(1)}ms`);
     this._perfConsole.start();
     this.loop();
@@ -1125,8 +1245,16 @@ class WatchApp {
     return (1000 * this.header.framerate_den) / this.header.framerate_num;
   }
 
-  private loop(): void {
+  /** @param ts The rAF callback's vsync-aligned timestamp. The tick grid is
+   *  taken from it rather than `performance.now()`: the latter jitters by a
+   *  millisecond or two inside the callback, and when the display is slower
+   *  than the video that jitter decides WHICH vsync skips a frame, turning an
+   *  even 1-in-7 pattern into irregular double-skips. */
+  private loop(ts?: number): void {
     if (!this.playing || !this.header) return;
+    const stamp = ts ?? performance.now();
+    if (this._lastRafTs > 0) tracePaceVsync(stamp - this._lastRafTs);
+    this._lastRafTs = stamp;
 
     // Skip this frame if the previous decode is still in flight.
     // Without this guard, multiple `requestAnimationFrame` callbacks fire
@@ -1139,7 +1267,7 @@ class WatchApp {
       if (this._intervalMs() > 0 && performance.now() - this.lastFrameTime >= this._intervalMs()) {
         tracePace({ kind: "blocked", frame: this.currentFrame });
       }
-      this.animId = requestAnimationFrame(() => this.loop());
+      this.animId = requestAnimationFrame((t) => this.loop(t));
       return;
     }
 
@@ -1149,12 +1277,12 @@ class WatchApp {
     // chain stays alive; the audio-ready callback (or the gate timeout)
     // calls startPlayLoop() to resume advancing.
     if (this.timeline.waitingForAudio) {
-      this.animId = requestAnimationFrame(() => this.loop());
+      this.animId = requestAnimationFrame((t) => this.loop(t));
       return;
     }
 
     const interval = this._intervalMs();
-    const now = performance.now();
+    const now = stamp;
     const elapsed = now - this.lastFrameTime;
 
     if (elapsed >= interval) {
@@ -1188,8 +1316,11 @@ class WatchApp {
       const framesLeft = Math.max(0, max - 1 - (this.currentFrame + 1));
       const catchUp = Math.min(missed, Decoder.WINDOW_FRAMES / 2, framesLeft);
       if (missed >= 1) {
+        // A display slower than the video forces these skips; they are
+        // expected, so they are counted as display drops, not late ticks.
+        const byDisplay = isDisplayLimitedSkip(missed, interval);
         tracePace({
-          kind: "late",
+          kind: byDisplay ? "display" : "late",
           frame: this.currentFrame,
           lateMs: elapsed - interval,
           frames: missed,
@@ -1229,7 +1360,7 @@ class WatchApp {
       this.showFrame(this.currentFrame, true).catch((e) => showError(`Decode error: ${e.message}`));
     }
 
-    this.animId = requestAnimationFrame(() => this.loop());
+    this.animId = requestAnimationFrame((t) => this.loop(t));
   }
 
   private seekTo(frame: number): void {
@@ -1342,7 +1473,7 @@ class WatchApp {
     if (totalBlocks <= 0) return;
 
     // Draw a thin accent bar for each cached GOP block.
-    ctx.fillStyle = "rgba(212, 148, 58, 0.6)";
+    ctx.fillStyle = accentRgba(0.6);
     for (const r of ranges) {
       const x = (r.blockIndex / totalBlocks) * w;
       const bw = Math.max(2, w / totalBlocks);
@@ -1351,7 +1482,7 @@ class WatchApp {
 
     // Highlight the currently-active GOP block.
     const curBlock = this.decoder.currentGopBlock;
-    ctx.fillStyle = "rgba(212, 148, 58, 0.9)";
+    ctx.fillStyle = accentRgba(0.9);
     const cx = (curBlock / totalBlocks) * w;
     const cbw2 = Math.max(2, w / totalBlocks);
     ctx.fillRect(Math.round(cx), 0, Math.round(cbw2), h);
@@ -1454,7 +1585,7 @@ class WatchApp {
       if (i === 0) ctx.moveTo(x, y);
       else ctx.lineTo(x, y);
     }
-    ctx.strokeStyle = "rgba(212, 148, 58, 0.9)";
+    ctx.strokeStyle = accentRgba(0.9);
     ctx.lineWidth = 1.5;
     ctx.stroke();
 
@@ -1477,7 +1608,7 @@ class WatchApp {
     ctx.fillStyle = "rgba(255,255,255,0.7)";
     ctx.fillText("BW (KB/s)", marginLeft + 114, legendY + 6);
     // Decode (orange line)
-    ctx.strokeStyle = "rgba(212, 148, 58, 0.9)";
+    ctx.strokeStyle = accentRgba(0.9);
     ctx.beginPath();
     ctx.moveTo(marginLeft + 185, legendY + 4);
     ctx.lineTo(marginLeft + 205, legendY + 4);
@@ -1496,7 +1627,7 @@ class WatchApp {
     ctx.fillStyle = "rgba(110, 190, 240, 0.8)";
     ctx.fillText(`${maxBW.toFixed(0)}K`, marginLeft - 2, marginTop + plotH * 0.5 + 3);
     // Decode max
-    ctx.fillStyle = "rgba(212, 148, 58, 0.8)";
+    ctx.fillStyle = accentRgba(0.8);
     ctx.fillText(`${maxDecode.toFixed(0)}ms`, marginLeft - 2, marginTop + plotH - 2);
 
     // \u2500\u2500 Current values (latest sample) \u2500\u2500
@@ -1507,7 +1638,7 @@ class WatchApp {
     ctx.fillText(`Cache: ${latest[0]}`, marginLeft + 2, marginTop + plotH + 12);
     ctx.fillStyle = "rgba(110, 190, 240, 0.9)";
     ctx.fillText(`BW: ${latest[1].toFixed(0)} KB/s`, marginLeft + 90, marginTop + plotH + 12);
-    ctx.fillStyle = "rgba(212, 148, 58, 0.9)";
+    ctx.fillStyle = accentRgba(0.9);
     ctx.fillText(`Decode: ${latest[2].toFixed(1)} ms`, marginLeft + 190, marginTop + plotH + 12);
 
     // \u2500\u2500 Time axis label \u2500\u2500
@@ -1529,12 +1660,13 @@ class WatchApp {
    *  The grid is generated server-side (encoder / `zmbc-inspect thumbgrid`,
    *  mirrored by catalog-sync) and served next to the `.zmbc` as
    *  `<stem>-thumbgrid.avif`: one 160×120 cell per GOP, 8 columns, every
-   *  GOP rendered. The scrubber clips cells from this sheet with pure CSS —
-   *  it never decodes video frames. Prefer the catalog manifest's
-   *  `thumbnail` URL (the exact served location); fall back to the
-   *  `<stem>-thumbgrid.avif` convention for direct watch URLs that don't
-   *  match a manifest entry. The cell count = the source's GOP count
-   *  (manifest `gopCount` or the loaded decoder's header).
+   *  GOP rendered. An AV1 `.mkv` rendition carries the same sheet beside it.
+   *  The scrubber clips cells from this sheet with pure CSS — it never
+   *  decodes video frames. Prefer the catalog manifest's `thumbnail` URL
+   *  (the exact served location); fall back to the `<stem>-thumbgrid.avif`
+   *  convention for direct watch URLs that don't match a manifest entry.
+   *  The cell count = the source's GOP count (manifest `gopCount` or the
+   *  loaded decoder's header).
    */
   private async _loadServerThumbgrid(): Promise<void> {
     let thumbUrl: string | null = null;
@@ -1559,7 +1691,8 @@ class WatchApp {
       // Manifest unreachable — fall through to the convention URL.
     }
     if (!thumbUrl) {
-      const derived = this.url.replace(/\.zmbc(?:[?#].*)?$/, "-thumbgrid.avif");
+      // Same convention for a `.mkv` rendition: its AVIF grid sits beside it.
+      const derived = this.url.replace(/\.(?:zmbc|mkv)(?:[?#].*)?$/, "-thumbgrid.avif");
       if (derived !== this.url) thumbUrl = derived;
     }
     if (!thumbUrl) return;
@@ -1600,6 +1733,7 @@ class WatchApp {
     this.display = null;
     if (this._hintsShow) document.removeEventListener("mousemove", this._hintsShow);
     if (this._hintsIdleTimer) this._hintsIdleTimer();
+    this._chromeIdleDetach?.();
     if (this._perfPlotTimer !== null) {
       clearInterval(this._perfPlotTimer);
       this._perfPlotTimer = null;

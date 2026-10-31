@@ -32,12 +32,21 @@ test.describe("upload thumbgrid preview (real AVIF from the encode worker)", () 
   }) => {
     test.setTimeout(120_000);
 
-    await page.goto("/#/upload");
+    // `#/upload` is a signed-in view now (the Worker refuses an unauthenticated
+    // presign), so give the page a mock session before it loads.
+    await page.addInitScript(() => {
+      sessionStorage.setItem(
+        "zmbc-mock-user",
+        JSON.stringify({ id: "user_x", name: "Tester", username: "t@x.test", email: "t@x.test", avatar: "👤" }),
+      );
+    });
+
+    await page.goto("/upload");
     await page.waitForLoadState("networkidle");
 
     // Wait for the encoder WASM to be ready.
     await expect(page.locator("#upload-status")).toContainText(
-      "Drop a .zmbc or .avi file to begin",
+      "Drop a .zmbc, .avi or .mkv file to begin",
       { timeout: 30_000 },
     );
 

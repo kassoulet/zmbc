@@ -31,7 +31,7 @@ test.describe("encode page thumbgrid preview (real AVIF from the worker)", () =>
   }) => {
     test.setTimeout(120_000);
 
-    await page.goto("/#/encode");
+    await page.goto("/encode");
     await page.waitForLoadState("networkidle");
 
     // Wait for the encoder WASM to be ready.

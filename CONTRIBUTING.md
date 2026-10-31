@@ -63,8 +63,8 @@ prek install
 ```
 
 - **On commit:** rustfmt, `scripts/check-doc-drift.sh`,
-  `scripts/check-element-ids.sh`, `scripts/check-mermaid.sh`, `bash -n` on
-  shell scripts.
+  `scripts/check-element-ids.sh`, `scripts/check-mermaid.sh`,
+  `scripts/check-pages-config.sh`, `bash -n` on shell scripts.
 - **On push:** `cargo clippy --workspace --all-targets -- -D warnings`,
   `cargo audit`, `tsc --noEmit` on the web platform, and the >50 MiB fixture
   guard.
@@ -101,6 +101,9 @@ Guard scripts that CI / hooks enforce:
   must render on GitHub (contiguous `packet-beta` bit ranges, valid types).
 - [`scripts/check-element-ids.sh`](scripts/check-element-ids.sh) — every
   `getElementById("…")` has a matching `id=` in its template.
+- [`scripts/check-pages-config.sh`](scripts/check-pages-config.sh) — the
+  staging Pages config must agree with `worker-ts/wrangler.toml` on the storage
+  settings both APIs share, and must never carry a credential.
 - [`scripts/large-fixture-guard.sh`](scripts/large-fixture-guard.sh) — never
   commit files over 50 MiB; keep generated fixtures small.
 

@@ -14,10 +14,10 @@ import { describe, it, expect, afterEach } from "vitest";
 
 import {
   linkBase,
-  MANIFEST_PATH,
   mediaBase,
   resolveLinkUrl,
   resolveMediaUrl,
+  s3UploadToken,
   uploadBucket,
   uploadEndpoint,
   objectKeyFromUrl,
@@ -29,6 +29,7 @@ afterEach(() => {
   delete window.ZMBC_CDN_BASE_URL;
   delete window.ZMBC_S3_UPLOAD_URL;
   delete window.ZMBC_S3_UPLOAD_BUCKET;
+  delete window.ZMBC_S3_UPLOAD_TOKEN;
 });
 
 // ═══════════════════════════════════════════════════════════════════
@@ -49,15 +50,6 @@ describe("mediaBase", () => {
 });
 
 // ═══════════════════════════════════════════════════════════════════
-describe("MANIFEST_PATH", () => {
-  it("is the catalog object key under the media prefix", () => {
-    // The manifest is a bucket object just like the media, so it lives at
-    // the same key the catalog pipeline writes ({S3_OBJECT_KEY_PREFIX}
-    // manifest.json). Fixed const — every deployment reads the same key.
-    expect(MANIFEST_PATH).toBe("lowres-stream/manifest.json");
-  });
-});
-
 // ═══════════════════════════════════════════════════════════════════
 describe("resolveMediaUrl", () => {
   it("passes paths through unchanged when no base is set", () => {
@@ -139,6 +131,14 @@ describe("upload configuration", () => {
     window.ZMBC_S3_UPLOAD_BUCKET = "upload.example.org";
     expect(uploadEndpoint()).toBe("/__test_upload");
     expect(uploadBucket()).toBe("upload.example.org");
+  });
+
+  it("exposes the relay token only as a runtime value", () => {
+    // No build-time counterpart exists on purpose: the public bundle must
+    // never carry the relay's shared secret (see s3UploadToken).
+    expect(s3UploadToken()).toBe("");
+    window.ZMBC_S3_UPLOAD_TOKEN = "  dev-presign-token  ";
+    expect(s3UploadToken()).toBe("dev-presign-token");
   });
 });
 

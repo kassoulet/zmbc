@@ -155,6 +155,15 @@ export class DisplayControls {
     this.videoH = height;
     this.parByte = parByte;
     this.o.renderer.setPixelAspect(pixelAspectFor(parByte, this.aspectMode));
+    // A frame of another size (multi-mode file) gets its own pixel aspect: a
+    // 4:3-flagged file shows every mode at a 4:3 picture (320×200 → 1.2,
+    // 640×480 → 1.0), the header's own size keeps the header's aspect.
+    this.o.renderer.framePixelAspect = (w, h) => {
+      if (w === width && h === height) return pixelAspectFor(this.parByte, this.aspectMode);
+      return this.aspectMode === "auto" && this.parByte === PAR_4_3
+        ? Math.min(1.5, Math.max(1, (0.75 * w) / h))
+        : 1;
+    };
     this._syncUi();
   }
 

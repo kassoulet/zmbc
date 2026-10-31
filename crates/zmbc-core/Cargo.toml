@@ -17,7 +17,7 @@ memory-budget-assert = []
 byteorder = "1"
 crc32c = "0.6"
 flate2 = "1"
-zstd = { version = "0.14", features = ["wasm"] }
+zstd = { version = "0.13", features = ["wasm"] }
 
 [dev-dependencies]
 # Used by the FLAC audio pipeline integration test
@@ -33,7 +33,7 @@ flacenc = "0.5.1"
 flate2 = "1"
 # Used by tests/multi_gop_flac_audio_slices.rs to compress the
 # synthesized FLAC streams with zstd.
-zstd = "0.14"
+zstd = "0.13"
 # (No other dev-deps.) Cross-binary integration tests that need to
 # spawn `zmbc-encoder` do so via `cargo run --bin zmbc-encoder`
 # from `env!("CARGO")` — Cargo's workspace resolver finds the

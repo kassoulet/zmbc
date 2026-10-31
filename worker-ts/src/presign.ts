@@ -11,17 +11,26 @@
 //   PUT of any other size or type — previously only `host` was signed and a
 //   1-byte grant could store 5 GiB of text/html on the public media domain.
 // - The URL targets a staging key (utils.stagingKey); upload-complete
-//   copies the validated version to the final key.
+//   copies the validated version to the final key. The bucket is whatever
+//   `R2_ENDPOINT`/`R2_BUCKET_NAME` name: Cloudflare R2 in production, the
+//   dev stack's RustFS locally (see s3.ts).
 // - Every grant is recorded in `pending_uploads`; upload-complete
 //   requires an unexpired matching row, so an upload can only ever be
 //   finalised for the key this endpoint actually granted.
 //
-// The policy allows one content-type (application/octet-stream for .zmbc);
-// thumbgrids and card posters (`kind: 'poster'`) are requested
-// with their own presign call (image/avif).
+// The policy allows exactly one content-type per video extension
+// (`VIDEO_KINDS`: application/octet-stream for `.zmbc`, video/x-matroska for
+// an AV1 `.mkv`); thumbgrids and card posters (`kind: 'poster'`) are
+// requested with their own presign call (image/avif), the client-written
+// encoding report (`kind: 'report'`) as application/json, and the retained
+// source capture (`kind: 'source'`) as video/x-msvideo. Every sidecar is
+// tied to a pending video grant: the caller names the video key and must own
+// an unexpired grant for it, and the sidecar key is derived from that video
+// key — never from anything else the client sent.
 
-import { Env, jsonResponse, sanitizeStem, randomHex, stagingKey, MAX_THUMBGRID_BYTES, MAX_POSTER_BYTES, posterKey, checkUploadRateLimit, PRESIGN_TTL_SECS, COMPLETE_WINDOW_SECS, MAX_UPLOAD_BYTES, MIN_FILE_SIZE } from './utils';
+import { Env, jsonResponse, sanitizeStem, randomHex, stagingKey, MAX_THUMBGRID_BYTES, MAX_POSTER_BYTES, MAX_REPORT_BYTES, MAX_SOURCE_AVI_BYTES, MAX_SOURCE_PARTS, MAX_UPLOAD_BYTES, MIN_FILE_SIZE, SOURCE_AVI_CONTENT_TYPE, VIDEO_KINDS, posterKey, reportKey, sourceAviKey, videoExtension, checkUploadRateLimit, PRESIGN_TTL_SECS, COMPLETE_WINDOW_SECS } from './utils';
 import { authenticate, verifyCSRF } from './auth';
+import { amzDates, authorizationHeader, hexEncode, hmacSHA256, sha256Hex, signingKey } from './sigv4';
 
 interface PresignRequest {
   filename?: string;
@@ -29,8 +38,14 @@ interface PresignRequest {
   fileSize?: number;
   content_type?: string;
   contentType?: string;
-  /** image/avif only: 'thumbgrid' (default) or 'poster'. */
+  /** Sidecar kind: 'thumbgrid' (default for image/avif), 'poster', 'report'
+   *  (application/json), or 'source' (the retained `.avi` capture). */
   kind?: string;
+  /** A retained source's 1-based part number and the upload's part count
+   *  (a joined capture keeps one `.avi` per part). Only meaningful with
+   *  `kind: 'source'`. */
+  part?: number;
+  parts?: number;
 }
 
 interface PresignResponse {
@@ -39,27 +54,17 @@ interface PresignResponse {
   key: string;
   headers: Record<string, string>;
   expires: number;
+  /** Empty for an AV1 rendition — only `.zmbc` gets a thumbgrid. */
   thumbgrid_key: string;
 }
 
-const ALLOWED_EXACT_CONTENT_TYPES = ['application/octet-stream', 'image/avif'];
+/** Video kinds (`VIDEO_KINDS` in utils, so the extension cannot be granted
+ *  a mismatched content type) plus the sidecar types: AVIF images, the JSON
+ *  encoding report and the retained source capture. */
+const ALLOWED_EXACT_CONTENT_TYPES = [
+  ...new Set([...Object.values(VIDEO_KINDS), 'image/avif', 'application/json', SOURCE_AVI_CONTENT_TYPE]),
+];
 
-
-async function hmacSHA256(key: Uint8Array, data: Uint8Array): Promise<Uint8Array> {
-  const cryptoKey = await crypto.subtle.importKey(
-    'raw',
-    key as unknown as ArrayBuffer,
-    { name: 'HMAC', hash: 'SHA-256' },
-    false,
-    ['sign']
-  );
-  const sig = await crypto.subtle.sign('HMAC', cryptoKey, data as unknown as ArrayBuffer);
-  return new Uint8Array(sig);
-}
-
-function hexEncode(bytes: Uint8Array): string {
-  return Array.from(bytes).map(b => b.toString(16).padStart(2, '0')).join('');
-}
 
 /**
  * Build a SigV4 presigned PUT URL (query-string auth, UNSIGNED-PAYLOAD).
@@ -70,6 +75,7 @@ function hexEncode(bytes: Uint8Array): string {
 const SIGNED_HEADERS = 'content-length;content-type;host';
 
 export async function presignPut(
+  scheme: string,
   secretKey: string,
   accessKey: string,
   region: string,
@@ -80,9 +86,7 @@ export async function presignPut(
   contentLength: number,
   contentType: string
 ): Promise<string> {
-  const now = new Date();
-  const date = now.toISOString().slice(0, 10).replace(/-/g, '');
-  const datetime = now.toISOString().replace(/[-:]/g, '').slice(0, 15) + 'Z';
+  const { datetime, date } = amzDates(new Date());
   const scope = `${date}/${region}/s3/aws4_request`;
 
   const enc = encodeURIComponent;
@@ -111,22 +115,18 @@ export async function presignPut(
     'UNSIGNED-PAYLOAD',
   ].join('\n');
 
-  const te = new TextEncoder();
-  const canonicalHash = await crypto.subtle.digest('SHA-256', te.encode(canonicalRequest));
   const stringToSign = [
     'AWS4-HMAC-SHA256',
     datetime,
     scope,
-    hexEncode(new Uint8Array(canonicalHash)),
+    await sha256Hex(canonicalRequest),
   ].join('\n');
 
-  const kDate = await hmacSHA256(te.encode(`AWS4${secretKey}`), te.encode(date));
-  const kRegion = await hmacSHA256(kDate, te.encode(region));
-  const kService = await hmacSHA256(kRegion, te.encode('s3'));
-  const kSigning = await hmacSHA256(kService, te.encode('aws4_request'));
-  const signature = hexEncode(await hmacSHA256(kSigning, te.encode(stringToSign)));
+  const signature = hexEncode(
+    await hmacSHA256(await signingKey(secretKey, date, region), stringToSign)
+  );
 
-  return `https://${endpointHost}${canonicalUri}?${query}&X-Amz-Signature=${signature}`;
+  return `${scheme}://${endpointHost}${canonicalUri}?${query}&X-Amz-Signature=${signature}`;
 }
 
 function badRequest(error: string, extra: Record<string, unknown> = {}): Response {
@@ -149,12 +149,28 @@ export async function presignUpload(req: Request, env: Env): Promise<Response> {
 
   const userId = payload.sub;
 
-  // ── 2. Rate limit (per user) ───────────────────────────────────────
-  if (!await checkUploadRateLimit(userId, env)) {
+  // ── 2. Object storage must be configured (fail closed, never sign with
+  //        empty credentials) ────────────────────────────────────────────
+  if (!env.R2_ACCESS_KEY_ID || !env.R2_SECRET_ACCESS_KEY) {
+    return jsonResponse(503, {
+      error: 'object storage is not configured',
+      detail: 'set R2_ENDPOINT, R2_BUCKET_NAME, R2_ACCESS_KEY_ID and R2_SECRET_ACCESS_KEY',
+    });
+  }
+
+  // ── 3. Rate limit (per user). This is the ENFORCING check, and the only
+  //        one that spends quota. The portal also probes
+  //        `/api/auth/upload-ok` before starting an upload/transcode, so a
+  //        quota-exhausted user is told before the browser spends time on
+  //        the encode or the PUT; that probe only reads these counters.
+  //        Presign runs before the file body is sent, so even a burst
+  //        refusal lands before the transfer, not at upload-complete.
+  //        An admin (`payload.isAdmin`, read from D1 by `authenticate`) is
+  //        exempt — the quotas exist to bound ordinary accounts.
+  if (!await checkUploadRateLimit(userId, env, payload.isAdmin)) {
     return jsonResponse(429, { error: 'rate limit exceeded', retry_after: 3600 });
   }
 
-  // ── 3. Parse and validate request (accepts camelCase or snake_case) ─
   let body: PresignRequest;
   try {
     body = await req.json();
@@ -165,10 +181,12 @@ export async function presignUpload(req: Request, env: Env): Promise<Response> {
   const fileSize = Number(body.file_size ?? body.fileSize);
   const contentType = String(body.content_type ?? body.contentType ?? '');
 
-  if (!Number.isInteger(fileSize) || fileSize < MIN_FILE_SIZE || fileSize > MAX_UPLOAD_BYTES) {
-    return badRequest(`file size out of range (max ${MAX_UPLOAD_BYTES / 1024 / 1024} MiB)`, {
+  // The upper bound is per kind (a rendition is capped at 1 GiB, a retained
+  // source at the 2 GiB the upload page will transcode), so only the floor is
+  // checked here; each branch below enforces its own cap.
+  if (!Number.isInteger(fileSize) || fileSize < MIN_FILE_SIZE) {
+    return badRequest(`file size out of range (min ${MIN_FILE_SIZE} bytes)`, {
       min: MIN_FILE_SIZE,
-      max: MAX_UPLOAD_BYTES,
     });
   }
 
@@ -176,20 +194,29 @@ export async function presignUpload(req: Request, env: Env): Promise<Response> {
     return badRequest('content type not allowed', { allowed: ALLOWED_EXACT_CONTENT_TYPES });
   }
 
-  const isThumbgrid = contentType === 'image/avif';
+  // Sidecars ride beside a video that is already pending (the grid, the card
+  // poster, the encoding report, the retained source capture).
+  const isSidecar =
+    contentType === 'image/avif' ||
+    contentType === 'application/json' ||
+    contentType === SOURCE_AVI_CONTENT_TYPE;
 
-  // ── 4. Build the object key: per-user namespace ────────────────────
+  // ── 5. Build the object key: per-user namespace ────────────────────
   const prefix = env.R2_PREFIX || 'lowres-stream/';
   // The binding does not expose the bucket name; keep it configurable and
   // default to the deployment's real bucket.
   const bucket = env.R2_BUCKET_NAME || 'zmbc-media';
 
-  if (isThumbgrid) {
-    // Thumbgrids must name the .zmbc they belong to, and the caller must
-    // own a pending grant for that video key.
+  if (isSidecar) {
+    // A sidecar must name the video it belongs to (a `.zmbc` or a browser-
+    // encoded AV1 `.mkv`), and the caller must own a pending grant for that
+    // key. It rides beside the (still-pending) video key.
     const videoKey = String(body.filename || '');
     const expectedPrefix = `${prefix}u/${userId}/`;
-    if (!videoKey.startsWith(expectedPrefix) || !videoKey.endsWith('.zmbc') || videoKey.includes('..') || videoKey.includes('//')) {
+    if (
+      !videoKey.startsWith(expectedPrefix) ||
+      !(videoKey.endsWith('.zmbc') || videoKey.endsWith('.mkv'))
+    ) {
       return badRequest('invalid thumbgrid target');
     }
     const granted = await env.ZMBC_D1
@@ -199,6 +226,42 @@ export async function presignUpload(req: Request, env: Env): Promise<Response> {
     if (!granted) {
       return jsonResponse(403, { error: 'no pending upload for this key' });
     }
+    if (contentType === 'application/json') {
+      if (body.kind !== undefined && body.kind !== 'report') {
+        return badRequest('image sidecars cannot be sent as application/json');
+      }
+    if (fileSize > MAX_REPORT_BYTES) {
+      return badRequest('report too large', { max: MAX_REPORT_BYTES });
+    }
+    return jsonResponse(200, await grant(env, bucket, reportKey(videoKey), userId, contentType, fileSize));
+  }
+  if (contentType === SOURCE_AVI_CONTENT_TYPE) {
+    // The capture the video was encoded from, kept so it can be re-encoded
+    // later. It is larger than the rendition by construction, so it is capped
+    // separately — and it may never be signed without saying it is a source.
+    if (body.kind !== 'source') {
+      return badRequest('source captures must be sent with kind=source');
+    }
+    if (fileSize > MAX_SOURCE_AVI_BYTES) {
+      return badRequest('source capture too large', { max: MAX_SOURCE_AVI_BYTES });
+    }
+    const part = body.part === undefined ? 1 : Number(body.part);
+    const parts = body.parts === undefined ? 1 : Number(body.parts);
+    if (
+      !Number.isInteger(part) ||
+      !Number.isInteger(parts) ||
+      part < 1 ||
+      parts < 1 ||
+      part > parts ||
+      parts > MAX_SOURCE_PARTS
+    ) {
+      return badRequest('invalid source part', { max_parts: MAX_SOURCE_PARTS });
+    }
+    return jsonResponse(
+      200,
+      await grant(env, bucket, sourceAviKey(videoKey, part, parts), userId, contentType, fileSize)
+    );
+  }
     if (body.kind === 'poster') {
       if (fileSize > MAX_POSTER_BYTES) {
         return badRequest('poster too large', { max: MAX_POSTER_BYTES });
@@ -208,11 +271,29 @@ export async function presignUpload(req: Request, env: Env): Promise<Response> {
     if (fileSize > MAX_THUMBGRID_BYTES) {
       return badRequest('thumbgrid too large', { max: MAX_THUMBGRID_BYTES });
     }
-    const thumbgridKey = `${videoKey.slice(0, -'.zmbc'.length)}-thumbgrid.avif`;
+    const thumbgridKey = `${videoKey.replace(/\.(zmbc|mkv)$/, '')}-thumbgrid.avif`;
     return jsonResponse(200, await grant(env, bucket, thumbgridKey, userId, contentType, fileSize));
   }
 
-  const stem = sanitizeStem(String(body.filename || ''));
+  // `.zmbc` (lossless) or `.mkv` (an AV1 + Opus rendition of a capture too
+  // large for it). The extension decides the exact content type the PUT is
+  // signed for — the client cannot upload one under the other's name.
+  if (fileSize > MAX_UPLOAD_BYTES) {
+    return badRequest(`file size out of range (max ${MAX_UPLOAD_BYTES / 1024 / 1024} MiB)`, {
+      min: MIN_FILE_SIZE,
+      max: MAX_UPLOAD_BYTES,
+    });
+  }
+
+  const requested = String(body.filename || '');
+  const extension = videoExtension(requested);
+  if (contentType !== VIDEO_KINDS[extension]) {
+    return badRequest(`${extension} uploads must be sent as ${VIDEO_KINDS[extension]}`, {
+      got: contentType,
+    });
+  }
+
+  const stem = sanitizeStem(requested);
   if (!stem) {
     return badRequest('invalid filename');
   }
@@ -224,7 +305,7 @@ export async function presignUpload(req: Request, env: Env): Promise<Response> {
   // would overwrite that video.
   let key = '';
   for (let attempt = 0; attempt < 5 && !key; attempt++) {
-    const candidate = `${prefix}u/${userId}/${randomHex(3)}-${stem}.zmbc`;
+    const candidate = `${prefix}u/${userId}/${randomHex(3)}-${stem}${extension}`;
     const taken = await env.ZMBC_D1
       .prepare(
         'SELECT 1 FROM pending_uploads WHERE key = ?1 UNION ALL SELECT 1 FROM catalog WHERE object_key = ?1'
@@ -237,7 +318,7 @@ export async function presignUpload(req: Request, env: Env): Promise<Response> {
     return jsonResponse(503, { error: 'could not allocate an upload key, retry' });
   }
 
-  return jsonResponse(200, await grant(env, bucket, key, userId, contentType, fileSize, stem));
+  return jsonResponse(200, await grant(env, bucket, key, userId, contentType, fileSize, stem, extension));
 }
 
 /** Sign a presigned PUT for `key`, record the pending_uploads grant, and
@@ -249,8 +330,12 @@ async function grant(
   userId: string,
   contentType: string,
   contentLength: number,
-  stem?: string
+  stem?: string,
+  extension: keyof typeof VIDEO_KINDS = '.zmbc'
 ): Promise<PresignResponse> {
+  // The grant (and the client's handle) is the FINAL key; the URL writes
+  // its staging twin.
+  const staged = stagingKey(key, env.R2_PREFIX || 'lowres-stream/');
   const secretKey = env.R2_SECRET_ACCESS_KEY || '';
   const accessKey = env.R2_ACCESS_KEY_ID || '';
   if (!secretKey || !accessKey) {
@@ -260,12 +345,10 @@ async function grant(
   const region = env.R2_REGION || 'auto';
   const endpoint = env.R2_ENDPOINT || '';
   const endpointHost = endpoint ? new URL(endpoint).host : `${bucket}.r2.cloudflarestorage.com`;
-
-  // The grant (and the client's handle) is the FINAL key; the URL writes
-  // its staging twin.
+  const scheme = endpoint.startsWith('http://') ? 'http' : 'https';
   const url = await presignPut(
-    secretKey, accessKey, region, endpointHost, bucket,
-    stagingKey(key, env.R2_PREFIX || 'lowres-stream/'), PRESIGN_TTL_SECS, contentLength, contentType
+    scheme, secretKey, accessKey, region, endpointHost, bucket,
+    staged, PRESIGN_TTL_SECS, contentLength, contentType
   );
 
   // Record the grant upload-complete will require.
@@ -288,8 +371,10 @@ async function grant(
       'Content-Type': contentType,
     },
     expires: PRESIGN_TTL_SECS,
-    thumbgrid_key: stem
-      ? `${key.slice(0, -'.zmbc'.length)}-thumbgrid.avif`
-      : `${key.slice(0, -'.avif'.length)}`,
+    // The grid key beside the video (`.` + extension stripped). A thumbgrid/
+    // poster presign call (no `stem`) reports its owner video key back.
+    thumbgrid_key: !stem
+      ? key.replace(/\.(avif|json)$/, '')
+      : `${key.slice(0, -extension.length)}-thumbgrid.avif`,
   };
 }

@@ -170,3 +170,48 @@ describe("Renderer — uploadFrame defensive clamp", () => {
     );
   });
 });
+
+describe("Renderer — followFrameSize (multi-mode files)", () => {
+  let canvas: HTMLCanvasElement;
+  let mockGL: any;
+
+  beforeEach(() => {
+    mockGL = createMockGL();
+    installMockGL(mockGL);
+    canvas = document.createElement("canvas");
+    stubParent(canvas, 1920, 1080);
+    vi.stubGlobal("innerHeight", 1080);
+  });
+
+  afterEach(() => {
+    vi.restoreAllMocks();
+    vi.unstubAllGlobals();
+    restoreGetContext();
+  });
+
+  it("keeps the pinned viewport by default", () => {
+    const renderer = new Renderer(canvas);
+    renderer.setViewport(640, 480);
+    const before = canvas.style.height;
+    renderer.uploadFrame(makePixels(160, 120), 160, 120);
+    expect(canvas.style.height).toBe(before);
+  });
+
+  it("follows each frame's size and pixel aspect when on", () => {
+    const renderer = new Renderer(canvas);
+    renderer.followFrameSize = true;
+    renderer.framePixelAspect = (_w, h) => (h === 200 ? 1.2 : 1);
+    renderer.setViewport(640, 480);
+    const seen: Array<[number, number]> = [];
+    renderer.onFrameSizeChange = (w, h) => seen.push([w, h]);
+    renderer.uploadFrame(makePixels(320, 200), 320, 200);
+    expect(seen).toEqual([[320, 200]]);
+    expect(renderer.pixelAspectRatio).toBe(1.2);
+    const small = { w: canvas.style.width, h: canvas.style.height };
+    renderer.uploadFrame(makePixels(640, 480), 640, 480);
+    expect(renderer.pixelAspectRatio).toBe(1);
+    // Both modes are shown as a 4:3 picture (each at its own aspect).
+    expect(parseFloat(canvas.style.width) / parseFloat(canvas.style.height)).toBeCloseTo(4 / 3, 2);
+    expect(parseFloat(small.w) / parseFloat(small.h)).toBeCloseTo(4 / 3, 2);
+  });
+});

@@ -15,6 +15,8 @@ import { Env } from './utils';
 import { getCatalog } from './catalog';
 import { presignUpload } from './presign';
 import { uploadComplete } from './upload_complete';
+import { uploadOk } from './upload_ok';
+
 import { updateMetadata } from './update_metadata';
 import { register, login, logout, me } from './login';
 import {
@@ -22,6 +24,7 @@ import {
   listUsers,
   toggleAdmin,
   listVideos,
+  listAudit,
   updateVideoVisibility,
   deleteVideo,
   adminStats,
@@ -78,6 +81,11 @@ app.get('/api/auth/me', async (c) => me(c.req.raw, c.env));
 // Upload endpoints (session-gated)
 app.post('/api/presign-upload', async (c) => presignUpload(c.req.raw, c.env));
 app.post('/api/upload-complete', async (c) => uploadComplete(c.req.raw, c.env));
+// Quota pre-check the frontend calls before starting an upload/transcode.
+// It answers from the same hourly/daily counters presign enforces, but
+// strictly read-only: it spends no quota and mints no pending_uploads grant,
+// so it is a separate route, not a flag on presign.
+app.post('/api/auth/upload-ok', async (c) => uploadOk(c.req.raw, c.env));
 app.patch('/api/catalog/:key', async (c) => updateMetadata(c.req.raw, c.env, c.req.param()));
 
 // Legacy processing endpoint — admin-gated stub. The real pipeline is
@@ -103,6 +111,7 @@ app.get('/api/admin/report', async (c) => adminReport(c.req.raw, c.env));
 app.post('/api/admin/report', async (c) => adminReport(c.req.raw, c.env));
 app.post('/api/admin/thumbgrid/regenerate', async (c) => regenerateThumbgrid(c.req.raw, c.env));
 app.post('/api/admin/backfill', async (c) => backfillShortIds(c.req.raw, c.env));
+app.get('/api/admin/audit', async (c) => listAudit(c.req.raw, c.env));
 
 // Public: resolve short ID to full video URL
 app.get('/api/resolve', async (c) => resolveShortId(c.req.raw, c.env));

@@ -41,9 +41,20 @@ const JWT_TTL_SECS = 7 * 86400;
  *  fetches but never a cross-site request. */
 export const SESSION_COOKIE = '__Host-zmbc_session';
 
+/** The cookie name this environment uses. Dev is reached over plain HTTP on a
+ *  LAN IP (not localhost), where a browser strips `Secure` and then rejects a
+ *  `__Host-` cookie as "invalid prefix" — login would never persist. Dev
+ *  therefore uses an unprefixed, non-Secure cookie; production always keeps
+ *  the `__Host-` name. */
+function sessionCookieName(env: Env): string {
+  return env.ENVIRONMENT === 'development' ? 'zmbc_session' : SESSION_COOKIE;
+}
+
 /** `Set-Cookie` value carrying a session token; `null` clears it. */
-export function sessionCookie(token: string | null): string {
-  return `${SESSION_COOKIE}=${token ?? ''}; Max-Age=${token ? JWT_TTL_SECS : 0}; Path=/; Secure; HttpOnly; SameSite=Strict`;
+export function sessionCookie(env: Env, token: string | null): string {
+  const dev = env.ENVIRONMENT === 'development';
+  const secure = dev ? '' : ' Secure;';
+  return `${sessionCookieName(env)}=${token ?? ''}; Max-Age=${token ? JWT_TTL_SECS : 0}; Path=/;${secure} HttpOnly; SameSite=Strict`;
 }
 
 /** Token issuer/audience pinned by this Worker. */
@@ -103,6 +114,8 @@ function getAllowedOrigins(env: Env): string[] {
     'https://www.lowres.stream',
     'https://lowres-web.pages.dev',
     'https://lowres-web-staging.pages.dev',
+    'https://lowres-stream-staging.pages.dev',
+    'https://staging.lowres.stream',
   ];
 
   if (env.ENVIRONMENT === 'development') {
@@ -128,7 +141,7 @@ export function isAllowedOrigin(env: Env, origin: string | null): boolean {
  *  header. */
 function requestToken(env: Env, req: Request): string | null {
   const cookie = req.headers.get('Cookie') ?? '';
-  const m = cookie.match(new RegExp(`(?:^|;\\s*)${SESSION_COOKIE}=([^;]+)`));
+  const m = cookie.match(new RegExp(`(?:^|;\\s*)${sessionCookieName(env)}=([^;]+)`));
   const safe = req.method === 'GET' || req.method === 'HEAD';
   if (m && (safe || isAllowedOrigin(env, req.headers.get('Origin')))) return m[1];
   const header = req.headers.get('Authorization');
@@ -162,6 +175,23 @@ export async function authenticate(
     console.error('[authenticate] D1 query failed:', e);
     return null;
   }
+}
+
+/**
+ * True when the request carries a session whose account is an admin *right
+ * now* — `users.admin`, read by `authenticate()`, never the JWT claim — so a
+ * demoted admin loses the rate-limit exemption with the role.
+ *
+ * Anonymous requests (no cookie, no Bearer) answer false without touching
+ * D1 or the crypto path, which is what lets the public catalog GET call this
+ * for no cost: only the traffic that actually has a session pays a lookup.
+ * Used to exempt admins from the limits in `utils.ts` where the caller of a
+ * route is otherwise anonymous (catalog, registration).
+ */
+export async function isAdminSession(env: Env, req: Request): Promise<boolean> {
+  if (!requestToken(env, req)) return false;
+  const user = await authenticate(env, req);
+  return user?.isAdmin === true;
 }
 
 export async function verifyJWT(env: Env, token: string): Promise<JWTPayload | null> {

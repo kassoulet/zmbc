@@ -542,6 +542,10 @@ const TEMPLATE = `
               <span class="studio-info-label">File size</span>
               <span class="studio-info-value" id="info-file-size">—</span>
             </div>
+            <div class="studio-info-row">
+              <span class="studio-info-label">Encoding report</span>
+              <span class="studio-info-value" id="info-report">—</span>
+            </div>
           </div>
         </section>
 
@@ -789,6 +793,7 @@ function renderVideoInfo(): void {
   setText("info-pixel-format", pixelFormatLabel(h.pixel_format));
   setText("info-compression", compressionLabel(h.compression));
   setText("info-audio", audioLabel(h.audio_codec));
+  renderReportLink();
 
   // File size via fetch Content-Length (best-effort)
   fetch(state.url, { method: "HEAD", signal: AbortSignal.timeout(TIMEOUT_FILE_PROBE) })
@@ -797,6 +802,43 @@ function renderVideoInfo(): void {
       if (len) setText("info-file-size", formatSize(parseInt(len, 10)));
     })
     .catch(() => {});
+}
+
+/**
+ * The encoding report's URL for a video URL: the sibling `<stem>.report.json`,
+ * written by the upload page. `null` when the URL is not a `.zmbc`.
+ *
+ * A query string or fragment is carried over, so a video served with one
+ * resolves to a report served the same way.
+ */
+export function encodingReportUrl(videoUrl: string): string | null {
+  const reportUrl = videoUrl.replace(/\.zmbc([?#].*)?$/i, ".report.json$1");
+  return reportUrl === videoUrl ? null : reportUrl;
+}
+
+/**
+ * The Video Info card's link to the encoding report, when there is one.
+ * Linked rather than fetched: the report is up to a few hundred KB of per-GOP
+ * detail and the studio has no use for it inline. A dropped-in file or an
+ * older upload may have none — a missing one simply 404s.
+ */
+function renderReportLink(): void {
+  const el = document.getElementById("info-report");
+  if (!el) return;
+
+  const reportUrl = encodingReportUrl(state.url);
+  if (!reportUrl) {
+    el.textContent = "—";
+    return;
+  }
+
+  const link = document.createElement("a");
+  link.href = reportUrl;
+  link.target = "_blank";
+  link.rel = "noopener";
+  link.textContent = "report.json";
+  el.textContent = "";
+  el.appendChild(link);
 }
 
 // ── Thumbnail preview ────────────────────────────────────────────────

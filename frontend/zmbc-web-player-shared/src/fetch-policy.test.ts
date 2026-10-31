@@ -10,6 +10,7 @@
 import { describe, expect, it, vi, beforeEach, afterEach } from "vitest";
 
 import {
+  gopBufferBudget,
   DEFAULT_FETCH_POLICY,
   normalizeFetchPolicy,
   parseFetchPolicyParams,
@@ -119,5 +120,27 @@ describe("resolveFetchPolicy layering", () => {
 
   it("falls back to defaults with no saved prefs and no URL params", () => {
     expect(resolveFetchPolicy(undefined)).toEqual(DEFAULT_FETCH_POLICY);
+  });
+});
+
+describe("gopBufferBudget", () => {
+  const MiB = 1024 * 1024;
+  const policy = normalizeFetchPolicy();
+  const at = (sizes: number[]) => sizes.reduce<number[]>((a, s) => [...a, a[a.length - 1] + s], [0]);
+  const entries = (sizes: number[]) => at(sizes).slice(0, -1).map((offset) => ({ offset }));
+
+  it("keeps the 24 MiB floor for small GOPs", () => {
+    const sizes = [1 * MiB, 1 * MiB, 1 * MiB];
+    expect(gopBufferBudget(entries(sizes), at(sizes).pop()!, 0, policy)).toBe(24 * MiB);
+  });
+
+  it("holds depth+1 of the largest GOP (60 MB GOPs at depth 2)", () => {
+    const sizes = [60 * MiB, 40 * MiB, 60 * MiB];
+    expect(gopBufferBudget(entries(sizes), at(sizes).pop()!, 0, policy)).toBe(180 * MiB);
+  });
+
+  it("clamps to the 256 MiB ceiling", () => {
+    const sizes = [200 * MiB, 200 * MiB];
+    expect(gopBufferBudget(entries(sizes), at(sizes).pop()!, 0, policy)).toBe(256 * MiB);
   });
 });

@@ -186,8 +186,8 @@ Per-crate one-liner:
 | `zmbc-encoder` | native CLI binary | `encode` (source video → `.zmbc`), `info` (header + frame count + seek-index dump), `verify` (integrity check), `tags` (metadata) and `thumbgrid`. Decodes ZMBV+PCM AVIs in-process; shells out to `ffmpeg` / `ffprobe` for other sources. Does the re-encode + per-GOP FLAC/Opus encoding in-process (no external audio binaries required). Opus compresses to between a third and half of FLAC's file size at transparent-quality encoding (128 kbps). |
 | `zmbc-player` | native `egui` / `eframe` binary | Desktop viewer. 1:1 nearest-neighbor texture blitter, hot-keys M / O / B / T / P, ±10 page-step, `ZMBC_PLAYER_SCREENSHOT=1` headless backdoor. Drives `SeekableZmbcReader` for fast seek; cpal for PCM output; claxon for FLAC decode; `opus` crate for Opus decode. |
 | `zmbc-decoder-wasm` | `.wasm` (via `wasm-pack`) | `wasm-bindgen` bindings exposing a stateful `ZmbcWasmDecoder` (keeps `ZmbzDecoder` warm across calls). Consumers (the Vite + TypeScript web shell in `frontend/zmbc-web-platform/`) range-request the header + at-start index + GOP blocks and feed them to the decoder. |
-| `zmbc-encoder-wasm` | `.wasm` (via `wasm-pack`, wasm32 only) | AVI (ZMBV)→`.zmbc` conversion in the browser. Exposes `probe_avi()`, `probe_avi_details()`, `encode_avi()`, `encode_avi_with_progress()` and the thumbnail renderers `render_zmbc_thumbgrid()` / `render_zmbc_poster()`. Lives outside the workspace (`Cargo.toml` has it in `exclude`); build via `wasm-pack build crates/zmbc-encoder-wasm`. |
-| `zmbc-inspect` | native CLI binary | Analyzer for `.zmbc` files: `zmbc` (HTML report via `SeekableZmbcReader` + `ZmbzDecoder`), `validate`, and `thumbgrid`. |
+| `zmbc-encoder-wasm` | `.wasm` (via `wasm-pack`, wasm32 only) | AVI (ZMBV)→`.zmbc` conversion in the browser. Exposes `probe_avi()`, `probe_avi_details()`, `encode_avi()`, `encode_avi_with_progress()`, `encode_avi_with_audio_codec_quality_and_thumbgrid()` (the encode pass also returns the AVIF grid + poster) and the thumbnail renderers `render_zmbc_thumbgrid()` / `render_zmbc_poster()`. Lives outside the workspace (`Cargo.toml` has it in `exclude`); build via `wasm-pack build crates/zmbc-encoder-wasm`. |
+| `zmbc-inspect` | native CLI binary | Analyzer for `.zmbc` files: `zmbc` (HTML report via `SeekableZmbcReader` + `ZmbzDecoder`), `validate`, `thumbgrid`, and `container` (the AV1 + Opus Matroska upload check). |
 
 ---
 
@@ -200,7 +200,7 @@ hosts in production; in development they can all run locally:
 |---|---|---|
 | **farm** | `farm.local` | Optional batch encode pipeline + Pouët auto-discovery |
 | **web-player** | `lowres.stream` | Static SPA: browse grid, watch page, in-browser encoder, standalone player, studio, upload portal |
-| **media** | `media.lowres.stream` | S3-compatible object store for `.zmbc`, `.meta.json`, thumbnails, `manifest.json` |
+| **media** | `media.lowres.stream` | S3-compatible object store for `.zmbc`, `.meta.json`, thumbnails |
 | **API** | `api.lowres.stream` | One Cloudflare Worker (`worker-ts`, §4.5): email/password auth + JWT, presigned upload `PUT` (`/api/presign-upload`), upload validation + catalog write-through, catalog reads, admin, daily operator report |
 | **db** | Cloudflare D1 | Serverless SQLite: users, catalog (source of truth), pending uploads, tombstones, rate limits, operator reports |
 
@@ -228,7 +228,7 @@ catalog · admin · daily report"]
 users · catalog · uploads
 rate limits · reports"]
     MEDIA["Media bucket
-.zmbc · thumbgrids · manifest.json"]
+.zmbc · thumbgrids"]
     FARM["Encode farm (optional)
 .zmbc + .meta.json"]
 
@@ -255,7 +255,7 @@ either way, and the choice is expressed entirely by whether
 `frontend/zmbc-web-platform/src/media-base.ts`).
 
 1. **Reverse proxy** — nginx or Caddy serves the SPA and proxies
-   `/manifest.json` and `/lowres-stream/*` to the store. Media is same-origin,
+   `/lowres-stream/*` to the store. Media is same-origin,
    so no CORS is involved and media paths stay relative. This is what
    `examples/self-host/prod/` builds, and what the Vite dev server emulates.
 
@@ -308,16 +308,67 @@ from `https://lowres.stream`; downstream operators can deploy it at any
 domain. Routes:
 - `#/` — browse grid, reads the catalog
 - `#/watch?url=...` or `#/watch?id=...` — playback page with WASM decoder
-  + WebGL renderer (id is the stable catalog id from `manifest.json`;
+  + WebGL renderer (id is the stable catalog id from the catalog API;
   `?url=` remains for direct links)
 - `#/encode` — in-browser AVI→ZMBC encoder (Web Worker)
 - `#/studio?url=...` or `#/studio?id=...` — metadata editing (see §4.3)
 - `#/upload` — upload portal
-- `#/player` — standalone player for direct `.zmbc` URL input
+- `#/player` — standalone player for direct `.zmbc` URL input, and for a
+  Matroska AV1 + Opus rendition (see above)
 
 **Key characteristics:**
 - Range-request streaming of `.zmbc` files from the media server
-- Shared decoder/renderer library in `frontend/zmbc-web-player-shared/`
+- An **AV1 + Opus Matroska** rendition plays in the same page: `#/player?url=…`
+  sniffs the container's magic bytes, and a browser-side demuxer
+  (`zmbc-web-player-shared/src/mkv-demux.ts`) feeds `VideoDecoder` — and the
+  Opus path the player already has — one `Cluster` per range request, into the
+  shared renderer/timeline. Without WebCodecs AV1 the same URL is played by a
+  native `<video>` instead. A catalogued AV1 rendition (`mediaType:
+  "av1_mkv"`) reaches this page through the same browse/watch routes as a
+  `.zmbc`; it is listed only when the upload staged its thumbgrid sidecars
+- The upload portal produces the **AV1 + Opus Matroska** rendition in two
+  cases, by default (a deployment that would ship nothing but lossless
+  `.zmbc` — transcoded at zstd level 6 with Opus at 128 kbps, quick to make in
+  the browser — turns it off with `ZMBC_AV1_ENCODE=0`): when an AVI's input
+  video bitrate is at or above the configured threshold
+  (`ZMBC_AV1_THRESHOLD_BPS`, default 2 Mbps — a lossless `.zmbc` is sub-optimal
+  there, so the HQ AV1 rendition is encoded up front and the pre-encode screen
+  names the threshold), or when an AVI transcodes to a `.zmbc` over the served-size budget
+  (`ZMBC_AV1_BUDGET_BYTES`, default 200 MiB): the wasm encoder's
+  `AviFrameSource` hands out RGBA frames plus their per-frame PCM, WebCodecs
+  `AudioEncoder` encodes Opus in the encode worker while a pool of
+  `VideoEncoder` workers encodes whole AV1 GOPs in parallel (one worker per GOP,
+  sized to the machine's cores minus two — the encode worker itself and the
+  page — capped at four; chunks are muxed back in timestamp order; a browser
+  that cannot give two workers an encoder falls back to the single-threaded
+  encoder), and
+  `zmbc-web-player-shared/src/mkv-writer.ts` muxes the file (SeekHead, Info,
+  Tracks, keyframe-aligned Clusters, Cues). Video is 8-bit 4:4:4 High profile
+  at quantizer 12 (`AV1_QUANTIZER`), so single-pixel pixel-art chroma survives;
+  audio is Opus at 128 kbps. Decode coverage follows the browser: software
+  dav1d decodes profile 1, some hardware AV1 decoders do not, and the player
+  falls back to a native `<video>` when WebCodecs rejects the profile. AV1
+  The upload page probes the encoder for 4:4:4 (`av1WebCodecs444Supported`)
+  and, when the browser cannot produce it, encodes with the bundled wasm
+  rav1e encoder instead (4:4:4, same quantizer, single-threaded, one
+  `Av1GopEncoder` per GOP). A WebCodecs
+  *decoder* may have no profile 1 either (it accepts `av01.0.*`, rejects
+  `av01.1.*`), so for an 8-bit 4:4:4 stream the player decodes with dav1d
+  compiled to wasm instead (`zmbc-web-player-shared/src/av1-wasm-video.ts`: a
+  `VideoDecoder`-shaped shim over a decode worker, lazy-loaded so browsers that
+  decode natively never download it; built from `wasm-dav1d/` and committed
+  as `src/dav1d/dav1d.{js,wasm}` — rebuild with `npm run build:dav1d` in that
+  package, which needs emsdk). The wasm path is single-threaded, 8-bit 4:4:4
+  only; any other stream still goes to the native `<video>` fallback. A browser that cannot
+  decode profile 1 skips its in-browser decode check — it cannot decode what
+  it just encoded.
+  is encoded in the browser and nowhere else — there is no server-side
+  encoder — so a bitrate-selected AV1 source is transcoded only where the
+  browser can encode AV1 at all — a WebCodecs encoder, or the bundled wasm
+  rav1e encoder (`av1EncodeSupported()` / `av1WasmEncodeSupported()`); everywhere else Transcode is disabled with an
+  explanation, and an over-budget `.zmbc` keeps its `.zmbc` with a warning.
+  Shared decoder/renderer library in
+  `frontend/zmbc-web-player-shared/`
 - Every routed view registers a `__<view>Cleanup` on its container (detaches
   window/document listeners, frees wasm-bindgen objects), enforced by
   `tests/view-cleanup-convention.test.ts`
@@ -348,6 +399,15 @@ deployment, or any S3-compatible bucket) hosts `.zmbc` files,
 - The upload portal (`#/upload`) uses presigned POST to write to the store
   in local dev (`backend/zmbc-s3-presign`); with the Worker it is a
   presigned `PUT` (§4.5)
+- A transcode can keep the capture it was made from: `<stem>-source.avi`
+  beside the video (one `<stem>-source-<n>.avi` per part for an upload joined
+  from several AVIs), so the encoding can be redone later — a lower bitrate,
+  a newer AV1 encoder — without asking the uploader for the file again. On by
+  default on the upload page (the "Keep the .avi" box), best-effort: the
+  rendition is catalogued whether or not the capture made it. Nothing serves
+  it to a reader; it is not a video kind, and the Worker signs it only as a
+  sidecar of a video the caller owns (`kind: 'source'`, capped at 2 GiB — the
+  upload page's own transcode limit — rather than the 1 GiB rendition cap).
 
 ### 4.5 API Worker — `worker-ts` (live)
 
@@ -360,7 +420,10 @@ media bucket.
   an opaque `u` + 8 hex handle used in keys and URLs.
 - **Session.** Login/register set an HttpOnly cookie
   `__Host-zmbc_session` (`Secure; HttpOnly; SameSite=Strict; Path=/`, no
-  `Domain` → host-only on `api.lowres.stream`, `Max-Age` = the 7-day JWT TTL);
+  `Domain` → host-only on `api.lowres.stream`, `Max-Age` = the 7-day JWT TTL;
+  in `ENVIRONMENT=development` it is a plain `zmbc_session` without `Secure`,
+  because a browser rejects a `__Host-`/Secure cookie over the plain-HTTP LAN
+  origin the dev stack is reached on);
   the response body carries the user, never the token. `lowres.stream` and
   `api.lowres.stream` are same-site, so the SPA's `credentials: 'include'`
   fetches send it. The SPA holds no token (a stale `zmbc-auth-token` in
@@ -374,6 +437,11 @@ media bucket.
   `Origin` (exact match; a missing Origin does not count) — enforced once in
   `authenticate()`, which every mutating route goes through; `verifyCSRF`
   also rejects a mismatching Origin/Referer, login and register included.
+  The request's own origin is always accepted for the same-host Pages
+  Functions deployment (SPA and API on one `*.pages.dev` host), so a staging
+  or preview hostname needs no enumeration — a browser cannot forge `Origin`
+  cross-site, and the separate Worker (cross-origin) still uses the explicit
+  allowlist.
   CORS answers allowlisted origins only, always with the exact `Origin` and
   `Access-Control-Allow-Credentials: true`, never `*`. Local dev: vite
   `localhost:5173` → `wrangler dev` `localhost:8787` (with
@@ -393,6 +461,13 @@ media bucket.
   + every later migration, test-enforced); changes ship as numbered files in
   `worker-ts/migrations/`, applied by the deploy workflow with
   `wrangler d1 migrations apply <database> --remote`.
+- **Modification trail** (`src/audit.ts`, D1 `audit_log`, migration 0013): one
+  row per change — upload, metadata edit (per-field old → new), visibility,
+  delete (with the trashed keys), admin and account actions, and the
+  operations catalog-sync pushes through D1 in prod. `audit()` is
+  best-effort by contract: a failed row is logged, never surfaced as a failed
+  upload or edit. Read it with `GET /api/admin/audit[?key=…&limit=…]`
+  (admin-only); rows older than 180 days are pruned with the daily job.
 - **Daily operator report** (`src/report.ts`, Cron Trigger `0 6 * * *`): sweeps
   the bucket against the catalog — **orphans** (objects that are no catalogued
   `.zmbc`, sidecar, thumbnail, manifest or in-flight upload) and **missing**
@@ -770,12 +845,16 @@ agree on what a GOP looks like:
   `<stem>.thumb.avif` card (fixed 4:3 320×240 stretch) are written
   next to the output, and `thumbnail_frame=<N>` is stamped into the file's
   META chunk.
-- **Upload page** (`zmbc-encoder-wasm` `render_zmbc_thumbgrid`, driven
-  by `encode-worker.ts` / `upload.ts`) — the browser-side mirror of
-  `zmbc-inspect thumbgrid`: same keyframe early-stop, bilinear
-  cells and fixed geometry, but decoding only the sampled keyframes.
-  After an AVI transcode the grid renders INSIDE the encode worker
-  before the result is posted; direct `.zmbc` uploads render it in a
+- **Upload page** (`zmbc-encoder-wasm`, driven by `encode-worker.ts` /
+  `upload.ts`) — the browser-side mirror of `zmbc-inspect thumbgrid`: same
+  keyframe early-stop, bilinear cells and fixed geometry. An AVI transcode
+  captures each sampled GOP's keyframe as the encode pass runs
+  (`encode_avi_with_audio_codec_quality_and_thumbgrid`) and composes the grid
+  + poster from the frames already in memory at the end — no second parse of
+  the finished `.zmbc`, and byte-identical to `render_zmbc_thumbgrid` /
+  `render_zmbc_poster` over it. Direct `.zmbc` uploads (and the worker's
+  `{type:"thumbgrid"}` render request) still call those renderers, which
+  decode only the sampled keyframes; a direct upload renders in a
   one-off worker in parallel with the `.zmbc` upload (≤ 1 GiB — larger
   files keep the relay's grid, since the upload page never materialises
   multi-GB files). Real AVIF via Rust ravif in every browser (canvas
@@ -784,10 +863,17 @@ agree on what a GOP looks like:
   relay's grid), so the studio thumbnail picker / watch scrubber /
   browse cards have thumbnails the moment the post-upload redirect
   lands — no server-side wait; the transcode result card previews the
-  exact grid uploaded.
+  exact grid uploaded. The browser's AV1 + Opus MKV path does the same
+  during its WebCodecs encode: `av1-encode.ts` reports each sampled
+  keyframe through `onKeyframe`, `ThumbgridBuilder` composes the grid +
+  poster from those frames (same geometry, same cell resampler), and
+  the sidecars are uploaded beside the `.mkv`. Every accepted upload is
+  catalogued and listed: the relay renders a grid when none was staged, and
+  the Worker path (no ffmpeg) lists a grid-less `.mkv` with a plain card
+  until a grid is rendered.
 - **Inspection** (`zmbc-inspect thumbgrid`) — the same fixed-geometry
-  AVIF for any existing `.zmbc` (used for upload moderation; the
-  presign relay renders it at upload time).
+  AVIF for any existing `.zmbc` or AV1 `.mkv` (used for upload moderation;
+  the presign relay renders it at upload time).
 - **In the player** (`zmbc-web-player-shared` `generateThumbnailGrid`) —
   the scrubber builds its own in-memory grid (50 evenly-spaced frames in a
   5-column sprite) for instant CSS-clip hover previews, avoiding a per-

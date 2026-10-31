@@ -55,7 +55,7 @@ async function serveZmbcWithRangeSupport(
   page: import("@playwright/test").Page,
   body: Buffer,
 ): Promise<void> {
-  await page.route("**/*.zmbc", async (route) => {
+  await page.route((u) => !u.pathname.startsWith("/api/") && u.pathname.endsWith(".zmbc"), async (route) => {
     const req = route.request();
     const rangeHeader = req.headers()["range"];
     if (rangeHeader) {
@@ -149,7 +149,7 @@ test.describe("multi-resolution viewport", () => {
     // ── 1. Set up route interception and load the player page ──────
     await serveZmbcWithRangeSupport(page, ZMBC_BODY);
 
-    await page.goto("/#/player");
+    await page.goto("/player");
     await page.waitForLoadState("networkidle");
     await page.waitForTimeout(1000);
 
@@ -190,6 +190,9 @@ test.describe("multi-resolution viewport", () => {
     // ── 7. Verify canvas dimensions and style haven't changed ──────
     const dimsAfterGop2 = await getCanvasDims(page);
 
+    // The header readout follows the mode on screen (GOP 2 is 16×16).
+    await expect(page.locator("#res-info")).toContainText("16×16");
+
     // This is the core assertion: the canvas must NOT resize when the
     // GOP size changes. The viewport is pinned to the header's max
     // dimensions by `Renderer.setViewport()`.
@@ -200,6 +203,7 @@ test.describe("multi-resolution viewport", () => {
 
     // ── 8. Seek back to frame 0 and verify canvas still unchanged ──
     await seekToFrame(page, 0, TOTAL_FRAMES);
+    await expect(page.locator("#res-info")).toContainText(`${HEADER_WIDTH}×${HEADER_HEIGHT}`);
 
     const dimsAfterReturn = await getCanvasDims(page);
     expect(dimsAfterReturn.width).toBe(dimsAfterGop1.width);
@@ -211,7 +215,7 @@ test.describe("multi-resolution viewport", () => {
 
     await serveZmbcWithRangeSupport(page, ZMBC_BODY);
 
-    await page.goto("/#/watch?url=/fixtures/multi_res_2gops.zmbc");
+    await page.goto("/watch?url=/fixtures/multi_res_2gops.zmbc");
     await page.waitForLoadState("networkidle");
 
     // Wait for the video to finish loading. The status bar is gone

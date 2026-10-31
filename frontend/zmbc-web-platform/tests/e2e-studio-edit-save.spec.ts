@@ -16,6 +16,7 @@
  * `tests/fixtures/gop_3frames.zmbc` (3-frame pal8 capture).
  */
 
+import { mockCatalog } from "./helpers/catalog-api";
 import { test, expect, type Route } from "@playwright/test";
 import { createHmac } from "crypto";
 import { readFileSync } from "fs";
@@ -105,13 +106,7 @@ async function setupRoutes(page: import("@playwright/test").Page): Promise<void>
   });
 
   // Provide a test manifest
-  await page.route("**/manifest.json", async (route: Route) => {
-    await route.fulfill({
-      status: 200,
-      contentType: "application/json",
-      body: JSON.stringify(FAKE_MANIFEST),
-    });
-  });
+  await mockCatalog(page, FAKE_MANIFEST.entries as any, { title: FAKE_MANIFEST.title });
 
   // Intercept Pouët API calls to avoid CORS errors
   await page.route("**/api.pouet.net/**", async (route: Route) => {
@@ -225,10 +220,10 @@ test.describe("studio → edit → save E2E", () => {
       timeout: 30_000,
     });
 
-    // The title field should be auto-populated from the URL stem.
+    // The title field is pre-filled from the catalog row (its title, else the URL stem).
     const titleInput = page.locator("#meta-title");
     await expect(titleInput).toBeVisible({ timeout: 10_000 });
-    await expect(titleInput).toHaveValue(/gop_3frames/i);
+    await expect(titleInput).toHaveValue(/GOP 3 Frames|gop_3frames/i);
 
     // Video info card should show the decoded metadata.
     await expect(page.locator("#info-resolution")).not.toHaveText("—");

@@ -1,9 +1,9 @@
 scan_interval: 10
 mkv_enabled: false
-mkv_workers: 4
-zmbc_enabled: true
+mkv_workers: 2
+zmbc_enabled: false
 zmbc_workers: 4
-av1_enabled: false
+av1_enabled: true
 av1_workers: 1
 metadata_workers: 1
 concat_workers: 1
@@ -23,10 +23,10 @@ mkv_command: ./avi-to-mkv.sh {input}
 zmbc_command: ./avi-to-zmbc.sh {input}
 av1_command: ./scripts/zmbv-to-av1.sh
   {input} {output}
-av1_encoder: libaom-av1
+av1_encoder: libsvtav1
 av1_crf: 18
 av1_cpu_used: 4
-av1_pix_fmt: yuv444p
+av1_pix_fmt: yuv420p10le
 av1_keyint_seconds: 10
 av1_opus_bitrate: 128k
 av1_half_res: false

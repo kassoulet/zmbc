@@ -1,4 +1,11 @@
-// POST /api/upload-complete — validate the uploaded .zmbc + write the catalog row.
+// POST /api/upload-complete — validate the uploaded video + write the catalog row.
+//
+// `.zmbc` uploads are validated (header + ZIDX + CRC) and catalogued. An AV1
+// `.mkv` rendition is validated with a bounded Matroska walk and catalogued
+// too (`completeAv1Upload`): whatever a user uploads and we accept, they can
+// watch and find in browse. The in-pass thumbgrid the browser captured while
+// encoding is published beside it when staged; without one the card has no
+// thumbnail until catalog-sync renders a grid.
 //
 // Called after the browser completes the direct-to-R2 presigned PUT. This is
 // the security boundary between "bytes in a bucket" and "public catalog row".
@@ -17,14 +24,23 @@
 //   `rank_status` / `uploader` / arbitrary `thumbnail`; visibility is an
 //   enum; catalog + meta are written in one `db.batch`.
 
-import { Env, jsonResponse, nowSecs, durationMS, MAX_UPLOAD_BYTES, MAX_THUMBGRID_BYTES, MAX_POSTER_BYTES, posterKey, stagingKey, generateShortId } from './utils';
+import { Env, jsonResponse, nowSecs, durationMS, MAX_UPLOAD_BYTES, MAX_THUMBGRID_BYTES, MAX_POSTER_BYTES, MAX_REPORT_BYTES, SOURCE_AVI_CONTENT_TYPE, posterKey, reportKey, sourceSuffix, stagingKey as _stagingKey, generateShortId } from './utils';
+
+const stagingKey = _stagingKey;
+
+export { stagingKey } from './utils';
 import { authenticate, verifyCSRF } from './auth';
 import { metadataError, readJsonObject } from './metadata';
+import { MKV_SCAN_BYTES, checkAv1Matroska } from './matroska';
+import { copyObject, objectStore, trashKey, moveToTrash, listRetainedSources } from './s3';
+import { SIDECARS } from './report';
+import { audit } from './audit';
 
 interface UploadCompleteRequest {
   key: string;
   title: string;
   description?: string;
+  notes?: string;
   tags?: string[];
   groups?: string[];
   platforms?: string[];
@@ -36,6 +52,16 @@ interface UploadCompleteRequest {
   thumbnail_gop?: number;
   thumbnail_keyframe?: number;
   visibility?: string;
+  /** Browser-encoded AV1 renditions only: the keyframe (GOP) count the
+   *  encoder produced. A display hint for the watch thumbgrid, clamped
+   *  server-side; ignored for `.zmbc` (whose header carries the real count). */
+  gop_count?: number;
+  /** Replace this video's rendition instead of cataloguing a new video: the
+   *  `catalog_meta.id` behind `#/watch?id=`. The uploaded object takes the
+   *  video's place — its id, short id and owner are inherited — so a
+   *  recompression may change the container (and therefore the object key)
+   *  without changing the watch URL the video is published at. */
+  replace_id?: string;
 }
 
 interface UploadCompleteResponse {
@@ -47,6 +73,22 @@ interface UploadCompleteResponse {
   height: number;
   duration_ms: number;
   thumbnail: string;
+}
+
+/** An AV1 rendition's answer. Every accepted rendition is catalogued (a
+ *  `catalog` / `catalog_meta` row, so it is listed in browse and watchable),
+ *  with or without a thumbgrid; `catalogued` stays in the response for
+ *  clients that predate that rule and is always `true`. */
+export interface Av1CompleteResponse {
+  key: string;
+  validated: boolean;
+  catalogued: boolean;
+  container: 'matroska';
+  video_codec: 'V_AV1';
+  audio_codec: 'A_OPUS';
+  width: number;
+  height: number;
+  duration_ms: number;
 }
 
 // ── Container parsing ────────────────────────────────────────────────
@@ -231,13 +273,459 @@ export function makeMediaId(title: string, key: string): string {
  *  old bytes (per-GOP CRC-32C catches a mix), while replays stay free. */
 export const MEDIA_CACHE_CONTROL = 'public, max-age=86400';
 
-/** An R2 object's content as a `put()` body: streamed with its known length
- *  in the Workers runtime (no buffering of a 1 GiB upload), buffered in
- *  tests (no FixedLengthStream there). */
-async function r2Body(obj: R2ObjectBody): Promise<ReadableStream | ArrayBuffer> {
-  return typeof FixedLengthStream !== 'undefined'
-    ? obj.body.pipeThrough(new FixedLengthStream(obj.size))
-    : obj.arrayBuffer();
+/** `catalog_meta` upsert, shared by the `.zmbc` and AV1 paths. */
+const META_UPSERT_SQL = `
+    INSERT INTO catalog_meta
+        (object_key, title, description, notes, tags, groups, pouet_id,
+         platforms, type, release_date, release_party, compo,
+         visibility, uploader, thumbnail_gop, thumbnail_keyframe, thumbnail, catalog_version, id)
+     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, 1, ?18)
+     ON CONFLICT(object_key) DO UPDATE SET
+         id = COALESCE(catalog_meta.id, excluded.id),
+         title = excluded.title,
+         description = excluded.description,
+         -- operator-written notes survive a re-upload that carries none
+         notes = COALESCE(NULLIF(excluded.notes, ''), catalog_meta.notes),
+         tags = excluded.tags,
+         groups = excluded.groups,
+         pouet_id = excluded.pouet_id,
+         platforms = excluded.platforms,
+         type = excluded.type,
+         release_date = excluded.release_date,
+         release_party = excluded.release_party,
+         compo = excluded.compo,
+         visibility = excluded.visibility,
+         uploader = excluded.uploader,
+         thumbnail_gop = excluded.thumbnail_gop,
+         thumbnail_keyframe = excluded.thumbnail_keyframe,
+         thumbnail = excluded.thumbnail,
+         catalog_version = catalog_version + 1`;
+
+/** Bind values for `META_UPSERT_SQL`. Server-owned fields (`visibility`,
+ *  `uploader`, `thumbnail`) are passed in, never read off the request, and
+ *  `id` is the video's stable key — inherited when this upload replaces a
+ *  rendition, derived from the object key otherwise. */
+function metaBindValues(
+  key: string,
+  body: UploadCompleteRequest,
+  uploader: string,
+  visibility: string,
+  thumbnail: string,
+  id: string,
+): (string | number)[] {
+  return [
+    key,
+    body.title,
+    String(body.description || ''),
+    String(body.notes || ''),
+    jsonStr(body.tags),
+    jsonStr(body.groups),
+    body.pouet_id ? String(body.pouet_id) : '',
+    jsonStr(body.platforms),
+    String(body.type_ || ''),
+    String(body.release_date || ''),
+    String(body.release_party || ''),
+    String(body.compo || ''),
+    visibility,
+    uploader,
+    body.thumbnail_gop !== undefined ? String(Math.max(0, Math.floor(Number(body.thumbnail_gop) || 0))) : '0',
+    body.thumbnail_keyframe !== undefined ? String(Math.max(0, Math.floor(Number(body.thumbnail_keyframe) || 0))) : '0',
+    thumbnail,
+    id,
+  ];
+}
+
+/**
+ * The catalog writes for one rendition: retire the replaced rows, then upsert
+ * the new one.
+ *
+ * The deletes go first, in the same `db.batch`, because `catalog.short_id` is
+ * unique: a replacement inherits its video's short id, so inserting first
+ * would collide with the row it is replacing.
+ */
+function catalogBatch(
+  db: Env['ZMBC_D1'],
+  replacement: Replacement | null,
+  newKey: string,
+  catalogSql: string,
+  catalogBind: (string | number)[],
+): D1PreparedStatement[] {
+  const retire = replacement && replacement.oldKey !== newKey
+    ? [
+        db.prepare('DELETE FROM catalog_meta WHERE object_key = ?1').bind(replacement.oldKey),
+        db.prepare('DELETE FROM catalog WHERE object_key = ?1').bind(replacement.oldKey),
+      ]
+    : [];
+  return [...retire, db.prepare(catalogSql).bind(...catalogBind)];
+}
+
+/** A rendition replacement in flight: the video this upload takes the place
+ *  of. Its id and short id are what the watch URL is built from, so they must
+ *  survive a container change. */
+interface Replacement {
+  /** `catalog_meta.id` — the `#/watch?id=` key. */
+  id: string;
+  /** `catalog.short_id` — the `#/watch?v=` key. */
+  shortId: string;
+  /** The object key this upload retires. */
+  oldKey: string;
+  /** The video's owner. An admin replacing someone else's rendition must not
+   *  make it theirs. */
+  ownerId: string | null;
+  /** The original uploader's display name, kept across a replacement. */
+  uploader: string;
+  /** The video's current visibility, kept when the request does not name one. */
+  visibility: string | null;
+}
+
+/**
+ * Resolve `replace_id` to the video it names, or refuse.
+ *
+ * The id is looked up through `catalog_meta` (the same column `?id=` reads),
+ * and only its owner or an admin may replace it: publishing a rendition is a
+ * different act from taking over somebody else's video. A missing video is a
+ * 404 rather than a silent second copy — the caller asked to replace one.
+ */
+async function resolveReplacement(
+  env: Env,
+  body: UploadCompleteRequest,
+  userId: string,
+  isAdmin: boolean,
+): Promise<Replacement | Response | null> {
+  if (body.replace_id === undefined || body.replace_id === null) return null;
+  const id = typeof body.replace_id === 'string' ? body.replace_id.trim() : '';
+  if (!id || id.length > 200) {
+    return jsonResponse(400, { error: 'invalid replace_id' });
+  }
+
+  const row = await env.ZMBC_D1
+    .prepare(
+      `SELECT c.object_key, c.owner_id, c.short_id, m.uploader, m.visibility
+         FROM catalog c JOIN catalog_meta m ON m.object_key = c.object_key
+        WHERE m.id = ?1`
+    )
+    .bind(id)
+    .first<{
+      object_key: string;
+      owner_id: string | null;
+      short_id: string | null;
+      uploader: string | null;
+      visibility: string | null;
+    }>();
+  if (!row) return jsonResponse(404, { error: 'video to replace not found' });
+  if (!isAdmin && row.owner_id !== userId) {
+    return jsonResponse(403, { error: 'video belongs to another user' });
+  }
+
+  return {
+    id,
+    shortId: row.short_id || (await generateShortId(env)),
+    oldKey: row.object_key,
+    ownerId: row.owner_id,
+    uploader: row.uploader || '',
+    visibility: row.visibility,
+  };
+}
+
+/**
+ * Retire the replaced rendition's objects: the video, its thumbgrids and its
+ * encoding report move to `trash/` (the same retention an admin delete uses)
+ * rather than being destroyed — a mistaken replacement should stay
+ * recoverable, and the sidecars document bytes that no longer exist.
+ *
+ * The catalog rows are already gone by now (they are deleted in the same
+ * batch that inserts the new key, because `short_id` is unique). Object moves
+ * are best-effort: the new rendition is catalogued and playable, which a
+ * failed trash copy must not undo.
+ */
+async function retireObjects(env: Env, replacement: Replacement, newKey: string): Promise<void> {
+  if (replacement.oldKey === newKey) return;
+  const bucket = objectStore(env);
+  const prefix = env.R2_PREFIX || 'lowres-stream/';
+  const stem = replacement.oldKey.replace(/\.(zmbc|mkv)$/, '');
+  // A retained source leaves with the rendition it was kept for; a listing
+  // finds however many parts that upload stored.
+  let sources: string[] = [];
+  try {
+    sources = await listRetainedSources(bucket, stem);
+  } catch (e) {
+    console.error('[upload-complete] could not list the replaced sources', replacement.oldKey, e);
+  }
+  for (const key of [replacement.oldKey, ...SIDECARS.map((s) => stem + s), ...sources]) {
+    try {
+      await moveToTrash(bucket, key, trashKey(key, prefix));
+    } catch (e) {
+      console.error('[upload-complete] could not trash the replaced object', key, e);
+    }
+  }
+}
+
+/**
+ * Publish the client-written encoding report (`<stem>.report.json`) beside the
+ * video, when the upload staged one.
+ *
+ * Best-effort by design: the report documents what the client encoded, it is
+ * never read back for catalog fields, so an absent or oversized one leaves the
+ * video catalogued without it rather than failing the upload. An oversized
+ * staging object is deleted so a rejected report does not linger on the bucket.
+ */
+async function publishEncodingReport(
+  bucket: ReturnType<typeof objectStore>,
+  staged: string,
+  final: string
+): Promise<void> {
+  try {
+    const report = await bucket.head(staged);
+    if (!report) return;
+    if (report.size > MAX_REPORT_BYTES) {
+      await bucket.delete(staged);
+      return;
+    }
+    await copyObject(bucket, staged, final, {
+      httpMetadata: { contentType: 'application/json', cacheControl: MEDIA_CACHE_CONTROL },
+    });
+  } catch (e) {
+    console.error('[upload-complete] encoding report publish failed:', e);
+  }
+}
+
+/**
+ * Publish the source capture(s) the uploader chose to keep beside the video:
+ * `<stem>-source.avi`, or one object per part for a joined upload.
+ *
+ * The staging prefix is listed instead of a part count being taken from the
+ * request, so a partially-uploaded source publishes exactly what arrived and
+ * nothing is guessed; the keys are checked against the source pattern, so a
+ * listing can never pick up an object that is not a retained capture.
+ * Staged copies are deleted once copied (the sweep would get them eventually,
+ * but a kept source can be large).
+ *
+ * Best-effort, like the other sidecars: the rendition is catalogued either
+ * way, and a missing source only means re-encoding needs the original file
+ * again. Returns the published keys.
+ */
+async function publishRetainedSources(
+  bucket: ReturnType<typeof objectStore>,
+  stem: string,
+  prefix: string
+): Promise<string[]> {
+  const stagedStem = stagingKey(stem, prefix);
+  const published: string[] = [];
+  try {
+    for (const stagedKey of await listRetainedSources(bucket, stagedStem)) {
+      const suffix = sourceSuffix(stagedKey, stagedStem);
+      if (!suffix) continue;
+      const final = stem + suffix;
+      await copyObject(bucket, stagedKey, final, {
+        httpMetadata: { contentType: SOURCE_AVI_CONTENT_TYPE, cacheControl: MEDIA_CACHE_CONTROL },
+      });
+      await bucket.delete(stagedKey);
+      published.push(final);
+    }
+  } catch (e) {
+    console.error('[upload-complete] retained source publish failed:', e);
+  }
+  return published;
+}
+
+/**
+ * Finish an AV1 `.mkv` rendition upload: check it, publish it, consume its
+ * grant — and catalogue it when the browser also staged its in-pass
+ * thumbgrid.
+ *
+ * The grid's presence is the whole signal. A rendition produced by the upload
+ * page captured its grid from the keyframes the encoder was already handed, so
+ * it can appear in browse; a `.mkv` dropped in without one is validated and
+ * stored only (no row, so it cannot show up as a card that has no thumbnails).
+ * `gop_count` is a display hint from the client, clamped — `frame_count` is
+ * left 0 (WebCodecs never reports it) and the browser's encode fixes the GOP
+ * size client-side.
+ */
+async function completeAv1Upload(
+  env: Env,
+  body: UploadCompleteRequest,
+  userId: string,
+  uploader: string,
+  staged: string,
+  prefix: string,
+  replacement: Replacement | null
+): Promise<Response> {
+  const db = env.ZMBC_D1;
+  const bucket = objectStore(env);
+  const key = body.key;
+
+  // Grid/poster the browser staged beside the `.mkv` (absent for a plain
+  // `.mkv`, which is catalogued without a thumbnail).
+  const finalGrid = `${key.replace(/\.mkv$/, '')}-thumbgrid.avif`;
+  const stagedGrid = stagingKey(finalGrid, prefix);
+  const finalPoster = posterKey(key);
+  const stagedPoster = stagingKey(finalPoster, prefix);
+  const finalReport = reportKey(key);
+  const stagedReport = stagingKey(finalReport, prefix);
+
+  const reject = async (status: number, payload: unknown): Promise<Response> => {
+    await Promise.allSettled([
+      bucket.delete(staged),
+      bucket.delete(stagedGrid),
+      bucket.delete(stagedPoster),
+      bucket.delete(stagedReport),
+    ]);
+    return jsonResponse(status, payload);
+  };
+
+  // Head only: `Info`/`Tracks` precede the first `Cluster`, so the first
+  // `MKV_SCAN_BYTES` decide the question and `object.size` still reports the
+  // full object's size. A rendition is far too large to buffer.
+  const object = await bucket.get(staged, { range: { offset: 0, length: MKV_SCAN_BYTES } });
+  if (!object) {
+    return jsonResponse(404, { error: 'object not found' });
+  }
+  if (object.size > MAX_UPLOAD_BYTES) {
+    return reject(413, { error: 'object too large', max: MAX_UPLOAD_BYTES });
+  }
+
+  const bytes = new Uint8Array(await object.arrayBuffer());
+  const checked = checkAv1Matroska(bytes, object.size);
+  if (typeof checked === 'string') {
+    return reject(422, { error: 'invalid .mkv', reason: checked });
+  }
+
+  // Ownership / duplicate guard — a re-upload of a catalogued rendition hits
+  // the same rules as .zmbc.
+  const existing = await db
+    .prepare('SELECT owner_id FROM catalog WHERE object_key = ?1')
+    .bind(key)
+    .first<{ owner_id: string | null }>();
+  if (existing && existing.owner_id !== null && existing.owner_id !== userId) {
+    return jsonResponse(403, { error: 'video belongs to another user' });
+  }
+  const duplicate = await db
+    .prepare(
+      "SELECT object_key FROM catalog WHERE owner_id = ?1 AND etag = ?2 AND status = 'done' AND object_key != ?3"
+    )
+    .bind(userId, object.httpEtag, key)
+    .first<{ object_key: string }>();
+  if (duplicate) {
+    return reject(409, { error: 'already uploaded', key: duplicate.object_key });
+  }
+
+  // Publish exactly the bytes the check read (`etagMatch`): a second PUT in
+  // between fails the precondition instead of slipping through.
+  const published = await copyObject(bucket, staged, key, {
+    httpMetadata: { contentType: 'video/x-matroska', cacheControl: MEDIA_CACHE_CONTROL },
+    etagMatch: object.etag,
+  });
+  if (!published) {
+    return reject(409, { error: 'upload changed during validation — upload again' });
+  }
+
+  const grid = await bucket.head(stagedGrid);
+  let thumbnail = '';
+  if (grid && grid.size <= MAX_THUMBGRID_BYTES) {
+    await copyObject(bucket, stagedGrid, finalGrid, {
+      httpMetadata: { contentType: 'image/avif', cacheControl: MEDIA_CACHE_CONTROL },
+    });
+    thumbnail = finalGrid;
+  }
+  const poster = await bucket.head(stagedPoster);
+  if (poster && poster.size <= MAX_POSTER_BYTES) {
+    await copyObject(bucket, stagedPoster, finalPoster, {
+      httpMetadata: { contentType: 'image/avif', cacheControl: MEDIA_CACHE_CONTROL },
+    });
+  }
+  await publishEncodingReport(bucket, stagedReport, finalReport);
+  // The capture the rendition was encoded from, when the uploader kept it.
+  const sources = await publishRetainedSources(bucket, key.replace(/\.mkv$/, ''), prefix);
+
+  const visibility =
+    body.visibility && VISIBILITIES.has(body.visibility)
+      ? body.visibility
+      : replacement?.visibility || 'public';
+  const gopCount = Math.max(
+    0,
+    Math.min(MAX_GOP_COUNT, Math.floor(Number(body.gop_count) || 0))
+  );
+  const shortId = replacement?.shortId ?? (await generateShortId(env));
+  const now = nowSecs();
+
+  const catalogSql = `
+    INSERT INTO catalog
+        (object_key, status, size, etag, last_modified, first_seen,
+         frame_count, gop_count, moderated, created_at, updated_at, catalog_version, owner_id, short_id, media_type,
+         width, height, duration_ms)
+     VALUES (?1, 'done', ?2, ?3, ?4, ?4, ?5, ?6, 0, ?7, ?7, 1, ?8, ?9, 'av1_mkv', ?10, ?11, ?12)
+     ON CONFLICT(object_key) DO UPDATE SET
+         status = 'done', size = excluded.size, etag = excluded.etag,
+         last_modified = excluded.last_modified,
+         frame_count = excluded.frame_count, gop_count = excluded.gop_count,
+         width = excluded.width, height = excluded.height, duration_ms = excluded.duration_ms,
+         moderated = 0, updated_at = excluded.updated_at,
+         catalog_version = catalog_version + 1`;
+  const catalogBind = [
+    key,
+    object.size,
+    published?.httpEtag || '',
+    new Date().toISOString(),
+    0,
+    gopCount,
+    now,
+    replacement?.ownerId ?? userId,
+    shortId,
+    checked.width,
+    checked.height,
+    checked.durationMs,
+  ];
+
+  try {
+    await db.batch([
+      ...catalogBatch(db, replacement, key, catalogSql, catalogBind),
+      db.prepare(META_UPSERT_SQL).bind(
+        ...metaBindValues(key, body, uploader, visibility, thumbnail, replacement?.id ?? makeMediaId(body.title, key))
+      ),
+      db.prepare('UPDATE pending_uploads SET consumed = 1 WHERE key = ?1').bind(key),
+    ]);
+  } catch (e) {
+    console.error('upload-complete AV1 catalog write failed', key, e);
+    await Promise.allSettled([
+      bucket.delete(key),
+      bucket.delete(finalGrid),
+      bucket.delete(finalPoster),
+      bucket.delete(finalReport),
+    ]);
+    return jsonResponse(500, { error: 'catalog write failed' });
+  }
+  await audit(env, {
+    action: 'video.upload',
+    actorId: userId,
+    objectKey: key,
+    detail: {
+      media_type: 'av1_mkv',
+      size: object.size,
+      gop_count: gopCount,
+      ...(sources.length ? { sources } : {}),
+      ...(replacement ? { replaced: replacement.oldKey } : {}),
+    },
+  });
+  if (replacement) await retireObjects(env, replacement, key);
+  await Promise.allSettled([
+    bucket.delete(staged),
+    bucket.delete(stagedGrid),
+    bucket.delete(stagedPoster),
+    bucket.delete(stagedReport),
+  ]);
+
+  const response: Av1CompleteResponse = {
+    key,
+    validated: true,
+    catalogued: true,
+    container: 'matroska',
+    video_codec: 'V_AV1',
+    audio_codec: 'A_OPUS',
+    width: checked.width,
+    height: checked.height,
+    duration_ms: checked.durationMs,
+  };
+  return jsonResponse(200, response);
 }
 
 export async function uploadComplete(req: Request, env: Env): Promise<Response> {
@@ -270,7 +758,8 @@ export async function uploadComplete(req: Request, env: Env): Promise<Response> 
   // ── The key must be this user's unconsumed pending grant ───────────
   const prefix = env.R2_PREFIX || 'lowres-stream/';
   const expectedPrefix = `${prefix}u/${userId}/`;
-  if (!body.key.startsWith(expectedPrefix) || !body.key.endsWith('.zmbc')) {
+  const isAv1 = body.key.endsWith('.mkv');
+  if (!body.key.startsWith(expectedPrefix) || !(body.key.endsWith('.zmbc') || isAv1)) {
     return jsonResponse(403, { error: 'key not granted to this user' });
   }
   if (body.key.includes('..') || body.key.includes('//')) {
@@ -278,7 +767,7 @@ export async function uploadComplete(req: Request, env: Env): Promise<Response> 
   }
 
   const db = env.ZMBC_D1;
-  const bucket = env.ZMBC_BUCKET;
+  const bucket = objectStore(env);
 
   // A moderated (deleted) key must never be re-catalogued.
   const tombstoned = await db
@@ -301,6 +790,25 @@ export async function uploadComplete(req: Request, env: Env): Promise<Response> 
     return jsonResponse(410, { error: 'upload grant expired' });
   }
 
+  // Replacing a rendition keeps the video it belongs to: same id, same short
+  // id, same owner, same attribution. Resolved before either path writes a
+  // row, so a bad `replace_id` never stages a second copy.
+  const replacement = await resolveReplacement(env, body, userId, payload.isAdmin === true);
+  if (replacement instanceof Response) return replacement;
+
+  // Derive a display uploader from the token's own identity — never accept
+  // it from the request (used by both the AV1 and `.zmbc` catalog writes).
+  // A replacement keeps the original attribution, even when an admin ran it.
+  const uploader = replacement?.uploader || payload.name || payload.email || '';
+
+  // An AV1 `.mkv` rendition: checked and stored. Catalogued too when the
+  // browser staged its in-pass thumbgrid (the grid's presence is the signal).
+  if (isAv1) {
+    return completeAv1Upload(
+      env, body, userId, uploader, stagingKey(body.key, prefix), prefix, replacement
+    );
+  }
+
   // ── Read + validate the object ──────────────────────────────────────
   // Head only: the parse needs < 330 KiB, so object size never
   // touches Worker memory. `object.size` is still the full object's size.
@@ -310,9 +818,16 @@ export async function uploadComplete(req: Request, env: Env): Promise<Response> 
   const stagedGrid = stagingKey(finalGrid, prefix);
   const finalPoster = posterKey(body.key);
   const stagedPoster = stagingKey(finalPoster, prefix);
+  const finalReport = reportKey(body.key);
+  const stagedReport = stagingKey(finalReport, prefix);
   // A rejected upload is deleted, never left on the public bucket.
   const reject = async (status: number, payload: unknown): Promise<Response> => {
-    await Promise.allSettled([bucket.delete(staged), bucket.delete(stagedGrid), bucket.delete(stagedPoster)]);
+    await Promise.allSettled([
+      bucket.delete(staged),
+      bucket.delete(stagedGrid),
+      bucket.delete(stagedPoster),
+      bucket.delete(stagedReport),
+    ]);
     return jsonResponse(status, payload);
   };
 
@@ -358,58 +873,60 @@ export async function uploadComplete(req: Request, env: Env): Promise<Response> 
 
   // ── Server-owned fields; client may set only descriptive metadata ───
   const visibility =
-    body.visibility && VISIBILITIES.has(body.visibility) ? body.visibility : 'public';
+    body.visibility && VISIBILITIES.has(body.visibility)
+      ? body.visibility
+      : replacement?.visibility || 'public';
 
-  const stem = body.key.slice(0, -'.zmbc'.length);
   // ── Publish exactly the validated version ──────────────────────────
-  // `etagMatches` pins the copy to the object the parse read; a re-PUT in
-  // between fails the precondition (no body) instead of slipping through.
-  const full = await bucket.get(staged, { onlyIf: { etagMatches: object.etag } });
-  if (!full || !('body' in full)) {
+  // `etagMatch` pins the copy to the object the parse read; a re-PUT in
+  // between fails the precondition instead of slipping through.
+  const published = await copyObject(bucket, staged, body.key, {
+    httpMetadata: { contentType: 'application/octet-stream', cacheControl: MEDIA_CACHE_CONTROL },
+    etagMatch: object.etag,
+  });
+  if (!published) {
     return reject(409, { error: 'upload changed during validation — upload again' });
   }
-  const published = await bucket.put(body.key, await r2Body(full), {
-    httpMetadata: { contentType: 'application/octet-stream', cacheControl: MEDIA_CACHE_CONTROL },
-  });
-  const grid = await bucket.get(stagedGrid);
+  const grid = await bucket.head(stagedGrid);
   let thumbnail = '';
-  if (grid && 'body' in grid && grid.size <= MAX_THUMBGRID_BYTES) {
-    await bucket.put(finalGrid, await r2Body(grid), {
+  if (grid && grid.size <= MAX_THUMBGRID_BYTES) {
+    await copyObject(bucket, stagedGrid, finalGrid, {
       httpMetadata: { contentType: 'image/avif', cacheControl: MEDIA_CACHE_CONTROL },
     });
     thumbnail = finalGrid;
   }
   // The browse-card poster. Optional — browse falls back to the
   // grid when it 404s — and size-capped like the grid.
-  const poster = await bucket.get(stagedPoster);
-  if (poster && 'body' in poster && poster.size <= MAX_POSTER_BYTES) {
-    await bucket.put(finalPoster, await r2Body(poster), {
+  const poster = await bucket.head(stagedPoster);
+  if (poster && poster.size <= MAX_POSTER_BYTES) {
+    await copyObject(bucket, stagedPoster, finalPoster, {
       httpMetadata: { contentType: 'image/avif', cacheControl: MEDIA_CACHE_CONTROL },
     });
   }
-
-  // Derive a display uploader from the token's own identity — never accept
-  // it from the request.
-  const uploader = payload.name || payload.email || '';
+  await publishEncodingReport(bucket, stagedReport, finalReport);
+  // The capture the `.zmbc` was encoded from, when the uploader kept it.
+  const sources = await publishRetainedSources(bucket, body.key.replace(/\.zmbc$/, ''), prefix);
 
   const now = nowSecs();
   const frameCount = parsed.frame_count;
   const duration = durationMS(parsed.framerate_num, parsed.framerate_den, frameCount);
 
   // Generate short ID for shareable URLs
-  const shortId = await generateShortId(env);
+  const shortId = replacement?.shortId ?? (await generateShortId(env));
 
   // Catalog row: moderated = 0 until an admin (or the sheet pipeline)
   // approves; owner_id is set only on fresh INSERT, never on UPDATE.
   const catalogSql = `
     INSERT INTO catalog
         (object_key, status, size, etag, last_modified, first_seen,
-         frame_count, gop_count, moderated, created_at, updated_at, catalog_version, owner_id, short_id)
-     VALUES (?1, 'done', ?2, ?3, ?4, ?4, ?5, ?6, 0, ?7, ?7, 1, ?8, ?9)
+         frame_count, gop_count, moderated, created_at, updated_at, catalog_version, owner_id, short_id, media_type,
+         width, height, duration_ms)
+     VALUES (?1, 'done', ?2, ?3, ?4, ?4, ?5, ?6, 0, ?7, ?7, 1, ?8, ?9, 'zmbc', ?10, ?11, ?12)
      ON CONFLICT(object_key) DO UPDATE SET
          status = 'done', size = excluded.size, etag = excluded.etag,
          last_modified = excluded.last_modified,
          frame_count = excluded.frame_count, gop_count = excluded.gop_count,
+         width = excluded.width, height = excluded.height, duration_ms = excluded.duration_ms,
          moderated = 0, updated_at = excluded.updated_at,
          catalog_version = catalog_version + 1`;
   const catalogBind = [
@@ -420,70 +937,58 @@ export async function uploadComplete(req: Request, env: Env): Promise<Response> 
     frameCount,
     parsed.gop_count,
     now,
-    userId,
+    replacement?.ownerId ?? userId,
     shortId,
-  ];
-
-  const metaSql = `
-    INSERT INTO catalog_meta
-        (object_key, title, description, tags, groups, pouet_id,
-         platforms, type, release_date, release_party, compo,
-         visibility, uploader, thumbnail_gop, thumbnail_keyframe, thumbnail, catalog_version, id)
-     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, 1, ?17)
-     ON CONFLICT(object_key) DO UPDATE SET
-         id = COALESCE(catalog_meta.id, excluded.id),
-         title = excluded.title,
-         description = excluded.description,
-         tags = excluded.tags,
-         groups = excluded.groups,
-         pouet_id = excluded.pouet_id,
-         platforms = excluded.platforms,
-         type = excluded.type,
-         release_date = excluded.release_date,
-         release_party = excluded.release_party,
-         compo = excluded.compo,
-         visibility = excluded.visibility,
-         uploader = excluded.uploader,
-         thumbnail_gop = excluded.thumbnail_gop,
-         thumbnail_keyframe = excluded.thumbnail_keyframe,
-         thumbnail = excluded.thumbnail,
-         catalog_version = catalog_version + 1`;
-  const metaBind = [
-    body.key,
-    body.title,
-    String(body.description || ''),
-    jsonStr(body.tags),
-    jsonStr(body.groups),
-    body.pouet_id ? String(body.pouet_id) : '',
-    jsonStr(body.platforms),
-    String(body.type_ || ''),
-    String(body.release_date || ''),
-    String(body.release_party || ''),
-    String(body.compo || ''),
-    visibility,
-    uploader,
-    body.thumbnail_gop !== undefined ? String(Math.max(0, Math.floor(Number(body.thumbnail_gop) || 0))) : '0',
-    body.thumbnail_keyframe !== undefined ? String(Math.max(0, Math.floor(Number(body.thumbnail_keyframe) || 0))) : '0',
-    thumbnail,
-    makeMediaId(body.title, body.key),
+    parsed.width,
+    parsed.height,
+    duration,
   ];
 
   // Catalog + meta + grant consumption in ONE atomic batch: a
   // partial write can never leave a catalogued-but-unowned row.
   try {
     await db.batch([
-      db.prepare(catalogSql).bind(...catalogBind),
-      db.prepare(metaSql).bind(...metaBind),
+      ...catalogBatch(db, replacement, body.key, catalogSql, catalogBind),
+      db.prepare(META_UPSERT_SQL).bind(
+        ...metaBindValues(
+          body.key, body, uploader, visibility, thumbnail,
+          replacement?.id ?? makeMediaId(body.title, body.key)
+        )
+      ),
       db.prepare('UPDATE pending_uploads SET consumed = 1 WHERE key = ?1').bind(body.key),
     ]);
   } catch (e) {
     // Logged (visible in `wrangler tail`), never echoed — D1 messages leak schema.
     console.error('upload-complete catalog write failed', body.key, e);
     // Unpublish; staging stays so the client can simply retry.
-    await Promise.allSettled([bucket.delete(body.key), bucket.delete(finalGrid), bucket.delete(finalPoster)]);
+    await Promise.allSettled([
+      bucket.delete(body.key),
+      bucket.delete(finalGrid),
+      bucket.delete(finalPoster),
+      bucket.delete(finalReport),
+    ]);
     return jsonResponse(500, { error: 'catalog write failed' });
   }
-  await Promise.allSettled([bucket.delete(staged), bucket.delete(stagedGrid), bucket.delete(stagedPoster)]);
+  await audit(env, {
+    action: 'video.upload',
+    actorId: userId,
+    objectKey: body.key,
+    detail: {
+      media_type: 'zmbc',
+      size: object.size,
+      frame_count: frameCount,
+      gop_count: parsed.gop_count,
+      ...(sources.length ? { sources } : {}),
+      ...(replacement ? { replaced: replacement.oldKey } : {}),
+    },
+  });
+  if (replacement) await retireObjects(env, replacement, body.key);
+  await Promise.allSettled([
+    bucket.delete(staged),
+    bucket.delete(stagedGrid),
+    bucket.delete(stagedPoster),
+    bucket.delete(stagedReport),
+  ]);
 
   const response: UploadCompleteResponse = {
     key: body.key,

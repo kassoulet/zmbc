@@ -13,6 +13,125 @@ pub struct FrameRecord {
     pub gop_pixel_format: u8,
 }
 
+/// One GOP, as stored on disk — the per-GOP detail the frame-level
+/// [`FrameRecord`]s flatten away.
+///
+/// `keyframe_sub_filter` is the reason this exists: the encoder builds each
+/// keyframe body twice (PNG-Sub filtered and plain) and keeps whichever
+/// compresses smaller, so a single file can mix both. It is read from the
+/// keyframe's inner flags byte (`decode::SUB_FILTER_FLAG`, bit 2), which sits
+/// at the head of the GOP's decompressed stream.
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct GopRecord {
+    pub index: usize,
+    /// Index of the GOP's keyframe in the file-wide frame numbering.
+    pub first_frame: usize,
+    pub frame_count: u16,
+    /// This GOP's own dims (`--multi-res` makes them vary).
+    pub width: u16,
+    pub height: u16,
+    /// Effective pixel format byte for this GOP (its own stamp when the file
+    /// carries per-GOP formats, else the header's global format).
+    pub pixel_format: u8,
+    /// Bytes of the GOP's single compressed video stream on disk.
+    pub video_stored: u32,
+    /// Bytes that stream decompresses to: keyframe body + `frame_count - 1`
+    /// delta opcode streams.
+    pub video_uncompressed: u32,
+    /// Bytes of `video_uncompressed` consumed by the keyframe body.
+    pub keyframe_body: u32,
+    /// The keyframe chunk's inner flags byte (`0` when it was never
+    /// decompressed — e.g. a failed/partial scan).
+    pub keyframe_flags: u8,
+    /// True when the keyframe body was stored PNG-Sub filtered (bit 2), false
+    /// when it was stored as raw pixels (the trial kept the plain body, or the
+    /// format is packed and has no planar body to filter).
+    pub keyframe_sub_filter: bool,
+    /// Audio bytes carried by the GOP (`0` for video-only files).
+    pub audio_stored: u32,
+}
+
+impl GopRecord {
+    /// `video_uncompressed / video_stored` — how much the GOP's single
+    /// zstd/zlib stream shrank it. `0.0` when nothing is stored.
+    pub fn ratio(&self) -> f64 {
+        if self.video_stored == 0 {
+            0.0
+        } else {
+            self.video_uncompressed as f64 / self.video_stored as f64
+        }
+    }
+
+    /// Keyframe body as a share of the GOP's decompressed bytes, `0.0..=1.0`.
+    pub fn keyframe_share(&self) -> f64 {
+        if self.video_uncompressed == 0 {
+            0.0
+        } else {
+            (self.keyframe_body as f64 / self.video_uncompressed as f64).min(1.0)
+        }
+    }
+
+    /// Decompressed delta bytes (everything after the keyframe body).
+    pub fn delta_bytes(&self) -> u32 {
+        self.video_uncompressed.saturating_sub(self.keyframe_body)
+    }
+}
+
+/// GOP-level roll-up: how many GOPs there are and whether their keyframes
+/// were stored sub-filtered or raw.
+#[derive(Debug, Clone, Default, serde::Serialize)]
+pub struct GopSummary {
+    pub count: usize,
+    /// GOPs whose keyframe body is PNG-Sub filtered.
+    pub sub_filtered: usize,
+    /// GOPs whose keyframe body is stored unfiltered.
+    pub raw: usize,
+    pub frames: usize,
+    pub stored_video: u64,
+    pub uncompressed_video: u64,
+    /// Sum of every GOP's keyframe body.
+    pub keyframe_bytes: u64,
+}
+
+impl GopSummary {
+    /// `uncompressed_video / stored_video`, `0.0` when nothing is stored.
+    pub fn ratio(&self) -> f64 {
+        if self.stored_video == 0 {
+            0.0
+        } else {
+            self.uncompressed_video as f64 / self.stored_video as f64
+        }
+    }
+
+    /// Mean frames per GOP (`0.0` for an empty scan).
+    pub fn avg_frames(&self) -> f64 {
+        if self.count == 0 {
+            0.0
+        } else {
+            self.frames as f64 / self.count as f64
+        }
+    }
+}
+
+pub fn summarize_gops(gops: &[GopRecord]) -> GopSummary {
+    let mut s = GopSummary {
+        count: gops.len(),
+        ..Default::default()
+    };
+    for g in gops {
+        if g.keyframe_sub_filter {
+            s.sub_filtered += 1;
+        } else {
+            s.raw += 1;
+        }
+        s.frames += g.frame_count as usize;
+        s.stored_video += g.video_stored as u64;
+        s.uncompressed_video += g.video_uncompressed as u64;
+        s.keyframe_bytes += g.keyframe_body as u64;
+    }
+    s
+}
+
 #[derive(Debug, Clone, serde::Serialize)]
 pub struct Summary {
     pub width: u16,
@@ -162,5 +281,70 @@ mod tests {
         assert_eq!(summary.width, 320);
         assert_eq!(summary.duration_secs, 1.0 / 60.0);
         assert!(summary.compression_ratio > 0.0);
+    }
+
+    fn gop(index: usize, frames: u16, sub: bool, stored: u32, uncompressed: u32) -> GopRecord {
+        GopRecord {
+            index,
+            first_frame: index * frames as usize,
+            frame_count: frames,
+            width: 320,
+            height: 200,
+            pixel_format: 24,
+            video_stored: stored,
+            video_uncompressed: uncompressed,
+            keyframe_body: uncompressed / 4,
+            keyframe_flags: if sub { 0x05 } else { 0x01 },
+            keyframe_sub_filter: sub,
+            audio_stored: 0,
+        }
+    }
+
+    /// A file can mix both keyframe storage choices: the encoder keeps
+    /// whichever of the sub-filtered / plain body compresses smaller, per
+    /// keyframe. The roll-up must count the split, not assume one mode.
+    #[test]
+    fn summarize_gops_splits_sub_filtered_from_raw() {
+        let gops = vec![
+            gop(0, 255, true, 1_000, 40_000),
+            gop(1, 255, true, 1_100, 40_000),
+            gop(2, 100, false, 2_000, 16_000),
+        ];
+        let s = summarize_gops(&gops);
+        assert_eq!(s.count, 3);
+        assert_eq!(s.sub_filtered, 2, "two GOPs stored SUB-filtered");
+        assert_eq!(s.raw, 1, "one GOP stored raw");
+        assert_eq!(s.frames, 610);
+        assert_eq!(s.stored_video, 4_100);
+        assert_eq!(s.uncompressed_video, 96_000);
+        assert!(
+            (s.avg_frames() - 610.0 / 3.0).abs() < 1e-9,
+            "mean frames per GOP"
+        );
+        assert!((s.ratio() - 96_000.0 / 4_100.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn summarize_gops_of_nothing_is_zeroed() {
+        let s = summarize_gops(&[]);
+        assert_eq!((s.count, s.sub_filtered, s.raw, s.frames), (0, 0, 0, 0));
+        assert_eq!(s.ratio(), 0.0);
+        assert_eq!(s.avg_frames(), 0.0);
+    }
+
+    #[test]
+    fn gop_record_reports_ratio_shares_and_deltas() {
+        let g = gop(0, 4, true, 500, 4_000);
+        assert!((g.ratio() - 8.0).abs() < 1e-9, "4000 stored as 500");
+        assert!((g.keyframe_share() - 0.25).abs() < 1e-9);
+        assert_eq!(g.delta_bytes(), 3_000, "everything after the keyframe");
+        // Degenerate records must not divide by zero.
+        let empty = GopRecord {
+            video_stored: 0,
+            video_uncompressed: 0,
+            ..g
+        };
+        assert_eq!(empty.ratio(), 0.0);
+        assert_eq!(empty.keyframe_share(), 0.0);
     }
 }

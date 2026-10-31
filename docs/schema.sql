@@ -46,8 +46,18 @@ CREATE TABLE IF NOT EXISTS catalog (
     catalog_version  INTEGER NOT NULL DEFAULT 1,
     owner_id         TEXT REFERENCES users(user_id),  -- User who uploaded/owns this video
     hidden           INTEGER NOT NULL DEFAULT 0,  -- admin visibility ceiling: 1 = max unlisted, 2 = private; owners cannot change it
-    short_id         TEXT  -- base62 random ID for /watch?v=SHORT_ID URLs (migration 0006); unique via idx_catalog_short_id
+    short_id         TEXT,  -- base62 random ID for /watch?v=SHORT_ID URLs (migration 0006); unique via idx_catalog_short_id
+    media_type       TEXT NOT NULL DEFAULT 'zmbc',  -- container/media kind: 'zmbc' (default), 'av1_mkv' (AV1 + Opus Matroska rendition; catalogued once it carries a thumbgrid)
+    width            INTEGER,  -- video pixel width (migration 0011); NULL when unknown
+    height           INTEGER,  -- video pixel height (migration 0011); NULL when unknown
+    duration_ms      INTEGER,  -- video duration in milliseconds (migration 0011); NULL when unknown
+    reencoding       TEXT      -- operator re-encode state (migration 0014); NULL when none; not in catalog_public
 );
+
+-- No index on media_type: it is a low-cardinality filter the public view
+-- applies to a whole-table scan, never a lookup key, and an index on it makes
+-- the planner abandon the `?id=` lookup's idx_catalog_meta_id (see
+-- catalog.test.ts).
 
 -- Manifest-facing metadata: one row per video, CASCADE-deleted with catalog row
 CREATE TABLE IF NOT EXISTS catalog_meta (
@@ -74,7 +84,8 @@ CREATE TABLE IF NOT EXISTS catalog_meta (
     thumbnail_gop      INTEGER,
     thumbnail_keyframe INTEGER,
     thumbnail          TEXT,
-    catalog_version    INTEGER
+    catalog_version    INTEGER,
+    notes              TEXT
 );
 
 -- Indexes for common query patterns
@@ -144,6 +155,25 @@ CREATE TABLE IF NOT EXISTS operator_reports (
     report  TEXT NOT NULL
 );
 
+-- Modification trail (migration 0013, worker-ts/src/audit.ts): one row per
+-- upload, metadata edit, visibility change, delete, admin action, account
+-- creation and catalog-sync operation. `detail` is JSON — per-field old → new
+-- for an edit, the trashed keys for a delete, and so on. Pruned after 180
+-- days (report.ts: pruneD1).
+CREATE TABLE IF NOT EXISTS audit_log (
+    id         INTEGER PRIMARY KEY AUTOINCREMENT,
+    created_at INTEGER NOT NULL,      -- unix seconds
+    action     TEXT NOT NULL,         -- 'video.update', 'video.delete', …
+    actor_id   TEXT,                  -- user_id of whoever did it (NULL: system)
+    actor_name TEXT,                  -- display name, or the service name
+    object_key TEXT,                  -- the video involved, when there is one
+    subject_id TEXT,                  -- the account involved (admin actions)
+    detail     TEXT                   -- JSON: what changed
+);
+
+CREATE INDEX IF NOT EXISTS idx_audit_log_created ON audit_log(created_at);
+CREATE INDEX IF NOT EXISTS idx_audit_log_object ON audit_log(object_key);
+
 -- View for the public catalog API (joins catalog + catalog_meta)
 CREATE VIEW IF NOT EXISTS catalog_public AS
 SELECT
@@ -158,10 +188,12 @@ SELECT
     c.gop_count,
     c.moderated,
     c.catalog_version as catalog_version,
+    c.media_type,
     m.id,
     c.short_id as short_id,
     m.title,
     m.description,
+    m.notes,
     m.tags,
     m.group_name,
     m.groups,
@@ -187,4 +219,7 @@ FROM catalog c
 LEFT JOIN catalog_meta m ON m.object_key = c.object_key
 WHERE c.status IN ('done', 'validated', 'thumbnailed', 'processing')
   AND c.hidden < 2
+  -- `.zmbc` and catalogued AV1 renditions (a `.mkv` with a thumbgrid) are the
+  -- public media; a stored-but-uncatalogued `.mkv` never reaches the view.
+  AND c.media_type IN ('zmbc', 'av1_mkv')
   AND (m.visibility IS NULL OR m.visibility = 'public' OR m.visibility = 'unlisted');

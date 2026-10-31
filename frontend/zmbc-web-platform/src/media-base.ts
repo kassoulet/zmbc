@@ -4,7 +4,7 @@
  * The SPA can be served two ways, and both must keep working:
  *
  *   1. **Behind a reverse proxy** (nginx, Caddy, the Vite dev server) that
- *      forwards `/manifest.json` and `/lowres-stream/*` to the object store.
+ *      forwards `/lowres-stream/*` to the object store.
  *      Media is same-origin, the media base is empty, and every path stays
  *      relative. This is the default.
  *
@@ -38,6 +38,7 @@ declare global {
   interface Window {
     ZMBC_S3_UPLOAD_URL?: string;
     ZMBC_S3_UPLOAD_BUCKET?: string;
+    ZMBC_S3_UPLOAD_TOKEN?: string;
     ZMBC_CDN_BASE_URL?: string;
     ZMBC_MEDIA_BASE_URL?: string;
     ZMBC_API_BASE_URL?: string;
@@ -48,6 +49,9 @@ declare global {
     ZMBC_SCENEID_USERINFO_URL?: string;
     ZMBC_SCENEID_SCOPES?: string;
     ZMBC_TURNSTILE_SITE_KEY?: string;
+    ZMBC_AV1_BUDGET_BYTES?: string | number;
+    ZMBC_AV1_ENCODE?: string;
+    ZMBC_AV1_THRESHOLD_BPS?: string | number;
   }
 }
 
@@ -61,6 +65,8 @@ declare const __ZMBC_S3_UPLOAD_URL__: string;
 declare const __ZMBC_S3_UPLOAD_BUCKET__: string;
 declare const __ZMBC_API_BASE_URL__: string;
 declare const __ZMBC_TURNSTILE_SITE_KEY__: string;
+declare const __ZMBC_AV1_ENCODE__: string;
+declare const __ZMBC_AV1_THRESHOLD_BPS__: string;
 
 /** Runtime `window` value if set, otherwise the build-time default. */
 function setting(runtime: string | undefined, buildTime: string): string {
@@ -94,18 +100,6 @@ export function mediaBase(): string {
     typeof __ZMBC_MEDIA_BASE_URL__ === "string" ? __ZMBC_MEDIA_BASE_URL__ : "";
   return normalise(setting(window.ZMBC_MEDIA_BASE_URL, buildTime));
 }
-
-/**
- * Object key of the catalog manifest on the media store, resolved against
- * {@link mediaBase} (or the same origin when no media base is set).
- *
- * A fixed property of the deployment: the manifest is a bucket object just
- * like the media, so it lives under the same object-key prefix the catalog
- * pipeline writes (`{S3_OBJECT_KEY_PREFIX}manifest.json`). Kept as a const
- * because every deployment reads the same key — there is nothing to
- * configure.
- */
-export const MANIFEST_PATH = "lowres-stream/manifest.json";
 
 /** Bucket object key of a media URL: its path from the `lowres-stream/`
  *  prefix on, so per-user keys (`lowres-stream/u/<user>/…`) survive. */
@@ -142,6 +136,99 @@ export function uploadBucket(): string {
   const buildTime =
     typeof __ZMBC_S3_UPLOAD_BUCKET__ === "string" ? __ZMBC_S3_UPLOAD_BUCKET__ : "";
   return setting(window.ZMBC_S3_UPLOAD_BUCKET, buildTime);
+}
+
+/**
+ * Bearer token of the presigned-POST relay (`backend/zmbc-s3-presign`),
+ * whose write routes require `Authorization: Bearer <PRESIGN_API_TOKEN>`.
+ *
+ * **Runtime-only, deliberately.** There is no build-time counterpart: a
+ * built bundle is served to the public, and a shared secret in it is the
+ * one thing the relay's token cannot survive (the token used to be baked in
+ * and was removed). A deployment that talks to the relay directly injects
+ * `window.ZMBC_S3_UPLOAD_TOKEN` at serve time instead — the local dev stack
+ * does it from the dev server's environment (see `devWindowInjection` in
+ * `vite.config.ts`), and a self-hosted studio deployment can put the same
+ * line in its own `zmbc-config.js`.
+ *
+ * @returns The token, or `""` when the deployment does not use the relay.
+ */
+/**
+ * Default served-byte budget for a `.zmbc`.
+ *
+ * Past this the upload page stops treating the lossless file as the delivery
+ * copy and produces the AV1 + Opus rendition instead.
+ * The value is a product decision — "how large may a served file be?" — so it
+ * is configuration, not a codec constant: override it at serve time with
+ * `ZMBC_AV1_BUDGET_BYTES`. 200 MiB sits well under the 1 GiB upload cap and
+ * above every capture the catalog serves today (the largest is ~52 MB).
+ */
+export const DEFAULT_AV1_BUDGET_BYTES = 200 * 1024 * 1024;
+
+/** The configured `.zmbc` size budget, in bytes. */
+export function av1BudgetBytes(): number {
+  const raw = window.ZMBC_AV1_BUDGET_BYTES;
+  const parsed = typeof raw === "number" ? raw : Number.parseInt(String(raw ?? ""), 10);
+  return Number.isFinite(parsed) && parsed > 0 ? parsed : DEFAULT_AV1_BUDGET_BYTES;
+}
+
+/** True for "1" / "true" / "yes" / "on" (case-insensitive, trimmed). */
+function isTruthy(raw: string): boolean {
+  return ["1", "true", "yes", "on"].includes(raw.trim().toLowerCase());
+}
+
+/**
+ * Default source-video bitrate above which an upload is encoded as AV1.
+ *
+ * At and above this the capture carries enough detail that a lossless
+ * `.zmbc` stops being worth its served size, so the upload portal encodes
+ * the AV1 + Opus rendition instead. Override per deployment with
+ * `ZMBC_AV1_THRESHOLD_BPS` — it is a delivery decision, not a codec
+ * constant, and a catalog of palette-heavy 8-bit captures may well want a
+ * higher threshold than one of 32bpp demos.
+ */
+export const DEFAULT_AV1_THRESHOLD_BPS = 2_000_000;
+
+/** The configured AV1 selection threshold, in bits per second. */
+export function av1ThresholdBps(): number {
+  const buildTime =
+    typeof __ZMBC_AV1_THRESHOLD_BPS__ === "string" ? __ZMBC_AV1_THRESHOLD_BPS__ : "";
+  const runtime = window.ZMBC_AV1_THRESHOLD_BPS;
+  const raw = String(runtime ?? "") || buildTime;
+  const parsed = Number.parseInt(raw, 10);
+  return Number.isFinite(parsed) && parsed > 0 ? parsed : DEFAULT_AV1_THRESHOLD_BPS;
+}
+
+/**
+ * Whether the upload portal may produce the browser-encoded AV1 + Opus
+ * Matroska rendition.
+ *
+ * **On by default.** A capture whose source video bitrate is at or above
+ * {@link av1ThresholdBps} is encoded as AV1 + Opus instead of a lossless
+ * `.zmbc`, and a `.zmbc` that still comes out over the served-size budget
+ * ({@link av1BudgetBytes}) is replaced by one. A deployment that would rather
+ * ship nothing but lossless `.zmbc` turns it off by setting `ZMBC_AV1_ENCODE`
+ * to a falsey value (`0`/`false`/`no`/`off`) at serve time
+ * (`window.ZMBC_AV1_ENCODE`) or at build time (the env var, see
+ * `vite.config.ts`); `upload.ts` then skips the bitrate rule and the encode
+ * worker's over-budget switch with it.
+ *
+ * Whether this browser can actually encode AV1 is a separate question the
+ * page asks on its own (`av1EncodeSupported`): no server-side encoder exists,
+ * so an unsupported browser refuses the transcode instead of silently
+ * producing the `.zmbc` it did not promise.
+ */
+export function av1EncodeEnabled(): boolean {
+  const buildTime =
+    typeof __ZMBC_AV1_ENCODE__ === "string" ? __ZMBC_AV1_ENCODE__ : "";
+  const raw = setting(window.ZMBC_AV1_ENCODE, buildTime).trim();
+  // Unset is the default: the bitrate rule applies. Only an explicit value
+  // decides otherwise — "0" off, "1" on.
+  return raw === "" ? true : isTruthy(raw);
+}
+
+export function s3UploadToken(): string {
+  return (window.ZMBC_S3_UPLOAD_TOKEN || "").trim();
 }
 
 /**

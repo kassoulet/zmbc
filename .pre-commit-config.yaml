@@ -93,6 +93,30 @@ repos:
         pass_filenames: false
         stages: [pre-push]
 
+      # Browser E2E at pre-push. The specs drive the real encode/upload path in
+      # Chromium (WebCodecs AV1, the Worker presign + upload-complete contract)
+      # that vitest mocks away — the AVIF-sidecar-overwrites-the-MKV regression
+      # only showed up here. `pkg-encoder` is what makes av1-encode.spec.ts
+      # meaningful (the wasm-side ThumbgridBuilder export), and a stale artifact
+      # there fails the spec with a misleading "cannot encode AV1", so rebuild
+      # it first (incremental: ~7 s when the Rust is unchanged).
+      # chromium only — matches the staging deploy gate; firefox/webkit are
+      # CI-only (`install --with-deps` pulls system packages a dev box may lack).
+      # ZMBC_E2E_SKIP_MEASUREMENT drops the 3 load-sensitive measurement specs
+      # (exactly what CI's `testIgnore` does) so the hook is the fast gate, not
+      # the 14-minute measurement run. ZMBC_E2E_PORT starts a dedicated Vite on
+      # 5199 instead of reusing a running `up.sh` stack on 5173 — those specs
+      # assert the app's default env and fail against the dev stack's.
+      # Needs `npx playwright install chromium` once. Skip with SKIP=web-playwright.
+      - id: web-playwright
+        name: playwright e2e (zmbc-web-platform, chromium)
+        entry: bash -c 'cd frontend/zmbc-web-platform && npm run build:wasm-encoder && ZMBC_E2E_SKIP_MEASUREMENT=1 ZMBC_E2E_PORT=5199 npx --yes playwright test --project=chromium'
+        language: system
+        types: [file]
+        files: ^frontend/zmbc-web-platform/
+        pass_filenames: false
+        stages: [pre-push]
+
       # Pre-push guard against accidental pushes of oversize fixture files.
       # Threshold 50 MiB matches GitHub's "use Git LFS" recommendation
       # boundary. Inspects only files added or modified in the push range
@@ -112,6 +136,18 @@ repos:
         language: script
         pass_filenames: false
 
+      # The staging Pages project's bindings and vars live in
+      # frontend/zmbc-web-platform/wrangler.toml (a Pages deploy never reads
+      # worker-ts/wrangler.toml), which duplicates settings the Worker owns.
+      # This keeps the shared ones identical and catches a credential that
+      # was pasted into the file instead of set with `pages secret put`.
+      - id: check-pages-config
+        name: check-pages-config (staging Pages config vs worker-ts)
+        entry: scripts/check-pages-config.sh
+        language: script
+        files: ^(worker-ts/wrangler\.toml|frontend/zmbc-web-platform/wrangler\.toml)$
+        pass_filenames: false
+
       # Static guard that every getElementById("...") call in the frontend
       # has a matching id="..." attribute in the file's template. Catches
       # the orphaned-lookup class of bug (removed from the template but not
@@ -120,6 +156,16 @@ repos:
         name: check-element-ids (getElementById vs template ids)
         entry: scripts/check-element-ids.sh
         language: script
+        pass_filenames: false
+
+      # The staging Pages API carries copies of the Worker's modules (Pages
+      # only bundles ./functions). Those copies drifted once already; this
+      # keeps them byte-identical so the tested behaviour is the deployed one.
+      - id: check-fork-sync
+        name: check-fork-sync (staging Pages fork matches worker-ts)
+        entry: scripts/check-fork-sync.sh
+        language: script
+        files: ^(worker-ts/src/|frontend/zmbc-web-platform/functions/lib/)
         pass_filenames: false
 
       # Pre-commit check for Mermaid diagram validity. Catches the

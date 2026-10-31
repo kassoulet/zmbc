@@ -110,6 +110,23 @@ inputs intercept the request and serve the committed fixtures in
 (`serveZmbcWithRangeSupport` in `tests/e2e-helpers.ts`), so the streaming
 range-request path is exercised end to end.
 
+`av1-encode.spec.ts` runs the upload page's over-budget AV1 rendition end to
+end in Chromium: a four-second ZMBV + PCM AVI (`tests/fixtures/zmbv-pcm.avi`,
+two GOPs) is transcoded with browser AV1 encoding opted in (`ZMBC_AV1_ENCODE`)
+and the budget forced to 1 KiB (`ZMBC_AV1_BUDGET_BYTES`),
+so the page's encode worker encodes AV1 — one worker per GOP — and Opus with
+the browser's own WebCodecs encoders and muxes Matroska. The facts that the per-GOP
+workers were spawned and their chunks were muxed back into source order are both
+asserted, so this spec covers the pooled path, not just the single-threaded
+fallback. The bytes that reach the mocked object store are demuxed with the
+player's own `mkv-demux` — tracks, `av1C`/`OpusHead`, timestamps, keyframes and
+the `Cues` index — so the assertion is on the delivered file, not the status
+line. It
+needs a browser with AV1 *encode* (Chromium); the page feature-detects, so a
+browser without one never takes this path. The same artifact passes
+`zmbc-inspect container` and the Worker's `checkAv1Matroska`, which is the
+acceptance the upload endpoints apply.
+
 Three measurement specs — `audio-boundary-glitch`, `backward-scrub-latency`,
 `decoded-residency` — play long real captures that are not in the repo
 (`mediaFixturePath` in `tests/e2e-helpers.ts`). They fail with a regeneration
@@ -138,13 +155,49 @@ database migrated through every file in `worker-ts/migrations/` matches
 
 ## Python backends
 
-Plain `unittest` scripts — no pytest needed. Install each service's
-`requirements.txt` first.
+The suites are **standalone assertion scripts, run with plain Python** — there
+is no pytest dependency, and the encode farm's virtualenv does not have pytest
+installed (`python -m pytest` fails there). Install each service's
+`requirements.txt` first, then run each file directly; a failure exits non-zero,
+so they chain with `&&`:
 
 ```bash
 cd backend/zmbc-encode-farm && python3 test_pouet.py && python3 test_remove_job.py
 cd backend/zmbc-s3-presign  && python3 test_presign.py
 ```
+
+`test_pouet.py` prints one line per case plus `all assertions passed`;
+`test_remove_job.py` is a `unittest` module (it ends with `Ran N tests … OK`).
+Both import `app` from the service directory, so run them from there. Using the
+shared venv instead of `python3` works the same way:
+`../.venv/bin/python test_pouet.py`.
+
+### Kept source captures and re-encode provenance
+
+When the upload page keeps the source `<stem>.avi` for a transcoded video, the
+browser stages it beside the rendition as one object per part: `<stem>-source.avi`
+for a single capture, `<stem>-source-<n>.avi` for a joined upload (`n` is
+1-based). The on-page log emits a line of the form
+`Retained source staged: lowres-stream/u/<user>/<stem>-source<n>.avi` so it is
+findable in the same run, and `upload-complete` copies those staged grants to
+their final keys (`sourceAviKey`/`sourceSuffix` in `worker-ts/src/utils.ts`),
+deletes the staging copies, and returns the same paths in the upload response.
+
+The source lands in the same bucket and prefix as the video it was kept for, so
+its URL is the video's URL with `-source.avi` / `-source-<n>.avi` replacing the
+`.avi` name component (`lowres-stream/u/<user>/<stem>-source.avi`). It is
+stored with content type `video/x-msvideo` and is a sidecar — nothing serves it
+to a reader, and it is retrievable only by key (or deleted with the video in the
+admin replace/delete paths).
+
+A later re-encode step can find the right source by stem from the catalog row's
+`object_key` and the `-source…avi` suffix convention, or by listing the
+`listRetainedSources` prefix. What was encoded from it is recorded in the
+same object's sibling `<stem>.report.json`, which carries a `source` block
+(`ReportSourceFile[]` with per-file name + size, and the source's overall
+`bitrate_kbps`, duration and dimensions) so a re-encode worker can read the
+provenance off the sidecar rather than re-probing the original AVI. The file
+the `.zmbc` was encoded from is `report.source.files[0].name`.
 
 ## Fixtures
 
@@ -238,5 +291,6 @@ prek run --all-files                 # commit-stage hooks on the whole tree
 
 Commit stage: rustfmt, `scripts/check-doc-drift.sh` (code constants vs docs),
 `scripts/check-element-ids.sh` (`getElementById` vs template ids),
-`scripts/check-mermaid.sh`, `bash -n` on scripts. Push stage: clippy,
+`scripts/check-mermaid.sh`, `scripts/check-pages-config.sh` (staging Pages
+config vs `worker-ts/wrangler.toml`), `bash -n` on scripts. Push stage: clippy,
 `cargo audit`, `tsc --noEmit`, and the 50 MiB fixture guard.

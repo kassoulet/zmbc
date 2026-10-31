@@ -26,7 +26,7 @@
 #   scripts/zmbc-concat.sh --families astral  # subset
 #   scripts/zmbc-concat.sh --zlib             # zlib
 #   scripts/zmbc-concat.sh                     # zstd (default)
-#   scripts/zmbc-concat.sh --opus-bitrate 96 # override opus bitrate (default 160)
+#   scripts/zmbc-concat.sh --opus-bitrate 96 # override opus bitrate (default 128)
 #   scripts/zmbc-concat.sh --multi-res       # keep each input's native resolution in its own GOP
 #   scripts/zmbc-concat.sh --loose-concat    # allow mismatched inputs; re-encode to first spec
 #   scripts/zmbc-concat.sh --family-concat   # concat every input in a family, normalizing format
@@ -65,7 +65,7 @@ AVI_REPACK=${AVI_REPACK:-avi-repack}
 AVI_MZBC=${AVI_MZBC:-avi-zmbc}
 FAMILIES_DEFAULT="astral drift no stuff"
 DEFAULT_USE_ZLIB=0
-DEFAULT_OPUS_BITRATE=96
+DEFAULT_OPUS_BITRATE=128
 
 USE_ZLIB="$DEFAULT_USE_ZLIB"
 FAMILIES="$FAMILIES_DEFAULT"

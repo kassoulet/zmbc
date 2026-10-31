@@ -4,7 +4,7 @@
 
 import { describe, it, expect, vi, afterEach } from 'vitest';
 import worker from '../index';
-import { generateJWT, authenticate, hashPassword, SESSION_COOKIE } from '../auth';
+import { generateJWT, authenticate, hashPassword, sessionCookie, SESSION_COOKIE } from '../auth';
 import { login, logout, me } from '../login';
 import { adminStats } from '../admin';
 import { FakeD1, makeEnv, jsonRequest, USER_A, TEST_ORIGIN } from './helpers';
@@ -50,6 +50,15 @@ describe('session cookie', () => {
     // The cookie it set is a working session.
     const token = cookie.split(';')[0].split('=')[1];
     expect((await authenticate(env, cookieReq(token, { method: 'GET', origin: null })))?.sub).toBe(USER_A);
+  });
+
+  it('dev drops the __Host- prefix and Secure so login survives plain-HTTP LAN origins', () => {
+    const dev = makeEnv({ d1: new FakeD1({ routes: [] }), environment: 'development' });
+    expect(sessionCookie(dev, 'tok')).toBe('zmbc_session=tok; Max-Age=604800; Path=/; HttpOnly; SameSite=Strict');
+    expect(sessionCookie(dev, null)).toBe('zmbc_session=; Max-Age=0; Path=/; HttpOnly; SameSite=Strict');
+    // Production is unchanged: host-only, Secure, HttpOnly, Strict.
+    const prod = makeEnv({ d1: new FakeD1({ routes: [] }) });
+    expect(sessionCookie(prod, 'tok')).toBe(`${SESSION_COOKIE}=tok; Max-Age=604800; ${COOKIE_ATTRS}`);
   });
 
   it('refuses a login posted from a foreign page (login CSRF)', async () => {

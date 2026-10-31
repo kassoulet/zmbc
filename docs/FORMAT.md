@@ -167,6 +167,8 @@ empty metadata content gracefully.
 | `tags` | Comma-separated tag list |
 | `date` | Capture date in ISO 8601 (`YYYY-MM-DD`) |
 | `thumbnail_frame` | Frame number to use as thumbnail (u32 decimal) |
+| `compression` | Block compressor the encoder applied (`zstd` / `zlib`) |
+| `compression_level` | Compressor level used (`zstd` 1–22, `zlib` 0–9) — written by the encoders so a file's settings travel with it |
 
 ### File Layout
 

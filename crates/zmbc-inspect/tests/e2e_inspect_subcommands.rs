@@ -98,11 +98,32 @@ fn rgb565_frame(frame_id: u8, gop_id: u8) -> Vec<u8> {
     raw
 }
 
+/// One frame in `pixel_format`. RGB888 gets a strict per-byte gradient: every
+/// plane's adjacent diff is 1, so the encoder's SUB trial picks the filtered
+/// body — the one case where a keyframe really is stored sub-filtered (packed
+/// RGB565 has no planar body and is always raw).
+fn frame_bytes(pixel_format: PixelFormat, frame_id: u8, gop_id: u8) -> Vec<u8> {
+    const W: u16 = 16;
+    const H: u16 = 16;
+    match pixel_format {
+        PixelFormat::Rgb888 => {
+            let n = (W as usize) * (H as usize) * 3;
+            (0..n)
+                .map(|i| (i as u8).wrapping_add(frame_id).wrapping_mul(3))
+                .collect()
+        }
+        _ => rgb565_frame(frame_id, gop_id),
+    }
+}
+
 /// Build the at-start-index chunked `.zmbc` bytes for a GOP schedule.
 fn build_chunked_zmbc_bytes(frames_per_gop: &[usize]) -> Vec<u8> {
+    build_zmbc_bytes(PixelFormat::Rgb565, frames_per_gop)
+}
+
+fn build_zmbc_bytes(pixel_format: PixelFormat, frames_per_gop: &[usize]) -> Vec<u8> {
     let width = 16u16;
     let height = 16u16;
-    let pixel_format = PixelFormat::Rgb565;
     let compression = CompressionType::Zlib;
     let total_frames: u32 = frames_per_gop.iter().map(|&n| n as u32).sum();
 
@@ -130,7 +151,7 @@ fn build_chunked_zmbc_bytes(frames_per_gop: &[usize]) -> Vec<u8> {
         let gop_id = (gop_idx + 1) as u8;
         let mut frame_refs: Vec<Vec<u8>> = Vec::with_capacity(gop_frame_count);
         for frame_idx in 0..gop_frame_count {
-            frame_refs.push(rgb565_frame(frame_idx as u8, gop_id));
+            frame_refs.push(frame_bytes(pixel_format, frame_idx as u8, gop_id));
         }
         let frame_slices: Vec<&[u8]> = frame_refs.iter().map(|v| v.as_slice()).collect();
 
@@ -185,6 +206,14 @@ fn build_chunked_zmbc(dir: &Path, frames_per_gop: &[usize]) -> PathBuf {
 
 /// Build an at-start-index chunked `.zmbc` (same content as
 /// `build_chunked_zmbc` but written under the `inspect_test_flat` stem).
+/// An RGB888 file (planar keyframe bodies, so the SUB trial applies).
+fn build_rgb888_zmbc(dir: &Path, frames_per_gop: &[usize]) -> PathBuf {
+    let path = dir.join("inspect_rgb888.zmbc");
+    std::fs::write(&path, build_zmbc_bytes(PixelFormat::Rgb888, frames_per_gop))
+        .expect("write RGB888 .zmbc");
+    path
+}
+
 fn build_flat_zmbc(dir: &Path, frames_per_gop: &[usize]) -> PathBuf {
     let bytes = build_chunked_zmbc_bytes(frames_per_gop);
     let path = dir.join("inspect_test_flat.zmbc");
@@ -198,7 +227,37 @@ fn build_flat_zmbc(dir: &Path, frames_per_gop: &[usize]) -> PathBuf {
 struct JsonReport {
     format: String,
     summary: JsonSummary,
+    /// Per-GOP detail — one entry per GOP, keyframe storage mode included.
+    gops: Vec<JsonGop>,
+    gop_summary: JsonGopSummary,
     snapshots: Vec<JsonSnapshot>,
+}
+
+#[derive(Debug, Deserialize)]
+struct JsonGop {
+    index: usize,
+    first_frame: usize,
+    frame_count: u16,
+    width: u16,
+    height: u16,
+    pixel_format: u8,
+    video_stored: u32,
+    video_uncompressed: u32,
+    keyframe_body: u32,
+    keyframe_flags: u8,
+    keyframe_sub_filter: bool,
+    audio_stored: u32,
+}
+
+#[derive(Debug, Deserialize)]
+struct JsonGopSummary {
+    count: usize,
+    sub_filtered: usize,
+    raw: usize,
+    frames: usize,
+    stored_video: u64,
+    uncompressed_video: u64,
+    keyframe_bytes: u64,
 }
 
 #[derive(Debug, Deserialize)]
@@ -288,12 +347,241 @@ fn e2e_inspect_zmbc_writes_html_report() {
         "report should have a Summary section\n{html}"
     );
     assert!(
+        html.contains("<h2>GOPs</h2>"),
+        "report should have a per-GOP section\n{html}"
+    );
+    assert!(
+        html.contains("0 SUB-filtered, 3 raw"),
+        "the GOP roll-up should count the keyframe storage split\n{html}"
+    );
+    assert!(
+        html.contains("<th>GOP</th>") && html.contains("<th>Keyframe body</th>"),
+        "the GOP table should name what it shows\n{html}"
+    );
+    assert!(
         html.contains("Frame size over time"),
         "report should have a frame-size chart\n{html}"
     );
     assert!(
         html.contains("Frame snapshots"),
         "report should have snapshots\n{html}"
+    );
+}
+
+/// Packed RGB565 keyframes have no planar body to filter, so every GOP is
+/// reported raw — and the JSON carries one record per GOP, not one per frame.
+#[test]
+fn e2e_inspect_reports_each_gop_in_json() {
+    let tmp = TestTempDir::new("inspect_gops_json");
+    let zmbc_path = build_chunked_zmbc(tmp.path(), &[4, 4, 4]);
+    let report_path = tmp.path().join("gops.report.json");
+    let (ok, _stdout, stderr) = run_inspect(&[
+        "zmbc",
+        "--json",
+        zmbc_path.to_str().unwrap(),
+        "--output",
+        report_path.to_str().unwrap(),
+    ]);
+    assert!(ok, "--json should exit 0; stderr:\n{stderr}");
+
+    let report = load_json_report(&report_path);
+    assert_eq!(report.gops.len(), 3, "one GOP record per GOP");
+    assert_eq!(report.gop_summary.count, 3);
+    assert_eq!(report.gop_summary.frames, 12);
+    assert_eq!(
+        report.gop_summary.raw, 3,
+        "packed RGB565 keyframe bodies are never sub-filtered"
+    );
+    assert_eq!(report.gop_summary.sub_filtered, 0);
+    assert_eq!(
+        report.gop_summary.frames,
+        report
+            .gops
+            .iter()
+            .map(|g| g.frame_count as usize)
+            .sum::<usize>(),
+        "the roll-up's frame count is the sum over GOPs"
+    );
+    assert_eq!(
+        report.gop_summary.keyframe_bytes,
+        report
+            .gops
+            .iter()
+            .map(|g| g.keyframe_body as u64)
+            .sum::<u64>(),
+        "the roll-up's keyframe bytes are the sum over GOPs"
+    );
+    assert_eq!(
+        report.gop_summary.stored_video,
+        report
+            .gops
+            .iter()
+            .map(|g| g.video_stored as u64)
+            .sum::<u64>(),
+        "the roll-up's stored bytes are the sum over GOPs"
+    );
+    assert!(
+        report.gop_summary.uncompressed_video
+            == report
+                .gops
+                .iter()
+                .map(|g| g.video_uncompressed as u64)
+                .sum::<u64>(),
+        "the roll-up's uncompressed bytes are the sum over GOPs"
+    );
+    assert!(
+        report.gop_summary.uncompressed_video > report.gop_summary.stored_video,
+        "the GOP streams shrink overall"
+    );
+    for (i, g) in report.gops.iter().enumerate() {
+        assert_eq!(g.index, i);
+        assert_eq!(g.first_frame, i * 4, "keyframe position in frame numbering");
+        assert_eq!(g.frame_count, 4);
+        assert_eq!((g.width, g.height), (16, 16));
+        assert_eq!(g.pixel_format, u8::from(PixelFormat::Rgb565));
+        assert!(!g.keyframe_sub_filter);
+        assert_eq!(g.keyframe_flags & 0x04, 0, "SUB_FILTER_FLAG is clear");
+        assert_ne!(g.keyframe_flags & 0x01, 0, "keyframe bit is set");
+        assert!(g.keyframe_body > 0, "keyframe body is measured");
+        assert!(g.video_stored > 0);
+        assert!(
+            g.video_uncompressed > g.video_stored,
+            "the GOP's single stream still shrinks {} → {}",
+            g.video_uncompressed,
+            g.video_stored
+        );
+        assert_eq!(g.audio_stored, 0, "video-only fixture");
+    }
+}
+
+/// A planar (RGB888) file whose strict-gradient keyframes compress smaller
+/// sub-filtered: the encoder's trial picks SUB, and the report must show that —
+/// the flag comes from the keyframe's inner flags byte, not a guess.
+#[test]
+fn e2e_inspect_reports_sub_filtered_keyframe_bodies() {
+    let tmp = TestTempDir::new("inspect_gops_sub");
+    let zmbc_path = build_rgb888_zmbc(tmp.path(), &[4, 4]);
+    let report_path = tmp.path().join("gops.report.json");
+    let (ok, _stdout, stderr) = run_inspect(&[
+        "zmbc",
+        "--json",
+        zmbc_path.to_str().unwrap(),
+        "--output",
+        report_path.to_str().unwrap(),
+    ]);
+    assert!(ok, "--json should exit 0; stderr:\n{stderr}");
+
+    let report = load_json_report(&report_path);
+    assert_eq!(report.gops.len(), 2);
+    assert_eq!(
+        report.gop_summary.sub_filtered, 2,
+        "a strict-gradient RGB888 keyframe compresses smaller sub-filtered, so the trial picks it"
+    );
+    assert_eq!(report.gop_summary.raw, 0);
+    for g in &report.gops {
+        assert!(
+            g.keyframe_sub_filter,
+            "GOP {} keyframe body is SUB",
+            g.index
+        );
+        assert_eq!(
+            g.keyframe_flags & 0x04,
+            0x04,
+            "SUB_FILTER_FLAG (bit 2) set in the inner flags byte"
+        );
+    }
+}
+
+/// `--gops` is the quick-scan mode: a header, one aligned line per GOP, a
+/// summary — on stdout, with no report file and no snapshots. Packed RGB565
+/// fixtures are all raw, so every row must say so.
+#[test]
+fn e2e_inspect_gops_prints_a_compact_table() {
+    let tmp = TestTempDir::new("inspect_gops_stdout");
+    let zmbc_path = build_chunked_zmbc(tmp.path(), &[4, 4, 4]);
+
+    let (ok, stdout, stderr) = run_inspect(&["zmbc", zmbc_path.to_str().unwrap(), "--gops"]);
+    assert!(ok, "--gops should exit 0; stderr:\n{stderr}");
+    assert!(
+        !stderr.contains("Wrote"),
+        "--gops writes no report: {stderr}"
+    );
+    assert!(
+        !tmp.path().join("inspect_test.report.html").exists(),
+        "no HTML report beside the input"
+    );
+
+    let lines: Vec<&str> = stdout.lines().collect();
+    assert!(
+        lines[0].contains("inspect_test.zmbc"),
+        "first line names the input: {stdout}"
+    );
+    assert!(
+        lines[1].contains("ZMBC") && lines[1].contains("16x16") && lines[1].contains("3 GOP(s)"),
+        "second line is the file summary: {stdout}"
+    );
+    assert!(
+        lines
+            .iter()
+            .any(|l| l.trim_start().starts_with("GOP") && l.trim_end().ends_with("body")),
+        "column header present: {stdout}"
+    );
+
+    // One row per GOP, each ending in its keyframe-body label.
+    let rows: Vec<&str> = lines
+        .iter()
+        .copied()
+        .filter(|l| l.starts_with(' ') && l.trim_start().starts_with(|c: char| c.is_ascii_digit()))
+        .collect();
+    assert_eq!(rows.len(), 3, "one row per GOP:\n{stdout}");
+    assert!(
+        rows.iter().all(|r| r.trim_end().ends_with("raw")),
+        "packed RGB565 keyframes are raw: {stdout}"
+    );
+    assert!(
+        rows[0].contains("0-3 (4)") && rows[2].contains("8-11 (4)"),
+        "rows carry the frame range: {stdout}"
+    );
+    assert!(
+        stdout.contains("3 GOP(s): 0 SUB-filtered, 3 raw"),
+        "summary line counts the split: {stdout}"
+    );
+
+    // `--gops` replaces the report, so the report flags are refused with it.
+    let (ok, _stdout, stderr) =
+        run_inspect(&["zmbc", zmbc_path.to_str().unwrap(), "--gops", "--json"]);
+    assert!(!ok, "--gops --json must be rejected");
+    assert!(
+        stderr.contains("cannot be used with") || stderr.contains("conflict"),
+        "clap explains the conflict: {stderr}"
+    );
+}
+
+/// The rows carry the keyframe storage mode, so a planar file whose trial
+/// picked SUB shows it per GOP (one line each, greppable).
+#[test]
+fn e2e_inspect_gops_marks_sub_filtered_keyframes() {
+    let tmp = TestTempDir::new("inspect_gops_stdout_sub");
+    let zmbc_path = build_rgb888_zmbc(tmp.path(), &[4, 4]);
+
+    let (ok, stdout, stderr) = run_inspect(&["zmbc", zmbc_path.to_str().unwrap(), "--gops"]);
+    assert!(ok, "--gops should exit 0; stderr:\n{stderr}");
+    let rows: Vec<&str> = stdout
+        .lines()
+        .filter(|l| l.starts_with(' ') && l.trim_start().starts_with(|c: char| c.is_ascii_digit()))
+        .collect();
+    assert_eq!(rows.len(), 2, "one row per GOP:\n{stdout}");
+    assert!(
+        rows.iter().all(|r| r.trim_end().ends_with("SUB")),
+        "gradient RGB888 keyframes are stored sub-filtered: {stdout}"
+    );
+    assert!(
+        stdout.contains("2 GOP(s): 2 SUB-filtered, 0 raw"),
+        "summary counts both SUB GOPs: {stdout}"
+    );
+    assert!(
+        stdout.contains("RGB888 16x16"),
+        "rows name the GOP's pixel format: {stdout}"
     );
 }
 

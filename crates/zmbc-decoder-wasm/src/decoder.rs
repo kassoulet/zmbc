@@ -398,6 +398,11 @@ pub struct ZmbcWasmDecoder {
     /// GOP held open for batched frame delivery. `None` unless
     /// `open_gop_stream` has been called and `close_gop_stream` has not.
     open_gop: Option<crate::gop_stream::GopStream>,
+    /// The NEXT GOP's decompressed video body, made ahead of its boundary by
+    /// `prepare_gop_stream` so `open_gop_stream` skips the zstd pass that is
+    /// otherwise the whole boundary stall on a high-bitrate file. Keyed by
+    /// `(gop_start_frame, block byte length)`; a mismatch is simply ignored.
+    prepared_gop: Option<(u32, usize, Vec<u8>)>,
     /// Frames produced by the most recent `stream_next_batch`.
     stream_batch_frames: u32,
     /// Replay stream for sequential full-buffer
@@ -1305,19 +1310,13 @@ impl ZmbcWasmDecoder {
             .map_err(|e| JsValue::from_str(&e))
     }
 
-    /// Logic behind [`Self::open_gop_stream`], kept `String`-erroring and
-    /// free of `JsValue` so it is callable from native `cargo test` — a
-    /// `JsValue` (even just constructing one via `JsValue::from_str` on an
-    /// error path) calls a wasm-bindgen imported function that panics
-    /// ("function not implemented on non-wasm32 targets") outside a real
-    /// wasm host. The `#[wasm_bindgen]` wrapper above is the only place
-    /// that touches `JsValue`.
-    fn open_gop_stream_impl(
-        &mut self,
+    /// Parse and validate one GOP block. Shared by `open_gop_stream` and
+    /// `prepare_gop_stream` so the two cannot disagree about what a block is.
+    fn parse_gop_block(
+        &self,
         block_bytes: &[u8],
         gop_start_frame: u32,
-        skip_audio: bool,
-    ) -> Result<GopStreamInfo, String> {
+    ) -> Result<zmbc_core::GopBlock, String> {
         let block_payload = block_payload_from_bytes(block_bytes)?;
         let mut cursor = Cursor::new(block_payload);
         let block = zmbc_core::read_container_block(
@@ -1331,6 +1330,48 @@ impl ZmbcWasmDecoder {
         let zmbc_core::ContainerBlock::Gop(g) = block;
         g.validate_against_header(&self.header)
             .map_err(|e| e.to_string())?;
+        Ok(g)
+    }
+
+    /// Decompress a GOP's video body ahead of its boundary, so the matching
+    /// `open_gop_stream` skips the whole-GOP zstd pass. Touches no playback
+    /// state (the open stream, decoder and memo epoch are all left alone), so
+    /// it is safe to call mid-GOP. One body is held; a newer call replaces it.
+    #[wasm_bindgen]
+    pub fn prepare_gop_stream(
+        &mut self,
+        block_bytes: &[u8],
+        gop_start_frame: u32,
+    ) -> Result<(), JsValue> {
+        self.prepare_gop_stream_impl(block_bytes, gop_start_frame)
+            .map_err(|e| JsValue::from_str(&e))
+    }
+
+    fn prepare_gop_stream_impl(
+        &mut self,
+        block_bytes: &[u8],
+        gop_start_frame: u32,
+    ) -> Result<(), String> {
+        let g = self.parse_gop_block(block_bytes, gop_start_frame)?;
+        let body = decompress_gop_video(&g, self.header.compression)?;
+        self.prepared_gop = Some((gop_start_frame, block_bytes.len(), body));
+        Ok(())
+    }
+
+    /// Logic behind [`Self::open_gop_stream`], kept `String`-erroring and
+    /// free of `JsValue` so it is callable from native `cargo test` — a
+    /// `JsValue` (even just constructing one via `JsValue::from_str` on an
+    /// error path) calls a wasm-bindgen imported function that panics
+    /// ("function not implemented on non-wasm32 targets") outside a real
+    /// wasm host. The `#[wasm_bindgen]` wrapper above is the only place
+    /// that touches `JsValue`.
+    fn open_gop_stream_impl(
+        &mut self,
+        block_bytes: &[u8],
+        gop_start_frame: u32,
+        skip_audio: bool,
+    ) -> Result<GopStreamInfo, String> {
+        let g = self.parse_gop_block(block_bytes, gop_start_frame)?;
 
         let gop_bpp = match g.gop_pixel_format {
             Some(fmt) => PixelFormat::try_from(fmt)
@@ -1355,7 +1396,13 @@ impl ZmbcWasmDecoder {
         // costing one re-decode.
         self.cache_seq += 1;
 
-        let decompressed = decompress_gop_video(&g, self.header.compression)?;
+        let prepared = self.prepared_gop.take();
+        let decompressed = match prepared {
+            Some((start, len, body)) if start == gop_start_frame && len == block_bytes.len() => {
+                body
+            }
+            _ => decompress_gop_video(&g, self.header.compression)?,
+        };
 
         // Skip the audio decode when the player already has this GOP's PCM
         // from the audio-only prefetch (see the doc on [`Self::open_gop_stream`]
@@ -1533,6 +1580,7 @@ impl ZmbcWasmDecoder {
             cache_seq: 0,
             open_gop: None,
             stream_batch_frames: 0,
+            prepared_gop: None,
             replay: None,
         })
     }
@@ -2659,6 +2707,27 @@ mod stream_tests {
             dec.cache_seq, 8,
             "open_gop_stream must bump cache_seq exactly once"
         );
+    }
+
+    /// A prepared body is consumed by the matching open, leaves playback
+    /// state alone while waiting, and a mismatched open ignores it.
+    #[test]
+    fn prepared_gop_is_used_once_by_the_matching_open() {
+        let mut dec = decoder_with_primed_memo(7);
+        let block2 = super::stream_tests_fixture::block2();
+
+        dec.prepare_gop_stream_impl(&block2, 21).expect("prepare");
+        assert_eq!(dec.cache_seq, 7, "prepare must not touch the memo epoch");
+        assert!(dec.prepared_gop.is_some());
+
+        // Wrong start frame: the body is dropped, the open still succeeds.
+        dec.open_gop_stream_impl(&block2, 22, false).expect("open");
+        assert!(dec.prepared_gop.is_none());
+
+        dec.prepare_gop_stream_impl(&block2, 21).expect("prepare");
+        let info = dec.open_gop_stream_impl(&block2, 21, false).expect("open");
+        assert!(dec.prepared_gop.is_none(), "consumed by the open");
+        assert!(info.frame_count > 0);
     }
 
     /// The epoch bump must survive a **partial failure**: `open_gop_stream`

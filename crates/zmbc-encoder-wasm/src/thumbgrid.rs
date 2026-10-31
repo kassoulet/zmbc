@@ -34,15 +34,15 @@ use zmbc_core::{
 
 /// Card poster size (4:3, 2× the 160×120 card box) — MUST match
 /// `zmbc-encoder` `CARD_POSTER_W/H` and `zmbc-inspect` `POSTER_W/H`.
-const POSTER_W: u32 = 320;
-const POSTER_H: u32 = 240;
+pub(crate) const POSTER_W: u32 = 320;
+pub(crate) const POSTER_H: u32 = 240;
 /// Grid columns — fixed at 8 so consumers can rely on the geometry without
 /// a sidecar descriptor. MUST stay in sync with `zmbc-inspect/src/thumbgrid.rs`.
 const GRID_COLS: u32 = 8;
 /// Cell width in pixels.
-const CELL_W: u32 = 160;
+pub(crate) const CELL_W: u32 = 160;
 /// Cell height in pixels.
-const CELL_H: u32 = 120;
+pub(crate) const CELL_H: u32 = 120;
 /// Maximum cells in the grid contact sheet. MUST stay in sync with
 /// `zmbc-inspect/src/thumbgrid.rs` (`MAX_CELLS`) and the web player's
 /// `thumbnail-grid.ts` (`MAX_SERVER_THUMBS` = 64).
@@ -51,13 +51,15 @@ const MAX_CELLS: u32 = 64;
 /// high quality keeps the small capture thumbnails artefact-free
 /// at 2× DPI while staying a fraction of the PNG size.
 const AVIF_QUALITY: f32 = 95.0;
-/// AVIF encode speed (0–10, lower = slower/better). Same as the CLI.
-const AVIF_SPEED: u8 = 4;
+/// AVIF encode speed (0–10, lower = slower/better). The CLI keeps 4; the
+/// browser grid runs on the upload thread after the encode, so it uses 8 to
+/// keep a multi-minute contact sheet from pinning one core at 100%.
+const AVIF_SPEED: u8 = 8;
 
 /// Sampling stride over the source's GOPs: 1 (every GOP) up to 64 GOPs,
 /// then ceil(gop_count / 64) — for 65–128 GOPs that is exactly “one of
 /// every two pictures”.
-fn grid_stride(gop_count: u32) -> u32 {
+pub(crate) fn grid_stride(gop_count: u32) -> u32 {
     if gop_count > MAX_CELLS {
         gop_count.div_ceil(MAX_CELLS)
     } else {
@@ -69,6 +71,27 @@ fn grid_stride(gop_count: u32) -> u32 {
 /// always ≤ MAX_CELLS, and 0 only when the source has no GOPs.
 fn grid_cell_count(gop_count: u32) -> u32 {
     gop_count.div_ceil(grid_stride(gop_count))
+}
+
+/// The GOP indices the grid samples for a `gop_count`-GOP source, ascending:
+/// `0, stride, 2·stride, …`, with the final cell always the LAST GOP's
+/// keyframe. This is the single sampling contract, shared by the pass-2
+/// renderer here and the in-pass capture in `encoder`.
+pub(crate) fn sampled_gop_indices(gop_count: u32) -> Vec<u32> {
+    let cell_count = grid_cell_count(gop_count);
+    if cell_count == 0 {
+        return Vec::new();
+    }
+    let stride = grid_stride(gop_count);
+    (0..cell_count)
+        .map(|k| {
+            if k + 1 == cell_count {
+                gop_count - 1
+            } else {
+                k * stride
+            }
+        })
+        .collect()
 }
 
 /// Render a `.zmbc` byte buffer → AVIF contact sheet: one 160×120 cell per
@@ -102,19 +125,8 @@ pub fn render_zmbc_thumbgrid(zmbc_bytes: &[u8]) -> Result<Vec<u8>, String> {
     // The final cell always shows the LAST GOP's keyframe so the sheet ends
     // on the final moment of the video — same selection as
     // `zmbc-inspect/src/thumbgrid.rs`.
-    let stride = grid_stride(gop_count);
-    let cell_count = grid_cell_count(gop_count) as usize;
-    let mut sampled: Vec<u64> = Vec::with_capacity(cell_count);
-    if gop_count > 0 {
-        for k in 0..cell_count as u64 {
-            let idx = if k + 1 == cell_count as u64 {
-                gop_count as u64 - 1
-            } else {
-                k * stride as u64
-            };
-            sampled.push(idx);
-        }
-    }
+    let sampled = sampled_gop_indices(gop_count);
+    let cell_count = sampled.len();
 
     // ── Pass: decode exactly the sampled keyframes ───────────────────
     let mut cells: Vec<Vec<u8>> = Vec::with_capacity(cell_count);
@@ -125,7 +137,7 @@ pub fn render_zmbc_thumbgrid(zmbc_bytes: &[u8]) -> Result<Vec<u8>, String> {
     {
         let ContainerBlock::Gop(g) = block;
 
-        if sampled.contains(&gop_index) && cells.len() < cell_count {
+        if cells.len() < cell_count && sampled[cells.len()] as u64 == gop_index {
             let df = decode_keyframe(&header, &g, gop_index)?;
 
             // Stretch the keyframe to the fixed cell (160×120 = 4:3)
@@ -150,11 +162,17 @@ pub fn render_zmbc_thumbgrid(zmbc_bytes: &[u8]) -> Result<Vec<u8>, String> {
         gop_index += 1;
     }
 
+    compose_grid_avif(&cells)
+}
+
+/// Compose already-built 160×120 RGBA cells into the 8-column AVIF contact
+/// sheet. Cells must be non-empty; the caller is responsible for the
+/// 64-cell cap (see [`sampled_gop_indices`]).
+pub(crate) fn compose_grid_avif(cells: &[Vec<u8>]) -> Result<Vec<u8>, String> {
     if cells.is_empty() {
         return Err("no GOPs found — nothing to thumbnail".to_string());
     }
 
-    // ── Compose grid + encode AVIF ────────────────────────────────────
     let rows = (cells.len() as u32).div_ceil(GRID_COLS);
     let grid_w = GRID_COLS * CELL_W;
     let grid_h = rows * CELL_H;
@@ -170,14 +188,112 @@ pub fn render_zmbc_thumbgrid(zmbc_bytes: &[u8]) -> Result<Vec<u8>, String> {
         }
     }
 
-    let img = Img::new(grid.as_rgba(), grid_w as usize, grid_h as usize);
-    let encoded = Encoder::new()
+    encode_avif_rgba(&grid, grid_w, grid_h, "grid")
+}
+
+/// Encode a 320×240 RGBA poster buffer to AVIF.
+pub(crate) fn compose_poster_avif(rgba: &[u8]) -> Result<Vec<u8>, String> {
+    encode_avif_rgba(rgba, POSTER_W, POSTER_H, "poster")
+}
+
+/// Shared AVIF encode for a raw RGBA buffer at known dims.
+fn encode_avif_rgba(rgba: &[u8], width: u32, height: u32, what: &str) -> Result<Vec<u8>, String> {
+    let img = Img::new(rgba.as_rgba(), width as usize, height as usize);
+    Encoder::new()
         .with_quality(AVIF_QUALITY)
         .with_speed(AVIF_SPEED)
         .encode_rgba(img)
-        .map_err(|e| format!("AVIF grid encode: {e}"))?;
+        .map(|e| e.avif_file)
+        .map_err(|e| format!("AVIF {what} encode: {e}"))
+}
 
-    Ok(encoded.avif_file)
+/// Builds the AVIF grid + poster from keyframes captured during a browser
+/// AV1 encode — the AV1 mirror of the `.zmbc` in-pass capture
+/// (`crate::encoder::GridCapture`). The AV1 encoder already hands us decoded
+/// frames, so each keyframe is fed here as it is encoded; it is resampled to
+/// the fixed cell with the same [`resample_bilinear`] as every other grid
+/// producer. No `.zmbc`, and no second pass over the finished file.
+pub struct KeyframeGridBuilder {
+    /// Ascending keyframe ordinals the grid samples (≤ 64 — see
+    /// [`sampled_gop_indices`]).
+    sampled: Vec<u32>,
+    /// Position in `sampled` of the next keyframe still to be captured.
+    next: usize,
+    cells: Vec<Vec<u8>>,
+    poster: Option<Vec<u8>>,
+    poster_gop: u32,
+}
+
+impl KeyframeGridBuilder {
+    /// `gop_count` is the rendition's keyframe count
+    /// (`ceil(frame_count / keyframe_every)`); `poster_gop` is the keyframe
+    /// the browse-card poster shows (the caller clamps it to the last).
+    pub fn new(gop_count: u32, poster_gop: u32) -> Self {
+        Self {
+            sampled: sampled_gop_indices(gop_count),
+            next: 0,
+            cells: Vec::new(),
+            poster: None,
+            poster_gop,
+        }
+    }
+
+    /// Cells the finished grid will hold.
+    pub fn cell_count(&self) -> usize {
+        self.sampled.len()
+    }
+
+    /// Every sampled keyframe has been captured — nothing further to keep.
+    pub fn is_complete(&self) -> bool {
+        self.next >= self.sampled.len()
+    }
+
+    /// Feed keyframe `gop_index`'s source-resolution RGBA. Only sampled
+    /// keyframes are resampled and kept (≤ 64 cells); the poster GOP's
+    /// keyframe is kept regardless. Keyframes may arrive in any order, but
+    /// the sampled ones must be ascending (they are, when driven by the
+    /// encode loop).
+    pub fn observe(
+        &mut self,
+        gop_index: u32,
+        rgba: &[u8],
+        width: u32,
+        height: u32,
+    ) -> Result<(), String> {
+        if width == 0 || height == 0 {
+            return Err(format!(
+                "keyframe {gop_index}: empty {width}×{height} frame"
+            ));
+        }
+        let expected = width as usize * height as usize * 4;
+        if rgba.len() < expected {
+            return Err(format!(
+                "keyframe {gop_index}: expected {expected} RGBA bytes for {width}×{height}, got {}",
+                rgba.len()
+            ));
+        }
+        if self.next < self.sampled.len() && self.sampled[self.next] == gop_index {
+            self.cells
+                .push(resample_bilinear(rgba, width, height, CELL_W, CELL_H));
+            self.next += 1;
+        }
+        if self.poster.is_none() && gop_index == self.poster_gop {
+            self.poster = Some(resample_bilinear(rgba, width, height, POSTER_W, POSTER_H));
+        }
+        Ok(())
+    }
+
+    /// Compose the artifacts: `(grid, poster)`. The poster is `None` only
+    /// when its keyframe was never observed; an empty cell set is an error
+    /// (there is nothing to thumbnail).
+    pub fn finish(&self) -> Result<(Vec<u8>, Option<Vec<u8>>), String> {
+        let grid = compose_grid_avif(&self.cells)?;
+        let poster = match self.poster.as_deref() {
+            Some(px) => Some(compose_poster_avif(px)?),
+            None => None,
+        };
+        Ok((grid, poster))
+    }
 }
 
 /// Decode exactly a GOP's keyframe: the keyframe early-stop over
@@ -246,13 +362,7 @@ pub fn render_zmbc_poster(zmbc_bytes: &[u8], gop: u32) -> Result<Vec<u8>, String
         POSTER_W,
         POSTER_H,
     );
-    let img = Img::new(px.as_rgba(), POSTER_W as usize, POSTER_H as usize);
-    Encoder::new()
-        .with_quality(AVIF_QUALITY)
-        .with_speed(AVIF_SPEED)
-        .encode_rgba(img)
-        .map(|e| e.avif_file)
-        .map_err(|e| format!("AVIF poster encode: {e}"))
+    compose_poster_avif(&px)
 }
 
 #[cfg(test)]
@@ -503,5 +613,132 @@ mod tests {
     fn rejects_garbage_input() {
         let err = render_zmbc_thumbgrid(b"not a zmbc file at all").unwrap_err();
         assert!(!err.is_empty());
+    }
+
+    #[test]
+    fn sampled_indices_match_geometry_and_end_on_last_gop() {
+        assert!(sampled_gop_indices(0).is_empty());
+        assert_eq!(sampled_gop_indices(1), vec![0]);
+        let s64 = sampled_gop_indices(64);
+        assert_eq!(s64.len(), 64);
+        assert_eq!(*s64.last().unwrap(), 63);
+        // 65 GOPs → stride 2 → 0,2,…,62, then the final GOP (64).
+        let s65 = sampled_gop_indices(65);
+        assert_eq!(s65.len(), 33);
+        assert_eq!(s65[0], 0);
+        assert_eq!(s65[1], 2);
+        assert_eq!(*s65.last().unwrap(), 64);
+        // 1000 GOPs → stride 16 → 62 sampled + final GOP (999).
+        let s1000 = sampled_gop_indices(1000);
+        assert_eq!(s1000.len(), 63);
+        assert_eq!(s1000[1], 16);
+        assert_eq!(*s1000.last().unwrap(), 999);
+        assert!(sampled_gop_indices(10_000).len() <= 64);
+    }
+
+    /// A solid RGBA frame at (width, height) — enough for the resampler.
+    fn solid_rgba(width: u32, height: u32, rgb: [u8; 3]) -> Vec<u8> {
+        let mut px = vec![0u8; (width * height * 4) as usize];
+        for p in px.chunks_exact_mut(4) {
+            p[0] = rgb[0];
+            p[1] = rgb[1];
+            p[2] = rgb[2];
+            p[3] = 255;
+        }
+        px
+    }
+
+    /// The AV1 builder keeps only the sampled keyframes, resamples them to
+    /// the fixed geometry, and composes the same grid + poster sizes.
+    #[test]
+    fn keyframe_builder_samples_and_composes() {
+        // 3 keyframes → stride 1 → 3 cells → 8×1 grid = 1280×120.
+        let mut b = KeyframeGridBuilder::new(3, 0);
+        assert_eq!(b.cell_count(), 3);
+        assert!(!b.is_complete());
+        for i in 0..3u32 {
+            b.observe(i, &solid_rgba(16, 16, [i as u8 * 80, 0, 0]), 16, 16)
+                .unwrap();
+        }
+        assert!(b.is_complete());
+        // Post-completion keyframes are ignored (not cells, not an error).
+        b.observe(3, &solid_rgba(16, 16, [0, 0, 255]), 16, 16)
+            .unwrap();
+        let (grid, poster) = b.finish().unwrap();
+        assert_eq!(avif_grid_dims(&grid), Some((1280, 120)));
+        assert_eq!(avif_grid_dims(&poster.unwrap()), Some((320, 240)));
+    }
+
+    /// The sampling stride matches the `.zmbc` contract: 66 keyframes →
+    /// every second → 33 cells → 8×5 grid.
+    #[test]
+    fn keyframe_builder_caps_at_64_cells() {
+        let mut b = KeyframeGridBuilder::new(66, 0);
+        assert_eq!(b.cell_count(), 33);
+        for i in 0..66u32 {
+            b.observe(i, &solid_rgba(8, 8, [(i % 255) as u8, 0, 0]), 8, 8)
+                .unwrap();
+        }
+        assert!(b.is_complete());
+        let (grid, _) = b.finish().unwrap();
+        assert_eq!(avif_grid_dims(&grid), Some((1280, 600)));
+    }
+
+    #[test]
+    fn keyframe_builder_rejects_short_and_empty_frames() {
+        let mut b = KeyframeGridBuilder::new(1, 0);
+        assert!(b.observe(0, &[0u8; 8], 16, 16).is_err());
+        assert!(b.observe(0, &[], 0, 0).is_err());
+        // Nothing observed → nothing to compose.
+        assert!(KeyframeGridBuilder::new(1, 0).finish().is_err());
+    }
+
+    /// The in-pass capture must produce byte-identical AVIF to the pass-2
+    /// renderer that re-parses the finished `.zmbc` — that is the whole
+    /// point of capturing during the encode (no second pass, same artifact).
+    #[test]
+    fn in_pass_grid_and_poster_match_the_second_pass() {
+        for (gops, frames_per_gop) in [(1u8, 3u16), (2, 4), (66, 4)] {
+            let avi = build_avi(gops, frames_per_gop);
+            let opts = EncodeOptions {
+                compression: CompressionType::Zlib,
+                gop_size: frames_per_gop as u32,
+                ..Default::default()
+            };
+            let (zmbc, captured) =
+                crate::encoder::encode_avi_with_opus_captured(&avi, &opts, None, None, true)
+                    .unwrap_or_else(|e| panic!("encode {gops} GOPs: {e}"));
+
+            let want_grid = render_zmbc_thumbgrid(&zmbc).unwrap();
+            assert_eq!(
+                captured.thumbgrid.as_deref(),
+                Some(want_grid.as_slice()),
+                "{gops} GOPs: in-pass grid must equal the second-pass grid"
+            );
+
+            let want_poster = render_zmbc_poster(&zmbc, 0).unwrap();
+            assert_eq!(
+                captured.poster.as_deref(),
+                Some(want_poster.as_slice()),
+                "{gops} GOPs: in-pass poster must equal the second-pass poster"
+            );
+        }
+    }
+
+    /// Capture is opt-in: the plain entry point yields the same `.zmbc` as the
+    /// capturing one, and asks the encoder for no AVIF work.
+    #[test]
+    fn capture_is_opt_out_and_does_not_change_the_zmbc() {
+        let avi = build_avi(3, 2);
+        let opts = EncodeOptions {
+            compression: CompressionType::Zlib,
+            gop_size: 2,
+            ..Default::default()
+        };
+        let plain = crate::encoder::encode_avi(&avi, &opts, None).unwrap();
+        let (captured, grid) =
+            crate::encoder::encode_avi_with_opus_captured(&avi, &opts, None, None, true).unwrap();
+        assert_eq!(plain, captured, "capture must not alter the .zmbc bytes");
+        assert!(grid.thumbgrid.is_some() && grid.poster.is_some());
     }
 }

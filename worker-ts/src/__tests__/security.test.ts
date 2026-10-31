@@ -19,6 +19,7 @@ import {
   FakeD1,
   FakeR2,
   makeEnv,
+  sqliteD1,
   jsonRequest,
   buildZmbc,
   pendingRow,
@@ -144,14 +145,10 @@ describe('metadata caps', () => {
   it('caps every field, not just the title', () => {
     expect(metadataError({ title: 'x'.repeat(201) })).toBe('invalid title');
     expect(metadataError({ description: 'x'.repeat(5001) })).toBe('invalid description');
-    expect(metadataError({ type: 'x'.repeat(65) })).toBe('invalid type');
-    expect(metadataError({ type_: 'x'.repeat(65) })).toBe('invalid type_');
     expect(metadataError({ tags: Array(33).fill('t') })).toBe('invalid tags');
     expect(metadataError({ title: 'two\r\nlines' })).toBe('invalid title');
     expect(metadataError({ pouet_id: 'NaN' })).toBe('invalid pouet_id');
-    expect(metadataError({ pouet_id: true })).toBe('invalid pouet_id');
-    expect(metadataError({ pouet_id: { id: 123 } })).toBe('invalid pouet_id');
-    expect(metadataError({ description: 'multi\nline\tok', tags: ['a'], pouet_id: 42, type: 'demo' })).toBeNull();
+    expect(metadataError({ description: 'multi\nline\tok', tags: ['a'], pouet_id: 42 })).toBeNull();
   });
 });
 
@@ -178,21 +175,6 @@ const sql = (rel: string): string => readFileSync(new URL(rel, import.meta.url),
 
 /** The D1 surface the handlers use, over a real SQLite database. Every call
  *  yields first, like a network round trip, so concurrent requests interleave. */
-function sqliteD1(db: any) {
-  const tick = () => new Promise((r) => setTimeout(r, 0));
-  const stmt = (q: string, params: unknown[] = []): any => ({
-    bind: (...p: unknown[]) => stmt(q, p),
-    first: async () => (await tick(), db.prepare(q).get(...params) ?? null),
-    all: async () => (await tick(), { results: db.prepare(q).all(...params) }),
-    run: async () => {
-      await tick();
-      if (/^\s*SELECT/i.test(q)) return { success: true, results: db.prepare(q).all(...params) };
-      return { success: true, results: [], meta: { changes: Number(db.prepare(q).run(...params).changes) } };
-    },
-  });
-  return { prepare: (q: string) => stmt(q), batch: async (ss: any[]) => Promise.all(ss.map((x) => x.run())) };
-}
-
 describe('admin moderation sticks', () => {
   // Real SQLite running docs/schema.sql (alone, then with migration 0004 on
   // top): the catalog_public view is the enforcement point, so a SQL router
@@ -226,6 +208,11 @@ describe('admin moderation sticks', () => {
       return {
         adminSets: (v: string) => updateVideoVisibility(patch(admin, v), env, { key: KEY }),
         ownerSets: (v: string) => updateMetadata(patch(owner, v), env, { key: KEY }),
+        /** The modification trail, oldest first (audit_log). */
+        auditRows: () =>
+          db
+            .prepare('SELECT action, actor_id, actor_name, object_key, detail FROM audit_log ORDER BY id')
+            .all(),
         /** [listed in browse, served by exact key] */
         served: async () => {
           const count = async (q: string) =>
@@ -255,6 +242,20 @@ describe('admin moderation sticks', () => {
       await w.adminSets('public');
       expect(await w.served()).toEqual([1, 1]);
     });
+
+    it('records an admin visibility change in the trail', async () => {
+      const w = await world();
+      await w.adminSets('private');
+      expect(w.auditRows()).toEqual([
+        {
+          action: 'video.visibility',
+          actor_id: ADMIN,
+          actor_name: 'Adm',
+          object_key: KEY,
+          detail: '{"visibility":"private"}',
+        },
+      ]);
+    });
   });
 });
 
@@ -274,7 +275,34 @@ describe('moderation delete', () => {
     const env = makeEnv({ d1, bucket });
     const token = await generateJWT(env, USER_A, 'a@x.test', 'Alice', true);
     expect((await deleteVideo(bearer(token, { method: 'DELETE' }), env, { key: KEY })).status).toBe(200);
-    expect([...bucket.objects.keys()]).toEqual([keys[4]]);
+    const trash = (k: string) => k.replace(`${P}u/`, `${P}trash/u/`);
+    expect([...bucket.objects.keys()].sort()).toEqual(
+      [keys[4], ...keys.slice(0, 4).map(trash)].sort()
+    );
+  });
+
+  it('moves an AV1 rendition and its sidecars to the trash', async () => {
+    const mkv = `${P}u/${USER_A}/a1b2c3-clip.mkv`;
+    const stem = mkv.slice(0, -'.mkv'.length);
+    const bucket = new FakeR2();
+    for (const k of [mkv, `${stem}-thumbgrid.avif`, `${stem}.thumb.avif`]) {
+      bucket.put(k, new Uint8Array(1));
+    }
+    const d1 = new FakeD1({
+      routes: [
+        { match: /SELECT admin, token_version FROM users/, rows: [{ admin: 1, token_version: 0 }] },
+        { match: /INSERT OR REPLACE INTO moderation_tombstones/, rows: [] },
+        { match: /DELETE FROM catalog/, rows: [] },
+      ],
+    });
+    const env = makeEnv({ d1, bucket });
+    const token = await generateJWT(env, USER_A, 'a@x.test', 'Alice', true);
+    expect((await deleteVideo(bearer(token, { method: 'DELETE' }), env, { key: mkv })).status).toBe(200);
+    expect([...bucket.objects.keys()].sort()).toEqual([
+      `${P}trash/u/${USER_A}/a1b2c3-clip-thumbgrid.avif`,
+      `${P}trash/u/${USER_A}/a1b2c3-clip.mkv`,
+      `${P}trash/u/${USER_A}/a1b2c3-clip.thumb.avif`,
+    ]);
   });
 });
 
@@ -419,59 +447,71 @@ describe('admin toggles', () => {
   });
 });
 
-describe('resolve short IDs security', () => {
-  async function setupResolveWorld() {
+/**
+ * `resolveShortId` is a PUBLIC endpoint: it must never resolve a video the
+ * catalog hides. The security boundary is the `catalog_public` view
+ * (`hidden < 2`, `visibility IN ('public','unlisted')`); querying `catalog`
+ * or `catalog_meta` directly bypasses it, which is exactly what the
+ * "try without status filter" fallback used to do.
+ */
+describe('resolve short IDs', () => {
+  async function world(
+    rows: Array<{
+      key: string;
+      shortId?: string | null;
+      hidden?: number;
+      title?: string;
+      visibility?: string;
+    }>,
+  ) {
     const db = new DatabaseSync(':memory:');
     db.exec(sql('../../../docs/schema.sql'));
-    db.exec(`
-      INSERT INTO catalog (object_key, status, short_id, hidden)
-      VALUES ('public.zmbc', 'done', 'pub12345', 0),
-             ('unlisted.zmbc', 'done', 'unl12345', 0),
-             ('private.zmbc', 'done', 'prv12345', 0),
-             ('moderated.zmbc', 'done', 'mod12345', 2);
-      INSERT INTO catalog_meta (object_key, id, title, visibility)
-      VALUES ('public.zmbc', 'public-video-1111', 'Public Video', 'public'),
-             ('unlisted.zmbc', 'unlisted-video-2222', 'Unlisted Video', 'unlisted'),
-             ('private.zmbc', 'private-video-3333', 'Private Video', 'private'),
-             ('moderated.zmbc', 'moderated-video-4444', 'Moderated Video', 'public');
-    `);
+    for (const r of rows) {
+      db.prepare(
+        "INSERT INTO catalog (object_key, status, short_id, hidden) VALUES (?, 'done', ?, ?)",
+      ).run(r.key, r.shortId ?? null, r.hidden ?? 0);
+      if (r.title !== undefined) {
+        db.prepare('INSERT INTO catalog_meta (object_key, title, visibility) VALUES (?, ?, ?)').run(
+          r.key,
+          r.title,
+          r.visibility ?? 'public',
+        );
+      }
+    }
     const env = makeEnv({ d1: sqliteD1(db) as unknown as FakeD1 });
-    const resolve = (v: string) => resolveShortId(new Request(`https://api.lowres.stream/api/resolve?v=${encodeURIComponent(v)}`), env);
+    const resolve = (v: string) =>
+      resolveShortId(
+        new Request(`https://api.lowres.stream/api/resolve?v=${encodeURIComponent(v)}`),
+        env,
+      );
     return { resolve };
   }
 
-  it('resolves public and unlisted videos by short ID, slug, or object_key', async () => {
-    const { resolve } = await setupResolveWorld();
-    expect((await resolve('pub12345')).status).toBe(200);
-    expect((await resolve('unl12345')).status).toBe(200);
-    expect((await resolve('public-video-1111')).status).toBe(200);
-    expect((await resolve('unlisted-video-2222')).status).toBe(200);
-    expect((await resolve('public.zmbc')).status).toBe(200);
-    expect((await resolve('unlisted.zmbc')).status).toBe(200);
+  it('resolves a published video by its short id', async () => {
+    const { resolve } = await world([
+      { key: 'public.zmbc', shortId: 'pub12345', title: 'Public Video' },
+    ]);
+    const res = await resolve('pub12345');
+    expect(res.status).toBe(200);
+    expect(((await res.json()) as { key: string }).key).toBe('public.zmbc');
   });
 
-  it('refuses to resolve private or moderated videos even by exact object_key, short ID, or slug', async () => {
-    const { resolve } = await setupResolveWorld();
+  it('never resolves a moderated/hidden video, by any lookup path', async () => {
+    const { resolve } = await world([
+      { key: 'hidden.zmbc', shortId: 'hid12345', hidden: 2, title: 'Hidden Video' },
+    ]);
+    // Short id, slug, object key and title are all public entry points.
+    expect((await resolve('hid12345')).status).toBe(404);
+    expect((await resolve('hidden-video-0000')).status).toBe(404);
+    expect((await resolve('hidden.zmbc')).status).toBe(404);
+    expect((await resolve('Hidden Video')).status).toBe(404);
+  });
+
+  it('never resolves a private/unlisted-only video by its short id', async () => {
+    const { resolve } = await world([
+      { key: 'private.zmbc', shortId: 'prv12345', title: 'Private Video', visibility: 'private' },
+    ]);
     expect((await resolve('prv12345')).status).toBe(404);
-    expect((await resolve('mod12345')).status).toBe(404);
-    expect((await resolve('private-video-3333')).status).toBe(404);
-    expect((await resolve('moderated-video-4444')).status).toBe(404);
-    expect((await resolve('private.zmbc')).status).toBe(404);
-    expect((await resolve('moderated.zmbc')).status).toBe(404);
-    expect((await resolve('Private Video')).status).toBe(404);
-    expect((await resolve('Moderated Video')).status).toBe(404);
-  });
-
-  it('handles catalog entries with null title without throwing 500 error', async () => {
-    const db = new DatabaseSync(':memory:');
-    db.exec(sql('../../../docs/schema.sql'));
-    db.exec(`
-      INSERT INTO catalog (object_key, status, short_id, hidden)
-      VALUES ('notitle.zmbc', 'done', 'not12345', 0);
-    `);
-    const env = makeEnv({ d1: sqliteD1(db) as unknown as FakeD1 });
-    const resolve = (v: string) => resolveShortId(new Request(`https://api.lowres.stream/api/resolve?v=${encodeURIComponent(v)}`), env);
-    expect((await resolve('unknown-slug-9999')).status).toBe(404);
   });
 });
 

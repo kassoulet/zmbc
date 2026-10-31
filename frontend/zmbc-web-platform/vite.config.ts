@@ -3,7 +3,7 @@ import { buildCsp, cspFromEnv } from "./scripts/csp.mjs";
 import path from "path";
 import { execSync } from "child_process";
 import { fileURLToPath } from "url";
-import { defineConfig, type Plugin } from "vite";
+import { defineConfig, searchForWorkspaceRoot, type Plugin } from "vite";
 
 // ── Default site title ──────────────────────────────────────────────────
 // Set a default for VITE_SITE_TITLE so HTML env var replacement (%VITE_SITE_TITLE%)
@@ -252,10 +252,6 @@ function generateHeadersFile(): Plugin {
 /*.zmbc
   Cache-Control: public, max-age=31536000, immutable
 
-# The catalog must revalidate, or a newly published video would not appear
-# until caches expire.
-/manifest.json
-  Cache-Control: no-cache
 `;
       fs.writeFileSync(path.join(outDir, "_headers"), headers);
     },
@@ -263,15 +259,42 @@ function generateHeadersFile(): Plugin {
 }
 
 function devWindowInjection(): Plugin {
+  // Dev equivalent of buildWindowInjection(): Vite ≥8 does not apply `define`
+  // to the dev client, so the `__ZMBC_*__` identifiers stay literal and
+  // src/media-base.ts reads these `window.ZMBC_*` globals instead. Only vars
+  // that are actually set are injected.
+  //
+  // ZMBC_API_BASE_URL is optional: unset, the API is same-origin (the proxy
+  // below forwards /api to the Worker); set (e.g. http://localhost:8787 for a
+  // local `wrangler dev`), the SPA talks to that origin instead. Either way the
+  // Worker's database is the catalog (see `loadManifest` in src/manifest.ts).
+  //
+  // ZMBC_S3_UPLOAD_TOKEN is the one key here that a BUILT bundle must never
+  // carry (a shared secret served to the public is exactly what the relay's
+  // token was removed for), so it is injected in dev only — which is all the
+  // local stack needs: the dev server posts to the local relay, whose
+  // PRESIGN_API_TOKEN is the same dev value `up.sh` exports. The production
+  // build's `buildWindowInjection` deliberately leaves it out.
   const assigns: string[] = [];
   for (const key of [
     "ZMBC_S3_UPLOAD_URL",
+    "ZMBC_S3_UPLOAD_TOKEN",
     "ZMBC_MEDIA_BASE_URL",
     "ZMBC_CDN_BASE_URL",
+    "ZMBC_API_BASE_URL",
     "ZMBC_TURNSTILE_SITE_KEY",
+    "ZMBC_AV1_ENCODE",
+    "ZMBC_AV1_THRESHOLD_BPS",
   ] as const) {
     const value = process.env[key];
     if (value) assigns.push(`window.${key} = ${JSON.stringify(value)};`);
+  }
+  // Same-origin API in dev: the Vite proxy below forwards /api to the local
+  // Worker, so the session cookie is first-party even when the page is opened
+  // through a different host alias than PUBLIC_HOST (e.g. localhost instead
+  // of the LAN name). An explicit ZMBC_API_BASE_URL still wins.
+  if (process.env.ZMBC_API_PROXY_TARGET && !process.env.ZMBC_API_BASE_URL) {
+    assigns.push(`window.ZMBC_API_BASE_URL = window.location.origin;`);
   }
   if (assigns.length === 0) return { name: "zmbc-dev-config" };
   return {
@@ -291,6 +314,103 @@ function devWindowInjection(): Plugin {
     },
   };
 }
+
+function buildWindowInjection(): Plugin {
+  const assigns: string[] = [];
+  for (const key of [
+    "ZMBC_S3_UPLOAD_URL",
+    "ZMBC_MEDIA_BASE_URL",
+    "ZMBC_CDN_BASE_URL",
+    "ZMBC_API_BASE_URL",
+    "ZMBC_TURNSTILE_SITE_KEY",
+  ] as const) {
+    const value = process.env[key];
+    if (value) assigns.push(`window.${key} = ${JSON.stringify(value)};`);
+  }
+  // No explicit API base means same-origin `/api` (docs/DOWNSTREAM.md §5.2) —
+  // a Pages Function, a reverse proxy, or `vite preview` in the local stack.
+  // The dev server always did this (`devWindowInjection`); a build emitted
+  // nothing, so the built app had no API base at all and sign-in threw "API
+  // base not configured". Resolved at load time, so it follows whichever host
+  // alias the page was opened through and the session cookie stays
+  // first-party.
+  if (!process.env.ZMBC_API_BASE_URL) {
+    assigns.push("window.ZMBC_API_BASE_URL = window.location.origin;");
+  }
+  if (assigns.length === 0) return { name: "zmbc-build-config" };
+  // External file, not an inline <script>: the CSP pins inline scripts by
+  // SHA-256 of index.html's source, so a build-injected inline script is blocked.
+  return {
+    name: "zmbc-build-config",
+    apply: "build",
+    generateBundle() {
+      this.emitFile({ type: "asset", fileName: "zmbc-config.js", source: assigns.join("\n") + "\n" });
+    },
+    transformIndexHtml: {
+      order: "pre",
+      handler() {
+        return [{ tag: "script", attrs: { src: "./zmbc-config.js" }, injectTo: "head-prepend" }];
+      },
+    },
+  };
+}
+
+function guardMediaBaseUrl(): Plugin {
+  return {
+    name: "zmbc-guard-media-base",
+    apply: "build",
+    configResolved() {
+      const isCI = process.env.CI === "true" || process.env.GITHUB_ACTIONS === "true";
+      if (!process.env.ZMBC_MEDIA_BASE_URL && isCI) {
+        throw new Error(
+          "ZMBC_MEDIA_BASE_URL is not set. A static-host deploy has no reverse proxy, " +
+          "so the SPA cannot reach the media bucket and would fall back to the placeholder " +
+          "manifest bundled in public/. Set the environment variable to the public base URL " +
+          "of your media bucket (see docs/DOWNSTREAM.md §5)."
+        );
+      }
+    },
+  };
+}
+
+// ── Hostnames and proxy rules, shared by `serve` and `preview` ─────────
+//
+// `vite preview` serves the BUILT bundle, which is how the local stack runs
+// the app (up.sh): nothing is watched, so the page only changes when the
+// launcher restarts. The built page needs exactly the same origins as the dev
+// server — `/api` proxied to the local Worker (same-origin, so the session
+// cookie stays first-party) and the media bucket paths — otherwise uploads
+// and playback would work in `npm run dev` and 404 under up.sh.
+const ALLOWED_HOSTS = (process.env.ZMBC_DEV_ALLOWED_HOSTS ?? "")
+  .split(",")
+  .map((h) => h.trim())
+  .filter(Boolean);
+
+const LOCAL_PROXY = {
+  // The Worker API is same-origin. up.sh exports the target; a standalone
+  // `npm run dev` talks to wrangler's default port. Keeping the API on the
+  // page's origin makes the session cookie first-party (SameSite=Strict)
+  // whichever host alias the page was opened through.
+  "/api": {
+    target: process.env.ZMBC_API_PROXY_TARGET || "http://localhost:8787",
+    changeOrigin: true,
+  },
+  // Media (.zmbc, .mkv, thumbnails) is served by the object store the dev
+  // stack runs (RustFS) — the same bucket uploads land in, as in
+  // production where it comes from R2. Path-style, like the /data rule
+  // below: the bucket name goes in front of the object key. The prefix is
+  // configurable via OBJECT_KEY_PREFIX (default "lowres-stream/").
+  [`/${OBJECT_KEY_PREFIX.replace(/\/$/, "")}`]: {
+    target: process.env.ZMBC_MEDIA_PROXY_TARGET || "http://localhost:9000",
+    changeOrigin: true,
+    rewrite: (path: string) => `/${MEDIA_BUCKET}${path}`,
+  },
+  "/data": {
+    target: "http://localhost:9000",
+    changeOrigin: true,
+    rewrite: (path: string) => path.replace(/^\/data/, `/${MEDIA_BUCKET}/data`),
+  },
+};
 
 export default defineConfig({
   define: {
@@ -326,6 +446,24 @@ export default defineConfig({
     // on the challenges.cloudflare.com CSP allowance (scripts/csp.mjs).
     __ZMBC_TURNSTILE_SITE_KEY__:
       JSON.stringify(process.env.ZMBC_TURNSTILE_SITE_KEY || ""),
+    // Browser AV1 encoding for the upload portal, read through
+    // src/media-base.ts (av1EncodeEnabled). On unless set to a falsey value;
+    // the source-bitrate threshold below decides which captures use it.
+    __ZMBC_AV1_ENCODE__:
+      JSON.stringify(process.env.ZMBC_AV1_ENCODE || ""),
+    // Source-video bitrate at/above which an upload is encoded as AV1, read
+    // through src/media-base.ts (av1ThresholdBps). Unset = 2 Mbps.
+    __ZMBC_AV1_THRESHOLD_BPS__:
+      JSON.stringify(process.env.ZMBC_AV1_THRESHOLD_BPS || ""),
+    // Debug logging, read through src/debug.ts (dbg). A built bundle drops
+    // the `[encode-worker]`/`[upload]`/`[av1]` trace unless this is truthy
+    // ("1"/"true"/"yes"/"on"), which is what a transcode that stalls needs.
+    // It is a `define` rather than a `window` global so the encode Web Worker
+    // gets it too — a worker has no localStorage to opt in with. Production
+    // builds leave it unset; runtime opt-in still works (localStorage
+    // `zmbc-debug`).
+    __ZMBC_DEBUG__:
+      JSON.stringify(process.env.ZMBC_DEBUG || ""),
     // Default/forced transcode settings, read through src/transcode-config.ts.
     // Each is an optional JSON string, e.g.
     //   ZMBC_TRANSCODE_DEFAULTS='{"compression":"zstd","zstdLevel":19,"gopSize":255}'
@@ -358,7 +496,7 @@ export default defineConfig({
     __ZMBC_LANDING__:
       JSON.stringify(process.env.ZMBC_LANDING || ""),
   },
-  plugins: [versionsPlugin(), cspMetaTag(), generateHeadersFile(), devWindowInjection()],
+  plugins: [versionsPlugin(), cspMetaTag(), generateHeadersFile(), devWindowInjection(), buildWindowInjection(), guardMediaBaseUrl()],
   base: "./",
   build: {
     target: "es2022",
@@ -367,46 +505,30 @@ export default defineConfig({
     exclude: ["zmbc-decoder-wasm", "zmbc-encoder-wasm", "zmbc-web-player-shared"],
   },
   server: {
+    // The shared player package is a sibling directory. Its worker entry
+    // (`av1-wasm-decoder.worker.ts`) is fetched by URL straight from the
+    // browser, not through the module graph, so Vite would 403 it.
+    fs: {
+      allow: [searchForWorkspaceRoot(process.cwd()), path.resolve(__dirname, "..", "zmbc-web-player-shared")],
+    },
+    // Hostnames the dev server answers to, beyond localhost and any IP
+    // address (Vite always allows those). Set this to reach the stack by a
+    // LAN/mDNS name; comma-separated. Example: ZMBC_DEV_ALLOWED_HOSTS=zen.local
+    allowedHosts: ALLOWED_HOSTS,
     // Use polling instead of native file watching to avoid ENOSPC
     // (inotify watcher limit) on systems with many watched files.
     watch: {
       usePolling: true,
       interval: 1000,
     },
-    proxy: {
-      // Catalog manifest comes from the S3 bucket key that nginx also serves
-      // in prod/staging (`{OBJECT_KEY_PREFIX}manifest.json`, maintained by the
-      // presign relay on upload). The farm's own /manifest.json endpoint only
-      // lists videos on its LOCAL disk, so it would hide S3-uploaded catalog
-      // entries — keep dev and prod reading the same key.
-      "/manifest.json": {
-        target: "http://localhost:9000",
-        changeOrigin: true,
-        rewrite: (path) =>
-          path.replace(
-            /^\/manifest\.json/,
-            `/${MEDIA_BUCKET}/${OBJECT_KEY_PREFIX}manifest.json`,
-          ),
-      },
-      // Media files (.zmbc, thumbnails, metadata) go through RustFS (S3).
-      // Rewrite /{prefix}/* → /{MEDIA_BUCKET}/{prefix}/* so the request hits
-      // the correct S3 bucket in the local RustFS instance.
-      // The prefix is configurable via OBJECT_KEY_PREFIX (default "lowres-stream/").
-      [`/${OBJECT_KEY_PREFIX.replace(/\/$/, "")}`]: {
-        target: "http://localhost:9000",
-        changeOrigin: true,
-        rewrite: (path) =>
-          path.replace(
-            new RegExp(`^/${OBJECT_KEY_PREFIX.replace(/\/$/, "")}`),
-            `/${MEDIA_BUCKET}/${OBJECT_KEY_PREFIX.replace(/\/$/, "")}`,
-          ),
-      },
-      "/data": {
-        target: "http://localhost:9000",
-        changeOrigin: true,
-        rewrite: (path) => path.replace(/^\/data/, `/${MEDIA_BUCKET}/data`),
-      },
-    },
+    proxy: LOCAL_PROXY,
+  },
+  preview: {
+    // The built app, as the local stack serves it: no watcher, no HMR, and the
+    // same origins the dev server proxies so /api and the media bucket keep
+    // working.
+    allowedHosts: ALLOWED_HOSTS,
+    proxy: LOCAL_PROXY,
   },
   resolve: {
     alias: {

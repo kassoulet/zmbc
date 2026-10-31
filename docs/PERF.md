@@ -401,6 +401,16 @@ symptom) and `blocked` (tick skipped because a decode was in flight).
 invisible) late tick per GOP crossing; pre-opening the next GOP (§7, §8) is the
 fix.
 
+**Display slower than the video.** The loop runs from `requestAnimationFrame`,
+so it can never present faster than the display refreshes: 70 fps on a 60 Hz
+screen must drop ~1 frame in 7 whatever the renderer does. `loop()` keeps the
+median rAF gap (`paceVsyncMs`), and a skip that one refresh explains
+(`isDisplayLimitedSkip`) is recorded as `display`, not `late` — shown as
+"N dropped by the 60 Hz display" in the overlay, perf line and summary. The
+tick grid uses the rAF callback's vsync-aligned timestamp, not
+`performance.now()`, so the skips land evenly. Showing every frame needs a
+70/140 Hz display.
+
 **Caveat.** Firefox clamps `performance.now()` to 1 ms
 (`privacy.reduceTimerPrecision`), vs 0.1 ms in Chromium. Sub-millisecond
 figures there read as "under a millisecond"; the millisecond-scale numbers

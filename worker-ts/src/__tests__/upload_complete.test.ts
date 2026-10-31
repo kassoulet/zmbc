@@ -13,10 +13,15 @@
 // The `.zmbc` bytes are real containers built by `buildZmbc`, so the container
 // parser runs for real rather than being stubbed — including its CRC-32C
 // integrity checks, which are asserted against an independent bitwise oracle.
+//
+// The AV1 half checks the mirrored boundary: an `.mkv` is always validated
+// (`checkAv1Matroska`), published and catalogued — with its in-pass thumbgrid
+// when the browser staged one, without otherwise. What a user uploads, they
+// can watch and find in browse.
 
 import { describe, it, expect, beforeEach } from 'vitest';
 import { uploadComplete, makeMediaId, MEDIA_CACHE_CONTROL } from '../upload_complete';
-import { MAX_UPLOAD_BYTES, stagingKey } from '../utils';
+import { MAX_UPLOAD_BYTES, SOURCE_AVI_CONTENT_TYPE, stagingKey } from '../utils';
 import { generateJWT } from '../auth';
 import {
   D1Route,
@@ -28,6 +33,7 @@ import {
   TEST_ORIGIN,
   USER_A,
   USER_B,
+  buildMkv,
   buildZmbc,
   crc32c,
   crc32c_check_value,
@@ -154,23 +160,6 @@ describe('upload-complete auth', () => {
     const { res } = await complete(env, { key, title: 'x'.repeat(201) });
     expect(res.status).toBe(400);
   });
-
-  it('rejects invalid thumbnail_gop and thumbnail_keyframe values', async () => {
-    const { env } = setup({ routes: happyRoutes(), objects: objectsFor(key) });
-    for (const badVal of [true, false, [1], {}, 'abc', -1, 'Infinity', 'NaN']) {
-      const gopRes = await complete(env, { key, title: 'x', thumbnail_gop: badVal });
-      expect(gopRes.res.status, `thumbnail_gop: ${String(badVal)}`).toBe(400);
-
-      const kfRes = await complete(env, { key, title: 'x', thumbnail_keyframe: badVal });
-      expect(kfRes.res.status, `thumbnail_keyframe: ${String(badVal)}`).toBe(400);
-    }
-  });
-
-  it('accepts valid non-negative integer thumbnail_gop and thumbnail_keyframe', async () => {
-    const { env } = setup({ routes: happyRoutes(), objects: objectsFor(key) });
-    const { res } = await complete(env, { key, title: 'x', thumbnail_gop: 5, thumbnail_keyframe: 10 });
-    expect(res.status).toBe(200);
-  });
 });
 
 // ── The key must be granted to this user ───────────────────────────────────
@@ -255,11 +244,15 @@ describe('key must match a pending grant', () => {
     }
   });
 
-  it('rejects a non-.zmbc key', async () => {
-    const key = `lowres-stream/u/${USER_A}/manifest.json`;
-    const { env } = setup({ routes: happyRoutes(), objects: objectsFor(key) });
-    const { res } = await complete(env, { key, title: 'x' });
-    expect(res.status).toBe(403);
+  it('rejects a key that is neither .zmbc nor .mkv', async () => {
+    for (const key of [
+      `lowres-stream/u/${USER_A}/manifest.json`,
+      `lowres-stream/u/${USER_A}/clip.avi`,
+    ]) {
+      const { env } = setup({ routes: happyRoutes(), objects: objectsFor(key) });
+      const { res } = await complete(env, { key, title: 'x' });
+      expect(res.status, key).toBe(403);
+    }
   });
 });
 
@@ -304,6 +297,17 @@ describe('moderation tombstone blocks re-upload', () => {
     const { env } = setup({ routes: happyRoutes(), objects: objectsFor(key) });
     const { res } = await complete(env, { key, title: 'fine' });
     expect(res.status).toBe(200);
+  });
+
+  it('blocks a tombstoned AV1 rendition too', async () => {
+    const mkv = keyFor(USER_A, 'clip', 'a1b2c3', '.mkv');
+    const { env, bucket } = setup({
+      routes: [{ match: SQL.tombstoneCheck, rows: [{ '1': 1 }] }, ...happyRoutes()],
+      objects: objectsFor(mkv, buildMkv()),
+    });
+    const { res } = await complete(env, { key: mkv, title: 'banned' });
+    expect(res.status).toBe(403);
+    expect(bucket.reads).toEqual([]);
   });
 });
 
@@ -478,6 +482,233 @@ describe('validation reads the file, not the request', () => {
   });
 });
 
+// ── AV1 `.mkv` rendition (checked, stored and catalogued) ──────────────────
+//
+// An accepted rendition is published as `video/x-matroska`, its grant is
+// consumed and it gets a catalog row + meta row in one batch, so browse lists
+// it and the watch page plays it — thumbgrid or not.
+
+describe('AV1 rendition', () => {
+  const key = keyFor(USER_A, 'clip', 'a1b2c3', '.mkv');
+
+  it('publishes and catalogues a valid AV1 + Opus MKV that has no thumbgrid', async () => {
+    const { env, d1, bucket } = setup({
+      routes: happyRoutes(),
+      objects: objectsFor(key, buildMkv()),
+    });
+    const puts = new Map<string, unknown>();
+    const put = bucket.put.bind(bucket);
+    bucket.put = (k, b, o) => (puts.set(k, o), put(k, b, o));
+
+    const { res, json } = await complete(env, { key, title: 'rendition' });
+
+    expect(res.status).toBe(200);
+    expect(json).toMatchObject({
+      key,
+      validated: true,
+      catalogued: true,
+      container: 'matroska',
+      video_codec: 'V_AV1',
+      audio_codec: 'A_OPUS',
+      width: 320,
+      height: 240,
+      duration_ms: 1000,
+    });
+    // Published as Matroska, with the media Cache-Control, and the staging
+    // copy removed.
+    expect(puts.get(key)).toMatchObject({
+      httpMetadata: { contentType: 'video/x-matroska', cacheControl: MEDIA_CACHE_CONTROL },
+    });
+    expect(bucket.objects.has(stagingKey(key, 'lowres-stream/'))).toBe(false);
+    // No grid was staged, so none is published and the card has no thumbnail.
+    expect(puts.has(key.replace(/\.mkv$/, '-thumbgrid.avif'))).toBe(false);
+
+    // One atomic batch: catalog row + meta row + grant consumption.
+    expect(d1.batches).toHaveLength(1);
+    expect(d1.batches[0]).toHaveLength(3);
+    const insert = d1.executed.find((s) => SQL.catalogInsert.test(s.sql));
+    expect(insert?.sql).toContain("'av1_mkv'");
+    expect(insert?.params.slice(-3)).toEqual([320, 240, 1000]);
+    expect(d1.executed.some((s) => SQL.catalogMetaInsert.test(s.sql))).toBe(true);
+    expect(d1.executed.find((s) => SQL.pendingConsume.test(s.sql))?.params).toEqual([key]);
+  });
+
+  it('keeps the source capture beside the rendition it was encoded into', async () => {
+    const source = key.replace(/\.mkv$/, '-source.avi');
+    const { env, bucket } = setup({
+      routes: happyRoutes(),
+      objects: { ...objectsFor(key, buildMkv()), [stagingKey(source, 'lowres-stream/')]: new Uint8Array([1]) },
+    });
+    expect((await complete(env, { key, title: 'rendition' })).res.status).toBe(200);
+    expect(await bucket.head(source)).not.toBeNull();
+    expect(await bucket.head(stagingKey(source, 'lowres-stream/'))).toBeNull();
+  });
+
+  it('catalogues a rendition that staged its in-pass thumbgrid', async () => {
+    const grid = new Uint8Array([0x00, 0x00, 0x00, 0x1c, 0x66, 0x74, 0x79, 0x70]);
+    const staged = stagingKey(
+      key.replace(/\.mkv$/, '-thumbgrid.avif'),
+      'lowres-stream/'
+    );
+    const { env, d1 } = setup({
+      routes: happyRoutes(),
+      objects: { ...objectsFor(key, buildMkv()), [staged]: grid },
+    });
+
+    const { res, json } = await complete(env, {
+      key,
+      title: 'rendition',
+      gop_count: 7,
+      visibility: 'public',
+    });
+
+    expect(res.status).toBe(200);
+    expect(json.catalogued).toBe(true);
+    // One atomic batch: catalog row + meta row + grant consumption.
+    expect(d1.batches).toHaveLength(1);
+    expect(d1.batches[0]).toHaveLength(3);
+    const insert = d1.executed.find((s) => SQL.catalogInsert.test(s.sql));
+    expect(insert?.sql).toContain("'av1_mkv'");
+    // gop_count comes from the client here (a display hint), clamped.
+    expect(insert?.params).toContain(7);
+    expect(insert?.params).toContain(0); // frame_count unknown for WebCodecs
+    expect(insert?.params.slice(-3)).toEqual([320, 240, 1000]); // geometry from the container
+    expect(d1.executed.some((s) => SQL.catalogMetaInsert.test(s.sql))).toBe(true);
+    expect(d1.executed.find((s) => SQL.pendingConsume.test(s.sql))?.params).toEqual([key]);
+  });
+
+  it('runs the ownership and duplicate-content guards for a rendition', async () => {
+    // A rendition's row obeys the same takeover/duplicate rules as `.zmbc`
+    // (the queries run before anything is published).
+    const { env, d1 } = setup({ routes: happyRoutes(), objects: objectsFor(key, buildMkv()) });
+    const { res } = await complete(env, { key, title: 'rendition' });
+    expect(res.status).toBe(200);
+    expect(d1.executed.some((s) => SQL.catalogOwner.test(s.sql))).toBe(true);
+    expect(d1.executed.some((s) => SQL.catalogDuplicate.test(s.sql))).toBe(true);
+  });
+
+  it('lets the uploader choose visibility but not the thumbnail', async () => {
+    const { env, d1 } = setup({ routes: happyRoutes(), objects: objectsFor(key, buildMkv()) });
+    const { res } = await complete(env, {
+      key,
+      title: 'rendition',
+      visibility: 'private',
+      tags: ['x'],
+    });
+    expect(res.status).toBe(200);
+    const meta = d1.executed.find((s) => SQL.catalogMetaInsert.test(s.sql));
+    expect(meta).toBeTruthy();
+    expect(meta!.params).toContain('private');
+    // The thumbnail column is the published grid's key, never request text.
+    expect(meta!.params).not.toContain('x-thumbnail');
+    expect(meta!.params).toContain('');
+  });
+
+  it('rejects an MKV whose video track is not AV1, and deletes the upload', async () => {
+    const { env, bucket } = setup({
+      routes: happyRoutes(),
+      objects: objectsFor(key, buildMkv({ videoCodec: 'V_MPEG4/ISO/AVC' })),
+    });
+    const { res, json } = await complete(env, { key, title: 'h264' });
+    expect(res.status).toBe(422);
+    expect(json.error).toBe('invalid .mkv');
+    expect(json.reason).toContain('V_MPEG4/ISO/AVC');
+    expect(json.reason).toContain('V_AV1');
+    expect(bucket.objects.size).toBe(0);
+  });
+
+  it('rejects an MKV with no Opus audio track', async () => {
+    const { env } = setup({
+      routes: happyRoutes(),
+      objects: objectsFor(key, buildMkv({ noAudio: true })),
+    });
+    const { res, json } = await complete(env, { key, title: 'silent' });
+    expect(res.status).toBe(422);
+    expect(json.reason).toContain('no audio track');
+    expect(json.reason).toContain('Opus');
+  });
+
+  it('rejects a non-Matroska file sent under an .mkv name', async () => {
+    // A `.zmbc` renamed to `.mkv` must not pass the container check.
+    const { env, bucket } = setup({
+      routes: happyRoutes(),
+      objects: objectsFor(key, buildZmbc()),
+    });
+    const { res, json } = await complete(env, { key, title: 'wrong container' });
+    expect(res.status).toBe(422);
+    expect(json.reason).toContain('not a Matroska file');
+    expect(bucket.objects.size).toBe(0);
+  });
+
+  it('does not consume the grant when the rendition is rejected', async () => {
+    const { env, d1 } = setup({
+      routes: happyRoutes(),
+      objects: objectsFor(key, buildMkv({ docType: 'notmatroska' })),
+    });
+    const { res } = await complete(env, { key, title: 'bad doctype' });
+    expect(res.status).toBe(422);
+    expect(d1.executed.some((s) => SQL.pendingConsume.test(s.sql))).toBe(false);
+  });
+
+  it('413s for a rendition over the upload cap, and deletes it', async () => {
+    const { env, bucket } = setup({ routes: happyRoutes(), objects: objectsFor(key, buildMkv()) });
+    bucket.get = async () => ({
+      size: MAX_UPLOAD_BYTES + 1,
+      httpEtag: 'etag-big',
+      arrayBuffer: async () => new ArrayBuffer(0),
+    });
+    const { res, json } = await complete(env, { key, title: 'huge' });
+    expect(res.status).toBe(413);
+    expect(json.max).toBe(MAX_UPLOAD_BYTES);
+    expect(bucket.objects.size).toBe(0);
+  });
+
+  it('409s when the object changes between the check and the publish', async () => {
+    // A second PUT after the check must fail the etag precondition rather than
+    // publish bytes the checker never saw (R2 returns no body in that case).
+    const { env, bucket } = setup({ routes: happyRoutes(), objects: objectsFor(key, buildMkv()) });
+    const realGet = bucket.get.bind(bucket);
+    bucket.get = async (k: string, opts?: { onlyIf?: { etagMatches?: string } }) => {
+      if (opts?.onlyIf) return { size: 10, etag: 'etag-changed', httpEtag: 'etag-changed' };
+      return realGet(k, opts);
+    };
+    const { res, json } = await complete(env, { key, title: 'raced' });
+    expect(res.status).toBe(409);
+    expect(json.error).toContain('upload changed during validation');
+    expect(bucket.objects.has(stagingKey(key, 'lowres-stream/'))).toBe(false);
+  });
+
+  it('reads only the head of a rendition', async () => {
+    const { env, bucket } = setup({ routes: happyRoutes(), objects: objectsFor(key, buildMkv()) });
+    const realGet = bucket.get.bind(bucket);
+    const ranges: unknown[] = [];
+    bucket.get = async (k: string, opts?: { range?: { offset?: number; length?: number } }) => {
+      ranges.push(opts?.range);
+      return realGet(k, opts);
+    };
+    const { res } = await complete(env, { key, title: 'head only' });
+    expect(res.status).toBe(200);
+    expect(ranges[0]).toEqual({ offset: 0, length: expect.any(Number) });
+    expect((ranges[0] as { length: number }).length).toBeLessThanOrEqual(4 * 1024 * 1024);
+  });
+
+  it('requires the .mkv key to be the caller’s own grant', async () => {
+    const foreign = keyFor(USER_A, 'clip', 'a1b2c3', '.mkv');
+    const { env } = setup({ routes: happyRoutes(), objects: objectsFor(foreign, buildMkv()) });
+    const { res, json } = await complete(env, { key: foreign, title: 'stolen' }, tokenB);
+    expect(res.status).toBe(403);
+    expect(json.error).toBe('key not granted to this user');
+  });
+
+  it('rejects traversal in an .mkv key', async () => {
+    const evil = `lowres-stream/u/${USER_A}/../other/evil.mkv`;
+    const { env } = setup({ routes: happyRoutes(), objects: objectsFor(evil, buildMkv()) });
+    const { res, json } = await complete(env, { key: evil, title: 'x' });
+    expect(res.status).toBe(403);
+    expect(json.error).toBe('key not granted to this user');
+  });
+});
+
 // ── R2 + atomic write ──────────────────────────────────────────────────────
 
 describe('upload-complete object handling', () => {
@@ -553,6 +784,19 @@ describe('upload-complete object handling', () => {
     expect(d1.batches).toHaveLength(1);
   });
 
+  it('records the media type on the catalog row', async () => {
+    const { env, d1 } = setup({ routes: happyRoutes(), objects: objectsFor(key) });
+    await complete(env, { key, title: 'typed' });
+    const insert = d1.batches[0].find((s) => SQL.catalogInsert.test(s.sql)) as ExecutedStatement;
+    // `media_type` is the durable counterpart of the response's `catalogued`:
+    // a `.zmbc` row can never be read as something the player must not open.
+    expect(insert.sql).toContain('media_type');
+    expect(insert.sql).toContain("'zmbc'");
+    // A literal, not a bind: the client cannot choose it.
+    expect(insert.params).toHaveLength(12);
+    expect(insert.params.slice(-3)).toEqual([320, 200, 6000]);
+  });
+
   it('derives the thumbnail key from the granted key, not the request', async () => {
     const grid = `${key.slice(0, -'.zmbc'.length)}-thumbgrid.avif`;
     const { env, d1 } = setup({
@@ -566,15 +810,15 @@ describe('upload-complete object handling', () => {
     });
     expect(json.thumbnail).toBe(`${key.slice(0, -'.zmbc'.length)}-thumbgrid.avif`);
     const meta = d1.batches[0].find((s) => SQL.catalogMetaInsert.test(s.sql));
-    expect(meta?.params[15]).toBe(json.thumbnail);
+    expect(meta?.params[16]).toBe(json.thumbnail);
   });
 
   it('derives the uploader from the token, not the request', async () => {
     const { env, d1 } = setup({ routes: happyRoutes(), objects: objectsFor(key) });
     await complete(env, { key, title: 'x', uploader: 'Admin' });
     const meta = d1.batches[0].find((s) => SQL.catalogMetaInsert.test(s.sql));
-    // ?13 is uploader in the catalog_meta INSERT.
-    expect(meta?.params[12]).toBe('Alice');
+    // ?14 is uploader in the catalog_meta INSERT.
+    expect(meta?.params[13]).toBe('Alice');
   });
 
   it('leaves moderated = 0 on write-through', async () => {
@@ -589,7 +833,7 @@ describe('upload-complete object handling', () => {
     const { env, d1 } = setup({ routes: happyRoutes(), objects: objectsFor(key) });
     await complete(env, { key, title: 'x', visibility: 'nonsense' });
     const meta = d1.batches[0].find((s) => SQL.catalogMetaInsert.test(s.sql));
-    expect(meta?.params[11]).toBe('public');
+    expect(meta?.params[12]).toBe('public');
   });
 
   it('accepts each known visibility verbatim', async () => {
@@ -597,7 +841,7 @@ describe('upload-complete object handling', () => {
       const { env, d1 } = setup({ routes: happyRoutes(), objects: objectsFor(key) });
       await complete(env, { key, title: 'x', visibility });
       const meta = d1.batches[0].find((s) => SQL.catalogMetaInsert.test(s.sql));
-      expect(meta?.params[11], visibility).toBe(visibility);
+      expect(meta?.params[12], visibility).toBe(visibility);
     }
   });
 
@@ -623,7 +867,7 @@ describe('upload-complete publish metadata', () => {
     const { env, d1 } = setup({ routes: happyRoutes(), objects: objectsFor(key) });
     await complete(env, { key, title: 'Second Reality!' });
     const meta = d1.batches[0].find((s) => SQL.catalogMetaInsert.test(s.sql)) as ExecutedStatement;
-    expect(meta.params[16]).toBe('second-reality-1897');
+    expect(meta.params[17]).toBe('second-reality-1897');
     expect(meta.sql).toContain('id = COALESCE(catalog_meta.id, excluded.id)');
   });
 
@@ -662,5 +906,216 @@ describe('upload-complete publish metadata', () => {
       }
       expect(await bucket.get(stagedPoster), 'staging is cleaned up').toBeNull();
     }
+  });
+
+  it('publishes the retained source capture beside the video, and cleans up staging', async () => {
+    const stem = key.slice(0, -'.zmbc'.length);
+    const source = `${stem}-source.avi`;
+    const stagedSource = stagingKey(source, 'lowres-stream/');
+    // A decoy that shares the listing prefix but is not a source part: the
+    // publish must not sweep up whatever happens to sit beside the video.
+    const decoy = `${stem}-source-notes.avi`;
+    const { env, bucket } = setup({
+      routes: happyRoutes(),
+      objects: {
+        ...objectsFor(key),
+        [stagedSource]: new Uint8Array([1, 2, 3]),
+        [stagingKey(decoy, 'lowres-stream/')]: new Uint8Array([9]),
+      },
+    });
+    const puts = new Map<string, unknown>();
+    const put = bucket.put.bind(bucket);
+    bucket.put = (k, b, o) => (puts.set(k, o), put(k, b, o));
+
+    expect((await complete(env, { key, title: 'x' })).res.status).toBe(200);
+    expect(puts.get(source)).toMatchObject({
+      httpMetadata: { contentType: SOURCE_AVI_CONTENT_TYPE, cacheControl: MEDIA_CACHE_CONTROL },
+    });
+    expect(await bucket.get(stagedSource), 'staging is cleaned up').toBeNull();
+    expect(puts.has(decoy), 'not a source part').toBe(false);
+    expect(await bucket.get(stagingKey(decoy, 'lowres-stream/'))).not.toBeNull();
+  });
+
+  it('publishes every part of a joined uploads source', async () => {
+    const stem = key.slice(0, -'.zmbc'.length);
+    const parts = [1, 2, 3].map((n) => `${stem}-source-${n}.avi`);
+    const objects = { ...objectsFor(key) };
+    for (const part of parts) objects[stagingKey(part, 'lowres-stream/')] = new Uint8Array([1]);
+    const { env, bucket } = setup({ routes: happyRoutes(), objects });
+
+    expect((await complete(env, { key, title: 'x' })).res.status).toBe(200);
+    for (const part of parts) {
+      expect(await bucket.head(part), part).not.toBeNull();
+      expect(await bucket.head(stagingKey(part, 'lowres-stream/')), part).toBeNull();
+    }
+  });
+
+  it('records the upload in the modification trail', async () => {
+    const { env, d1 } = setup({
+      routes: [
+        ...happyRoutes(),
+        { match: /^SELECT name FROM users/, rows: [{ name: 'dev' }] },
+        { match: /^INSERT INTO audit_log/, rows: [] },
+      ],
+      objects: objectsFor(key),
+    });
+    expect((await complete(env, { key, title: 'x' })).res.status).toBe(200);
+    const row = d1.executed.find((s) => /^INSERT INTO audit_log/.test(s.sql));
+    expect(row).toBeDefined();
+    expect(row!.params[1]).toBe('video.upload');
+    expect(row!.params[3]).toBe('dev');
+    expect(row!.params[4]).toBe(key);
+    expect(JSON.parse(String(row!.params[6]))).toMatchObject({ media_type: 'zmbc' });
+  });
+
+  it('publishes the staged encoding report beside the video, and drops an oversized one', async () => {
+    const report = `${key.slice(0, -'.zmbc'.length)}.report.json`;
+    const stagedReport = stagingKey(report, 'lowres-stream/');
+    for (const [size, published] of [[2048, true], [4 * 1024 * 1024 + 1, false]] as const) {
+      const body = JSON.stringify({ schema: 'zmbc-encoding-report/1' });
+      const object = size === 2048 ? new TextEncoder().encode(body) : new Uint8Array(size);
+      const { env, bucket } = setup({
+        routes: happyRoutes(),
+        objects: { ...objectsFor(key), [stagedReport]: object },
+      });
+      const puts = new Map<string, unknown>();
+      const put = bucket.put.bind(bucket);
+      bucket.put = (k, b, o) => (puts.set(k, o), put(k, b, o));
+      expect((await complete(env, { key, title: 'x' })).res.status).toBe(200);
+      if (published) {
+        expect(puts.get(report)).toMatchObject({
+          httpMetadata: { contentType: 'application/json', cacheControl: MEDIA_CACHE_CONTROL },
+        });
+      } else {
+        expect(puts.has(report), `size ${size}`).toBe(false);
+      }
+      expect(await bucket.get(stagedReport), 'staging is cleaned up').toBeNull();
+    }
+  });
+});
+
+// ── Replacing a rendition in place ─────────────────────────────────────────
+//
+// A recompression publishes new bytes; when it changes the container the
+// object key changes with it (`.zmbc` → `.mkv`). The video must not: the
+// watch URLs are built from `catalog_meta.id` and `catalog.short_id`, so
+// `replace_id` carries both onto the new row, retires the old one, and leaves
+// the replaced objects recoverable under `trash/`.
+
+describe('replacing a rendition', () => {
+  const VIDEO_ID = 'zilog-a1b2';
+  const SHORT_ID = 'q7Xk2p9a';
+  const oldKey = `lowres-stream/u/${USER_A}/zilog-8f2a.zmbc`;
+
+  const replacementRow = {
+    object_key: oldKey,
+    owner_id: USER_A,
+    short_id: SHORT_ID,
+    uploader: 'Alice',
+    visibility: 'public',
+  };
+
+  /** Happy-path routes plus the `replace_id` lookup and its retirements. */
+  function replaceRoutes(row: Row[] = [replacementRow]): D1Route[] {
+    return [
+      { match: SQL.catalogMetaById, rows: row },
+      { match: SQL.catalogMetaDelete, rows: [] },
+      { match: SQL.catalogDelete, rows: [] },
+      ...happyRoutes(),
+    ];
+  }
+
+  it('keeps the video id and short id when the container changes to AV1', async () => {
+    const key = keyFor(USER_A, 'zilog', 'aa11bb', '.mkv');
+    const { env, d1, bucket } = setup({
+      routes: replaceRoutes(),
+      // The rendition being replaced is already published, with its sidecars.
+      objects: {
+        ...objectsFor(key, buildMkv()),
+        [oldKey]: new Uint8Array([0x5a, 0x4d, 0x42, 0x43]),
+        [`lowres-stream/u/${USER_A}/zilog-8f2a-thumbgrid.avif`]: new Uint8Array([1]),
+      },
+    });
+
+    const { res, json } = await complete(env, {
+      key,
+      title: 'Zilog',
+      replace_id: VIDEO_ID,
+      gop_count: 3,
+    });
+
+    expect(res.status).toBe(200);
+    expect(json.catalogued).toBe(true);
+
+    // The replaced rows go first inside the same batch: `catalog.short_id` is
+    // unique, so the insert would collide with the row it inherits from.
+    expect(d1.batches[0].map((s) => s.sql)).toEqual([
+      expect.stringMatching(SQL.catalogMetaDelete),
+      expect.stringMatching(SQL.catalogDelete),
+      expect.stringMatching(SQL.catalogInsert),
+      expect.stringMatching(SQL.catalogMetaInsert),
+      expect.stringMatching(SQL.pendingConsume),
+    ]);
+
+    // Identity survives the container change …
+    const insert = d1.executed.find((s) => SQL.catalogInsert.test(s.sql))!;
+    expect(insert.params).toContain(SHORT_ID);
+    expect(insert.params).toContain(USER_A); // the video's owner, not the caller
+    const meta = d1.executed.find((s) => SQL.catalogMetaInsert.test(s.sql))!;
+    expect(meta.params).toContain(VIDEO_ID);
+    expect(meta.params).toContain('Alice'); // original attribution
+
+    // … and the bytes it replaced are kept under trash/, not destroyed.
+    expect(bucket.objects.has(oldKey)).toBe(false);
+    expect(bucket.objects.has(`lowres-stream/trash/u/${USER_A}/zilog-8f2a.zmbc`)).toBe(true);
+    // The sidecars document bytes that no longer exist, so they go too.
+    expect(bucket.objects.has(`lowres-stream/trash/u/${USER_A}/zilog-8f2a-thumbgrid.avif`)).toBe(true);
+  });
+
+  it("refuses to replace another user's video", async () => {
+    const key = keyFor(USER_A, 'zilog', 'aa11bb', '.mkv');
+    const { env, d1 } = setup({
+      routes: replaceRoutes([{ ...replacementRow, owner_id: USER_B }]),
+      objects: objectsFor(key, buildMkv()),
+    });
+
+    const { res, json } = await complete(env, {
+      key,
+      title: 'Zilog',
+      replace_id: VIDEO_ID,
+    });
+
+    expect(res.status).toBe(403);
+    expect(json.error).toContain('another user');
+    expect(d1.batches).toHaveLength(0);
+  });
+
+  it('answers 404 for a replace_id that names no video', async () => {
+    const key = keyFor(USER_A, 'zilog', 'aa11bb', '.mkv');
+    const { env, d1 } = setup({
+      routes: replaceRoutes([]),
+      objects: objectsFor(key, buildMkv()),
+    });
+
+    const { res } = await complete(env, { key, title: 'Zilog', replace_id: VIDEO_ID });
+
+    expect(res.status).toBe(404);
+    expect(d1.batches).toHaveLength(0);
+  });
+
+  it('recompressing to the same key only updates the row', async () => {
+    const key = keyFor(USER_A, 'clip', 'a1b2c3', '.zmbc');
+    const { env, d1, bucket } = setup({
+      routes: replaceRoutes([{ ...replacementRow, object_key: key }]),
+      objects: objectsFor(key),
+    });
+
+    const { res } = await complete(env, { key, title: 'clip', replace_id: VIDEO_ID });
+
+    // Same key: nothing is deleted or trashed — the same rendition slot got
+    // new bytes.
+    expect(res.status).toBe(200);
+    expect(d1.batches[0].some((s) => SQL.catalogDelete.test(s.sql))).toBe(false);
+    expect(bucket.objects.has(key)).toBe(true);
   });
 });

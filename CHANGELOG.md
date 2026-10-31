@@ -11,8 +11,340 @@ written by an older release may need to be re-encoded.
 
 ## [Unreleased]
 
+### Added
+
+- **The upload page exposes the AV1 rendition's quality settings.** Dropping an
+  AVI now shows an **AV1 + Opus** group beside the lossless `.zmbc` rows:
+  quantizer (default q12), keyframe interval (default 5 s) and the number of
+  parallel encode workers (`Auto` by default). The same values drive a
+  high-bitrate capture encoded up front and a `.zmbc` that turns out over
+  budget after the pass. In forced AV1 mode the inapplicable lossless group is
+  hidden; a deployment with browser AV1 encoding off hides the AV1 group.
+
+- **A browser-encoded AV1 rendition can be downloaded before it is uploaded.**
+  The AV1 result card saves the `.mkv` the encoder produced, the same way the
+  `.zmbc` result card saves its file; the `.zmbc + .meta.json` action stays
+  `.zmbc`-only, since that sidecar describes a `.zmbc`.
+
+- **`zmbc-inspect` reports the per-GOP detail, including how each keyframe was
+  stored.** The `zmbc` report gains a GOP section: a roll-up of the GOP count,
+  frames per GOP, keyframe-body bytes and compression, plus one row per GOP
+  (frame range, per-GOP dimensions and pixel format, keyframe and delta bytes,
+  stored vs uncompressed, ratio) — and, per GOP, whether the keyframe body was
+  stored PNG-Sub filtered (`SUB`) or as raw pixels (`raw`). That split is real
+  and mixes within one file: the encoder builds both bodies for every keyframe
+  and keeps whichever compresses smaller, and packed formats (RGB555/RGB565)
+  have no planar body to filter, so they are always raw. The same data is in
+  the `--json` report (`gops` / `gop_summary`) and the one-line stderr summary
+  (`N GOP(s) [X SUB / Y raw]`). `zmbc-inspect zmbc <file> --gops` prints that
+  table as fixed-width lines on stdout and writes no report — for scanning a
+  capture (`| grep SUB`) or sorting it by ratio.
+
+- **A video keeps its watch URL when its rendition is replaced.** A
+  recompression publishes new bytes, and when it changes the container
+  (`.zmbc` → AV1 `.mkv`) the object key changes with it — which used to mint a
+  new video id, so every existing link broke. `POST /api/upload-complete` now
+  accepts an optional `replace_id` (the `#/watch?id=` key): the new rendition
+  inherits the video's id, short id, owner and attribution, the replaced rows
+  are dropped and its objects move to `trash/`, and the video stays at the same
+  watch URL. The watch page mounts its player from the catalog's `media_type`
+  (`/api/resolve` now returns it) instead of sniffing the URL's extension, and
+  `#/watch?id=…` — the id-based link — resolves the video's current rendition;
+  the `.mkv` suffix remains only the fallback for a bare media URL that has no
+  catalog row.
+
+- **`ZMBC_DEBUG` keeps the upload trace in a built bundle.** An upload that
+  never finishes had nothing to diagnose it with: `dbg()` was a no-op outside
+  `vite dev`, and the encode Web Worker — where the encoder actually runs —
+  cannot read `localStorage` to opt in. Setting `ZMBC_DEBUG` to a truthy value
+  at build time now emits the `[upload]`, `[encode-worker]` and `[av1]` lines
+  (per-GOP progress, worker count, phase timing) in production builds too.
+  Unset by default; the page-side `localStorage["zmbc-debug"] = "1"` opt-in
+  still works on its own.
+
+- **The browser's AV1 encoder detects integer-scaled captures.** A DOSBox
+  capture is often an integer zoom of the game's real framebuffer — a 640×400
+  recording of a 320×200 screen is four times the pixels, and the AV1
+  rendition used to spend four times the bitrate on detail the game never had.
+  Before encoding, every source file's keyframes are scanned for one: each
+  keyframe votes for the largest integer factor (2–4×) whose blocks are uniform,
+  a solid keyframe abstains, a factor is only taken when its base is a size a
+  framebuffer could be, and the **smallest** factor any keyframe exposes wins.
+  The file is then coded nearest-neighbour at that base in both AV1 encoders
+  (Chrome's WebCodecs and the bundled WASM rav1e), the Matroska track is that
+  size, and the upload page reports the detection — the progress line says
+  *Detecting integer scaling…* while the keyframe pass runs, and the resolution
+  cell shows `512 × 384 → 256 × 192 (2× integer scale)`. There is no
+  DOS-resolution whitelist: an 800×600 capture of a 400×300 framebuffer is
+  detected like a 640×400 one of 320×200. The scan decodes each file once more,
+  up front, so an integer-scaled capture costs a few extra seconds and saves
+  most of the encode.
+
+
+- **A modification trail.** Migration `0013_audit_log.sql` adds `audit_log`:
+  one row per change — upload, metadata edit (per-field old → new), visibility,
+  delete (with the trashed keys), admin and account actions — readable at
+  `GET /api/admin/audit` (admin-only, optional `?key=` and `?limit=`) and in
+  the admin panel's new **Activity** tab, which lists who changed what, when,
+  with the fields that changed, filterable by action type and by video key.
+  The admin panel also gains a read-only page per video (`#/admin/video?key=`):
+  its catalog facts, a link to every object that shares its stem (media,
+  thumbgrid, poster, `report.json`, `.meta.json`), and that video's own trail.
+  The page also renders the video's encoding report inline: where the capture
+  came from, the codecs and compression settings, and the per-GOP table
+  (offset, size, frames, duration, bitrate, share) with its summary.
+  Recording is best-effort: a failed row never fails the operation it records,
+  and rows older than 180 days are pruned by the daily job. Operators sharing
+  the D1 catalog (catalog-sync in prod) append their own entries with the same
+  shape. **Apply the migration** with
+  `npx wrangler d1 migrations apply <database> --remote`.
+
+
+- **The AV1 player's F1 overlay reports whether it kept up.** The Performance
+  tab gains **Dropped frames** — frames the pacer superseded because a newer
+  one was already due, the number a viewer calls a stutter — and **Buffer
+  ahead** (decoded video waiting for the playhead, in seconds and frames),
+  plus a **buffer-health plot** of the last 2.5 minutes: the buffer depth over
+  time with a red tick where frames were dropped and the read-ahead budget as
+  its full scale. The trace is sampled while the video plays, not while the
+  overlay is open, so a dip is still visible after it recovered.
+
+- **Uploads check the quota before they start, not after.** The upload page
+  asks the Worker whether the signed-in user may upload *before* it begins an
+  AVI transcode or the `.zmbc`/`.mkv` PUT, and refuses up front with the limit
+  that was hit and when it resets — instead of failing at `upload-complete`
+  once the encode and the transfer are done. The pre-flight
+  (`POST /api/auth/upload-ok`) is read-only: it reports on the same hourly and
+  daily counters the presign call enforces without spending one, so asking
+  does not shorten a quota. A pre-flight that cannot be answered (offline,
+  timeout) never blocks an upload; presign remains the enforcing check.
+
+- **Uploads show a time remaining and land with an encoding report.** The
+  upload page's progress line estimates what is left of the encode and of the
+  upload, and every upload stages a  `<stem>.report.json` beside the video: the source capture(s) and their probe
+  results, the codecs and compression
+  settings used, and one entry per GOP (offset, size, frames, duration,
+  bitrate, share of the file) with a summary. The studio's Video Info card
+  links to it for a `.zmbc` it can see. The Worker publishes it with the
+  video (`POST /api/presign-upload` with `kind: "report"`, capped at 4 MiB) and
+  never reads it back for catalog fields.
+
 ### Changed
 
+- **Operator-forced transcode settings no longer come with a note.** When
+  `ZMBC_TRANSCODE_FORCED` hides the settings UI on `#/encode` and the upload
+  portal, the rows are simply gone; the "Settings locked by the operator"
+  paragraph is no longer rendered on either page.
+- **AV1 encoding picks 4:4:4 or the WASM encoder by capability.** The upload
+  page used to choose its AV1 video encoder from the browser's user agent. It
+  now probes the WebCodecs encoder itself, with the config it would encode
+  with: when that encoder can produce 4:4:4 (High profile, single-pixel chroma
+  preserved) it is used, and when it cannot the encode runs the bundled WASM
+  rav1e encoder instead — also 4:4:4, on the CPU and single-threaded — with
+  the upload page saying so while it runs. A browser with neither keeps the
+  4:2:0 WebCodecs fallback, and the encoding report records which encoder
+  produced the file.
+- **An upload's `.zmbc` defaults to Opus at 128 kbps.** The upload portal's
+  built-in transcode default drops from the 256 kbps ceiling to 128 kbps, the
+  same rate the encode page's Opus switch and the server-side recompress use. Set
+  `ZMBC_TRANSCODE_DEFAULTS`/`ZMBC_TRANSCODE_FORCED` with a different
+  `opusBitrate` to keep a higher rate on a deployment.
+- **The upload portal transcodes a high-bitrate capture to AV1 by default.**
+  The input-bitrate rule used to be opt-in (`ZMBC_AV1_ENCODE`) and its
+  threshold a code constant; it now applies unless a deployment turns it off,
+  and the threshold is configuration. An AVI whose source video bitrate is at
+  or above `ZMBC_AV1_THRESHOLD_BPS` (default 2 Mbps) is encoded as the HQ AV1
+  + Opus Matroska rendition, and a `.zmbc` that still comes out over
+  `ZMBC_AV1_BUDGET_BYTES` is replaced by one, as before. Set
+  `ZMBC_AV1_ENCODE=0`/`false`/`no`/`off` to go back to lossless-only: the
+  bitrate rule then selects nothing and the over-budget switch is off, so a
+  capture that AV1 would have taken is transcoded to `.zmbc` like any other —
+  including in a browser with no WebCodecs AV1 encoder, where the transcode
+  used to be disabled. The AVI transcode itself still defaults to zstd
+  **level 6** with **Opus at 128 kbps** rather than the delivery-grade
+  settings, because the encode is the slow half of an upload; a deployment
+  that wants the smaller file keeps forcing settings with
+  `ZMBC_TRANSCODE_FORCED`.
+- **The upload page keeps the original `.avi`.** A transcode can now store the
+  capture it was made from beside the rendition, so the encoding can be redone
+  later (a lower bitrate, a newer AV1 encoder) without asking the uploader for
+  the file again. The "Keep the .avi" box is on by default; for an upload
+  joined from several AVIs it keeps one object per part. The Worker signs it
+  only as a sidecar of a video the caller owns
+  (`POST /api/presign-upload` with `kind: "source"`, capped at 2 GiB rather
+  than the 1 GiB rendition cap) and `upload-complete` publishes it as
+  `<stem>-source.avi` / `<stem>-source-<n>.avi`; a replacement or a delete
+  moves it to `trash/` with the video, and the bucket sweep counts it as
+  registered rather than an orphan. Nothing serves it to a reader.
+- **The upload transcode reports audio and video progress separately.** One bar
+  could not describe both passes of an AVI transcode: the Opus pre-pass runs at
+  roughly playback speed while the video pass recompresses every frame, so the
+  combined bar used to sit at 50% a couple of seconds in and then crawl for the
+  rest of the encode. The upload page now shows an **Audio · Opus** bar and a
+  **Video · ZMBV → zstd** bar, each with its own percentage, and the video pass
+  gets nearly all of the overall bar. `encode-worker.ts` reports the fraction
+  within the current pass (`phaseProgress`) alongside the overall `progress`
+  that the bar and the time estimate use.
+- **A capture with no audio stream transcodes as a silent `.zmbc`.** Opus needs
+  audio frames to hand `AudioEncoder`, so a silent AVI failed with "carries no
+  audio chunks" once Opus was the default — from the portal and from `#/encode`,
+  where a forced Opus setting did the same. The codec setting now picks how a
+  capture's audio is written, not whether audio exists: a source with no audio
+  stream goes through the no-audio path, and the upload page leaves the audio
+  bar out.
+- **The upload portal asks for a sign-in before it renders.** Without a session,
+  `#/upload` shows the sign-in gate and leaves the portal out entirely ("Back"
+  returns to browse). The Worker already refused the presign, the completion and
+  the quota probe without a session, so the old flow let a guest pick a file,
+  sit through a transcode and be turned away at the last step.
+- **A built app with no `ZMBC_API_BASE_URL` talks to its own origin**, which is
+  what the docs always said it did. A build emitted no API base at all, so a
+  same-origin deployment (a Pages Function, a reverse proxy, `vite preview` in
+  the local stack) failed sign-in with "API base not configured";
+  `zmbc-config.js` now sets `window.location.origin` unless the variable is set
+  explicitly.
+
+- **Rate limits no longer apply to an admin.** An admin — the `users.admin`
+  row read on that very request, never the JWT claim, so a demotion takes
+  effect with the next request — is exempt from the upload quotas
+  (`POST /api/presign-upload` and its `upload-ok` pre-flight: the 6/min burst
+  and the 10/hour + 50/day counters), from the public catalog GET limiter and
+  from the registration limiter. The last two know the caller only when one
+  presents a session, so anonymous traffic pays no extra lookup and its brake
+  is unchanged. **Login stays throttled for every account, admins included**:
+  the role is only known after the password verifies, so exempting it would
+  exempt every guess at the admin password. The retired `ADMIN_RATE_LIMIT`
+  binding is gone from `wrangler.toml` — it keyed its bypass off a test-only
+  actor and so never applied in a deployment.
+
+- **The database is the catalog; `manifest.json` is gone.** Browse, watch and
+  studio always read `GET /api/catalog` (the Worker's D1). The static-manifest
+  fallback, its dev proxy, the bundled `public/manifest.json` and its schema are
+  removed, and a video is listed the moment its row is written.
+- **Uploads always go through the Worker** (presign → PUT → `upload-complete`),
+  which writes that row, so an uploaded video appears in browse. The presigned-POST
+  relay path and `ZMBC_DISABLE_WORKER_UPLOAD` are removed.
+- **Local development keeps videos in the bucket too.** The API Worker speaks
+  S3 to the dev stack's own object store (`worker-ts/src/s3.ts`): presign signs
+  the browser's PUT against RustFS, `upload-complete` validates the staged
+  object and publishes it in the bucket, and the dev server serves media from
+  there. A Worker-local storage simulation (and the `PUT /api/dev-upload` route
+  that fed it) is gone, so what the page uploads is what catalog-sync and the
+  bucket show. `POST /api/presign-upload` answers `503` when no bucket is
+  configured instead of failing mid-upload.
+
+### Fixed
+
+- **A browser-encoded `.zmbc` records the compression level that produced
+  it.** The encoding report's `compression_level` was `null` whenever the
+  portal had not performed the encode itself: a `.zmbc` uploaded directly has
+  no form settings to report from, and the page's own Zlib transcodes had no
+  level to name because the wasm encoder pins zlib at 6. The web encoder now
+  stamps `compression` / `compression_level` into the META chunk it writes, and
+  the portal reads that stamp back for a passthrough upload (ignoring it when
+  it names a different compressor than the header's); its own transcodes
+  report the Zstd level from the form and 6 for Zlib. The keys are listed in
+  `docs/FORMAT.md`.
+
+- **A display slower than the video is no longer reported as a pacing fault.**
+  A 70 fps capture on a 60 Hz screen has to drop about one frame in seven;
+  those drops used to show up as "late" ticks and resyncs even with zero
+  decoder drops. The player now measures the display's refresh rate, counts
+  those skips separately ("N dropped by the 60 Hz display"), and takes its
+  frame grid from the vsync-aligned timestamp so the skips fall in an even
+  pattern instead of irregular double-skips.
+
+- **High-bitrate `.zmbc` files play without a hitch at every GOP boundary.**
+  The next GOP is now decompressed in the decode worker while the current one
+  is still playing, so crossing the boundary no longer waits on a whole-GOP
+  zstd pass (about a quarter of a second for a 50 Mbps file). The compressed-GOP
+  cache is also sized from the file's largest GOP instead of a fixed 24 MiB,
+  which used to hold less than one block of such a file and evicted blocks
+  the prefetch had just fetched.
+
+- **A failed upload names the host that failed.** An upload talks to two
+  origins — the API and the storage host its presign names — and everything
+  after the presign used to surface as `Network error during upload`. The
+  result card now names the storage host and lists what to check (the name does
+  not resolve here, the connection is refused, or the host does not allow the
+  page's origin), reports a host that answered and refused the bytes as
+  `HTTP 403` instead of as unreachable, and reports an unreachable API as the
+  API — not as the storage.
+
+- **A local Worker whose public host only the browser can resolve completes
+  uploads.** The dev stack's `PUBLIC_HOST` may be a name only the browsing
+  machine knows (a `.local` alias, a hosts entry on that machine), and the
+  Worker was using it for its own S3 calls too: `getaddrinfo(): DNS lookup
+  failed` inside workerd turned every `upload-complete` into a `500` after the
+  browser had already staged the file, while the browser's PUT to the same
+  unresolvable name surfaced as a CORS/network error with no status. The
+  Worker now fetches the bucket at `R2_ENDPOINT_INTERNAL`, which the local
+  stack sets to `http://localhost:9000`, and the presigned URL still names
+  `R2_ENDPOINT` for the browser. Unset, both use the one endpoint, as a
+  single-endpoint deployment (R2) does.
+- **Captures larger than 1 GiB no longer lose their tail.** A writer that
+  splits an AVI into OpenDML `RIFF AVIX` segments (ffmpeg does, past the RIFF
+  size limit) had everything after the first segment ignored: the encode
+  stopped at the end of the first `LIST movi`, so the `.zmbc` was missing the
+  rest of the video and the audio that went with it. The demuxer now continues
+  into each following segment, and a browser Opus upload of such a file no
+  longer fails with `GOP packet table(s) supplied but the pass-1 count is …`.
+
+- **AV1 encoding is actually parallel now.** GOPs were handed to workers
+  round-robin, but each worker accepted only 4 frames at a time, so the feed
+  stalled on one worker while the others idled (effectively one thread). A
+  worker now takes a whole GOP, within a queued-frame budget of at most 192 MiB
+  (less on devices that report little RAM), and the software (wasm) encoder
+  uses up to 6 workers, never more than one per GiB of device memory.
+
+- Multi-file AV1 uploads encoded with parallel workers could encode a later GOP
+  of a smaller file at the previous file's size: every keyframe now carries its
+  video mode to the worker.
+
+### Added
+
+- **New look, bigger picture ("Signal").** The watch page and the players now
+  use the whole window for the video: back, title, scrubber (with its
+  thumbnail preview), transport, volume, scale, aspect and CRT float over the
+  picture and fade after 2.5 s idle while playing (they stay up when paused).
+  Notes float with them; the GOP strip is replaced by the scrubber preview.
+  The site gets one neutral ground with a single blue accent, Space Grotesk
+  and JetBrains Mono, in light and dark.
+
+- Every accepted upload is catalogued, including an AV1 `.mkv` with no
+  thumbgrid (it gets a plain card): what you upload, you can find in browse and
+  watch.
+- A video you just uploaded now shows up in the browse page right away: the
+  page forgets its cached catalog after a successful upload, and the catalog
+  API accepts `?fresh=` to skip its ~30 s edge cache and refresh it.
+
+- **Parallel wasm AV1 on Firefox.** The upload page's wasm rav1e encoder now
+  runs one GOP per worker, and the player's wasm dav1d decoder spreads GOPs
+  over up to four workers (frames still present in order); the colour
+  conversion moved off the main thread, and the decoded-frame read-ahead is
+  capped in bytes.
+
+- A production can carry optional free-form notes, shown in a scrollable block
+  under the watch player. Notes are plain text (line breaks preserved) and
+  published through the catalog API and manifest like any other metadata.
+- Drop several `.avi` captures on the upload page to join them, in file-name
+  order, into one video. Each file keeps its own resolution (and, for `.zmbc`,
+  pixel format and frame rate): a `.zmbc` stores it per GOP, an AV1 rendition
+  starts a new GOP with a new sequence header at each file. Audio must match
+  across the files. The players follow each GOP's size and aspect instead of
+  stretching a smaller GOP to the largest size. The upload page lists every
+  file's name, size, resolution, frame count, framerate, duration and bitrate,
+  alongside the joined summary.
+
+### Changed
+
+- The browser AV1 encoder now converts with BT.709 full-range colour and tags
+  the stream (primaries, transfer, matrix, range), so players no longer guess
+  a different matrix and shift colours. Previously encoded AV1 renditions keep
+  their old colour data until re-encoded.
+- The upload portal accepts `.mkv`: an AV1 + Opus MKV uploads as it is
+  (nothing is read or transcoded in the browser), and the result card says
+  it was checked and stored rather than that it is playable.
 - Edit-metadata, Studio and Upload controls are hidden until you sign in.
 - The nginx-based deployment moved to `examples/self-host/` as a community
   self-hosting example; the supported deployment is the Cloudflare Worker
@@ -20,11 +352,174 @@ written by an older release may need to be re-encoded.
 - Local benchmark scripts moved to `scripts/bench/`.
 - The integer-zoom detector binary is found through `ZMBC_INTEGER_ZOOM_BIN` or
   `PATH` instead of a hard-coded home-directory path.
+- The encode farm encodes AV1 with `libsvtav1` at 10-bit 4:2:0
+  (`yuv420p10le`) by default — roughly 4× faster than `libaom-av1` (which stays
+  selectable for 4:4:4 pixel art), and the extra bit depth cuts banding on the
+  gradients a lossy pass introduces.
+- The browser AV1 encoder now writes 8-bit 4:4:4 (High profile) at quantizer 8
+  instead of 8-bit 4:2:0 against a bitrate target: single-pixel chroma in pixel
+  art survives, and quality no longer falls as a capture gets longer. 10-bit
+  AV1 encode is still unavailable in Chrome's WebCodecs encoder.
+- The browser's AVIF thumbgrid encode runs at speed 8 instead of 4 (quality
+  95 unchanged): a long capture's contact sheet now takes seconds, not a
+  minute, and no longer pins a core after the video pass.
+- Firefox plays 8-bit 4:4:4 AV1 renditions with a bundled dav1d (wasm) decoder,
+  since its WebCodecs decoder rejects AV1 profile 1; the player says so in its
+  status line and details overlay. Other browsers still decode natively.
+- Fixed pure red and pure blue being encoded with wrapped chroma (256 → 0) in
+  the browser AV1 encoder.
+- Firefox encodes AV1 with the bundled wasm rav1e encoder (8-bit 4:4:4, High
+  profile, same constant quantizer as Chrome) instead of its slow, 4:2:0-only
+  WebCodecs encoder. The upload screen and progress bar explain that this is
+  software encoding and will take longer than Chrome/Chromium.
+- Firefox's WebCodecs AV1 encoder is slower and lower-fidelity than Chrome's
+  (it ignores quantizer mode and undershoots the bitrate ceiling), so the
+  pre-encode note recommends Chrome/Chromium where visually lossless AV1
+  matters. The encoder still gets a 2.5-bits-per-pixel target as a fallback.
+- The browser AV1 encoder spreads video encoding across Web Workers (one
+  `VideoEncoder` per worker, one whole GOP per assignment, up to four workers;
+  the count is cores minus two, so the upload page's encode worker and the page
+  itself keep a core), so the upload page uses the machine's cores instead of a
+  single thread. Chunks
+  are muxed back in timestamp order, so the file is the same stream; if fewer
+  than two workers can create an encoder (no worker-side WebCodecs, a hardware
+  encoder that allows only one instance), the single-threaded encoder runs
+  instead, before any frame is read.
+- The upload page's AVI pre-transcode status is a checklist: the container type
+  and each codec get a green ✓ when accepted, or a red ✗ on the item that made
+  the file ineligible (with the parsed details still shown).
+- The web platform's `.zmbc` upload renders its AVIF thumbgrid and
+  browse-card poster *during* the encode pass instead of re-parsing the
+  finished file for a second pass — the frames are already in memory, so the
+  result is identical for less work. The direct-upload thumbgrid path is
+  unchanged.
+- An AV1 + Opus MKV produced in the browser is now **catalogued** instead of
+  only stored: the encode pass samples keyframes as WebCodecs runs, composes
+  the same fixed-geometry grid + 320×240 poster, and uploads them beside the
+  `.mkv`; a rendition uploaded without a grid stays stored but unlisted.
+- Integer-zoom (GOP-resolution) detection in the browser encoder no longer
+  requires a DOS resolution: any 4:3-ish base at least 256×192 (e.g.
+  800×600 → 400×300) is considered, so upscaled non-DOS captures are
+  downscaled per GOP too. DOS candidates (640×400, etc.) are still confirmed
+  against the exact base.
+- The upload page picks the media type from the input video bitrate: below
+  2 Mbps it produces lossless `.zmbc`; at or above it encodes the HQ AV1 + Opus
+  MKV rendition up front and says so on the pre-encode screen, since a lossless
+  `.zmbc` is sub-optimal at that bitrate. AV1 is encoded in the browser only —
+  there is no server-side encoder — so where the browser has no WebCodecs AV1
+  encoder (e.g. Firefox, Safari, or a non-secure origin) Transcode is disabled
+  with an explanation instead of silently producing a `.zmbc`.
+
+### Added
+
+- The player's `#/admin` video table shows each video's **resolution and
+  duration** alongside its file size and frame count.
+- The upload portal can produce the **AV1 + Opus Matroska** rendition in the
+  browser. When an AVI's `.zmbc` comes out over the served-size budget
+  (`ZMBC_AV1_BUDGET_BYTES`, default 200 MiB), the page does not stop at the
+  lossless file: the wasm encoder hands out decoded frames and their PCM one at
+  a time, the browser's own WebCodecs encoders produce AV1 and Opus, and a new
+  Matroska writer muxes them with a `Cues` index — so the rendition plays and
+  seeks in the existing AV1 player. AV1 *encode* is not available in every
+  browser (and WebCodecs needs a secure origin); the page feature-detects it and
+  offers the oversized `.zmbc` with a warning where it is unavailable.
+- The web player plays an **AV1 + Opus Matroska** rendition. `/player?url=…`
+  sniffs the container's magic bytes and, when it is Matroska, demuxes it in the
+  browser and decodes it with WebCodecs — our own range fetching, one `Cluster`
+  per request, so a seek costs the spans we choose rather than the 21–29 % of
+  the object a native `<video>` seek reads. A seek jumps straight to the
+  rendition's own `Cues` keyframe index, so it lands on the nearest keyframe
+  instead of walking the clusters before it. Same scrubber, scale/CRT controls,
+  fullscreen and audio path as a `.zmbc`. Browsers with no WebCodecs AV1
+  (Safari on devices without an AV1 hardware decoder) get a native `<video>`
+  fallback with a note saying so. No server-side change: a `.zmbc` URL behaves
+  exactly as before. F1 opens a details overlay with Video, Stream,
+  Performance, Cache and Memory tabs: the derived AV1 codec string, geometry,
+  audio track, seek index, frame render cost, buffer depth and bytes fetched.
+- `zmbc-inspect thumbgrid` renders the same grid + card poster for an **AV1 +
+  Opus Matroska** rendition as for a `.zmbc` (one 160×120 cell per AV1
+  keyframe, fixed 8 columns, ≤ 64 cells, `--poster` for the 320×240 card). The
+  container is sniffed from its magic bytes, never taken from the extension, so
+  one command covers both formats; the AV1 path uses `ffprobe` for the
+  keyframe timestamps and `ffmpeg` for one frame per sampled keyframe, then the
+  same cell resampler as the `.zmbc` path — so the two grids match cell for
+  cell. The keyframe count printed is what a caller records as `gopCount` for
+  the fixed-geometry mapping.
+- Upload an **AV1 + Opus MKV** (`zmbc-inspect container` checks the
+  container, the video codec, the Opus audio track, the geometry and the
+  duration; the Worker re-checks the same things from the object's head with
+  a bounded EBML walk, and the relay does the same before storing it). This
+  is the rendition for a capture too large to store losslessly: the browser
+  captures the encode pass's keyframes for `<stem>-thumbgrid.avif` and
+  `<stem>.thumb.avif`, and the Worker catalogues the rendition (row +
+  manifest entry) when those sidecars are staged. A `.mkv` with no thumbgrid
+  is still validated and stored: the Worker leaves it unlisted, while the
+  relay renders one, so a local/self-hosted catalog lists it — nothing
+  appears in the library without a card to show.
+- `zmbc-inspect container <FILE>` — validate a Matroska upload (EBML magic
+  and `DocType`, the declared Segment size, `Info` duration, and `Tracks`:
+  AV1 video with real geometry plus an Opus audio track). Same accept/reject
+  wording as the `.zmbc` `validate` path, and no `ffprobe`/ffmpeg needed.
+- The catalog carries a **media type**: `catalog.media_type` in the D1 schema
+  (`'zmbc'`, the default, or `'av1_mkv'`), exposed by `GET /api/catalog` and
+  written into `manifest.json` as `mediaType`. The public catalog view lists
+  both kinds (migration `0010_catalog_public_media_type.sql`), so a
+  catalogued AV1 rendition appears in the library and plays through the same
+  watch page; browse/watch key off the `.mkv` URL. An absent value means
+  `zmbc`, so existing manifests and rows need no backfill.
+- `testdata/av1/` — small real-muxer fixtures (an AV1 + Opus MKV and the
+  H.264 / VP9 / no-audio / wrong-container / truncated negatives) shared by
+  the Rust and `worker-ts` test suites, so the two checks cannot drift.
+- `worker-ts/scripts/dev-seed-admin.mjs` prepares the local database for a
+  local API run: migrations plus one admin account, replacing a hand-run
+  `wrangler d1 execute --remote` against production.
+- `worker-ts/scripts/dev-seed-catalog.mjs` mirrors a `manifest.json` into that
+  local database, so a local API run (which serves the catalog from D1) shows
+  the contents of the local media store.
+- `ZMBC_DISABLE_WORKER_UPLOAD` pins the upload portal to the presigned-POST
+  relay when a deployment configures both it and the Worker API — which is
+  what local dev needs, since the Worker's presign-upload needs R2 credentials
+  and `upload-complete` reads a bucket binding rather than the media store.
 
 ### Fixed
 
+- Deleting a video from `#/admin` now moves the video and every sidecar to
+  `{OBJECT_KEY_PREFIX}trash/`, keeping the uploader's `u/<user>/` folder, so a
+  mistaken moderation action is recoverable instead of destroying the object.
+  The catalog row and public listing still go away immediately, and a failed
+  bucket move now reports an error instead of silently leaving the video live.
+  Deleting an AV1 `.mkv` rendition also removes its grid and poster (the
+  sidecar stem only stripped `.zmbc`).
+- Sidecar uploads (`-thumbgrid.avif` / `.thumb.avif`) no longer reach the
+  server-side grid generator: it asserted on the missing video temp file and
+  returned 500 for every sidecar, which left browser-encoded AV1 renditions
+  uncatalogued.
+- Signing in on a staging/preview Pages deployment no longer answers
+  `{"error":"origin verification failed"}`: the Pages Functions copy of the
+  origin check rejects an `Origin` it did not enumerate, while the SPA and the
+  API share that same `*.pages.dev` host. A request's own origin is now
+  accepted (a browser cannot forge `Origin` cross-site), and the staging
+  hostnames are on the allowlist too.
+- Uploads through the presigned-POST relay (`backend/zmbc-s3-presign`,
+  local dev and self-hosted studio deployments) authenticate again: the
+  upload portal sends the relay's `Authorization: Bearer` token, read from
+  the runtime config (`window.ZMBC_S3_UPLOAD_TOKEN`, which the local stack's
+  dev server injects) and sent only to the relay's own origin. Since the
+  token was dropped from the built bundle every relay upload answered
+  `401 missing bearer token`.
 - The Studio thumbgrid picker now loads the grid from the media host instead of the site origin.
 - A failed catalog load no longer draws the "Catalog offline" page over a view you already navigated to.
+- A site with no `ZMBC_API_BASE_URL` (local dev, read-only deployments) reads
+  the static `{OBJECT_KEY_PREFIX}manifest.json` again instead of showing
+  "Catalog offline" — the documented behaviour of that mode.
+- `ZMBC_API_BASE_URL` reaches the dev server's runtime config, so `vite dev`
+  can be pointed at a local API the same way a build is.
+- An AV1 `.mkv` uploaded through the presigned relay keeps the thumbgrid and
+  poster the browser produced: the relay returns the same sidecar grant as
+  for a `.zmbc`, accepts `<stem>.thumb.avif`, and validates the grant against
+  either `<stem>.zmbc` or `<stem>.mkv`. The grid and poster used to be
+  rejected `403`/`400`, so the rendition stayed unlisted. When no grid is
+  staged, the relay renders one server-side.
 
 ### Removed
 
@@ -167,6 +662,11 @@ written by an older release may need to be re-encoded.
 - **API:** login has no timing oracle, usernames cannot mix look-alike
   characters from different scripts, and public endpoints are rate-limited at
   the edge rather than with a database write per request.
+- **API:** rate limits are per policy, so an abusive client trips one brake
+  rather than taking a whole route down. (This release shipped an
+  `ADMIN_RATE_LIMIT` binding meant to exempt admins, but its bypass keyed off a
+  test-only actor and so never applied in production; the real exemption — the
+  database-backed role, on the upload quotas — is in [Unreleased].)
 - **API:** a media-host hardening script adds `nosniff`, forces download of
   non-media types and expires abandoned staged uploads.
 - **Web platform:** a strict Content-Security-Policy on every delivery path,

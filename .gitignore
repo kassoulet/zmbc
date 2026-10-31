@@ -1,5 +1,4 @@
 
-/1337-m1.report.html
 avi/
 avi-raw/
 avi-repack/
@@ -61,6 +60,8 @@ frontend/zmbc-web-platform/test-results/
 /data/
 test-results/
 zmbc-inspect/inspect_test*.html
+# HTML reports from `zmbc-inspect` (default `<stem>.report.html` output).
+*.report.html
 
 # ── Encode farm runtime outputs (logs, encoded files) ──────────────────────
 backend/zmbc-encode-farm/data/logs/
@@ -87,3 +88,6 @@ scripts/dev/.env
 .env.*
 !*.example
 .dev.vars*
+
+# dav1d wasm build tree (the built dav1d.js/.wasm are committed; see wasm-dav1d/)
+**/wasm-dav1d/build/
