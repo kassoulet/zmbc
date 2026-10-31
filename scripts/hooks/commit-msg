@@ -1,0 +1,20 @@
+#!/usr/bin/env bash
+# Strip AI co-author attribution from the commit message.
+#
+# Removes `Co-Authored-By:` trailers naming an AI agent and "Generated with
+# <agent>" lines, so the attribution cannot be reintroduced by a tool that
+# adds them automatically. Human co-authors are left alone.
+#
+# Usage (git calls it with one argument): commit-msg <path-to-msg-file>
+set -euo pipefail
+
+msg="${1:?usage: commit-msg <path-to-commit-message-file>}"
+tmp="$(mktemp)"
+trap 'rm -f "$tmp"' EXIT
+
+grep -viE '^[[:space:]]*co-authored-by:[[:space:]]*(codebuff|google-labs-jules)|generated with codebuff' "$msg" \
+  | awk '{ if ($0 ~ /^[[:space:]]*$/) { pending = pending "\n" } else { printf "%s", pending; pending = ""; print } }' \
+  > "$tmp"
+
+mv "$tmp" "$msg"
+trap - EXIT
