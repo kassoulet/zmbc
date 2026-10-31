@@ -541,6 +541,32 @@ written by an older release may need to be re-encoded.
 - CI: third-party actions are pinned to commit SHAs, `wasm-pack` is installed
   from a checksummed release, and the main workflow runs with read-only
   repository permissions. `.env` and `.dev.vars` files are git-ignored.
+- Frontend dependencies: both web packages clear every npm advisory. `vite`
+  (dev-server advisories in 8.0.0–8.1.5, including serving files outside
+  `server.fs.allow`), `vitest`/`@vitest/mocker`, and the transitive `undici`
+  (via `jsdom`), `nanoid`, `source-map-js` and `postcss` are moved to patched
+  releases — the transitive ones pinned with `overrides` — so `npm audit`
+  reports nothing at any severity.
+- API: `hono` moves to 4.13.x, closing the moderate advisory the previous
+  range carried.
+- Rust dependencies: `zstd` 0.14 and `libc` 0.2.191, and the yanked
+  `clipboard-win` 5.4.1 (via `arboard`) is replaced by 5.4.3. The three
+  unmaintained `zbus_names`/`zvariant` notices from the desktop player's
+  accessibility stack are accepted in both audit gates and documented, since
+  every crate in that stack is already at its newest release and `zbus` 6
+  cannot be selected until accesskit ports to it.
+- Tooling: npm 10.9.8 — the version bundled with Node 22 — cannot re-resolve
+  the frontend trees at all: it crashes in arborist's peer-set walk while
+  handling `jsdom`'s optional `canvas` dependency, which also breaks
+  `npm update` and `npm audit fix` for anyone touching those manifests. The
+  CI workflows and `scripts/dev/setup.sh` / `up.sh` now install with npm 11,
+  and the GitHub Actions and Rust cache pins are at their current releases.
+- Tests: the streaming e2e helpers match `.zmbc` requests on the URL pathname
+  instead of the whole URL, so a watch page opened as `/watch?url=…zmbc` is no
+  longer fulfilled with the video's bytes and downloaded; the GOP-boundary
+  spec pauses with Space, which works once idle chrome hides the controls.
+  The three load-sensitive measurement specs — excluded from CI but exercised
+  locally — run again.
 
 ## [0.3.0] - 2026-10-08
 
