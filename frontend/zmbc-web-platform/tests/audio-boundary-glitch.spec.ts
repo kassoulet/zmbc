@@ -67,8 +67,13 @@ test.describe("audio boundary glitch", () => {
     await page.locator("#play").click();
     await page.waitForTimeout(PLAY_MS);
 
-    // Pause so frame rendering stops and the trace stabilises.
-    await page.locator("#play").click();
+    // Pause so frame rendering stops and the trace stabilises. Keyboard, not
+    // a `#play` click: after a few seconds of playback the chrome fades and
+    // `.chrome-hidden` sets `pointer-events: none` on the controls, so the
+    // button click is swallowed by `#viewport`. Space is the documented
+    // primary pause path (see the kbd hints in watch.ts).
+    await page.keyboard.press("Space");
+    await expect(page.locator("#play")).toContainText("▶ Play");
 
     const boundaryLines = gopLines.filter((l) => l.includes("boundary"));
     const missLines = gopLines.filter((l) => l.includes("audio-prefetch MISS"));
