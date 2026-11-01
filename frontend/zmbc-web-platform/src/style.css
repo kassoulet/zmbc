@@ -7556,7 +7556,7 @@ html.colour-rainbow {
   white-space: nowrap;
 }
 
-/* Admin → one video (`#/admin/video?key=`): facts beside the object links. */
+/* Admin → one video (`/admin-video?key=`): facts beside the object links. */
 .admin-section-title {
   margin: 24px 0 10px;
   font-size: 16px;

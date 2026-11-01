@@ -1,5 +1,5 @@
 /**
- * Admin → one video (`#/admin/video?key=`): the catalog facts, every object
+ * Admin → one video (`/admin-video?key=`): the catalog facts, every object
  * that shares the video's stem, and the video's own trail.
  *
  * @vitest-environment jsdom

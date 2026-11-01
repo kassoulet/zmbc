@@ -11,6 +11,16 @@ written by an older release may need to be re-encoded.
 
 ## [Unreleased]
 
+### Fixed
+
+- **The admin page per video loads.** The build uses a relative `base`, so an
+  `index.html` served from a two-segment path resolves its assets beneath that
+  path (`/admin/assets/…`), the static host answers them with the SPA fallback,
+  and the module scripts refuse to execute — `/admin/video?key=…` was a blank
+  page while every single-segment route worked. It is now
+  `/admin-video?key=…`, and the router records why routes stay flat until the
+  build base is separated from the GitHub Pages landing build.
+
 ### Changed
 
 - **An AV1 rendition costs one range request per indexed cluster.** The player

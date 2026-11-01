@@ -162,7 +162,8 @@ export function renderAdmin(container: HTMLElement): void {
 
 /**
  * One video, admin-only: the catalog row, every object that shares its stem,
- * and its own slice of the trail. Route: `#/admin/video?key=<object key>`.
+ * and its own slice of the trail. Route: `/admin-video?key=<object key>` — one
+ * segment, because a nested path cannot load the app's relative assets.
  *
  * Read-only — moderation stays in the Videos tab, where the row is in context.
  */
@@ -586,7 +587,7 @@ async function loadVideos(container: HTMLElement): Promise<void> {
         <tbody>
           ${videos.map((v) => `
             <tr>
-              <td><a class="admin-link" href="/admin/video?key=${encodeURIComponent(v.object_key)}">${escapeHtml(v.title || "—")}</a></td>
+              <td><a class="admin-link" href="/admin-video?key=${encodeURIComponent(v.object_key)}">${escapeHtml(v.title || "—")}</a></td>
               <td><code>${escapeHtml(v.object_key)}</code></td>
               <td><span class="admin-badge badge-status-${escapeHtml(v.status)}">${escapeHtml(v.status)}</span></td>
               <td>${formatBytes(v.size)}</td>

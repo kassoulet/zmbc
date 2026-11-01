@@ -376,8 +376,14 @@ router.onRoute(async (path, query) => {
     const m = await lazy(loadAbout);
     if (!m) return;
     m.renderAbout(root);
-  } else if (path === "/admin/video") {
-    // Admin-only, single video: `#/admin/video?key=<object key>`.
+  } else if (path === "/admin-video") {
+    // Admin-only, single video: `/admin-video?key=<object key>`. Deliberately
+    // ONE segment: the build uses a relative `base`, so `index.html` served
+    // from `/admin/video` resolves its assets under `/admin/assets/`, the
+    // static host answers those with the SPA fallback, and the module scripts
+    // then refuse to execute — the page was blank while every single-segment
+    // route worked. Any new route has to stay flat until the build base is
+    // separated from the GitHub Pages landing build.
     root.classList.add("admin");
     const m = await lazy(loadAdmin);
     if (!m) return;
