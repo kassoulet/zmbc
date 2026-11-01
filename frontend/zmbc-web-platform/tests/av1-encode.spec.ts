@@ -171,7 +171,7 @@ async function runOverBudgetUpload(page: Page, wasmAv1: boolean) {
   // are offered and the AV1 quality defaults are visible.
   await expect(page.locator("#upload-av1-settings")).toBeVisible();
   await expect(page.locator("#upload-av1-quantizer")).toHaveValue("12");
-  await expect(page.locator("#upload-av1-keyframe")).toHaveValue("5");
+  await expect(page.locator("#upload-av1-keyframe")).toHaveValue("2");
   await page.locator("#upload-transcode-btn").click();
   await expect(page.locator("#upload-status")).toContainText(/AV1 \+ Opus MKV/i, {
     timeout: 120_000,
@@ -234,18 +234,20 @@ async function runOverBudgetUpload(page: Page, wasmAv1: boolean) {
   const audio = samples.filter((s) => s.trackNumber === header.audio!.trackNumber);
   expect(video.length).toBe(40); // the AVI's 40 frames at 10 fps
 
-  // 4 s at the default 5 s keyframe interval: a single GOP, so the only
-  // keyframe is the first frame (the GOP split the pool relies on is covered
-  // by av1-encode-parallel.spec.ts, which asks for three workers explicitly).
+  // 4 s at the default 2 s keyframe interval: two GOPs, so the keyframes are
+  // the first frame of each.
   const timestamps = video.map((s) => s.timestampNs);
   expect(timestamps).toEqual([...timestamps].sort((a, b) => a - b));
   expect(video[0].timestampNs).toBe(0);
   expect(video[video.length - 1].timestampNs).toBe(3900 * 1e6);
-  expect(video.flatMap((s, i) => (s.keyframe ? [i] : []))).toEqual([0]);
+  expect(video.flatMap((s, i) => (s.keyframe ? [i] : []))).toEqual([0, 20]);
 
-  // One GOP is one worker's worth of work, so the pool was not started and
-  // the encode ran in the single encode worker (the wasm path always does).
-  expect(av1Workers.length).toBe(0);
+  // Two GOPs are two units of work, so the WebCodecs path hands them to its
+  // worker pool when the machine has a core to spare (a 1-core runner keeps
+  // the single encoder); the wasm (rav1e) path always encodes in one worker.
+  const cores = await page.evaluate(() => navigator.hardwareConcurrency ?? 1);
+  if (wasmAv1 || cores < 2) expect(av1Workers.length).toBe(0);
+  else expect(av1Workers.length).toBeGreaterThan(0);
 
   // 4 s of Opus: 200 packets of 20 ms, give or take the encoder's lookahead.
   expect(audio.length).toBeGreaterThanOrEqual(195);

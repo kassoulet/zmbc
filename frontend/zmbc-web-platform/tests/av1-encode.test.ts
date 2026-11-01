@@ -616,8 +616,8 @@ describe("encodeAv1Mkv", () => {
     const samples = demuxAll(result.bytes, header);
     const video = samples.filter((s) => s.trackNumber === 1);
     expect(video.length).toBe(30);
-    // 3 s at 10 fps with a keyframe every 5 s: only the first frame.
-    expect(video.filter((s) => s.keyframe).length).toBe(1);
+    // 3 s at 10 fps with the default 2 s keyframe interval: frames 0 and 20.
+    expect(video.filter((s) => s.keyframe).length).toBe(2);
   });
 
   it("uses the caller's quantizer and keyframe interval", async () => {
@@ -675,14 +675,15 @@ describe("encodeAv1Mkv", () => {
 
     expect(FakeVideoEncoder.configs).toEqual([]);
     expect(FakeVideoEncoder.encodes).toEqual([]);
-    expect(gops.length).toBe(2);
+    // 60 frames at 10 fps with the default 2 s interval: three GOPs.
+    expect(gops.length).toBe(3);
     expect(gops[0]).toMatchObject({ width: 320, height: 240, fpsNum: 10, fpsDen: 1, quantizer: AV1_QUANTIZER });
     expect(result.chroma420).toBe(false);
 
     const header = parseMkvHeader(result.bytes, result.bytes.length);
     const video = demuxAll(result.bytes, header).filter((s) => s.trackNumber === header.video!.trackNumber);
     expect(video.length).toBe(60);
-    expect(video.filter((s) => s.keyframe).length).toBe(2);
+    expect(video.filter((s) => s.keyframe).length).toBe(3);
     expect(video.map((s) => s.timestampNs)).toEqual([...video.map((s) => s.timestampNs)].sort((a, b) => a - b));
   });
 

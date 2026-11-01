@@ -75,9 +75,9 @@ export { rgbaToI420, rgbaToI444 }
 /** Opus bitrate written into the rendition (matches the `.zmbc` default). */
 export const AV1_OPUS_BITRATE_KBPS = 128;
 
-/** One keyframe every five seconds: short enough for cheap seeking, long
- *  enough that the Cues index stays small. */
-export const AV1_KEYFRAME_INTERVAL_SECS = 5;
+/** One keyframe every two seconds: short enough that a seek re-reads little,
+ *  long enough that the Cues index stays small. */
+export const AV1_KEYFRAME_INTERVAL_SECS = 2;
 
 /**
  * Per-frame AV1 quantizer (0–255, lower is better). 12 is the delivery

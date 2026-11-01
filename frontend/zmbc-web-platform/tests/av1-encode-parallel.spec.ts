@@ -124,8 +124,8 @@ async function run(parallelism) {
     source: makeSource(),
     frameCount: FRAMES,
     parallelism,
-    // Pinned: the module's default is 5 s, which would make this 6 s clip a
-    // single GOP and leave the pool nothing to split.
+    // Pinned (rather than taking the module's 2 s default) so the GOP count
+    // this spec asserts on cannot drift with the default.
     keyframeIntervalSecs: 2,
   });
   return { ms: performance.now() - started, bytes: encoded.bytes };

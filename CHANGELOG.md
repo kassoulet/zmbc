@@ -90,7 +90,7 @@ written by an older release may need to be re-encoded.
 
 - **The upload page exposes the AV1 rendition's quality settings.** Dropping an
   AVI now shows an **AV1 + Opus** group beside the lossless `.zmbc` rows:
-  quantizer (default q12), keyframe interval (default 5 s) and the number of
+  quantizer (default q12), keyframe interval (default 2 s) and the number of
   parallel encode workers (`Auto` by default). The same values drive a
   high-bitrate capture encoded up front and a `.zmbc` that turns out over
   budget after the pass. In forced AV1 mode the inapplicable lossless group is
