@@ -21,7 +21,7 @@ import { formatSize } from "zmbc-web-player-shared/dom-helpers";
 import { Decoder, HeaderInfo } from "zmbc-web-player-shared/decoder";
 import { pixelFormatLabel, audioLabel, compressionLabel } from "zmbc-web-player-shared/format-helpers";
 import { navigate } from "./router";
-import { apiFetch, autoLoginStudioEditor, configuredStudioEditor, requireAuth, renderAuthButton } from "./auth";
+import { apiFetch, autoLoginStudioEditor, configuredStudioEditor, isAdminUser, requireAuth, renderAuthButton } from "./auth";
 import { join, linkBase, mediaBase, uploadEndpoint, apiBase, objectKeyFromUrl } from "./media-base";
 import { PouetSearch, type PouetCandidate } from "zmbc-web-player-shared/pouet";
 import {
@@ -270,6 +270,10 @@ export async function renderStudio(container: HTMLElement, url: string): Promise
 
   // Register cleanup so main.ts can free WASM memory on route change
   (container as any).__studioCleanup = cleanupDecoder;
+
+  // How the file was encoded is operator detail: the studio can open any
+  // hosted video, so those rows stay hidden unless this session is an admin.
+  _isAdmin = await isAdminUser();
 
   container.innerHTML = TEMPLATE;
 
@@ -526,11 +530,11 @@ const TEMPLATE = `
               <span class="studio-info-label">Framerate</span>
               <span class="studio-info-value" id="info-framerate">—</span>
             </div>
-            <div class="studio-info-row">
+            <div class="studio-info-row" data-admin-only hidden>
               <span class="studio-info-label">Pixel Format</span>
               <span class="studio-info-value" id="info-pixel-format">—</span>
             </div>
-            <div class="studio-info-row">
+            <div class="studio-info-row" data-admin-only hidden>
               <span class="studio-info-label">Compression</span>
               <span class="studio-info-value" id="info-compression">—</span>
             </div>
@@ -542,7 +546,7 @@ const TEMPLATE = `
               <span class="studio-info-label">File size</span>
               <span class="studio-info-value" id="info-file-size">—</span>
             </div>
-            <div class="studio-info-row">
+            <div class="studio-info-row" data-admin-only hidden>
               <span class="studio-info-label">Encoding report</span>
               <span class="studio-info-value" id="info-report">—</span>
             </div>
@@ -780,9 +784,18 @@ function readForm(): VideoMeta {
 
 // ── Video info ─────────────────────────────────────────────────────────
 
+/** Whether this session may see how the video was encoded (pixel format,
+ *  compression, and the report whose settings and per-GOP detail describe
+ *  the encode). Resolved once per studio load; false until it is. */
+let _isAdmin = false;
+
 function renderVideoInfo(): void {
   const h = state.header;
   if (!h) return;
+
+  for (const row of document.querySelectorAll<HTMLElement>("#video-info-body [data-admin-only]")) {
+    row.hidden = !_isAdmin;
+  }
 
   setText("info-resolution", `${h.width} × ${h.height}`);
   setText("info-frames", String(state.decoder?.frameCount ?? "?"));

@@ -626,6 +626,21 @@ export function isMockAuthEnabled(): boolean {
 
 // ── Auth Gate Utility ────────────────────────────────────────────────
 
+/** Whether the signed-in session is an administrator.
+ *
+ *  The same `/api/admin/check` the admin panel and the menu's Admin link gate
+ *  on, so a view that hides operator-only detail uses exactly one rule. A guest
+ *  and a failed probe both answer false: a caller never has to tell "not an
+ *  admin" from "could not ask", and neither may be read as "yes". */
+export async function isAdminUser(): Promise<boolean> {
+  if (!(await getCurrentUser())) return false;
+  try {
+    return (await apiFetch(`${apiBase()}/api/admin/check`)).ok;
+  } catch {
+    return false;
+  }
+}
+
 export async function requireAuth(
   container: HTMLElement,
   action: string

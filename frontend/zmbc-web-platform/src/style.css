@@ -3509,6 +3509,10 @@ html.colour-rainbow {
   border-bottom: 1px solid rgba(255, 255, 255, 0.04);
 }
 
+.studio-info-row[hidden] {
+  display: none;
+}
+
 .studio-info-row:last-child {
   border-bottom: none;
 }
