@@ -231,23 +231,23 @@ forward seeks within the open GOP are unaffected.
    Playback pacing).
 3. **WASM threads + `SharedArrayBuffer`** to decode several GOPs in parallel
    with zero-copy output.
-4. **One request per AV1 cluster.** `Av1MkvPlayer.pump()` reads a Matroska
-   `Cluster` in two range requests: a 64-byte window at the element offset
-   (`ELEMENT_HEADER_BYTES`, `readElementAt`) to learn the element's id and
-   size, then the payload itself. The size the probe exists to discover is
-   already in hand — `loadCues()` reads the `Cues` index at open, and every
-   `MkvCue.offset` is a `Cluster` *element* offset (`mkv-demux.ts`), so cluster
-   *N* spans `cues[N+1].offset - cues[N].offset` and the last one spans to the
-   object size from `Content-Range`. One read of that span plus an in-memory
-   `scanElement()` yields `dataStart`/`end`, and the probe goes away: half the
-   requests, 64 B fewer per cluster, one RTT less per seek. Sound for our own
-   renditions only because `mkv-writer.ts` writes one cue per
-   keyframe-aligned cluster and no unknown-size clusters — a foreign file that
-   packs several keyframes into one cluster (so a cue lands inside it), has no
-   `Cues`, or uses unknown-size clusters still needs the probe as the
-   fallback. Trading it for a sliding read-ahead window instead would cut
-   requests further but over-read at seeks and give up the per-cluster byte
-   bound.
+4. **One request per AV1 cluster — landed for indexed clusters.**
+   `Av1MkvPlayer.pump()` used to read a Matroska `Cluster` in two range
+   requests: a 64-byte window at the element offset (`ELEMENT_HEADER_BYTES`,
+   `readElementAt`) to learn the element's id and size, then the payload. The
+   size is derivable from the `Cues` index read at open — every `MkvCue.offset`
+   is a `Cluster` *element* offset (`mkv-demux.ts`), so two adjoining cues
+   bracket a whole cluster — and `readClusterInSpan()` now reads that span once
+   and parses the header out of the same buffer. A file with `N` indexed
+   clusters costs `N-1` probes fewer and one RTT less per seek. What still
+   probes: the cluster after the last cue (a single cue does not bound it —
+   spanning to end-of-object would fetch every remaining cluster of a file
+   whose index names only its first), a cue that points *inside* a cluster (a
+   muxer packing several keyframes into one), a file with no `Cues`, and
+   unknown-size clusters. A written cluster index — offset *and* size per
+   cluster, the `.zmbc` ZIDX shape — would remove the rest, as would a sliding
+   read-ahead window, which trades the per-cluster byte bound for fewer
+   requests and over-reads at seeks.
 
 ---
 

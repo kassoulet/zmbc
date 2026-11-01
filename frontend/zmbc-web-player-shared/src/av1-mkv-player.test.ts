@@ -620,6 +620,39 @@ describe("playback", () => {
     expect(harness.player.bytesFetched).toBeLessThanOrEqual(size * 2);
     harness.player.destroy();
   });
+
+  it("needs no header probe for a cluster the cue index brackets", async () => {
+    // The same bytes twice: `av1-opus-indexed.mkv` names every keyframe in
+    // `Cues`, `withoutCues()` is that file with the `SeekHead`'s cues entry
+    // renamed so the index is unreachable. Two adjoining cues bracket a
+    // cluster, so the indexed file reads each bracketed one in a single
+    // request; the other has to probe every cluster for its size.
+    const probes = (harness: Harness): number =>
+      harness.fetched.requests.filter((r) => r.end - r.start + 1 === 64).length;
+
+    const indexed = makeHarness(fixture, "av1-opus-indexed.mkv", {});
+    await indexed.player.open("https://example.test/a.mkv");
+    expect(indexed.player.indexedKeyframes).toBe(3);
+    indexed.player.play();
+    for (let i = 0; i < 20; i++) await indexed.tick(120);
+
+    const plainBytes = withoutCues();
+    const plain = makeHarness(() => plainBytes, "x", {});
+    await plain.player.open("https://example.test/a.mkv");
+    expect(plain.player.indexedKeyframes).toBe(0);
+    plain.player.play();
+    for (let i = 0; i < 20; i++) await plain.tick(120);
+
+    // Three clusters, two of them bracketed by a pair of cues: the last cue
+    // brackets nothing, so that cluster and the trailing elements still probe.
+    expect(probes(indexed)).toBe(probes(plain) - 2);
+    expect(indexed.fetched.requests.length).toBeLessThan(plain.fetched.requests.length);
+    // Both still decode to the same pictures — the saving is requests, not data.
+    expect(indexed.player.framesPresented).toBeGreaterThan(0);
+    expect(indexed.player.error).toBeNull();
+    indexed.player.destroy();
+    plain.player.destroy();
+  });
 });
 
 describe("seeking", () => {

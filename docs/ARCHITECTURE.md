@@ -321,9 +321,10 @@ domain. Routes:
 - An **AV1 + Opus Matroska** rendition plays in the same page: `#/player?url=…`
   sniffs the container's magic bytes, and a browser-side demuxer
   (`zmbc-web-player-shared/src/mkv-demux.ts`) feeds `VideoDecoder` — and the
-  Opus path the player already has — one `Cluster` per range request (each
-  prefixed by a 64-byte element-header probe; collapsing the two into one read
-  is open work, `docs/PERF.md` §8), into the shared renderer/timeline.
+  Opus path the player already has — one `Cluster` per range request (a
+  cluster the cue index brackets is read in one request, header and all; the
+  64-byte header probe covers what the index cannot bound — `docs/PERF.md`
+  §8), into the shared renderer/timeline.
   Without WebCodecs AV1 the same URL is played by a native `<video>` instead.
   A catalogued AV1 rendition (`mediaType: "av1_mkv"`) reaches this page
   through the same browse/watch routes as a `.zmbc`; it is listed only when the

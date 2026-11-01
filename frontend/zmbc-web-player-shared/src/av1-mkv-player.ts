@@ -306,6 +306,11 @@ export class Av1MkvPlayer {
   /** The container's own keyframe index, from `Cues`, sorted by time. Empty
    *  for a file muxed without one — then seeking stays linear. */
   private cues: MkvCue[] = [];
+  /** Ascending, deduped `Cluster` element offsets from the cue index: the
+   *  brackets that let one read fetch a cluster *and* its header. Audio and
+   *  video cues share a cluster, hence the dedupe. Empty when there are no
+   *  cues, which sends the reader back to the header probe. */
+  private cueClusterOffsets: number[] = [];
   private videoDecoder: Av1VideoDecoderLike | null = null;
   /** The decoder implementation in use: the browser's, or the wasm one. */
   private video: Av1WebCodecs | null = null;
@@ -469,6 +474,9 @@ export class Av1MkvPlayer {
       // lands. It is a few kilobytes, and `Cues` inside the head read costs
       // no request at all.
       this.cues = await this.loadCues();
+      this.cueClusterOffsets = [...new Set(this.cues.map((cue) => cue.offset))].sort(
+        (a, b) => a - b,
+      );
       this.configureVideo(codec, header);
       this.configureAudio(header);
       // The track size (the largest mode's) seeds the viewport: the renderer
@@ -662,6 +670,26 @@ export class Av1MkvPlayer {
         // payload offset is inside the cluster, and reading an element header
         // from there finds frame data instead.
         const elementOffset = this.pos;
+        // One request per cluster when the cue index brackets it: the span
+        // tells us the size the header would, so the header is parsed out of
+        // the same buffer instead of costing a round trip of its own.
+        const span = this.clusterSpanAt(elementOffset);
+        const bounded =
+          span !== null ? await this.readClusterInSpan(elementOffset, span, generation) : null;
+        if (this.destroyed || generation !== this.generation) return;
+        if (bounded) {
+          if (bounded.id === CLUSTER_ID) {
+            const samples = parseCluster(
+              bounded.payload,
+              bounded.dataStart,
+              this.header!.timestampScaleNs,
+            );
+            this.recordKeyframe(elementOffset, samples);
+            await this.route(samples, generation);
+          }
+          this.pos = bounded.end;
+          continue;
+        }
         const element = await this.readElementAt(elementOffset, generation);
         if (this.destroyed || generation !== this.generation) return;
         if (!element) break; // end of file
@@ -685,6 +713,69 @@ export class Av1MkvPlayer {
       return;
     }
     if (generation === this.generation && !this.destroyed) await this.finish(generation);
+  }
+
+  /**
+   * How many bytes the element at `offset` occupies, when the cue index can
+   * say: from here to the next cluster the cues name.
+   *
+   * Every cue offset is a `Cluster` element's first byte, so two adjoining
+   * cues bracket a whole cluster. That is what lets {@link readClusterInSpan}
+   * fetch a cluster and its header in one request instead of probing for the
+   * size first. `null` when the index cannot answer — no `Cues`, or the last
+   * cue of the file — which sends the reader back to the probe.
+   */
+  private clusterSpanAt(offset: number): number | null {
+    const offsets = this.cueClusterOffsets;
+    if (offsets.length === 0) return null;
+    // The first cue past `offset` is the next cluster; a file whose cues all
+    // precede it (the tail elements) has none, and ends at the object's size.
+    let lo = 0;
+    let hi = offsets.length - 1;
+    let next: number | null = null;
+    while (lo <= hi) {
+      const mid = (lo + hi) >> 1;
+      if (offsets[mid] > offset) {
+        next = offsets[mid];
+        hi = mid - 1;
+      } else {
+        lo = mid + 1;
+      }
+    }
+    // Only a *pair* of cues brackets a cluster. With no following cue the end
+    // of this element is unknown, and guessing end-of-object would fetch every
+    // cluster left in a file whose index names only its first.
+    if (next === null) return null;
+    return next - offset;
+  }
+
+  /**
+   * Read the element at `offset` in one request, parsing its header out of the
+   * same buffer.
+   *
+   * `null` unless the span holds exactly one whole element, which is how a
+   * `Cues`-less file, a cue pointing *inside* a cluster (a muxer that packs
+   * several keyframes into one), a gap element between clusters, an
+   * unknown-size cluster or a truncated tail all fall back to the probe. The
+   * payload slice starts after the header, so `parseCluster` sees the same
+   * bytes the two-request path hands it.
+   */
+  private async readClusterInSpan(
+    offset: number,
+    span: number,
+    generation: number,
+  ): Promise<{ id: number; dataStart: number; end: number; payload: Uint8Array } | null> {
+    const buffer = await this.source!.read(offset, span);
+    if (generation !== this.generation) return null;
+    const element = buffer.length > 0 ? scanElement(buffer, 0) : null;
+    if (!element || element.size === null) return null;
+    if (element.end > buffer.length) return null;
+    return {
+      id: element.id,
+      dataStart: offset + element.dataStart,
+      end: offset + element.end,
+      payload: buffer.subarray(element.dataStart, element.end),
+    };
   }
 
   /** The read-ahead budget in frames: {@link MAX_AHEAD_FRAMES}, lowered for
