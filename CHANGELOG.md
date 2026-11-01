@@ -11,6 +11,8 @@ written by an older release may need to be re-encoded.
 
 ## [Unreleased]
 
+## [0.4.0] - 2026-11-01
+
 ### Added
 
 - **The upload page exposes the AV1 rendition's quality settings.** Dropping an
