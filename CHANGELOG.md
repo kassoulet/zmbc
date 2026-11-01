@@ -29,7 +29,11 @@ written by an older release may need to be re-encoded.
   also bypassed the cookie-bearing fetch helper, which lost the session
   entirely on a deployment whose API is not same-origin. The endpoint now
   accepts the video's owner or an admin (the same ownership rule the metadata
-  PATCH uses) and the studio calls it through the shared API helper.
+  PATCH uses) and the studio calls it through the shared API helper. A
+  request is also answered within seconds now: it is queued under its own
+  marker and drained by a short watcher, where before nothing consumed it at
+  all (a catalog pass only reprocesses a video whose bytes changed) and the
+  grid was never redrawn.
 
 ### Changed
 

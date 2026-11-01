@@ -1486,8 +1486,12 @@ async function regenerateThumbgrid(): Promise<void> {
     }
     // Hide the button since regeneration was requested
     if (btn) btn.style.display = "none";
-    // Reload the thumbgrid strip after a short delay
-    setTimeout(() => setupThumbgridStrip(), 2000);
+    // The sync side renders a queued grid within seconds, but not instantly:
+    // one reload at 2 s raced it and repainted the old (or missing) grid, so
+    // re-check a few times and let the last one settle.
+    for (const delay of [3000, 8000, 15_000, 25_000]) {
+      setTimeout(() => void setupThumbgridStrip(), delay);
+    }
   } catch (e: any) {
     if (statusEl) {
       statusEl.textContent = `❌ Regeneration failed: ${e.message}`;

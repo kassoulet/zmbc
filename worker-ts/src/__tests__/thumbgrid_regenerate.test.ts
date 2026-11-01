@@ -68,8 +68,9 @@ describe('thumbgrid regeneration', () => {
     expect(res.status).toBe(200);
     expect(await res.json()).toMatchObject({ ok: true });
 
-    // The path is cleared so the next catalog-sync poll renders it again.
-    expect(grid(db)).toBeNull();
+    // The queue marker replaces the path. `''`, not NULL: the consumer picks
+    // out an explicit request, where NULL means "never had a grid".
+    expect(grid(db)).toBe('');
     expect(trail(db)).toEqual([
       { action: 'video.thumbgrid_regenerate', actor_id: USER_A, object_key: KEY },
     ]);
@@ -78,7 +79,7 @@ describe('thumbgrid regeneration', () => {
   it('queues it for an admin who does not own the video', async () => {
     const db = world();
     expect((await regen(db, ADMIN)).status).toBe(200);
-    expect(grid(db)).toBeNull();
+    expect(grid(db)).toBe('');
   });
 
   it('refuses a stranger and leaves the grid and the trail alone', async () => {

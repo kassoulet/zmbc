@@ -352,9 +352,13 @@ export async function regenerateThumbgrid(req: Request, env: Env): Promise<Respo
     return jsonResponse(403, { error: 'not authorized to regenerate this video' });
   }
 
-  // Clear the thumbgrid path so catalog-sync regenerates it on next poll
+  // Queue the re-render with an explicit marker, not NULL: '' says "someone
+  // asked for this" where NULL only says the video never had a grid, and the
+  // consumer watches for exactly this value. Clearing the column to NULL was
+  // the whole bug — a catalog poll only reprocesses a video whose status,
+  // etag or size changed, so the request was never picked up at all.
   await db
-    .prepare('UPDATE catalog SET thumbgrid = NULL WHERE object_key = ?1')
+    .prepare("UPDATE catalog SET thumbgrid = '' WHERE object_key = ?1")
     .bind(key)
     .run();
 
@@ -366,7 +370,7 @@ export async function regenerateThumbgrid(req: Request, env: Env): Promise<Respo
 
   return jsonResponse(200, {
     ok: true,
-    message: 'Thumbgrid regeneration queued — will be generated on next catalog sync',
+    message: 'Thumbgrid regeneration queued — it renders within a few seconds',
   });
 }
 
