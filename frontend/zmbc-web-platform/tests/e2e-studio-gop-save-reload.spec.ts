@@ -58,9 +58,27 @@ function entry(): Record<string, unknown> {
 
 /** Serve the fixture with Range support, the grid, and a **stateful** catalog:
  *  a PATCH folds its body into the row the next GET returns. */
-async function setup(page: Page): Promise<{ patches: Record<string, unknown>[]; row: Record<string, unknown> }> {
+async function setup(page: Page): Promise<{
+  patches: Record<string, unknown>[];
+  row: Record<string, unknown>;
+  regenerations: string[];
+}> {
   const row = entry();
   const patches: Record<string, unknown>[] = [];
+  const regenerations: string[] = [];
+
+  // The browse card's at-rest poster is rendered server-side per thumbnail, so
+  // a changed pick has to queue a re-render; the studio must ask for one.
+  await page.route((u) => u.pathname === "/api/admin/thumbgrid/regenerate", async (route: Route) => {
+    if (route.request().method() !== "POST") return route.fallback();
+    const body = route.request().postDataJSON() as Record<string, unknown>;
+    regenerations.push(String(body?.key ?? ""));
+    await route.fulfill({
+      status: 200,
+      contentType: "application/json",
+      body: JSON.stringify({ ok: true, message: "Thumbgrid regeneration queued" }),
+    });
+  });
 
   await page.addInitScript(() => {
     (window as any).ZMBC_API_BASE_URL = location.origin;
@@ -124,7 +142,7 @@ async function setup(page: Page): Promise<{ patches: Record<string, unknown>[]; 
     route.fulfill({ status: 200, contentType: "application/json", body: '{"success":false,"results":[]}' }),
   );
 
-  return { patches, row };
+  return { patches, row, regenerations };
 }
 
 /** Open the studio and wait for it to be usable. */
@@ -139,7 +157,7 @@ async function openStudio(page: Page): Promise<void> {
 const COLUMN_POSITION = (cell: number) => `${(cell / (GOP_COUNT - 1)) * 100}% 0%`;
 
 test("a GOP picked in the studio survives a reload", async ({ page }) => {
-  const { patches, row } = await setup(page);
+  const { patches, row, regenerations } = await setup(page);
   await openStudio(page);
 
   // Pick the 6th cell (GOP 5) by clicking it, not via the arrows.
@@ -158,6 +176,11 @@ test("a GOP picked in the studio survives a reload", async ({ page }) => {
   expect(patches[0].thumbnail_gop).toBe(5);
   expect(patches[0].thumbnail_keyframe).toBeGreaterThanOrEqual(0);
   expect(row.thumbnail_gop).toBe(5);
+
+  // The card's at-rest poster follows the pick only if the server re-renders
+  // it, so the save queues that for this video.
+  expect(regenerations).toEqual([KEY]);
+  await expect(page.locator("#studio-save-status")).toContainText("re-rendering");
 
   // Reload: the studio prefills from GET /api/catalog?key=…, so it must come
   // back on the same GOP — the symptom this pins was landing on GOP 1 again.

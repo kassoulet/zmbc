@@ -1457,6 +1457,31 @@ function buildMetaPayload(): VideoMeta {
   return payload;
 }
 
+/** Ask catalog-sync to redraw this video's grid and poster at the saved
+ *  selection. Best-effort: the metadata is already stored, so a refusal or a
+ *  network slip only leaves the browse poster until the next pass.
+ */
+async function queueThumbgridRerender(): Promise<void> {
+  try {
+    const api = apiBase();
+    if (!api) return;
+    const resp = await apiFetch(`${api}/api/admin/thumbgrid/regenerate`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ key: objectKeyFromUrl(state.url) }),
+      signal: AbortSignal.timeout(30000),
+    });
+    if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
+    const statusEl = document.getElementById("studio-save-status");
+    if (statusEl) {
+      statusEl.textContent = "✅ Metadata saved to catalog · browse thumbnail re-rendering";
+      statusEl.className = "studio-save-status success";
+    }
+  } catch {
+    // Best-effort: never turn a successful save into an error message.
+  }
+}
+
 async function saveMeta(): Promise<void> {
   if (state.saving) return;
   state.saving = true;
@@ -1467,6 +1492,10 @@ async function saveMeta(): Promise<void> {
   if (btn) btn.disabled = true;
   statusEl.textContent = "Building metadata…";
   statusEl.className = "studio-save-status";
+
+  // The GOP that was saved before this edit: the browse card's poster is
+  // rendered for it, so a different pick needs a re-render (see below).
+  const previousGop = state.originalMeta?.thumbnail_gop;
 
   try {
     const payload = buildMetaPayload();
@@ -1523,6 +1552,15 @@ async function saveMeta(): Promise<void> {
     state.originalMeta = JSON.parse(JSON.stringify(payload));
     statusEl.textContent = `✅ Metadata saved to catalog`;
     statusEl.className = "studio-save-status success";
+
+    // Picking a different GOP changes the image the browse card shows at rest:
+    // `<stem>.thumb.avif` is a poster rendered per thumbnail, while only the
+    // hover sheet follows `thumbnail_gop`. Queue the server-side re-render so
+    // the card matches what was picked, instead of keeping the old frame until
+    // the video next happens to be reprocessed.
+    if (typeof payload.thumbnail_gop === "number" && payload.thumbnail_gop !== previousGop) {
+      void queueThumbgridRerender();
+    }
     
     // "Watch now" is already visible from load; the save path re-runs this
     // after a re-save so the button tracks the (possibly new) media URL.
