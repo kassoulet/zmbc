@@ -321,11 +321,13 @@ domain. Routes:
 - An **AV1 + Opus Matroska** rendition plays in the same page: `#/player?url=…`
   sniffs the container's magic bytes, and a browser-side demuxer
   (`zmbc-web-player-shared/src/mkv-demux.ts`) feeds `VideoDecoder` — and the
-  Opus path the player already has — one `Cluster` per range request, into the
-  shared renderer/timeline. Without WebCodecs AV1 the same URL is played by a
-  native `<video>` instead. A catalogued AV1 rendition (`mediaType:
-  "av1_mkv"`) reaches this page through the same browse/watch routes as a
-  `.zmbc`; it is listed only when the upload staged its thumbgrid sidecars
+  Opus path the player already has — one `Cluster` per range request (each
+  prefixed by a 64-byte element-header probe; collapsing the two into one read
+  is open work, `docs/PERF.md` §8), into the shared renderer/timeline.
+  Without WebCodecs AV1 the same URL is played by a native `<video>` instead.
+  A catalogued AV1 rendition (`mediaType: "av1_mkv"`) reaches this page
+  through the same browse/watch routes as a `.zmbc`; it is listed only when the
+  upload staged its thumbgrid sidecars
 - The upload portal produces the **AV1 + Opus Matroska** rendition in two
   cases, by default (a deployment that would ship nothing but lossless
   `.zmbc` — transcoded at zstd level 6 with Opus at 128 kbps, quick to make in
