@@ -1458,13 +1458,22 @@ async function regenerateThumbgrid(): Promise<void> {
     // Extract object key from the .zmbc URL
     const fullKey = objectKeyFromUrl(state.url);
 
-    const resp = await fetch(`${api}/api/admin/thumbgrid/regenerate`, {
+    // Through apiFetch, not a bare fetch: the session is an HttpOnly cookie,
+    // and a plain fetch defaults to same-origin credentials — so a deployment
+    // whose API lives on another origin dropped the cookie and the Worker
+    // answered "admin required" to a signed-in administrator.
+    const resp = await apiFetch(`${api}/api/admin/thumbgrid/regenerate`, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ key: fullKey }),
       signal: AbortSignal.timeout(30000),
     });
 
+    if (resp.status === 403) {
+      // The Worker allows the video's owner (or an admin). A refusal means this
+      // session is neither — say so plainly instead of showing the raw JSON.
+      throw new Error("not authorized for this video — sign in as its uploader or an administrator");
+    }
     if (!resp.ok) {
       const text = await resp.text().catch(() => "");
       throw new Error(`Regeneration failed (HTTP ${resp.status}): ${text}`);

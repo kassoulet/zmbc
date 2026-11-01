@@ -11,7 +11,7 @@
 //   `/api/admin/users/:id/admin` to match the frontend.
 
 import { Env, jsonResponse } from './utils';
-import { verifyCSRF } from './auth';
+import { authenticate, verifyCSRF } from './auth';
 import { requireAdmin } from './admin_auth';
 import { SIDECARS } from './report';
 import { listRetainedSources } from './s3';
@@ -311,13 +311,18 @@ export async function adminStats(req: Request, env: Env): Promise<Response> {
   });
 }
 
-/// Regenerate thumbgrid for a video (admin only)
+/// Regenerate thumbgrid for a video (its owner, or an admin)
 /// The catalog-sync service generates thumbgrids during its periodic poll.
 /// This endpoint marks the video for regeneration by clearing its thumbgrid
 /// path in the catalog; the next catalog-sync run will regenerate it.
+///
+/// The button lives in the owner-facing studio, so the owner is the caller this
+/// exists for — an admin-only gate answered "admin required" to the uploader
+/// whose own grid had gone missing. Ownership is the rule the metadata PATCH
+/// already uses, and the trail records who queued it.
 export async function regenerateThumbgrid(req: Request, env: Env): Promise<Response> {
-  const admin = await requireAdmin(env, req);
-  if (!admin) return deny();
+  const user = await authenticate(env, req);
+  if (!user) return jsonResponse(401, { error: 'invalid or expired token' });
 
   try {
     verifyCSRF(env, req);
@@ -334,19 +339,28 @@ export async function regenerateThumbgrid(req: Request, env: Env): Promise<Respo
   const key = body.key;
   const db = env.ZMBC_D1;
 
+  // Existence + ownership in one query, like update_metadata.ts.
+  const row = await db
+    .prepare('SELECT owner_id FROM catalog WHERE object_key = ?1')
+    .bind(key)
+    .first<{ owner_id: string | null }>();
+
+  if (!row) {
+    return jsonResponse(404, { error: 'video not found' });
+  }
+  if (!user.isAdmin && row.owner_id !== user.sub) {
+    return jsonResponse(403, { error: 'not authorized to regenerate this video' });
+  }
+
   // Clear the thumbgrid path so catalog-sync regenerates it on next poll
-  const result = await db
+  await db
     .prepare('UPDATE catalog SET thumbgrid = NULL WHERE object_key = ?1')
     .bind(key)
     .run();
 
-  if (!(result.meta?.changes)) {
-    return jsonResponse(404, { error: 'video not found' });
-  }
-
   await audit(env, {
     action: 'video.thumbgrid_regenerate',
-    actorId: admin.payload.sub,
+    actorId: user.sub,
     objectKey: key,
   });
 

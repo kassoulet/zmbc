@@ -23,6 +23,14 @@ written by an older release may need to be re-encoded.
   prefix from the Pages repository (`/zmbc/`), and `ZMBC_BASE` overrides any
   of them. The injected `zmbc-config.js` follows the same base.
 
+- **A video's owner can queue its thumbgrid regeneration.** The studio's
+  "Regenerate thumbgrid" button called an admin-only endpoint, so the uploader
+  the grid belongs to got `403 {"error":"admin required"}` — and the request
+  also bypassed the cookie-bearing fetch helper, which lost the session
+  entirely on a deployment whose API is not same-origin. The endpoint now
+  accepts the video's owner or an admin (the same ownership rule the metadata
+  PATCH uses) and the studio calls it through the shared API helper.
+
 ### Changed
 
 - **A deployment served from a subpath can reach its own routes.** The router
