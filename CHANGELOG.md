@@ -11,6 +11,22 @@ written by an older release may need to be re-encoded.
 
 ## [Unreleased]
 
+### Changed
+
+- **An AV1 rendition costs one range request per indexed cluster.** The player
+  used to probe every Matroska `Cluster` with a 64-byte read for its element
+  header, then fetch the payload. Two adjoining `Cues` offsets bracket a whole
+  cluster, so the span is known and the header is now parsed out of the same
+  buffer: `N` indexed clusters cost `N-1` fewer round trips, and a seek one
+  fewer than that. Clusters the index cannot bound — the one after the last
+  cue, a cue pointing inside a cluster, a file without `Cues` — still probe.
+
+- **The studio says why it will not open a video.** A video's encoding
+  parameters (pixel format, compression, the encoding-report link) are shown
+  to administrators only, and an AV1 `.mkv` is now refused as a rendition the
+  `.zmbc` editor cannot open instead of being reported as "not hosted on this
+  site" — which was the wrong diagnosis for a catalogued `av1_mkv` entry.
+
 ## [0.4.0] - 2026-11-01
 
 ### Added

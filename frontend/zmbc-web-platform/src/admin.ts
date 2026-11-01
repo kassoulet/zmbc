@@ -204,6 +204,12 @@ export function renderAdminVideo(container: HTMLElement, key: string): void {
 
     keyDisplay().textContent = key || "(no key)";
     await loadAdminVideo(container, key);
+  }).catch((e) => {
+    // A throw anywhere in that chain used to leave the page on "Loading the
+    // video…" for ever: the reason reached the console, not the operator.
+    container.innerHTML =
+      `<div class="admin-page"><p class="admin-error">Could not open this video: ` +
+      `${escapeHtml(String((e as Error)?.message ?? e))}</p></div>`;
   });
 }
 
@@ -296,7 +302,9 @@ async function loadAdminVideo(container: HTMLElement, key: string): Promise<void
               )
               .join("")}
             <li><a class="admin-link" href="/watch?url=${encodeURIComponent(resolveLinkUrl(`/${video.object_key}`))}">watch page</a></li>
-            <li><a class="admin-link" href="/studio?url=${encodeURIComponent(resolveLinkUrl(`/${video.object_key}`))}">studio</a></li>
+            ${video.object_key.endsWith(".zmbc")
+              ? `<li><a class="admin-link" href="/studio?url=${encodeURIComponent(resolveLinkUrl(`/${video.object_key}`))}">studio</a></li>`
+              : `<li><span class="admin-note-sm">studio: .zmbc only</span></li>`}
           </ul>
         </div>
       </div>

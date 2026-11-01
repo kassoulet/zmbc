@@ -231,6 +231,39 @@ export function studioMetaFilename(url: string): string | null {
   return file.replace(/\.zmbc$/i, ".meta.json");
 }
 
+/** Why the studio will not edit `url`, in the words the page shows — or null
+ *  when it will.
+ *
+ *  Two different refusals used to wear one message, and the one a catalogue
+ *  link hits most often was the wrong one: an AV1 + Opus rendition
+ *  (`media_type: "av1_mkv"`) *is* hosted here, it is simply a container this
+ *  editor cannot open — the studio reads its header through the `.zmbc`
+ *  decoder and saves a `<stem>.meta.json` beside a `.zmbc`. Saying "not hosted
+ *  on this site" for that sent the reader looking for a hosting problem that
+ *  was not there. */
+export function studioRefusal(url: string): string | null {
+  let u: URL;
+  try {
+    u = new URL(url, window.location.href);
+  } catch {
+    return "The studio only edits videos hosted on this site.";
+  }
+  if (
+    (u.protocol !== "https:" && u.protocol !== "http:") ||
+    !trustedMediaOrigins().has(u.origin)
+  ) {
+    return "The studio only edits videos hosted on this site.";
+  }
+  if (studioMetaFilename(url)) return null;
+  if (/\.mkv$/i.test(decodeURIComponent(u.pathname.split("/").pop() || ""))) {
+    return (
+      "This is an AV1 + Opus rendition (.mkv), which the studio cannot open — " +
+      "it edits .zmbc captures. Change this video's metadata from the admin panel."
+    );
+  }
+  return "The studio only edits .zmbc captures.";
+}
+
 // ── Render entry point ─────────────────────────────────────────────────
 
 export async function renderStudio(container: HTMLElement, url: string): Promise<void> {
@@ -261,10 +294,12 @@ export async function renderStudio(container: HTMLElement, url: string): Promise
     return;
   }
 
-  // Only videos hosted by this deployment can be edited (see
-  // `studioMetaFilename`) — refuse before loading anything.
-  if (!studioMetaFilename(url)) {
-    container.innerHTML = `<div class="studio-page"><div class="studio-status error">The studio only edits videos hosted on this site.</div></div>`;
+  // Only `.zmbc` captures hosted by this deployment can be edited (see
+  // `studioMetaFilename`) — refuse before loading anything, and say which
+  // refusal it is: "not hosted here" and "an AV1 rendition" were one message.
+  const refusal = studioRefusal(url);
+  if (refusal) {
+    container.innerHTML = `<div class="studio-page"><div class="studio-status error">${refusal}</div></div>`;
     return;
   }
 
