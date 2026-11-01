@@ -223,6 +223,19 @@ export function videoSidecarKeys(objectKey: string): Array<{ label: string; key:
   ];
 }
 
+/** Object key of a video's encoding report — the `<stem>.report.json` sidecar
+ *  the upload page wrote beside the rendition it encoded (what was encoded,
+ *  how, and how it came out). `videoSidecarKeys` always carries one. */
+export function encodingReportKey(objectKey: string): string {
+  const report = videoSidecarKeys(objectKey).find((sidecar) => sidecar.label === "report");
+  return report ? report.key : objectKey;
+}
+
+/** The report's media URL, as the Objects list and the Videos tab link it. */
+export function encodingReportUrl(objectKey: string): string {
+  return resolveMediaUrl(`/${encodingReportKey(objectKey)}`);
+}
+
 async function loadAdminVideo(container: HTMLElement, key: string): Promise<void> {
   const body = container.querySelector<HTMLElement>("#admin-video-body");
   const auditEl = container.querySelector<HTMLElement>("#admin-video-audit");
@@ -581,6 +594,8 @@ async function loadVideos(container: HTMLElement): Promise<void> {
                   ${v.visibility === "public" ? "Make Private" : "Make Public"}
                 </button>
                 <button class="admin-btn admin-btn-sm admin-btn-delete-video" data-key="${escapeHtml(v.object_key)}">🗑 Delete</button>
+                <a class="admin-link" href="${escapeAttr(encodingReportUrl(v.object_key))}" target="_blank" rel="noopener"
+                   title="The encoding report the upload wrote (${escapeHtml(encodingReportKey(v.object_key))})">report ↗</a>
               </td>
             </tr>
           `).join("")}
