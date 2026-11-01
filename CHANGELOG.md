@@ -13,6 +13,12 @@ written by an older release may need to be re-encoded.
 
 ### Fixed
 
+- **The browse card shows the thumbnail that was picked.** A card at rest shows
+  a server-rendered poster (`<stem>.thumb.avif`), and only the hover sheet
+  followed `thumbnail_gop`, so choosing a different GOP in the studio left the
+  browse page on the previous frame until the video was reprocessed. A save
+  that changes the pick now queues that re-render.
+
 - **A picked thumbnail survives the save.** The studio sent `thumbnail_gop` and
   `thumbnail_keyframe` on every save, but the metadata PATCH built its `UPDATE`
   from an allowlist that did not name them: the request answered `200` and
