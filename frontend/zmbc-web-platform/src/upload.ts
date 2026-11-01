@@ -12,7 +12,7 @@
  *   window.ZMBC_MEDIA_BASE_URL   — media base URL (see `./media-base`)
  */
 
-import { TIMEOUT_S3_PRESIGNED } from "zmbc-web-player-shared/timeouts";
+import { TIMEOUT_S3_PRESIGNED, TIMEOUT_UPLOAD_COMPLETE } from "zmbc-web-player-shared/timeouts";
 import { HeaderInfo } from "zmbc-web-player-shared/decoder";
 import { escapeHtml } from "zmbc-web-player-shared/dom";
 import { formatSize, setupDropZone } from "zmbc-web-player-shared/dom-helpers";
@@ -2627,7 +2627,13 @@ function urlHost(url: string): string {
  *  A fetch rejection is reported as its own failure, naming the API host:
  *  "Failed to fetch" says nothing about which of the page's several hosts did
  *  not answer, and the storage host is a different origin from this one. */
-async function workerPost<T>(url: string, body: unknown): Promise<T> {
+/** `timeoutMs` defaults to the presign budget; `upload-complete` passes its
+ *  own, because that call copies the video instead of minting a URL. */
+async function workerPost<T>(
+  url: string,
+  body: unknown,
+  timeoutMs = TIMEOUT_S3_PRESIGNED,
+): Promise<T> {
   const path = new URL(url, location.href).pathname;
   let resp: Response;
   try {
@@ -2635,7 +2641,7 @@ async function workerPost<T>(url: string, body: unknown): Promise<T> {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify(body),
-      signal: AbortSignal.timeout(TIMEOUT_S3_PRESIGNED),
+      signal: AbortSignal.timeout(timeoutMs),
     });
   } catch (e: any) {
     const timedOut = e?.name === "TimeoutError" || e?.name === "AbortError";
@@ -3144,6 +3150,7 @@ async function uploadMkvViaWorker(api: string): Promise<void> {
       visibility: meta.visibility,
       gop_count: state.gopCount,
     },
+    TIMEOUT_UPLOAD_COMPLETE,
   );
   state.mkvInfo = result;
   // Catalogued → the watch/studio links are live.
@@ -3250,7 +3257,7 @@ async function uploadViaWorker(api: string): Promise<void> {
     compo: meta.compo,
     pouet_id: meta.pouet_id,
     visibility: meta.visibility,
-  });
+  }, TIMEOUT_UPLOAD_COMPLETE);
 
   state.mediaUrl = resolveLinkUrl(`/${grant.key}`);
   updateProgress(1.0, "Done!");

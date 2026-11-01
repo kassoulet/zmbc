@@ -131,6 +131,17 @@ written by an older release may need to be re-encoded.
 
 ### Changed
 
+- **`upload-complete` publishes an upload with a server-side copy.** A bucket
+  binding has no copy of its own, so publishing streamed the whole validated
+  video through the Worker — a 1 GiB rendition crossed the isolate before the
+  uploader got an answer, and a slow one outlived the request. With
+  `R2_SERVER_SIDE_COPY` on (set in `wrangler.toml`), the bucket's own S3
+  endpoint performs the COPY and no video byte passes through the Worker. R2's
+  COPY implements no `x-amz-copy-source-if-match`, so "publish exactly the
+  bytes that were validated" is enforced by re-reading the staging object once
+  the copy has run: a re-PUT that landed meanwhile has the copy deleted instead
+  of published. A failed or misconfigured S3 path falls back to the streaming
+  copy and logs it, so a wrong endpoint costs speed rather than uploads.
 - **Operator-forced transcode settings no longer come with a note.** When
   `ZMBC_TRANSCODE_FORCED` hides the settings UI on `#/encode` and the upload
   portal, the rows are simply gone; the "Settings locked by the operator"
@@ -234,6 +245,15 @@ written by an older release may need to be re-encoded.
   configured instead of failing mid-upload.
 
 ### Fixed
+
+- **A large upload no longer looks like an API that never answered.** The
+  upload page gave `POST /api/upload-complete` the 15 s presign budget, while
+  the Worker was still copying the staged video out of `incoming/` — and a
+  retained source capture, which can be 2 GiB, doubled that. The browser
+  aborted a request that was working. `upload-complete` now has its own
+  five-minute deadline, and the work that is best-effort by design —
+  publishing the kept source capture, moving a replaced rendition to `trash/`
+  — runs after the response in `waitUntil` instead of in front of it.
 
 - **A browser-encoded `.zmbc` records the compression level that produced
   it.** The encoding report's `compression_level` was `null` whenever the

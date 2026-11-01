@@ -21,6 +21,10 @@ export interface Env {
   R2_PREFIX: string;
   /** R2 bucket name, used for the presigned-PUT host/path. */
   R2_BUCKET_NAME?: string;
+  /** `"1"` = publish an upload with a server-side COPY over the bucket's S3
+   *  endpoint instead of streaming it through the Worker (s3.ts
+   *  `publishCopy`). Set in wrangler.toml; unset keeps the streaming path. */
+  R2_SERVER_SIDE_COPY?: string;
   /** Public CDN URL for media (e.g. https://media.lowres.stream).
    *  Must match the frontend's ZMBC_MEDIA_BASE_URL for consistent slug hashing. */
   R2_PUBLIC_URL?: string;

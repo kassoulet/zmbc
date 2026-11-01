@@ -126,6 +126,38 @@ export function usesS3Store(env: Env): boolean {
   return devS3(env) !== null;
 }
 
+/** The bucket's own S3 endpoint, from the credentials presigning already
+ *  needs — the address `R2_ENDPOINT` names for the browser. Null when they
+ *  are absent (a deployment that cannot presign cannot copy either). */
+export function r2S3(env: Env): S3Endpoint | null {
+  const endpoint = (env.R2_ENDPOINT || '').replace(/\/+$/, '');
+  if (!/^https?:\/\//i.test(endpoint)) return null;
+  const accessKey = env.R2_ACCESS_KEY_ID || '';
+  const secretKey = env.R2_SECRET_ACCESS_KEY || '';
+  if (!accessKey || !secretKey) return null;
+  return {
+    endpoint,
+    bucket: env.R2_BUCKET_NAME || 'zmbc-media',
+    accessKey,
+    secretKey,
+    region: env.R2_REGION || 'auto',
+  };
+}
+
+/**
+ * The bucket over its S3 endpoint, for the copy that publishes an upload.
+ *
+ * Opt-in (`R2_SERVER_SIDE_COPY = "1"`, set in wrangler.toml): an S3 client
+ * speaking to the bucket from inside the Worker is a second path to the same
+ * objects, so it is turned on deliberately rather than inferred from the
+ * presence of credentials.
+ */
+export function serverSideCopyStore(env: Env): S3ObjectStore | null {
+  if (env.R2_SERVER_SIDE_COPY !== '1') return null;
+  const s3 = r2S3(env);
+  return s3 ? new S3ObjectStore(s3) : null;
+}
+
 export interface CopyOptions {
   httpMetadata?: R2HTTPMetadata;
   customMetadata?: Record<string, string>;
@@ -159,6 +191,68 @@ export async function copyObject(
     httpMetadata: opts.httpMetadata,
     customMetadata: opts.customMetadata,
   });
+}
+
+/** Quotes and a weak-validator prefix off an etag, for comparison: the
+ *  binding, the S3 API and the R2 dashboard disagree about both. */
+function bareEtag(etag: string): string {
+  return etag.replace(/^W\//, '').replace(/"/g, '');
+}
+
+/**
+ * Publish the staged object `from` as `to` — the copy `upload-complete` makes
+ * once it has validated and catalogued an upload.
+ *
+ * Through a `ZMBC_BUCKET` binding, the only copy there is streams the object
+ * through the Worker, so a 1 GiB rendition passes a gigabyte through the
+ * isolate (and, before the client's deadline grew, past it). With
+ * `R2_SERVER_SIDE_COPY` on, the bucket's own S3 endpoint does the COPY and not
+ * one video byte crosses the Worker.
+ *
+ * `etagMatch` still has to hold, and R2's COPY implements no
+ * `x-amz-copy-source-if-match` (its compatibility matrix marks the conditional
+ * copy headers unsupported, unlike PutObject's), so it is enforced by reading
+ * the staging object again once the copy has run: a re-PUT that landed
+ * meanwhile changed that object's etag, and the copy is deleted instead of
+ * published. The same guarantee as the binding's `onlyIf` — checked after the
+ * copy instead of atomically with it.
+ *
+ * Returns null when the source is gone or no longer matches; a failure of the
+ * S3 path itself falls back to the binding, so a wrong endpoint or key costs
+ * speed rather than every upload, and is logged.
+ */
+export async function publishCopy(
+  env: Env,
+  bucket: ObjectStore,
+  from: string,
+  to: string,
+  opts: CopyOptions = {}
+): Promise<{ httpEtag: string } | null> {
+  const store = bucket instanceof S3ObjectStore ? null : serverSideCopyStore(env);
+  if (!store) return copyObject(bucket, from, to, opts);
+  try {
+    // No `etagMatch` here on purpose: R2 would reject the header, and the
+    // precondition is verified below instead.
+    const copied = await store.copy(from, to, {
+      httpMetadata: opts.httpMetadata,
+      customMetadata: opts.customMetadata,
+    });
+    if (!copied) return null; // the source disappeared: nothing to publish
+    if (opts.etagMatch) {
+      const source = await bucket.head(from);
+      if (!source || bareEtag(source.etag) !== bareEtag(opts.etagMatch)) {
+        await store.delete(to);
+        return null;
+      }
+    }
+    // The destination's own etag, not the copy result's: it is what every
+    // later read of this key will report (duplicate detection compares it).
+    const published = await store.head(to);
+    return published ? { httpEtag: published.httpEtag } : null;
+  } catch (e) {
+    console.error('[s3] server-side publish copy failed, copying through the Worker:', e);
+    return copyObject(bucket, from, to, opts);
+  }
 }
 
 /** An object's content as a `put()` body: streamed with its known length in
