@@ -6,7 +6,7 @@
  */
 import { describe, it, expect, vi, afterEach } from "vitest";
 
-vi.mock("../src/router", () => ({ navigate: vi.fn() }));
+vi.mock("../src/router", () => ({ navigate: vi.fn(), routeHref: (p: string) => p }));
 vi.mock("../src/media-base", () => ({ apiBase: () => "https://api.example" }));
 
 import { loadReport } from "../src/admin";

@@ -5,7 +5,7 @@
 import { escapeHtml } from "zmbc-web-player-shared/dom";
 import { apiFetch, getCurrentUser, requireAuth } from "./auth";
 import { apiBase, resolveMediaUrl, resolveLinkUrl } from "./media-base";
-import { navigate } from "./router";
+import { navigate, routeHref } from "./router";
 import type { EncodingReport, ReportGop } from "./encoding-report";
 
 // Types
@@ -183,7 +183,7 @@ export function renderAdminVideo(container: HTMLElement, key: string): void {
     container.innerHTML = `
       <div class="admin-page">
         <div class="admin-topbar">
-          <a href="/admin" class="back-btn" aria-label="Back to the admin panel">←</a>
+          <a href="${routeHref("/admin")}" class="back-btn" aria-label="Back to the admin panel">←</a>
           <div id="admin-auth-btn"></div>
           <div id="settings-slot"></div>
         </div>
@@ -302,10 +302,8 @@ async function loadAdminVideo(container: HTMLElement, key: string): Promise<void
                   )}</a> <code class="admin-note-sm">${escapeHtml(sidecar.key)}</code></li>`,
               )
               .join("")}
-            <li><a class="admin-link" href="/watch?url=${encodeURIComponent(resolveLinkUrl(`/${video.object_key}`))}">watch page</a></li>
-            ${video.object_key.endsWith(".zmbc")
-              ? `<li><a class="admin-link" href="/studio?url=${encodeURIComponent(resolveLinkUrl(`/${video.object_key}`))}">studio</a></li>`
-              : `<li><span class="admin-note-sm">studio: .zmbc only</span></li>`}
+            <li><a class="admin-link" href="${routeHref(`/watch?url=${encodeURIComponent(resolveLinkUrl(`/${video.object_key}`))}`)}">watch page</a></li>
+            <li><a class="admin-link" href="${routeHref(`/studio?url=${encodeURIComponent(resolveLinkUrl(`/${video.object_key}`))}`)}">studio</a></li>
           </ul>
         </div>
       </div>
@@ -587,7 +585,7 @@ async function loadVideos(container: HTMLElement): Promise<void> {
         <tbody>
           ${videos.map((v) => `
             <tr>
-              <td><a class="admin-link" href="/admin-video?key=${encodeURIComponent(v.object_key)}">${escapeHtml(v.title || "—")}</a></td>
+              <td><a class="admin-link" href="${routeHref(`/admin-video?key=${encodeURIComponent(v.object_key)}`)}">${escapeHtml(v.title || "—")}</a></td>
               <td><code>${escapeHtml(v.object_key)}</code></td>
               <td><span class="admin-badge badge-status-${escapeHtml(v.status)}">${escapeHtml(v.status)}</span></td>
               <td>${formatBytes(v.size)}</td>

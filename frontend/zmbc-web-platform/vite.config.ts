@@ -518,6 +518,12 @@ export default defineConfig({
     // (GitHub Pages site). Read through src/features.ts isLandingMode().
     __ZMBC_LANDING__:
       JSON.stringify(process.env.ZMBC_LANDING || ""),
+    // The mount path, read through src/router.ts (routeBase): a build served
+    // from a subpath needs its prefix stripped before a route can match, and
+    // its links need it put back. Runtime `window.ZMBC_BASE` wins, so one
+    // bundle can be mounted at either root or subpath.
+    __ZMBC_BASE__:
+      JSON.stringify(BASE),
   },
   plugins: [versionsPlugin(), cspMetaTag(), generateHeadersFile(), devWindowInjection(), buildWindowInjection(), guardMediaBaseUrl()],
   // Root-absolute except for the landing build — see `BASE` above.

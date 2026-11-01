@@ -25,6 +25,16 @@ written by an older release may need to be re-encoded.
 
 ### Changed
 
+- **A deployment served from a subpath can reach its own routes.** The router
+  strips the mount prefix before matching (`ZMBC_BASE=/zmbc/` at build time, or
+  `window.ZMBC_BASE` at serve time) and puts it back on the links and history
+  entries it generates, so `/zmbc/admin-video` renders the admin page instead
+  of falling through to the gallery. With no prefix nothing changes, which is
+  what a domain-root deployment like the upstream one uses.
+
+- **The admin page's studio link works for AV1 renditions too.** It no longer
+  reads ".zmbc only": the studio reads a rendition's header from the container.
+
 - **An AV1 rendition costs one range request per indexed cluster.** The player
   used to probe every Matroska `Cluster` with a 64-byte read for its element
   header, then fetch the payload. Two adjoining `Cues` offsets bracket a whole

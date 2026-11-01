@@ -8,7 +8,12 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 
 const navigate = vi.fn();
-vi.mock("../src/router", () => ({ navigate: (p: string) => navigate(p) }));
+// `routeHref` is part of the module's surface the admin view uses for links;
+// a mock that only has `navigate` makes every href throw inside the template.
+vi.mock("../src/router", () => ({
+  navigate: (p: string) => navigate(p),
+  routeHref: (p: string) => p,
+}));
 
 const apiBase = () => "https://api.example";
 vi.mock("../src/media-base", () => ({
