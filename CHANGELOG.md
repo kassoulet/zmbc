@@ -13,6 +13,20 @@ written by an older release may need to be re-encoded.
 
 ### Fixed
 
+- **A picked thumbnail survives the save.** The studio sent `thumbnail_gop` and
+  `thumbnail_keyframe` on every save, but the metadata PATCH built its `UPDATE`
+  from an allowlist that did not name them: the request answered `200` and
+  stored nothing, so reloading the studio showed the previous thumbnail however
+  often the pick was repeated. Both fields are now stored as non-negative
+  integers, and the catalogue maps them with `!= null` so GOP 0 reads back as a
+  choice rather than "unset".
+
+- **A metadata save is visible immediately.** The browse grid reads an
+  edge-cached `?all=1` listing and the watch page its cached `?id=` row, so an
+  edited title or a newly picked thumbnail stayed invisible until the cache
+  expired. A successful save now drops those entries (and this video's `?key=`
+  lookup) before it answers.
+
 - **The studio's thumbgrid strip spins until the new grid exists.** Queuing a
   regeneration used to re-read the sheet on a fixed timer and repaint the old
   (or missing) grid, which looked like a finished render. The strip now shows a
