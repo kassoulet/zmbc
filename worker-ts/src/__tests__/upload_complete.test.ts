@@ -19,9 +19,9 @@
 // when the browser staged one, without otherwise. What a user uploads, they
 // can watch and find in browse.
 
-import { describe, it, expect, beforeEach, vi } from 'vitest';
+import { describe, it, expect, beforeEach } from 'vitest';
 import { uploadComplete, makeMediaId, MEDIA_CACHE_CONTROL } from '../upload_complete';
-import { MAX_UPLOAD_BYTES, SOURCE_AVI_CONTENT_TYPE, stagingKey } from '../utils';
+import { MAX_UPLOAD_BYTES } from '../utils';
 import { generateJWT } from '../auth';
 import {
   D1Route,
@@ -97,7 +97,9 @@ const validBytes = () => buildZmbc({ gopCount: 3, frameCount: 300, width: 320, h
 
 /** An upload as the presigned PUT leaves it: at the key's staging twin. */
 function objectsFor(key: string, bytes = validBytes()): Record<string, Uint8Array> {
-  return { [stagingKey(key, 'lowres-stream/')]: bytes };
+  // The PUT lands at the final key (presign signs it), so this is where the
+  // upload already sits when upload-complete reads it.
+  return { [key]: bytes };
 }
 
 // ── Harness self-check ─────────────────────────────────────────────────────
@@ -496,10 +498,6 @@ describe('AV1 rendition', () => {
       routes: happyRoutes(),
       objects: objectsFor(key, buildMkv()),
     });
-    const puts = new Map<string, unknown>();
-    const put = bucket.put.bind(bucket);
-    bucket.put = (k, b, o) => (puts.set(k, o), put(k, b, o));
-
     const { res, json } = await complete(env, { key, title: 'rendition' });
 
     expect(res.status).toBe(200);
@@ -514,14 +512,10 @@ describe('AV1 rendition', () => {
       height: 240,
       duration_ms: 1000,
     });
-    // Published as Matroska, with the media Cache-Control, and the staging
-    // copy removed.
-    expect(puts.get(key)).toMatchObject({
-      httpMetadata: { contentType: 'video/x-matroska', cacheControl: MEDIA_CACHE_CONTROL },
-    });
-    expect(bucket.objects.has(stagingKey(key, 'lowres-stream/'))).toBe(false);
-    // No grid was staged, so none is published and the card has no thumbnail.
-    expect(puts.has(key.replace(/\.mkv$/, '-thumbgrid.avif'))).toBe(false);
+    // The rendition stays where the browser PUT it: nothing is copied, and no
+    // grid was uploaded, so the card has no thumbnail.
+    expect(await bucket.head(key)).not.toBeNull();
+    expect(bucket.objects.has(key.replace(/\.mkv$/, '-thumbgrid.avif'))).toBe(false);
 
     // One atomic batch: catalog row + meta row + grant consumption.
     expect(d1.batches).toHaveLength(1);
@@ -533,26 +527,24 @@ describe('AV1 rendition', () => {
     expect(d1.executed.find((s) => SQL.pendingConsume.test(s.sql))?.params).toEqual([key]);
   });
 
-  it('keeps the source capture beside the rendition it was encoded into', async () => {
+  it('leaves a source capture where the browser PUT it', async () => {
     const source = key.replace(/\.mkv$/, '-source.avi');
     const { env, bucket } = setup({
       routes: happyRoutes(),
-      objects: { ...objectsFor(key, buildMkv()), [stagingKey(source, 'lowres-stream/')]: new Uint8Array([1]) },
+      objects: { ...objectsFor(key, buildMkv()), [source]: new Uint8Array([1]) },
     });
     expect((await complete(env, { key, title: 'rendition' })).res.status).toBe(200);
+    // Uploaded straight at its final key: the handler neither moves nor
+    // deletes it.
     expect(await bucket.head(source)).not.toBeNull();
-    expect(await bucket.head(stagingKey(source, 'lowres-stream/'))).toBeNull();
   });
 
   it('catalogues a rendition that staged its in-pass thumbgrid', async () => {
     const grid = new Uint8Array([0x00, 0x00, 0x00, 0x1c, 0x66, 0x74, 0x79, 0x70]);
-    const staged = stagingKey(
-      key.replace(/\.mkv$/, '-thumbgrid.avif'),
-      'lowres-stream/'
-    );
+    const gridKey = key.replace(/\.mkv$/, '-thumbgrid.avif');
     const { env, d1 } = setup({
       routes: happyRoutes(),
-      objects: { ...objectsFor(key, buildMkv()), [staged]: grid },
+      objects: { ...objectsFor(key, buildMkv()), [gridKey]: grid },
     });
 
     const { res, json } = await complete(env, {
@@ -663,19 +655,21 @@ describe('AV1 rendition', () => {
     expect(bucket.objects.size).toBe(0);
   });
 
-  it('409s when the object changes between the check and the publish', async () => {
-    // A second PUT after the check must fail the etag precondition rather than
-    // publish bytes the checker never saw (R2 returns no body in that case).
+  it('409s when a re-PUT lands between the read and the catalog write', async () => {
+    // There is no copy to pin, so the metadata is re-read: an etag that no
+    // longer matches refuses the catalogue write instead of describing bytes
+    // nobody checked.
     const { env, bucket } = setup({ routes: happyRoutes(), objects: objectsFor(key, buildMkv()) });
-    const realGet = bucket.get.bind(bucket);
-    bucket.get = async (k: string, opts?: { onlyIf?: { etagMatches?: string } }) => {
-      if (opts?.onlyIf) return { size: 10, etag: 'etag-changed', httpEtag: 'etag-changed' };
-      return realGet(k, opts);
+    const realHead = bucket.head.bind(bucket);
+    bucket.head = async (k: string) => {
+      const object = (await realHead(k)) as { etag: string } | null;
+      if (k === key && object) return { ...object, etag: 'etag-changed' };
+      return object;
     };
     const { res, json } = await complete(env, { key, title: 'raced' });
     expect(res.status).toBe(409);
     expect(json.error).toContain('upload changed during validation');
-    expect(bucket.objects.has(stagingKey(key, 'lowres-stream/'))).toBe(false);
+    expect(bucket.objects.has(key), 'the raced object is not left serving').toBe(false);
   });
 
   it('reads only the head of a rendition', async () => {
@@ -801,7 +795,7 @@ describe('upload-complete object handling', () => {
     const grid = `${key.slice(0, -'.zmbc'.length)}-thumbgrid.avif`;
     const { env, d1 } = setup({
       routes: happyRoutes(),
-      objects: { ...objectsFor(key), [stagingKey(grid, 'lowres-stream/')]: new Uint8Array([1, 2, 3]) },
+      objects: { ...objectsFor(key), [grid]: new Uint8Array([1, 2, 3]) },
     });
     const { json } = await complete(env, {
       key,
@@ -871,150 +865,61 @@ describe('upload-complete publish metadata', () => {
     expect(meta.sql).toContain('id = COALESCE(catalog_meta.id, excluded.id)');
   });
 
-  it('publishes the .zmbc and its thumbgrid with a Cache-Control', async () => {
+  it('leaves the .zmbc and its thumbgrid at their final keys, uncopied', async () => {
     const grid = `${key.slice(0, -'.zmbc'.length)}-thumbgrid.avif`;
     const { env, bucket } = setup({
       routes: happyRoutes(),
-      objects: { ...objectsFor(key), [stagingKey(grid, 'lowres-stream/')]: new Uint8Array([1, 2, 3]) },
+      objects: { ...objectsFor(key), [grid]: new Uint8Array([1, 2, 3]) },
     });
-    const puts = new Map<string, unknown>();
-    const put = bucket.put.bind(bucket);
-    bucket.put = (k, b, o) => (puts.set(k, o), put(k, b, o));
     expect((await complete(env, { key, title: 'x' })).res.status).toBe(200);
-    for (const k of [key, grid]) {
-      expect(puts.get(k), k).toMatchObject({ httpMetadata: { cacheControl: MEDIA_CACHE_CONTROL } });
-    }
+    // Both were PUT at the key they are served from; the Worker moves nothing,
+    // so the media cache policy travels on the presigned PUT itself
+    // (`Cache-Control` is a signed header) rather than on a copy.
+    for (const k of [key, grid]) expect(await bucket.head(k), k).not.toBeNull();
     expect(MEDIA_CACHE_CONTROL).not.toContain('immutable'); // recompress rewrites keys in place
   });
 
-  it('publishes the card poster with the media Cache-Control, and drops an oversized one', async () => {
+  it('keeps a card poster at its final key, and deletes an oversized one', async () => {
     const poster = `${key.slice(0, -'.zmbc'.length)}.thumb.avif`;
-    const stagedPoster = stagingKey(poster, 'lowres-stream/');
-    for (const [size, published] of [[3, true], [256 * 1024 + 1, false]] as const) {
+    for (const [size, keep] of [[3, true], [256 * 1024 + 1, false]] as const) {
       const { env, bucket } = setup({
         routes: happyRoutes(),
-        objects: { ...objectsFor(key), [stagedPoster]: new Uint8Array(size) },
+        objects: { ...objectsFor(key), [poster]: new Uint8Array(size) },
       });
-      const puts = new Map<string, unknown>();
-      const put = bucket.put.bind(bucket);
-      bucket.put = (k, b, o) => (puts.set(k, o), put(k, b, o));
       expect((await complete(env, { key, title: 'x' })).res.status).toBe(200);
-      if (published) {
-        expect(puts.get(poster)).toMatchObject({ httpMetadata: { contentType: 'image/avif', cacheControl: MEDIA_CACHE_CONTROL } });
-      } else {
-        expect(puts.has(poster), `size ${size}`).toBe(false);
-      }
-      expect(await bucket.get(stagedPoster), 'staging is cleaned up').toBeNull();
+      expect((await bucket.head(poster)) !== null, `size ${size}`).toBe(keep);
     }
   });
 
-  it('publishes the retained source capture beside the video, and cleans up staging', async () => {
+  it('leaves a retained source capture in place, and never touches a look-alike', async () => {
     const stem = key.slice(0, -'.zmbc'.length);
     const source = `${stem}-source.avi`;
-    const stagedSource = stagingKey(source, 'lowres-stream/');
-    // A decoy that shares the listing prefix but is not a source part: the
-    // publish must not sweep up whatever happens to sit beside the video.
+    // Shares the listing prefix but is not a source part: nothing may sweep
+    // whatever happens to sit beside the video.
     const decoy = `${stem}-source-notes.avi`;
     const { env, bucket } = setup({
       routes: happyRoutes(),
-      objects: {
-        ...objectsFor(key),
-        [stagedSource]: new Uint8Array([1, 2, 3]),
-        [stagingKey(decoy, 'lowres-stream/')]: new Uint8Array([9]),
-      },
+      objects: { ...objectsFor(key), [source]: new Uint8Array([1, 2, 3]), [decoy]: new Uint8Array([9]) },
     });
-    const puts = new Map<string, unknown>();
-    const put = bucket.put.bind(bucket);
-    bucket.put = (k, b, o) => (puts.set(k, o), put(k, b, o));
-
     expect((await complete(env, { key, title: 'x' })).res.status).toBe(200);
-    expect(puts.get(source)).toMatchObject({
-      httpMetadata: { contentType: SOURCE_AVI_CONTENT_TYPE, cacheControl: MEDIA_CACHE_CONTROL },
-    });
-    expect(await bucket.get(stagedSource), 'staging is cleaned up').toBeNull();
-    expect(puts.has(decoy), 'not a source part').toBe(false);
-    expect(await bucket.get(stagingKey(decoy, 'lowres-stream/'))).not.toBeNull();
-  });
-
-  it('copies a retained source inside the bucket when server-side copy is on', async () => {
-    const stem = key.slice(0, -'.zmbc'.length);
-    const source = `${stem}-source.avi`;
-    const stagedSource = stagingKey(source, 'lowres-stream/');
-    const { env, bucket } = setup({
-      routes: happyRoutes(),
-      objects: { ...objectsFor(key), [stagedSource]: new Uint8Array([1, 2, 3]) },
-    });
-    // The deployment has the bucket's own S3 endpoint (wrangler.toml).
-    (env as unknown as Record<string, unknown>).R2_SERVER_SIDE_COPY = '1';
-
-    const copies: Array<{ method: string; source: string }> = [];
-    vi.stubGlobal('fetch', async (_url: string, init: RequestInit = {}) => {
-      const method = init.method || 'GET';
-      copies.push({
-        method,
-        source: new Headers(init.headers as HeadersInit).get('x-amz-copy-source') || '',
-      });
-      if (method === 'HEAD') {
-        return new Response(null, {
-          status: 200,
-          headers: { etag: '"source-etag"', 'content-length': '3' },
-        });
-      }
-      return new Response(
-        '<CopyObjectResult><ETag>&quot;source-etag&quot;</ETag></CopyObjectResult>',
-        { status: 200 }
-      );
-    });
-
-    try {
-      expect((await complete(env, { key, title: 'x' })).res.status).toBe(200);
-    } finally {
-      vi.unstubAllGlobals();
-    }
-
-    // The bucket copied the capture itself, so a 2 GiB source never passes
-    // through the Worker and its staging copy is still dropped.
-    expect(copies.filter((c) => c.source.endsWith(stagedSource)).map((c) => c.method)).toEqual([
-      'PUT',
-    ]);
-    expect(bucket.reads, 'the source was never read through the binding').not.toContain(stagedSource);
-    expect(bucket.objects.has(source), 'nothing streamed into the final key').toBe(false);
-    expect(await bucket.get(stagedSource), 'staging is cleaned up').toBeNull();
+    // Both were PUT by the browser and are served exactly as they landed.
+    expect(await bucket.get(source)).not.toBeNull();
+    expect(await bucket.get(decoy)).not.toBeNull();
   });
 
   it('publishes every part of a joined uploads source', async () => {
     const stem = key.slice(0, -'.zmbc'.length);
     const parts = [1, 2, 3].map((n) => `${stem}-source-${n}.avi`);
     const objects = { ...objectsFor(key) };
-    for (const part of parts) objects[stagingKey(part, 'lowres-stream/')] = new Uint8Array([1]);
+    for (const part of parts) objects[part] = new Uint8Array([1]);
     const { env, bucket } = setup({ routes: happyRoutes(), objects });
 
     expect((await complete(env, { key, title: 'x' })).res.status).toBe(200);
-    for (const part of parts) {
-      expect(await bucket.head(part), part).not.toBeNull();
-      expect(await bucket.head(stagingKey(part, 'lowres-stream/')), part).toBeNull();
-    }
+    for (const part of parts) expect(await bucket.head(part), part).not.toBeNull();
   });
 
-  it('answers before the retained source copy finishes, then publishes it in the background', async () => {
-    const stem = key.slice(0, -'.zmbc'.length);
-    const source = `${stem}-source.avi`;
-    const stagedSource = stagingKey(source, 'lowres-stream/');
-    const { env, bucket } = setup({
-      routes: happyRoutes(),
-      objects: { ...objectsFor(key), [stagedSource]: new Uint8Array([1, 2, 3]) },
-    });
-    // A copy that never finishes until the test says so: if the handler
-    // awaited it, this request could not return at all — which is exactly
-    // what an uploader saw when the client gave up on the response.
-    let release!: () => void;
-    const gate = new Promise<void>((r) => (release = r));
-    const put = bucket.put.bind(bucket);
-    bucket.put = (async (k: string, b: Uint8Array, o: unknown) => {
-      if (k === source) await gate;
-      return put(k, b, o as never);
-    }) as typeof bucket.put;
-
+  it('returns without copying anything, so nothing of an upload is deferred', async () => {
+    const { env, bucket } = setup({ routes: happyRoutes(), objects: objectsFor(key) });
     const pending: Promise<unknown>[] = [];
     const ctx = { waitUntil: (p: Promise<unknown>) => pending.push(p) };
     const res = await uploadComplete(
@@ -1023,13 +928,10 @@ describe('upload-complete publish metadata', () => {
       ctx
     );
     expect(res.status).toBe(200);
-    expect(await bucket.get(source), 'not copied before the response').toBeNull();
-    expect(pending.length, 'the copy was handed to the runtime').toBe(1);
-
-    release();
-    await pending[0];
-    expect(await bucket.head(source), 'published in the background').not.toBeNull();
-    expect(await bucket.get(stagedSource), 'staging is cleaned up').toBeNull();
+    // The upload was PUT at its final key, so there is no copy — of the video
+    // or of a sidecar — to hand to the runtime.
+    expect(pending.length, 'no copy is deferred').toBe(0);
+    expect(await bucket.head(key), 'the object is still where the browser PUT it').not.toBeNull();
   });
 
   it('records the upload in the modification trail', async () => {
@@ -1050,28 +952,16 @@ describe('upload-complete publish metadata', () => {
     expect(JSON.parse(String(row!.params[6]))).toMatchObject({ media_type: 'zmbc' });
   });
 
-  it('publishes the staged encoding report beside the video, and drops an oversized one', async () => {
+  it('keeps the encoding report at its final key, and deletes an oversized one', async () => {
     const report = `${key.slice(0, -'.zmbc'.length)}.report.json`;
-    const stagedReport = stagingKey(report, 'lowres-stream/');
-    for (const [size, published] of [[2048, true], [4 * 1024 * 1024 + 1, false]] as const) {
-      const body = JSON.stringify({ schema: 'zmbc-encoding-report/1' });
-      const object = size === 2048 ? new TextEncoder().encode(body) : new Uint8Array(size);
+    for (const [size, keep] of [[2048, true], [4 * 1024 * 1024 + 1, false]] as const) {
+      const object = new Uint8Array(size);
       const { env, bucket } = setup({
         routes: happyRoutes(),
-        objects: { ...objectsFor(key), [stagedReport]: object },
+        objects: { ...objectsFor(key), [report]: object },
       });
-      const puts = new Map<string, unknown>();
-      const put = bucket.put.bind(bucket);
-      bucket.put = (k, b, o) => (puts.set(k, o), put(k, b, o));
       expect((await complete(env, { key, title: 'x' })).res.status).toBe(200);
-      if (published) {
-        expect(puts.get(report)).toMatchObject({
-          httpMetadata: { contentType: 'application/json', cacheControl: MEDIA_CACHE_CONTROL },
-        });
-      } else {
-        expect(puts.has(report), `size ${size}`).toBe(false);
-      }
-      expect(await bucket.get(stagedReport), 'staging is cleaned up').toBeNull();
+      expect((await bucket.head(report)) !== null, `size ${size}`).toBe(keep);
     }
   });
 });

@@ -10,10 +10,11 @@
 //   MAX_UPLOAD_BYTES) and `content-type` are SIGNED headers, so R2 refuses a
 //   PUT of any other size or type — previously only `host` was signed and a
 //   1-byte grant could store 5 GiB of text/html on the public media domain.
-// - The URL targets a staging key (utils.stagingKey); upload-complete
-//   copies the validated version to the final key. The bucket is whatever
-//   `R2_ENDPOINT`/`R2_BUCKET_NAME` name: Cloudflare R2 in production, the
-//   dev stack's RustFS locally (see s3.ts).
+// - The URL targets the FINAL key: the browser PUTs the object straight into
+//   the bucket, so no byte of an upload passes through the Worker and
+//   upload-complete has nothing to copy — it validates what is already there.
+//   The bucket is whatever `R2_ENDPOINT`/`R2_BUCKET_NAME` name: Cloudflare R2
+//   in production, the dev stack's RustFS locally (see s3.ts).
 // - Every grant is recorded in `pending_uploads`; upload-complete
 //   requires an unexpired matching row, so an upload can only ever be
 //   finalised for the key this endpoint actually granted.
@@ -28,7 +29,7 @@
 // an unexpired grant for it, and the sidecar key is derived from that video
 // key — never from anything else the client sent.
 
-import { Env, jsonResponse, sanitizeStem, randomHex, stagingKey, MAX_THUMBGRID_BYTES, MAX_POSTER_BYTES, MAX_REPORT_BYTES, MAX_SOURCE_AVI_BYTES, MAX_SOURCE_PARTS, MAX_UPLOAD_BYTES, MIN_FILE_SIZE, SOURCE_AVI_CONTENT_TYPE, VIDEO_KINDS, posterKey, reportKey, sourceAviKey, videoExtension, checkUploadRateLimit, PRESIGN_TTL_SECS, COMPLETE_WINDOW_SECS } from './utils';
+import { Env, jsonResponse, sanitizeStem, randomHex, MEDIA_CACHE_CONTROL, MAX_THUMBGRID_BYTES, MAX_POSTER_BYTES, MAX_REPORT_BYTES, MAX_SOURCE_AVI_BYTES, MAX_SOURCE_PARTS, MAX_UPLOAD_BYTES, MIN_FILE_SIZE, SOURCE_AVI_CONTENT_TYPE, VIDEO_KINDS, posterKey, reportKey, sourceAviKey, videoExtension, checkUploadRateLimit, PRESIGN_TTL_SECS, COMPLETE_WINDOW_SECS } from './utils';
 import { authenticate, verifyCSRF } from './auth';
 import { amzDates, authorizationHeader, hexEncode, hmacSHA256, sha256Hex, signingKey } from './sigv4';
 
@@ -68,11 +69,13 @@ const ALLOWED_EXACT_CONTENT_TYPES = [
 
 /**
  * Build a SigV4 presigned PUT URL (query-string auth, UNSIGNED-PAYLOAD).
- * Signed headers: `content-length;content-type;host` — the client must
- * send exactly that Content-Type, and its body must be exactly that size
- * (browsers derive Content-Length from the body itself).
+ * Signed headers: `cache-control;content-length;content-type;host` — the
+ * client must send exactly that Cache-Control and Content-Type, and its body
+ * must be exactly that size (browsers derive Content-Length from the body
+ * itself). `Cache-Control` is signed because the browser writes the object at
+ * its final key: nobody downstream can set that metadata for it.
  */
-const SIGNED_HEADERS = 'content-length;content-type;host';
+const SIGNED_HEADERS = 'cache-control;content-length;content-type;host';
 
 export async function presignPut(
   scheme: string,
@@ -84,7 +87,8 @@ export async function presignPut(
   key: string,
   expiresSecs: number,
   contentLength: number,
-  contentType: string
+  contentType: string,
+  cacheControl: string
 ): Promise<string> {
   const { datetime, date } = amzDates(new Date());
   const scope = `${date}/${region}/s3/aws4_request`;
@@ -107,6 +111,7 @@ export async function presignPut(
     'PUT',
     canonicalUri,
     query,
+    `cache-control:${cacheControl}`,
     `content-length:${contentLength}`,
     `content-type:${contentType}`,
     `host:${endpointHost}`,
@@ -333,9 +338,8 @@ async function grant(
   stem?: string,
   extension: keyof typeof VIDEO_KINDS = '.zmbc'
 ): Promise<PresignResponse> {
-  // The grant (and the client's handle) is the FINAL key; the URL writes
-  // its staging twin.
-  const staged = stagingKey(key, env.R2_PREFIX || 'lowres-stream/');
+  // The grant, the client's handle and the URL are all the SAME key: the PUT
+  // lands where the object will be served from, so nothing is copied later.
   const secretKey = env.R2_SECRET_ACCESS_KEY || '';
   const accessKey = env.R2_ACCESS_KEY_ID || '';
   if (!secretKey || !accessKey) {
@@ -348,7 +352,7 @@ async function grant(
   const scheme = endpoint.startsWith('http://') ? 'http' : 'https';
   const url = await presignPut(
     scheme, secretKey, accessKey, region, endpointHost, bucket,
-    staged, PRESIGN_TTL_SECS, contentLength, contentType
+    key, PRESIGN_TTL_SECS, contentLength, contentType, MEDIA_CACHE_CONTROL
   );
 
   // Record the grant upload-complete will require.
@@ -369,6 +373,9 @@ async function grant(
     key,
     headers: {
       'Content-Type': contentType,
+      // Signed, and the browser sends it as-is: it is the only chance this
+      // object gets a cache policy now that nothing is copied server-side.
+      'Cache-Control': MEDIA_CACHE_CONTROL,
     },
     expires: PRESIGN_TTL_SECS,
     // The grid key beside the video (`.` + extension stripped). A thumbgrid/
