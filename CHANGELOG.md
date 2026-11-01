@@ -13,6 +13,16 @@ written by an older release may need to be re-encoded.
 
 ### Fixed
 
+- **The studio can prefill a private video.** The keyed catalog lookup
+  (`GET /api/catalog?key=…`) answered from `catalog_public`, which drops every
+  row above the private visibility ceiling — including, to its own uploader, the
+  video they were editing, so the form fell back to the `.meta.json` sidecar or
+  a bare title. A `?key=` request that now carries a session reads a second view,
+  `catalog_owner`, and the query itself adds `uploader = <caller>` or an admin,
+  so the wider view exposes nothing to anyone else. That answer is marked
+  `private, no-store` and never enters the shared edge cache; anonymous requests
+  and every listing are unchanged, as is `?id=`.
+
 - **The admin page per video loads, and nested routes are safe again.** The
   build used a relative `base`, so an `index.html` served from a two-segment
   path resolved its assets beneath that path (`/admin/assets/…`), the static

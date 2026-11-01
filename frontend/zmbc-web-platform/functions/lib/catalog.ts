@@ -8,7 +8,9 @@
 // - `offset` (default 0)
 // - `id` — exact stable video id (`#/watch?id=`); public only, like listings
 // - `q` — search query (title, description, tags, groups, platforms, object_key)
-// - `key` — exact object_key match (use this, not `q`, to look up one video)
+// - `key` — exact object_key match (use this, not `q`, to look up one video);
+//   the one shape that also answers with a private video, and only to its
+//   uploader or an admin (a request with a session reads `catalog_owner`)
 // - `tag` — exact tag match
 // - `platform` — exact platform match
 // - `status` — comma-separated statuses (default: done,validated,thumbnailed,processing)
@@ -16,7 +18,7 @@
 // - (visibility is not a parameter: public only; unlisted only with `key`)
 
 import { Env, jsonResponse, getClientIP, checkCatalogRateLimit } from './utils';
-import { isAdminSession } from './auth';
+import { authenticate, isAdminSession } from './auth';
 
 const DEFAULT_LIMIT = 50;
 const MAX_LIMIT = 200;
@@ -143,11 +145,20 @@ export async function getCatalog(req: Request, env: Env): Promise<Response> {
   const url = new URL(req.url);
   const cache = typeof caches !== 'undefined' ? (caches as unknown as { default: Cache }).default : undefined;
   const cacheKey = new Request(cacheKeyUrl(url), { method: 'GET' });
+  // `?key=` is the one caller-dependent answer this route gives: the uploader
+  // and an admin may read a video `catalog_public` leaves out (a private one),
+  // which is what the studio's prefill needs. The session is read only for that
+  // shape, so listings and `?id=` stay anonymous and pay nothing.
+  const session = url.searchParams.get('key') ? await authenticate(env, req) : null;
+  // A session bypasses the shared edge cache in BOTH directions: a cached body
+  // must be the same for every caller, and a body carrying a private row must
+  // never be written under a URL anyone can ask for.
+  //
   // `?fresh=` (sent by a page that just changed the catalog, e.g. an upload)
   // skips the read but not the write, so the recomputed listing replaces the
   // stale edge entry. It is not in CACHE_PARAMS, so it cannot fork the cache,
   // and a miss still passes the rate limit below.
-  const hit = url.searchParams.has('fresh') ? undefined : await cache?.match(cacheKey);
+  const hit = session || url.searchParams.has('fresh') ? undefined : await cache?.match(cacheKey);
   // Mutable copy: CORS is added later.
   if (hit) return conditional(req, hit.headers.get('ETag'), new Response(hit.body, hit));
 
@@ -156,8 +167,10 @@ export async function getCatalog(req: Request, env: Env): Promise<Response> {
   // not be throttled while working. Checked first so an admin spends no
   // counter, and only after the cache lookup above, so the extra session
   // read happens on a miss — where this limiter already runs — and never on
-  // the anonymous traffic that has no token to look up.
-  if (!await isAdminSession(env, req) && !await checkCatalogRateLimit(clientIP, env)) {
+  // the anonymous traffic that has no token to look up. A `?key=` request has
+  // already resolved its session above; only ask again when it did not.
+  const admin = session ? session.isAdmin : await isAdminSession(env, req);
+  if (!admin && !await checkCatalogRateLimit(clientIP, env)) {
     return jsonResponse(429, { error: 'rate limit exceeded', retry_after: 60 });
   }
 
@@ -240,8 +253,21 @@ export async function getCatalog(req: Request, env: Env): Promise<Response> {
   // Listings show public videos only. "Unlisted" means reachable by
   // its exact key, never listed — so it is returned only for `?key=`. The
   // client-supplied `visibility` param is no longer honoured.
-  whereParts.push(params.key ? "(visibility IS NULL OR visibility IN ('public', 'unlisted'))"
-                             : "(visibility IS NULL OR visibility = 'public')");
+  //
+  // A keyed request that carries a session reads `catalog_owner`, which keeps
+  // the private rows `catalog_public` drops — so this clause is the gate that
+  // view relies on: the three public shapes stay visible to everyone, and a
+  // row is additionally visible only to its own uploader or an admin.
+  const ownerLookup = Boolean(params.key && session);
+  if (ownerLookup) {
+    whereParts.push(
+      "(visibility IS NULL OR visibility IN ('public', 'unlisted') OR uploader = ? OR ? = 1)"
+    );
+    bindValues.push(session!.sub, session!.isAdmin ? 1 : 0);
+  } else {
+    whereParts.push(params.key ? "(visibility IS NULL OR visibility IN ('public', 'unlisted'))"
+                               : "(visibility IS NULL OR visibility = 'public')");
+  }
 
   const whereClause = whereParts.length > 0 ? ` WHERE ${whereParts.join(' AND ')}` : '';
 
@@ -249,11 +275,12 @@ export async function getCatalog(req: Request, env: Env): Promise<Response> {
   // idx_catalog_meta_version (migration 0003). `all` skips the COUNT and the
   // OFFSET: a browse load is one query instead of three per 200 rows.
   const all = params.all === '1';
+  const view = ownerLookup ? 'catalog_owner' : 'catalog_public';
   const pageStmt = db
-    .prepare(`SELECT * FROM catalog_public${whereClause} ORDER BY last_modified DESC LIMIT ? OFFSET ?`)
+    .prepare(`SELECT * FROM ${view}${whereClause} ORDER BY last_modified DESC LIMIT ? OFFSET ?`)
     .bind(...bindValues, all ? ALL_CAP : limit, all ? 0 : offset);
   const versionStmt = db.prepare('SELECT MAX(catalog_version) as catalog_version FROM catalog_meta');
-  const countStmt = db.prepare(`SELECT COUNT(*) as total FROM catalog_public${whereClause}`);
+  const countStmt = db.prepare(`SELECT COUNT(*) as total FROM ${view}${whereClause}`);
   const results = await db.batch(
     all ? [pageStmt, versionStmt] : [pageStmt, versionStmt, bindValues.length > 0 ? countStmt.bind(...bindValues) : countStmt]
   );
@@ -311,6 +338,13 @@ export async function getCatalog(req: Request, env: Env): Promise<Response> {
 
   const body = JSON.stringify(response);
   const etag = await bodyEtag(body);
+  if (ownerLookup) {
+    // Caller-dependent: never stored, never revalidated, never shared.
+    return new Response(body, {
+      status: 200,
+      headers: { 'Content-Type': 'application/json', 'Cache-Control': 'private, no-store', ETag: etag },
+    });
+  }
   const res = new Response(body, {
     status: 200,
     headers: { 'Content-Type': 'application/json', 'Cache-Control': CACHE_CONTROL, ETag: etag },

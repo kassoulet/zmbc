@@ -8,6 +8,7 @@ import { createRequire } from 'node:module';
 // via require: vite 5 does not know `node:sqlite` and strips the prefix.
 const { DatabaseSync } = createRequire(import.meta.url)('node:sqlite');
 import { getCatalog } from '../catalog';
+import { SESSION_COOKIE, generateJWT } from '../auth';
 import { FakeD1, makeEnv } from './helpers';
 
 const schema = readFileSync(new URL('../../../docs/schema.sql', import.meta.url), 'utf8');
@@ -25,12 +26,14 @@ function world(rows: [key: string, id: string, visibility: string, lastModified:
   const stmt = (q: string, params: unknown[] = []): any => ({
     bind: (...p: unknown[]) => stmt(q, p),
     run: async () => (sql.push(q), { success: true, results: db.prepare(q).all(...params) }),
+    // `authenticate()` reads users through `.first()` on a keyed request.
+    first: async () => (sql.push(q), db.prepare(q).get(...params) ?? null),
   });
   const d1 = { prepare: (q: string) => stmt(q), batch: async (ss: any[]) => Promise.all(ss.map((x) => x.run())) };
   const env = makeEnv({ d1: d1 as unknown as FakeD1 });
   const get = (query: string, headers: Record<string, string> = {}) =>
     getCatalog(new Request(`https://api.lowres.stream/api/catalog${query}`, { headers }), env);
-  return { db, sql, get };
+  return { db, sql, env, get };
 }
 
 const ROWS: [string, string, string, string][] = [
@@ -149,5 +152,88 @@ describe('catalog reads', () => {
     expect(w.sql).toHaveLength(4);
     expect(((await after.json()) as any).entries.map((e: any) => e.object_key)).toContain('new.zmbc');
     expect([...store.keys()]).toEqual(['https://api.lowres.stream/api/catalog?all=1']);
+  });
+});
+
+// ── `?key=` with a session ──────────────────────────────────────────────────
+//
+// `catalog_public` drops every row above the private ceiling — including, to
+// its own uploader, the video the studio is trying to prefill. A keyed request
+// that carries a session reads `catalog_owner` instead, and the WHERE clause it
+// adds is what stops that view from being a public hole.
+
+const OWNER = 'ua4380fcb';
+const STRANGER = 'ub5c6d7e8';
+const ADMIN = 'uadmin01f';
+const PRIVATE_KEY = 'lowres-stream/u/ua4380fcb/d2229f-private.zmbc';
+
+/** ROWS plus a private video owned by OWNER (`hidden = 2`, `private`) and the
+ *  three accounts a lookup can authenticate as. */
+function privateWorld() {
+  const w = world([...ROWS, [PRIVATE_KEY, 'p-0009', 'private', '2026-04-01']]);
+  w.db.prepare('UPDATE catalog SET hidden = 2 WHERE object_key = ?').run(PRIVATE_KEY);
+  w.db.prepare('UPDATE catalog_meta SET uploader = ? WHERE object_key = ?').run(OWNER, PRIVATE_KEY);
+  const user = w.db.prepare(
+    'INSERT INTO users (user_id, email, name, password_hash, admin, created_at, updated_at) VALUES (?, ?, ?, ?, ?, 0, 0)',
+  );
+  user.run(OWNER, 'owner@x.test', 'Owner', 'x', 0);
+  user.run(STRANGER, 'stranger@x.test', 'Stranger', 'x', 0);
+  user.run(ADMIN, 'admin@x.test', 'Admin', 'x', 1);
+  return w;
+}
+
+type PrivateWorld = ReturnType<typeof privateWorld>;
+
+async function keyed(
+  w: PrivateWorld,
+  userId: string,
+  isAdmin = false,
+  query = `?key=${encodeURIComponent(PRIVATE_KEY)}&limit=1`,
+) {
+  const token = await generateJWT(w.env, userId, `${userId}@x.test`, userId, isAdmin);
+  const res = await w.get(query, { Cookie: `${SESSION_COOKIE}=${token}` });
+  return { res, body: (await res.json()) as any };
+}
+
+describe('?key= with a session', () => {
+  it('returns a private video to its uploader, uncached', async () => {
+    const store = new Map<string, Response>();
+    vi.stubGlobal('caches', {
+      default: {
+        match: async (r: Request) => store.get(r.url)?.clone(),
+        put: async (r: Request, res: Response) => void store.set(r.url, res),
+      },
+    });
+    const w = privateWorld();
+    const { res, body } = await keyed(w, OWNER);
+
+    expect(res.status).toBe(200);
+    expect(body.entries.map((e: any) => e.object_key)).toEqual([PRIVATE_KEY]);
+    expect(body.entries[0]).toMatchObject({ visibility: 'private', uploader: OWNER });
+    expect(w.sql.join('\n')).toContain('FROM catalog_owner');
+    // Caller-dependent: marked private and never written to the shared edge.
+    expect(res.headers.get('Cache-Control')).toBe('private, no-store');
+    expect([...store.keys()]).toEqual([]);
+  });
+
+  it('returns it to an admin', async () => {
+    const { body } = await keyed(privateWorld(), ADMIN, true);
+    expect(body.entries.map((e: any) => e.object_key)).toEqual([PRIVATE_KEY]);
+  });
+
+  it('keeps it from another signed-in user, who still reads public keys', async () => {
+    const w = privateWorld();
+    expect((await keyed(w, STRANGER)).body.entries).toEqual([]);
+    // The wider view is not a wider listing: public rows answer as before.
+    const pub = await keyed(w, STRANGER, false, '?key=a.zmbc&limit=1');
+    expect(pub.body.entries.map((e: any) => e.object_key)).toEqual(['a.zmbc']);
+  });
+
+  it('keeps it from an anonymous request, which never reads catalog_owner', async () => {
+    const w = privateWorld();
+    const res = await w.get(`?key=${encodeURIComponent(PRIVATE_KEY)}&limit=1`);
+    expect(((await res.json()) as any).entries).toEqual([]);
+    expect(w.sql.join('\n')).toContain('FROM catalog_public');
+    expect(w.sql.join('\n')).not.toContain('catalog_owner');
   });
 });
