@@ -125,8 +125,8 @@ written by an older release may need to be re-encoded.
   results, the codecs and compression
   settings used, and one entry per GOP (offset, size, frames, duration,
   bitrate, share of the file) with a summary. The studio's Video Info card
-  links to it for a `.zmbc` it can see. The Worker publishes it with the
-  video (`POST /api/presign-upload` with `kind: "report"`, capped at 4 MiB) and
+  links to it for a `.zmbc` it can see. The Worker signs it beside the video
+  (`POST /api/presign-upload` with `kind: "report"`, capped at 4 MiB) and
   never reads it back for catalog fields.
 
 ### Changed
@@ -147,17 +147,18 @@ written by an older release may need to be re-encoded.
   catalogued) instead of copying a staged object into place, and a refused
   upload is deleted at its final keys. The `incoming/` staging prefix and the
   copy that published it are gone.
-- **`upload-complete` publishes an upload with a server-side copy.** A bucket
-  binding has no copy of its own, so publishing streamed the whole validated
-  video through the Worker — a 1 GiB rendition crossed the isolate before the
-  uploader got an answer, and a slow one outlived the request. With
-  `R2_SERVER_SIDE_COPY` on (set in `wrangler.toml`), the bucket's own S3
-  endpoint performs the COPY and no video byte passes through the Worker. R2's
-  COPY implements no `x-amz-copy-source-if-match`, so "publish exactly the
-  bytes that were validated" is enforced by re-reading the staging object once
-  the copy has run: a re-PUT that landed meanwhile has the copy deleted instead
-  of published. A failed or misconfigured S3 path falls back to the streaming
-  copy and logs it, so a wrong endpoint costs speed rather than uploads.
+- **A retired rendition moves inside the bucket.** Retiring an object — a
+  delete, or the rendition a replacement superseded — is the one operation
+  that still copies, and it copies the largest object a video has. A bucket
+  binding has no copy of its own, so the move streamed the whole object
+  through the Worker. With `R2_SERVER_SIDE_COPY` on (set in `wrangler.toml`),
+  the bucket's own S3 endpoint performs the COPY and no video byte passes
+  through the Worker. R2's COPY implements no `x-amz-copy-source-if-match`, so
+  "retire exactly the bytes that were there" is enforced by re-reading the
+  source once the copy has run: an object that changed meanwhile has its copy
+  deleted instead of kept. A failed or misconfigured S3 path falls back to the
+  streaming copy and logs it, so a wrong endpoint costs speed rather than a
+  delete that cannot retire.
 - **Operator-forced transcode settings no longer come with a note.** When
   `ZMBC_TRANSCODE_FORCED` hides the settings UI on `#/encode` and the upload
   portal, the rows are simply gone; the "Settings locked by the operator"
@@ -199,8 +200,8 @@ written by an older release may need to be re-encoded.
   joined from several AVIs it keeps one object per part. The Worker signs it
   only as a sidecar of a video the caller owns
   (`POST /api/presign-upload` with `kind: "source"`, capped at 2 GiB rather
-  than the 1 GiB rendition cap) and `upload-complete` publishes it as
-  `<stem>-source.avi` / `<stem>-source-<n>.avi`; a replacement or a delete
+  than the 1 GiB rendition cap) and it lands at `<stem>-source.avi` /
+  `<stem>-source-<n>.avi`; a replacement or a delete
   moves it to `trash/` with the video, and the bucket sweep counts it as
   registered rather than an orphan. Nothing serves it to a reader.
 - **The upload transcode reports audio and video progress separately.** One bar
@@ -253,10 +254,10 @@ written by an older release may need to be re-encoded.
   relay path and `ZMBC_DISABLE_WORKER_UPLOAD` are removed.
 - **Local development keeps videos in the bucket too.** The API Worker speaks
   S3 to the dev stack's own object store (`worker-ts/src/s3.ts`): presign signs
-  the browser's PUT against RustFS, `upload-complete` validates the staged
-  object and publishes it in the bucket, and the dev server serves media from
-  there. A Worker-local storage simulation (and the `PUT /api/dev-upload` route
-  that fed it) is gone, so what the page uploads is what catalog-sync and the
+  the browser's PUT against RustFS, `upload-complete` validates the object
+  where the browser put it, and the dev server serves media from there. A
+  Worker-local storage simulation (and the `PUT /api/dev-upload` route that
+  fed it) is gone, so what the page uploads is what catalog-sync and the
   bucket show. `POST /api/presign-upload` answers `503` when no bucket is
   configured instead of failing mid-upload.
 
@@ -264,12 +265,12 @@ written by an older release may need to be re-encoded.
 
 - **A large upload no longer looks like an API that never answered.** The
   upload page gave `POST /api/upload-complete` the 15 s presign budget, while
-  the Worker was still copying the staged video out of `incoming/` — and a
-  retained source capture, which can be 2 GiB, doubled that. The browser
+  the Worker could still be copying a 1 GiB rendition out of staging — and a
+  retained source capture, which can be 2 GiB, on top of that. The browser
   aborted a request that was working. `upload-complete` now has its own
-  five-minute deadline, and the work that is best-effort by design —
-  publishing the kept source capture, moving a replaced rendition to `trash/`
-  — runs after the response in `waitUntil` instead of in front of it.
+  five-minute deadline, and the work that is best-effort by design — retiring
+  the rendition a replacement superseded to `trash/` — runs after the response
+  in `waitUntil` instead of in front of it.
 
 - **A browser-encoded `.zmbc` records the compression level that produced
   it.** The encoding report's `compression_level` was `null` whenever the
@@ -487,18 +488,17 @@ written by an older release may need to be re-encoded.
   a bounded EBML walk, and the relay does the same before storing it). This
   is the rendition for a capture too large to store losslessly: the browser
   captures the encode pass's keyframes for `<stem>-thumbgrid.avif` and
-  `<stem>.thumb.avif`, and the Worker catalogues the rendition (row +
-  manifest entry) when those sidecars are staged. A `.mkv` with no thumbgrid
-  is still validated and stored: the Worker leaves it unlisted, while the
-  relay renders one, so a local/self-hosted catalog lists it — nothing
-  appears in the library without a card to show.
+  `<stem>.thumb.avif` and PUTs them beside the rendition, and the Worker
+  catalogues it once they have arrived. A `.mkv` that arrives without a grid
+  is catalogued too: its card simply has no thumbnail until one is rendered
+  for it, since nothing appears in the library without a card to show.
 - `zmbc-inspect container <FILE>` — validate a Matroska upload (EBML magic
   and `DocType`, the declared Segment size, `Info` duration, and `Tracks`:
   AV1 video with real geometry plus an Opus audio track). Same accept/reject
   wording as the `.zmbc` `validate` path, and no `ffprobe`/ffmpeg needed.
 - The catalog carries a **media type**: `catalog.media_type` in the D1 schema
-  (`'zmbc'`, the default, or `'av1_mkv'`), exposed by `GET /api/catalog` and
-  written into `manifest.json` as `mediaType`. The public catalog view lists
+  (`'zmbc'`, the default, or `'av1_mkv'`), exposed by `GET /api/catalog`.
+  The public catalog view lists
   both kinds (migration `0010_catalog_public_media_type.sql`), so a
   catalogued AV1 rendition appears in the library and plays through the same
   watch page; browse/watch key off the `.mkv` URL. An absent value means
@@ -512,10 +512,6 @@ written by an older release may need to be re-encoded.
 - `worker-ts/scripts/dev-seed-catalog.mjs` mirrors a `manifest.json` into that
   local database, so a local API run (which serves the catalog from D1) shows
   the contents of the local media store.
-- `ZMBC_DISABLE_WORKER_UPLOAD` pins the upload portal to the presigned-POST
-  relay when a deployment configures both it and the Worker API — which is
-  what local dev needs, since the Worker's presign-upload needs R2 credentials
-  and `upload-complete` reads a bucket binding rather than the media store.
 
 ### Fixed
 
@@ -545,9 +541,6 @@ written by an older release may need to be re-encoded.
   `401 missing bearer token`.
 - The Studio thumbgrid picker now loads the grid from the media host instead of the site origin.
 - A failed catalog load no longer draws the "Catalog offline" page over a view you already navigated to.
-- A site with no `ZMBC_API_BASE_URL` (local dev, read-only deployments) reads
-  the static `{OBJECT_KEY_PREFIX}manifest.json` again instead of showing
-  "Catalog offline" — the documented behaviour of that mode.
 - `ZMBC_API_BASE_URL` reaches the dev server's runtime config, so `vite dev`
   can be pointed at a local API the same way a build is.
 - An AV1 `.mkv` uploaded through the presigned relay keeps the thumbgrid and

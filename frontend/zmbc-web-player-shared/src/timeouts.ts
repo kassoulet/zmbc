@@ -30,12 +30,12 @@ export const TIMEOUT_S3_PRESIGNED = 15_000;
 
 /** Timeout for `POST /api/upload-complete` (5 min).
  *
- *  Not a presign: the Worker has already received the whole file and now
- *  validates it and copies it out of staging through itself before it can
- *  write the catalog row, so this call is seconds-to-minutes on a large
- *  upload. Sharing the 15 s presign budget made a big upload look like an API
- *  that never answered — the browser aborted while the Worker was still
- *  copying. */
+ *  Not a presign: the browser has already PUT the objects at their final keys
+ *  and the Worker now validates them there — reading a large rendition's
+ *  head, its sidecars and its retained source — before it can write the
+ *  catalog row, so this call is seconds while the presign's is instant.
+ *  Sharing the 15 s presign budget made a big upload look like an API that
+ *  never answered — the browser aborted while the Worker was still working. */
 export const TIMEOUT_UPLOAD_COMPLETE = 300_000;
 
 /** Timeout for Pouët API queries (search + prod fetch — 15s). The Pouët
