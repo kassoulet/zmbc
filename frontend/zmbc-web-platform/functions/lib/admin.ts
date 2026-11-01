@@ -253,7 +253,7 @@ export async function deleteVideo(req: Request, env: Env, params: Record<string,
   try {
     for (const k of objects) {
       const dest = trashKey(k, prefix);
-      if (await moveToTrash(bucket, k, dest)) trashed.push(dest);
+      if (await moveToTrash(env, bucket, k, dest)) trashed.push(dest);
     }
   } catch (e) {
     console.error('trash move failed', key, e);

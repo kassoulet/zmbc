@@ -47,17 +47,23 @@ export function trashKey(key: string, prefix: string): string {
   return `${prefix}trash/${rel.replace(/^\/+/, '')}`;
 }
 
-/** Move one object to its trash key. R2 bindings have no server-side move, so
- *  stream the body across; a large video is never buffered whole. Returns
- *  false when the object is already gone (nothing to retire). */
+/** Move one object to its trash key. Returns false when the object is already
+ *  gone (nothing to retire).
+ *
+ *  The copy goes through {@link publishCopy}: what gets retired is usually a
+ *  whole rendition, as large as the one that replaced it, so it is copied
+ *  inside the bucket wherever the deployment has its S3 endpoint instead of
+ *  being streamed through the Worker (where a binding is all there is, the
+ *  body is streamed and never buffered whole). */
 export async function moveToTrash(
+  env: Env,
   bucket: ObjectStore,
   key: string,
   dest: string
 ): Promise<boolean> {
   const object = await bucket.head(key);
   if (!object) return false;
-  await copyObject(bucket, key, dest, {
+  await publishCopy(env, bucket, key, dest, {
     httpMetadata: object.httpMetadata,
     customMetadata: object.customMetadata,
   });
