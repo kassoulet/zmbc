@@ -3,10 +3,10 @@
 // `.zmbc` uploads are validated (header + ZIDX + CRC) and catalogued. An AV1
 // `.mkv` rendition is validated with a bounded Matroska walk and catalogued
 // too (`completeAv1Upload`): whatever a user uploads and we accept, they can
-// watch and find in browse. The in-pass thumbgrid the browser captured while
-// encoding report is PUT beside it when the client writes one; without one the
-// card has no
-// thumbnail until catalog-sync renders a grid.
+// watch and find in browse. A thumbgrid and poster the browser rendered while
+// encoding are PUT beside the video, so its card has a thumbnail; an upload
+// that arrives without one is catalogued regardless, and its card shows no
+// thumbnail until a grid is rendered for it.
 //
 // Called after the browser completes the direct-to-R2 presigned PUT. This is
 // the security boundary between "bytes in a bucket" and "public catalog row".
@@ -502,21 +502,6 @@ async function stillMatches(
 }
 
 /**
- * Publish the source capture(s) the uploader chose to keep beside the video:
- * `<stem>-source.avi`, or one object per part for a joined upload.
- *
- * The staging prefix is listed instead of a part count being taken from the
- * request, so a partially-uploaded source publishes exactly what arrived and
- * nothing is guessed; the keys are checked against the source pattern, so a
- * listing can never pick up an object that is not a retained capture.
- * Staged copies are deleted once copied (the sweep would get them eventually,
- * but a kept source can be large).
- *
- * Best-effort, like the other sidecars: the rendition is catalogued either
- * way, and a missing source only means re-encoding needs the original file
- * again. Returns the published keys.
- */
-/**
  * What deferred work needs from the request's ExecutionContext: `waitUntil`
  * and nothing else. Structural on purpose — the global `ExecutionContext`
  * name collides with the copy Hono's types resolve (a different
@@ -566,17 +551,15 @@ async function defer(ctx: DeferContext | undefined, work: Promise<unknown>): Pro
 }
 
 /**
- * Finish an AV1 `.mkv` rendition upload: check it, publish it, consume its
- * grant — and catalogue it when the browser also staged its in-pass
- * thumbgrid.
+ * Finish an AV1 `.mkv` rendition upload: check it where the browser PUT it,
+ * consume its grant, and catalogue it.
  *
- * The grid's presence is the whole signal. A rendition produced by the upload
- * page captured its grid from the keyframes the encoder was already handed, so
- * it can appear in browse; a `.mkv` dropped in without one is validated and
- * stored only (no row, so it cannot show up as a card that has no thumbnails).
- * `gop_count` is a display hint from the client, clamped — `frame_count` is
- * left 0 (WebCodecs never reports it) and the browser's encode fixes the GOP
- * size client-side.
+ * The in-pass thumbgrid the browser captured while encoding is PUT beside the
+ * rendition and becomes the card's thumbnail. A `.mkv` that arrives without
+ * one is catalogued all the same: it shows no thumbnail until a grid is
+ * rendered for it, rather than staying out of the library. `gop_count` is a
+ * display hint from the client, clamped — `frame_count` is left 0 (WebCodecs
+ * never reports it) and the browser's encode fixes the GOP size client-side.
  */
 async function completeAv1Upload(
   env: Env,
@@ -823,7 +806,7 @@ export async function uploadComplete(
 
   // Replacing a rendition keeps the video it belongs to: same id, same short
   // id, same owner, same attribution. Resolved before either path writes a
-  // row, so a bad `replace_id` never stages a second copy.
+  // row, so a bad `replace_id` fails before anything is written.
   const replacement = await resolveReplacement(env, body, userId, payload.isAdmin === true);
   if (replacement instanceof Response) return replacement;
 
@@ -832,8 +815,8 @@ export async function uploadComplete(
   // A replacement keeps the original attribution, even when an admin ran it.
   const uploader = replacement?.uploader || payload.name || payload.email || '';
 
-  // An AV1 `.mkv` rendition: checked and stored. Catalogued too when the
-  // browser staged its in-pass thumbgrid (the grid's presence is the signal).
+  // An AV1 `.mkv` rendition: checked where it was PUT, and catalogued. Its
+  // card's thumbnail is the in-pass grid when the browser sent one.
   if (isAv1) {
     return completeAv1Upload(env, body, userId, uploader, prefix, replacement, ctx);
   }
@@ -884,8 +867,8 @@ export async function uploadComplete(
   }
 
   // The same bytes already published by this user (a resubmit): refuse a
-  // second copy. R2's single-PUT etag is the content MD5, so the staged
-  // object's etag equals the one stored for the earlier publish.
+  // second copy. R2's single-PUT etag is the content MD5, so the object's
+  // etag equals the one stored for the earlier publish.
   const duplicate = await db
     .prepare(
       "SELECT object_key FROM catalog WHERE owner_id = ?1 AND etag = ?2 AND status = 'done' AND object_key != ?3"

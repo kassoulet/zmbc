@@ -5,9 +5,9 @@
 // binding is a private simulation nothing else in the dev stack can see — so
 // local development stores objects in the S3-compatible server the stack
 // already runs (RustFS, `lowres-platform/up.sh`) and speaks S3 to it here.
-// Uploads, validation reads, publishing copies, admin deletes and the sweep
-// then all hit the bucket catalog-sync mirrors, so a video uploaded from the
-// page is in the bucket like in production.
+// Uploads, validation reads, the copies a delete makes, and the sweep then
+// all hit the bucket catalog-sync mirrors, so a video uploaded from the page
+// is in the bucket like in production.
 //
 // Requests are SigV4 header-signed with `UNSIGNED-PAYLOAD`: a 1 GiB video is
 // never hashed (or buffered) to sign it. Every body written by the Worker is
@@ -77,8 +77,7 @@ export async function moveToTrash(
  * AVIs. Empty when the uploader kept none.
  *
  * A prefix listing rather than a fixed list: the number of parts is the
- * upload's, not something a delete or a replacement can know. Works on a
- * final stem and on its staging twin.
+ * upload's, not something a delete or a replacement can know.
  */
 export async function listRetainedSources(bucket: ObjectStore, stem: string): Promise<string[]> {
   const keys: string[] = [];
@@ -102,7 +101,7 @@ export async function listRetainedSources(bucket: ObjectStore, stem: string): Pr
  *  the *browser* resolves (`R2_ENDPOINT`) — which may be a `.local` alias or a
  *  LAN name that this host knows nothing about. Signing both with one host
  *  made the Worker's own reads fail with `getaddrinfo(): DNS lookup failed`
- *  and upload-complete answer 500, for uploads the browser had already staged
+ *  and upload-complete answer 500, for uploads the browser had already PUT
  *  successfully. */
 export function devS3(env: Env): S3Endpoint | null {
   if (env.ENVIRONMENT !== 'development') return null;
@@ -151,7 +150,7 @@ export function r2S3(env: Env): S3Endpoint | null {
 }
 
 /**
- * The bucket over its S3 endpoint, for the copy that publishes an upload.
+ * The bucket over its S3 endpoint, for the copies the Worker makes itself.
  *
  * Opt-in (`R2_SERVER_SIDE_COPY = "1"`, set in wrangler.toml): an S3 client
  * speaking to the bucket from inside the Worker is a second path to the same
@@ -206,26 +205,25 @@ function bareEtag(etag: string): string {
 }
 
 /**
- * Publish the staged object `from` as `to` — the copy `upload-complete` makes
- * once it has validated and catalogued an upload.
+ * Copy the object at `from` to `to` — what retiring a video's objects does: a
+ * delete, or the rendition a replacement superseded, moves to `trash/`.
  *
  * Through a `ZMBC_BUCKET` binding, the only copy there is streams the object
  * through the Worker, so a 1 GiB rendition passes a gigabyte through the
- * isolate (and, before the client's deadline grew, past it). With
- * `R2_SERVER_SIDE_COPY` on, the bucket's own S3 endpoint does the COPY and not
- * one video byte crosses the Worker.
+ * isolate. With `R2_SERVER_SIDE_COPY` on, the bucket's own S3 endpoint does the
+ * COPY and not one video byte crosses the Worker.
  *
  * `etagMatch` still has to hold, and R2's COPY implements no
  * `x-amz-copy-source-if-match` (its compatibility matrix marks the conditional
  * copy headers unsupported, unlike PutObject's), so it is enforced by reading
- * the staging object again once the copy has run: a re-PUT that landed
- * meanwhile changed that object's etag, and the copy is deleted instead of
- * published. The same guarantee as the binding's `onlyIf` — checked after the
- * copy instead of atomically with it.
+ * the source again once the copy has run: an object that changed meanwhile
+ * reports a different etag, and the copy is deleted instead of kept. The same
+ * guarantee as the binding's `onlyIf` — checked after the copy instead of
+ * atomically with it.
  *
  * Returns null when the source is gone or no longer matches; a failure of the
  * S3 path itself falls back to the binding, so a wrong endpoint or key costs
- * speed rather than every upload, and is logged.
+ * speed rather than the delete, and is logged.
  */
 export async function publishCopy(
   env: Env,
