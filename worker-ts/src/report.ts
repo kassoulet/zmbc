@@ -6,11 +6,7 @@
 //   `.thumb.avif`, the catalog_meta `thumbnail`), the manifest, or an
 //   upload still in flight (unexpired pending grant). Anything else is an
 //   orphan (e.g. a PUT whose upload-complete failed). Catalogued videos whose
-//   object is gone are reported as `missing`. Report only — never deletes,
-//   except the staging sweep below.
-// - Staging sweep: `incoming/` objects older than any grant's
-//   completion window are deleted — a PUT whose upload-complete never came
-//   (or was refused before it could clean up) would otherwise stay forever.
+//   object is gone are reported as `missing`. Report only — never deletes.
 // - Digest: users, videos and removals since the previous cron run (an
 //   admin "Run now" never moves that watermark).
 // - D1 pruning: rate-limit windows and long-dead upload grants.
@@ -21,7 +17,7 @@
 // digest change, or — weekly, on Mondays — a non-empty sweep. No binding,
 // no mail; the stored report still updates.
 
-import { Env, jsonResponse, sourceSuffix, PRESIGN_TTL_SECS, COMPLETE_WINDOW_SECS } from './utils';
+import { Env, jsonResponse, sourceSuffix } from './utils';
 import { requireAdmin } from './admin_auth';
 import { verifyCSRF } from './auth';
 import { objectStore } from './s3';
@@ -119,24 +115,6 @@ async function listBucket(env: Env, prefix?: string): Promise<R2Object[]> {
     cursor = page.truncated ? page.cursor : undefined;
   } while (cursor);
   return out;
-}
-
-/** A staged object this old is past every grant that could complete it:
- *  the PUT starts within PRESIGN_TTL_SECS of the grant and upload-complete
- *  must follow within COMPLETE_WINDOW_SECS; an hour of margin on top. */
-export const STAGING_MAX_AGE_SECS = PRESIGN_TTL_SECS + COMPLETE_WINDOW_SECS + 3600;
-
-/** Delete stale staging objects; returns the deleted keys. */
-export async function sweepStaging(env: Env, nowSecs: number): Promise<string[]> {
-  const prefix = `${env.R2_PREFIX || 'lowres-stream/'}incoming/`;
-  const cutoffMs = (nowSecs - STAGING_MAX_AGE_SECS) * 1000;
-  const stale = (await listBucket(env, prefix))
-    .filter((o) => o.uploaded.getTime() < cutoffMs)
-    .map((o) => o.key);
-  // R2 deletes at most 1000 keys per call.
-  const bucket = objectStore(env);
-  for (let i = 0; i < stale.length; i += 1000) await bucket.delete(stale.slice(i, i + 1000));
-  return stale;
 }
 
 export async function buildReport(env: Env, nowSecs: number): Promise<Report> {
@@ -253,8 +231,8 @@ export async function runReport(env: Env, nowSecs: number, mail: boolean): Promi
 }
 
 /** Drop rate-limit windows past their end (the longest is a day) and
- *  grants long past their window — by then their staging object is swept,
- *  so presign's never-reuse-a-key check loses nothing. */
+ *  grants long past their window — presign's never-reuse-a-key check only
+ *  needs the recent ones. */
 export async function pruneD1(env: Env, nowSecs: number): Promise<void> {
   const db = env.ZMBC_D1;
   await db.batch([

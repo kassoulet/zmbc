@@ -1,14 +1,13 @@
 #!/usr/bin/env bash
 # Harden the public media host so a stray object can never act
-# as a lowres.stream web page, and give the staging sweep a storage backstop.
+# as a lowres.stream web page.
 #
-#   CF_API_TOKEN=… ZONE_ID=… ACCOUNT_ID=… worker-ts/scripts/cf-media-hardening.sh
+#   CF_API_TOKEN=… ZONE_ID=… worker-ts/scripts/cf-media-hardening.sh
 #   MEDIA_HOST=media.example …                 # default media.lowres.stream
-#   R2_BUCKET=… R2_PREFIX=…                    # default zmbc-media, lowres-stream/
+#   R2_PREFIX=…                                # default lowres-stream/
 #
 # Token scope: Zone → Transform Rules → Edit (Zone.Rulesets) on the
-# lowres.stream zone, plus Account → Workers R2 Storage → Edit. ZONE_ID and
-# ACCOUNT_ID: dashboard → lowres.stream → Overview (right column).
+# lowres.stream zone. ZONE_ID: dashboard → lowres.stream → Overview (right column).
 #
 # 1. Response Header Transform Rules (phase http_response_headers_transform)
 #    on the media host:
@@ -22,14 +21,9 @@
 #      loads (.zmbc, .avif: -thumbgrid/-poster/.thumb, .json: manifest.json,
 #      .meta.json, layout.json):
 #        Content-Disposition: attachment
-# 2. R2 lifecycle rule `lowres_incoming_expiry` on the bucket: objects under
-#    `{R2_PREFIX}incoming/` expire after 2 days. A backstop only — the daily
-#    cron (report.ts sweepStaging) deletes them after ~7 h; R2 runs lifecycle
-#    rules lazily (within about a day). Published keys (`u/…`) never match.
 #
-# Idempotent: rules are found by their `ref` / `id` and updated in place;
-# other transform rules and other lifecycle rules are left untouched (the
-# lifecycle API replaces the whole list, so the others are sent back as-is).
+# Idempotent: rules are found by their `ref` and updated in place; other
+# transform rules in the zone are left untouched.
 # Prints the plan and changes nothing until you type `apply`.
 #
 # Check afterwards:
@@ -37,14 +31,11 @@
 #   curl -sI https://$MEDIA_HOST/<prefix>x.txt         | grep -i content-disposition
 set -euo pipefail
 
-: "${CF_API_TOKEN:?set CF_API_TOKEN}" "${ZONE_ID:?set ZONE_ID}" "${ACCOUNT_ID:?set ACCOUNT_ID}"
+: "${CF_API_TOKEN:?set CF_API_TOKEN}" "${ZONE_ID:?set ZONE_ID}"
 HOST=${MEDIA_HOST:-media.lowres.stream}
-BUCKET=${R2_BUCKET:-zmbc-media}
 PREFIX=${R2_PREFIX:-lowres-stream/}
 PHASE=http_response_headers_transform
 RULESETS="https://api.cloudflare.com/client/v4/zones/$ZONE_ID/rulesets"
-LIFECYCLE="https://api.cloudflare.com/client/v4/accounts/$ACCOUNT_ID/r2/buckets/$BUCKET/lifecycle"
-LC_ID=lowres_incoming_expiry
 
 cf() { # method url [json]
   curl -sS -X "$1" "$2" -H "Authorization: Bearer $CF_API_TOKEN" \
@@ -74,11 +65,6 @@ DOWNLOAD=$(jq -n --arg host "$HOST" '{
   } },
   enabled: true
 }')
-LC_RULE=$(jq -n --arg id "$LC_ID" --arg prefix "${PREFIX}incoming/" '{
-  id: $id, enabled: true, conditions: { prefix: $prefix },
-  deleteObjectsTransition: { condition: { type: "Age", maxAge: 172800 } }
-}')
-
 same() { [ "$(jq -S . <<<"$1")" = "$(jq -S . <<<"$2")" ]; }
 plan=(); methods=(); urls=(); bodies=()
 step() { methods+=("$1"); urls+=("$2"); bodies+=("$3"); }
@@ -110,15 +96,6 @@ else
       step PATCH "$RULESETS/$ruleset/rules/$rule_id" "$rule"
     fi
   done
-fi
-
-# ── R2 lifecycle ─────────────────────────────────────────────────────────
-lc=$(cf GET "$LIFECYCLE")
-[ "$(jq -r .success <<<"$lc")" = true ] || fail "lifecycle" "$lc"
-lc_current=$(jq --arg id "$LC_ID" '.result.rules // [] | map(select(.id == $id)) | .[0] // empty' <<<"$lc")
-if [ -z "$lc_current" ] || ! same "$lc_current" "$LC_RULE"; then
-  plan+=("$( [ -z "$lc_current" ] && echo ADD || echo UPDATE ) R2 lifecycle rule '$LC_ID' on $BUCKET (other rules kept: $(jq -c --arg id "$LC_ID" '[.result.rules // [] | .[] | select(.id != $id) | .id]' <<<"$lc"))")
-  step PUT "$LIFECYCLE" "$(jq --arg id "$LC_ID" --argjson r "$LC_RULE" '{rules: ([.result.rules // [] | .[] | select(.id != $id)] + [$r])}' <<<"$lc")"
 fi
 
 if [ ${#methods[@]} -eq 0 ]; then

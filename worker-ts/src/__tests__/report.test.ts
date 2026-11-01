@@ -1,7 +1,7 @@
 // Operator report: bucket sweep (orphans / missing) + digest.
 
 import { describe, it, expect } from 'vitest';
-import { registeredKeys, digestText, buildReport, runReport, pruneD1, sweepStaging, STAGING_MAX_AGE_SECS, REPORT_MAX_LISTED, Report } from '../report';
+import { registeredKeys, digestText, buildReport, runReport, pruneD1, REPORT_MAX_LISTED, Report } from '../report';
 import { FakeD1, makeEnv } from './helpers';
 
 const P = 'lowres-stream/';
@@ -49,7 +49,7 @@ function reportEnv(objects: { key: string; size: number }[], runAt = 1000) {
 
 describe('planted orphans cannot blind the report', () => {
   it('stores counts plus the first N orphans, keys clipped', async () => {
-    const planted = Array.from({ length: 2500 }, (_, i) => ({ key: `${P}incoming/u1/${i}-${'x'.repeat(1000)}.zmbc`, size: 1 }));
+    const planted = Array.from({ length: 2500 }, (_, i) => ({ key: `${P}u/u1/${i}-${'x'.repeat(1000)}.zmbc`, size: 1 }));
     const { env } = reportEnv([{ key: VIDEO, size: 10 }, ...planted]);
     const r = await buildReport(env, 5000);
     expect(r.orphan_count).toBe(2500);
@@ -143,28 +143,6 @@ describe('buildReport', () => {
     expect(r.missing).toEqual([`${P}u/ua1/gone00-x.zmbc`]); // removed rows are expected to be gone
     expect(r.new_users).toEqual(['Kassoulet']);
     expect(r.new_videos).toEqual([{ key: VIDEO, title: 'Demo', uploader: 'Kassoulet' }]);
-  });
-});
-
-describe('sweepStaging', () => {
-  it('deletes staged uploads past every completion window, and only those', async () => {
-    const now = 1_000_000;
-    const at = (ageSecs: number) => new Date((now - ageSecs) * 1000);
-    const objects = [
-      { key: `${P}incoming/ua1/aaaaaa-stale.zmbc`, uploaded: at(STAGING_MAX_AGE_SECS + 1) },
-      { key: `${P}incoming/ua1/bbbbbb-inflight.zmbc`, uploaded: at(STAGING_MAX_AGE_SECS - 60) },
-    ];
-    const listed: (string | undefined)[] = [];
-    const deleted: string[] = [];
-    const bucket = {
-      list: async ({ prefix }: { prefix?: string }) => (listed.push(prefix), { objects, truncated: false }),
-      delete: async (keys: string[]) => void deleted.push(...keys),
-    };
-    const env = { ...makeEnv({ d1: new FakeD1({ routes: [] }) }), ZMBC_BUCKET: bucket } as unknown as Parameters<typeof sweepStaging>[0];
-
-    expect(await sweepStaging(env, now)).toEqual([objects[0].key]);
-    expect(deleted).toEqual([objects[0].key]);
-    expect(listed).toEqual([`${P}incoming/`]); // never lists published objects
   });
 });
 

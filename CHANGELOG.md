@@ -131,6 +131,13 @@ written by an older release may need to be re-encoded.
 
 ### Changed
 
+- **The `incoming/` staging backstops are gone.** Nothing writes that prefix
+  any more, so the three pieces of machinery that existed for it are retired:
+  `cf-media-hardening.sh` no longer installs the `lowres_incoming_expiry` R2
+  lifecycle rule, the dev bucket policy no longer denies reads under it, and
+  the daily cron no longer sweeps it (the scheduled run is down to D1 pruning
+  plus the operator report). Objects an older release left there are left
+  alone — a one-off lifecycle rule or a manual delete clears them.
 - **An upload goes straight to the bucket.** A presigned URL now signs the
   object's final key, so the browser PUTs the video, its thumbnails, its
   encoding report and a retained source capture directly where they are served
