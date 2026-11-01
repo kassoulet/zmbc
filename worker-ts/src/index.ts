@@ -35,7 +35,7 @@ import {
 } from './admin';
 import { requireAdmin } from './admin_auth';
 import { isAllowedOrigin } from './auth';
-import { adminReport, runReport, sweepStaging, pruneD1 } from './report';
+import { adminReport, runReport, pruneD1 } from './report';
 
 const app = new Hono<{ Bindings: Env }>();
 
@@ -136,15 +136,12 @@ app.get('/api/resolve', async (c) => resolveShortId(c.req.raw, c.env));
 
 export default {
   fetch: app.fetch,
-  // Daily: stale-staging cleanup and D1 pruning, then the operator report
-  // (bucket sweep + digest mail, report.ts). A failed cleanup must not cost
-  // the report.
+  // Daily: D1 pruning, then the operator report (bucket sweep + digest mail,
+  // report.ts). A failed prune must not cost the report.
   async scheduled(_event: ScheduledController, env: Env, ctx: ExecutionContext): Promise<void> {
     const now = Math.floor(Date.now() / 1000);
     ctx.waitUntil(
-      sweepStaging(env, now)
-        .catch((e) => console.error('staging sweep failed', e))
-        .then(() => pruneD1(env, now))
+      pruneD1(env, now)
         .catch((e) => console.error('D1 prune failed', e))
         .then(() => runReport(env, now, true))
     );

@@ -362,18 +362,6 @@ export function randomHex(bytes: number): string {
   ).join('');
 }
 
-/**
- * Where a presigned PUT really lands: the client's handle is the final
- * key `<prefix>u/<user>/<file>`, but its URL writes `<prefix>incoming/
- * <user>/<file>`. upload-complete validates the staged object and copies
- * exactly that version to the final key, for which no URL ever existed — so
- * a re-PUT through a still-valid URL can only touch staging.
- */
-export function stagingKey(finalKey: string, prefix: string): string {
-  const userSpace = `${prefix}u/`;
-  return finalKey.startsWith(userSpace) ? `${prefix}incoming/${finalKey.slice(userSpace.length)}` : finalKey;
-}
-
 /** Thumbgrid AVIFs are a few hundred KB; this bounds the companion PUT. */
 export const MAX_THUMBGRID_BYTES = 16 * 1024 * 1024;
 

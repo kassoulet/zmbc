@@ -234,7 +234,6 @@ prefix (§2.1):
 ```
 lowres-stream/<name>.zmbc            ← videos, plus sidecars/thumbgrids
 lowres-stream/u/<user>/…             ← uploads accepted by the Worker
-lowres-stream/incoming/…             ← legacy upload staging (older releases; swept)
 ```
 
 With the Worker, browser uploads are presigned PUTs straight to R2 at the final
@@ -321,8 +320,7 @@ your zone/bucket via environment variables (see their headers).
 ### 4.4 Upload Lifecycle
 
 Add a lifecycle rule that aborts incomplete multipart uploads after a day, so
-abandoned browser uploads do not accumulate. The Worker's daily report also
-sweeps any stale `incoming/` objects an older release left behind.
+abandoned browser uploads do not accumulate.
 
 ### 4.5 Provider Notes
 
