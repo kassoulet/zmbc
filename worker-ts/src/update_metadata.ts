@@ -20,6 +20,7 @@ import { Env, jsonResponse } from './utils';
 import { authenticate, verifyCSRF } from './auth';
 import { metadataError, readJsonObject } from './metadata';
 import { audit, diffFields } from './audit';
+import { purgeCatalogCache } from './catalog';
 
 interface UpdateMetadataRequest {
   title?: string;
@@ -152,8 +153,10 @@ export async function updateMetadata(req: Request, env: Env, params: Record<stri
   }
 
   // The columns the update touches are an allowlist, so naming them in the
-  // read-back is safe. Read first: a diff needs the row as it stands.
-  const columns = Object.keys(newValues);
+  // read-back is safe. Read first: a diff needs the row as it stands. `id`
+  // rides along (never updated) only so the cache purge below can name the
+  // cached `?id=` lookup this edit invalidates.
+  const columns = [...Object.keys(newValues), 'id'];
   const before = await db
     .prepare(`SELECT ${columns.join(', ')} FROM catalog_meta WHERE object_key = ?1`)
     .bind(key)
@@ -179,5 +182,12 @@ export async function updateMetadata(req: Request, env: Env, params: Record<stri
       detail: { changes },
     });
   }
+  // Browse cards read the edge-cached listing (`?all=1`) and the watch page
+  // its cached `?id=` row: drop both so a newly picked thumbnail or an edited
+  // title is visible on the next load instead of after CACHE_SECS.
+  await purgeCatalogCache(new URL(req.url).origin, {
+    key,
+    id: before?.id != null ? String(before.id) : undefined,
+  });
   return jsonResponse(200, { ok: true });
 }

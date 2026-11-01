@@ -7,7 +7,7 @@
 // nothing". Runs against a real SQLite database built from docs/schema.sql,
 // so the stored column is the one the catalogue actually reads.
 
-import { describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import { readFileSync } from 'node:fs';
 import { createRequire } from 'node:module';
 // via require: vite 5 does not know `node:sqlite` and strips the prefix.
@@ -76,6 +76,8 @@ const row = (db: any) =>
     .prepare('SELECT thumbnail_gop, thumbnail_keyframe FROM catalog_meta WHERE object_key = ?1')
     .get(KEY) as { thumbnail_gop: number | null; thumbnail_keyframe: number | null };
 
+afterEach(() => vi.unstubAllGlobals());
+
 describe('thumbnail GOP on PATCH', () => {
   it('stores the GOP a studio user picked', async () => {
     const db = world();
@@ -119,6 +121,26 @@ describe('thumbnail GOP on PATCH', () => {
     const first = await lookup();
     expect(first.thumbnail_gop).toBe(0); // not undefined: GOP 0 is a choice
     expect(first.thumbnail_keyframe).toBe(0);
+  });
+
+  it('drops the cached listing so the new thumbnail shows immediately', async () => {
+    const db = world();
+    const deleted: string[] = [];
+    // `caches` is a Workers global; vitest has none, so the purge is a no-op
+    // there unless a test supplies one.
+    vi.stubGlobal('caches', {
+      default: { delete: async (k: Request) => (deleted.push(k.url), true) },
+    });
+    try {
+      expect((await patch(db, { thumbnail_gop: 14, thumbnail_keyframe: 700 })).status).toBe(200);
+    } finally {
+      vi.unstubAllGlobals();
+    }
+
+    // The browse grid's edge entry, or a card keeps the old cell.
+    expect(deleted).toContain('https://api.lowres.stream/api/catalog?all=1');
+    // And the cached single-video lookups for this row.
+    expect(deleted.some((u) => u.includes(`key=${encodeURIComponent(KEY)}`))).toBe(true);
   });
 
   it('still ignores the server-derived grid key', async () => {

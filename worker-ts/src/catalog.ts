@@ -141,6 +141,33 @@ function conditional(req: Request, etag: string | null, res: Response): Response
   return res;
 }
 
+/** The cache keys a catalogue edit invalidates. `caches.default` has no
+ *  prefix delete, so these are the exact shapes the SPA reads: the browse
+ *  listing and the two single-video lookups (watch page, studio prefill). */
+function catalogCacheKeys(origin: string, ids: { id?: string; key?: string }): Request[] {
+  const keys = [new Request(new URL('/api/catalog?all=1', origin).toString(), { method: 'GET' })];
+  for (const [param, value] of [['id', ids.id], ['key', ids.key]] as const) {
+    if (!value) continue;
+    const url = new URL('/api/catalog', origin);
+    url.searchParams.set(param, value);
+    url.searchParams.set('limit', '1');
+    keys.push(new Request(url.toString(), { method: 'GET' }));
+  }
+  return keys;
+}
+
+/** Drop the cached reads an edit invalidates, so the next page load shows it
+ *  rather than waiting out CACHE_SECS. Best-effort, and a no-op outside the
+ *  Workers runtime (vitest has no `caches`). */
+export async function purgeCatalogCache(
+  origin: string,
+  ids: { id?: string; key?: string },
+): Promise<void> {
+  const cache = typeof caches !== 'undefined' ? (caches as unknown as { default: Cache }).default : undefined;
+  if (!cache) return;
+  await Promise.all(catalogCacheKeys(origin, ids).map((k) => cache.delete(k).catch(() => false)));
+}
+
 export async function getCatalog(req: Request, env: Env): Promise<Response> {
   const url = new URL(req.url);
   const cache = typeof caches !== 'undefined' ? (caches as unknown as { default: Cache }).default : undefined;
