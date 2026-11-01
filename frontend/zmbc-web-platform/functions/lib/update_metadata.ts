@@ -9,7 +9,10 @@
 //   chained through `.bind(...).run()`.
 // - Mass assignment: owners may set only descriptive fields; `featured`
 //   / `popularity` / `ranked` / `rank_status` / `thumbnail` are admin-only or
-//   server-derived; `visibility` is an enum.
+//   server-derived; `visibility` is an enum. `thumbnail_gop` (with its
+//   `thumbnail_keyframe`) IS owner-editable: picking the thumbnail is what
+//   the studio exists for, and leaving it out of this allowlist made the
+//   picker answer 200 while dropping the choice.
 // - Ownership is checked against `catalog` (404 when the video does not
 //   exist at all — the old meta-only check passed for orphan rows).
 
@@ -33,6 +36,10 @@ interface UpdateMetadataRequest {
   release_party?: string;
   compo?: string;
   visibility?: string;
+  /** Thumbnail picker: the GOP (thumbgrid cell) the studio user chose. */
+  thumbnail_gop?: number;
+  /** Its keyframe, kept in sync for older consumers (browse cards). */
+  thumbnail_keyframe?: number;
 }
 
 const VISIBILITIES = new Set(['public', 'unlisted', 'private']);
@@ -119,6 +126,17 @@ export async function updateMetadata(req: Request, env: Env, params: Record<stri
   addField('release_date', body.release_date);
   addField('release_party', body.release_party);
   addField('compo', body.compo);
+  // Thumbnail picker. Non-negative integers only (`Math.floor`), refused
+  // rather than clamped so a bad client cannot silently store nonsense.
+  for (const field of ['thumbnail_gop', 'thumbnail_keyframe'] as const) {
+    const raw = body[field];
+    if (raw === undefined || raw === null) continue;
+    const n = Number(raw);
+    if (!Number.isFinite(n) || n < 0) {
+      return jsonResponse(400, { error: `invalid ${field}` });
+    }
+    addField(field, Math.floor(n));
+  }
   if (body.visibility !== undefined) {
     if (!VISIBILITIES.has(body.visibility)) {
       return jsonResponse(400, { error: 'invalid visibility', allowed: [...VISIBILITIES] });

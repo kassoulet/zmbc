@@ -321,8 +321,10 @@ export async function getCatalog(req: Request, env: Env): Promise<Response> {
     featured: Boolean(row.featured),
     visibility: String(row.visibility || 'public'),
     uploader: row.uploader ? String(row.uploader) : undefined,
-    thumbnail_gop: row.thumbnail_gop ? Number(row.thumbnail_gop) : undefined,
-    thumbnail_keyframe: row.thumbnail_keyframe ? Number(row.thumbnail_keyframe) : undefined,
+    // `!= null`, not truthiness: GOP 0 is a real choice, and the picker
+    // reading its own save back must not see it as "unset".
+    thumbnail_gop: row.thumbnail_gop != null ? Number(row.thumbnail_gop) : undefined,
+    thumbnail_keyframe: row.thumbnail_keyframe != null ? Number(row.thumbnail_keyframe) : undefined,
     thumbnail: row.thumbnail ? String(row.thumbnail) : undefined,
   }));
 
