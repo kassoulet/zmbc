@@ -453,7 +453,7 @@ async function retireObjects(env: Env, replacement: Replacement, newKey: string)
   }
   for (const key of [replacement.oldKey, ...SIDECARS.map((s) => stem + s), ...sources]) {
     try {
-      await moveToTrash(bucket, key, trashKey(key, prefix));
+      await moveToTrash(env, bucket, key, trashKey(key, prefix));
     } catch (e) {
       console.error('[upload-complete] could not trash the replaced object', key, e);
     }
