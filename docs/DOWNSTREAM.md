@@ -234,12 +234,14 @@ prefix (§2.1):
 ```
 lowres-stream/<name>.zmbc            ← videos, plus sidecars/thumbgrids
 lowres-stream/u/<user>/…             ← uploads accepted by the Worker
-lowres-stream/incoming/…             ← Worker upload staging (validated, then moved)
+lowres-stream/incoming/…             ← legacy upload staging (older releases; swept)
 ```
 
-With the Worker, browser uploads are presigned PUTs straight to R2 under
-`incoming/`; `upload-complete` validates the container server-side (nothing
-the browser uploads is trusted) before cataloguing it in D1.
+With the Worker, browser uploads are presigned PUTs straight to R2 at the final
+key the object is served from; `upload-complete` validates the container
+server-side (nothing the browser uploads is trusted) before cataloguing it in
+D1, and deletes the object if it cannot be catalogued. No byte of an upload
+passes through the Worker.
 
 A video's sidecars sit beside it, sharing its stem:
 
@@ -320,7 +322,7 @@ your zone/bucket via environment variables (see their headers).
 
 Add a lifecycle rule that aborts incomplete multipart uploads after a day, so
 abandoned browser uploads do not accumulate. The Worker's daily report also
-sweeps stale `incoming/` objects.
+sweeps any stale `incoming/` objects an older release left behind.
 
 ### 4.5 Provider Notes
 
