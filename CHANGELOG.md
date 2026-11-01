@@ -21,11 +21,15 @@ written by an older release may need to be re-encoded.
   fewer than that. Clusters the index cannot bound — the one after the last
   cue, a cue pointing inside a cluster, a file without `Cues` — still probe.
 
-- **The studio says why it will not open a video.** A video's encoding
-  parameters (pixel format, compression, the encoding-report link) are shown
-  to administrators only, and an AV1 `.mkv` is now refused as a rendition the
-  `.zmbc` editor cannot open instead of being reported as "not hosted on this
-  site" — which was the wrong diagnosis for a catalogued `av1_mkv` entry.
+- **The studio edits AV1 `.mkv` renditions.** A rendition's header (geometry,
+  frame rate, audio track) is read from the container's own `Info`/`Tracks`
+  instead of the `.zmbc` wasm decoder, and the GOP picker takes its count from
+  the catalog row, so the metadata form and thumbnail selection work for an
+  `av1_mkv` entry; saving PATCHes the same catalog row as before. A video's
+  encoding parameters (pixel format, compression, the encoding-report link)
+  are shown to administrators only, and a refusal now names its real reason —
+  "not hosted on this site" was the wrong diagnosis for a catalogued
+  `av1_mkv` entry.
 
 ## [0.4.0] - 2026-11-01
 

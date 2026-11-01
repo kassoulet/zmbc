@@ -20,6 +20,7 @@ import { TIMEOUT_META_SIDECAR, TIMEOUT_FILE_PROBE, TIMEOUT_S3_PRESIGNED } from "
 import { formatSize } from "zmbc-web-player-shared/dom-helpers";
 import { Decoder, HeaderInfo } from "zmbc-web-player-shared/decoder";
 import { pixelFormatLabel, audioLabel, compressionLabel } from "zmbc-web-player-shared/format-helpers";
+import { parseMkvHeader } from "zmbc-web-player-shared/mkv-demux";
 import { navigate } from "./router";
 import { apiFetch, autoLoginStudioEditor, configuredStudioEditor, isAdminUser, requireAuth, renderAuthButton } from "./auth";
 import { join, linkBase, mediaBase, uploadEndpoint, apiBase, objectKeyFromUrl } from "./media-base";
@@ -121,6 +122,12 @@ interface GopLayout {
 /** Current GOP layout, computed once the decoder is loaded. */
 let _gopLayout: GopLayout | null = null;
 
+/** Frame and GOP counts of the catalogued rendition, when it is an AV1 `.mkv`:
+ *  the container has no ZIDX index to count them from, and the studio mounts
+ *  before the catalog row is read, so `loadMkvHeader` picks them up later. */
+let _renditionFrameCount = 0;
+let _renditionGopCount = 0;
+
 /** Loaded server thumbgrid (optional grid-strip picker). */
 let _thumbGrid: ThumbnailGrid | null = null;
 
@@ -135,11 +142,13 @@ let _thumbGridLoaded = false;
  * fallback, then even distribution of `frameCount` as a last resort.
  */
 function computeGopLayout(
-  decoder: Decoder,
+  decoder: Decoder | null,
   header: HeaderInfo,
   frameCount: number,
 ): GopLayout {
-  const idxCounts = decoder.footerIndex.map((e) => e.frame_count ?? 0);
+  // An AV1 `.mkv` has no ZIDX to read counts from: `null` here means the
+  // distribution below takes over, off the catalog's GOP count.
+  const idxCounts = decoder ? decoder.footerIndex.map((e) => e.frame_count ?? 0) : [];
   const allKnown =
     idxCounts.length > 0 && idxCounts.every((c) => c > 0);
   // The ZIDX index is authoritative: it enumerates exactly the GOPs on
@@ -151,14 +160,17 @@ function computeGopLayout(
   if (idxCounts.length > 0) {
     gopCount = idxCounts.length;
   } else {
+    // A rendition's frame count comes from the catalog and may still be
+    // unknown while its GOP count is known: a GOP count with no frames to
+    // check it against is still usable, so do not discard it.
     const hc = header.gop_count;
-    gopCount = hc > 0 && hc <= frameCount ? hc : 0;
+    gopCount = hc > 0 && (frameCount === 0 || hc <= frameCount) ? hc : 0;
   }
   let counts: number[];
   if (allKnown && idxCounts.reduce((a, b) => a + b, 0) === frameCount) {
     counts = idxCounts;
   } else {
-    if (gopCount < 1) gopCount = Math.max(1, Math.ceil(frameCount / 256));
+    if (gopCount < 1) gopCount = frameCount > 0 ? Math.max(1, Math.ceil(frameCount / 256)) : 1;
     const base = Math.floor(frameCount / gopCount);
     const rem = frameCount % gopCount;
     counts = [];
@@ -227,8 +239,8 @@ export function studioMetaFilename(url: string): string | null {
   if (u.protocol !== "https:" && u.protocol !== "http:") return null;
   if (!trustedMediaOrigins().has(u.origin)) return null;
   const file = decodeURIComponent(u.pathname.split("/").pop() || "");
-  if (!/^[A-Za-z0-9][A-Za-z0-9._-]*\.zmbc$/i.test(file)) return null;
-  return file.replace(/\.zmbc$/i, ".meta.json");
+  if (!/^[A-Za-z0-9][A-Za-z0-9._-]*\.(zmbc|mkv)$/i.test(file)) return null;
+  return file.replace(/\.(zmbc|mkv)$/i, ".meta.json");
 }
 
 /** Why the studio will not edit `url`, in the words the page shows — or null
@@ -236,11 +248,10 @@ export function studioMetaFilename(url: string): string | null {
  *
  *  Two different refusals used to wear one message, and the one a catalogue
  *  link hits most often was the wrong one: an AV1 + Opus rendition
- *  (`media_type: "av1_mkv"`) *is* hosted here, it is simply a container this
- *  editor cannot open — the studio reads its header through the `.zmbc`
- *  decoder and saves a `<stem>.meta.json` beside a `.zmbc`. Saying "not hosted
- *  on this site" for that sent the reader looking for a hosting problem that
- *  was not there. */
+ *  (`media_type: "av1_mkv"`) *is* hosted here, so "not hosted on this site"
+ *  sent the reader looking for a hosting problem that was not there. A
+ *  `.mkv` is editable now — the header comes from the container itself (see
+ *  `loadMkvHeader`) instead of the `.zmbc` decoder. */
 export function studioRefusal(url: string): string | null {
   let u: URL;
   try {
@@ -255,13 +266,80 @@ export function studioRefusal(url: string): string | null {
     return "The studio only edits videos hosted on this site.";
   }
   if (studioMetaFilename(url)) return null;
-  if (/\.mkv$/i.test(decodeURIComponent(u.pathname.split("/").pop() || ""))) {
-    return (
-      "This is an AV1 + Opus rendition (.mkv), which the studio cannot open — " +
-      "it edits .zmbc captures. Change this video's metadata from the admin panel."
+  return "The studio only edits .zmbc captures and AV1 .mkv renditions.";
+}
+
+/** Whether `url` names an AV1 + Opus rendition rather than a `.zmbc`. */
+export function isMkvUrl(url: string): boolean {
+  try {
+    return /\.mkv$/i.test(new URL(url, window.location.href).pathname);
+  } catch {
+    return /\.mkv([?#]|$)/i.test(url);
+  }
+}
+
+/** Bytes read from a rendition's head: enough for `Info`, `Tracks` and the
+ *  first `Cluster`, the same window the player and the upload check use. */
+const MKV_HEAD_BYTES = 256 * 1024;
+
+/**
+ * Header for an AV1 + Opus rendition, read from the container itself.
+ *
+ * The studio used to be `.zmbc`-only because its header came out of the wasm
+ * decoder. Everything the form and the thumbnail picker need — geometry, frame
+ * rate, the audio track — is in the MKV's own `Info`/`Tracks`, so one ranged
+ * read of the head is enough. There is no ZIDX here: the GOP count comes from
+ * the catalog row (`<stem>.meta.json` need not exist), which is also what the
+ * browse card counts cells from.
+ */
+async function loadMkvHeader(url: string): Promise<HeaderInfo> {
+  const response = await fetch(url, {
+    headers: { Range: `bytes=0-${MKV_HEAD_BYTES - 1}` },
+    signal: AbortSignal.timeout(TIMEOUT_FILE_PROBE),
+  });
+  if (!response.ok) {
+    throw new Error(`HTTP ${response.status} reading the rendition's head`);
+  }
+  // A server that ignored the Range would make this read the whole 400 MB
+  // rendition into memory to find the header.
+  if (response.status !== 206) {
+    throw new Error(
+      `the media server ignored the Range request (HTTP ${response.status}) — ` +
+        "cannot read the rendition's head without downloading the file",
     );
   }
-  return "The studio only edits .zmbc captures.";
+  const bytes = new Uint8Array(await response.arrayBuffer());
+  const total = /[/](\d+)\s*$/.exec(response.headers.get("Content-Range") || "");
+  const header = parseMkvHeader(bytes, total ? Number(total[1]) : bytes.length);
+
+  const video = header.video;
+  if (!video) throw new Error("the rendition carries no video track");
+  const frameNs = video.defaultDurationNs ?? 0;
+  const fps = frameNs > 0 ? 1e9 / frameNs : 0;
+  // A whole rate reads as `70/1`; anything else keeps its thousandth, so a
+  // 29.97 rendition does not round to 30 and start reporting a wrong duration.
+  const whole = Math.round(fps);
+  const exact = fps > 0 && Math.abs(fps - whole) < 1e-6;
+  return {
+    width: video.width,
+    height: video.height,
+    framerate_num: fps > 0 ? (exact ? whole : Math.round(fps * 1000)) : 0,
+    framerate_den: fps > 0 ? (exact ? 1 : 1000) : 1,
+    // The container carries no pixel-format or compression code; the admin
+    // row says "AV1" from `isMkvUrl` rather than decoding these zeros.
+    pixel_format: 0,
+    compression: 0,
+    // 2 = Opus in the `.zmbc` header vocabulary, which is what the audio row
+    // and the watch page label with.
+    audio_codec: header.audio ? 2 : 0,
+    audio_channels: header.audio?.channels ?? 0,
+    audio_sample_rate: header.audio?.sampleRateHz ?? 0,
+    audio_bits_per_sample: 16,
+    flags: 0,
+    frame_count: _renditionFrameCount,
+    gop_count: _renditionGopCount,
+    display_aspect_ratio: 0,
+  };
 }
 
 // ── Render entry point ─────────────────────────────────────────────────
@@ -327,14 +405,27 @@ export async function renderStudio(container: HTMLElement, url: string): Promise
   statusEl.textContent = "Loading video…";
 
   try {
-    // 1. Load the .zmbc decoder and get header info
-    const decoder = new Decoder();
-    state.decoder = decoder;
-    await decoder.initWasm();
-    state.header = await decoder.loadStreaming(url);
+    // 1. Header. A `.zmbc` is read through the wasm decoder, which also yields
+    //    the ZIDX per-GOP counts; an AV1 `.mkv` is read from the container's
+    //    own `Info`/`Tracks`, which is all the form and the picker need.
+    if (isMkvUrl(url)) {
+      state.header = await loadMkvHeader(url);
+    } else {
+      const decoder = new Decoder();
+      state.decoder = decoder;
+      await decoder.initWasm();
+      state.header = await decoder.loadStreaming(url);
+    }
 
     // 2. Load existing metadata from catalog API (or sidecar fallback)
     await loadMetaFromCatalog();
+
+    // The rendition's frame and GOP counts live in the catalog row, read after
+    // its header: hand them over so the info card and the picker agree.
+    if (isMkvUrl(url) && state.header) {
+      state.header.frame_count = _renditionFrameCount;
+      state.header.gop_count = _renditionGopCount;
+    }
 
     // 3. Populate the form
     populateForm();
@@ -697,6 +788,10 @@ async function loadMetaFromCatalog(): Promise<void> {
             thumbnail: entry.thumbnail,
           };
           state.meta = JSON.parse(JSON.stringify(state.originalMeta));
+          // What the picker needs from an AV1 rendition: it has no ZIDX to
+          // count GOPs, and its frame count may be null in the row.
+          _renditionFrameCount = Number(entry.frame_count ?? 0) || 0;
+          _renditionGopCount = Number(entry.gop_count ?? 0) || 0;
           return;
         }
       }
@@ -723,9 +818,9 @@ async function loadMetaFromCatalog(): Promise<void> {
 function extractTitle(url: string): string {
   const raw = url.split("/").pop() || url;
   try {
-    return decodeURIComponent(raw).replace(/\.zmbc$/i, "");
+    return decodeURIComponent(raw).replace(/\.(zmbc|mkv)$/i, "");
   } catch {
-    return raw.replace(/\.zmbc$/i, "");
+    return raw.replace(/\.(zmbc|mkv)$/i, "");
   }
 }
 
@@ -833,13 +928,15 @@ function renderVideoInfo(): void {
   }
 
   setText("info-resolution", `${h.width} × ${h.height}`);
-  setText("info-frames", String(state.decoder?.frameCount ?? "?"));
+  setText("info-frames", String(state.decoder?.frameCount ?? (_renditionFrameCount || "?")));
 
   const fps = h.framerate_num / h.framerate_den;
   setText("info-framerate", `${h.framerate_num}/${h.framerate_den} (${fps.toFixed(4)} Hz)`);
 
-  setText("info-pixel-format", pixelFormatLabel(h.pixel_format));
-  setText("info-compression", compressionLabel(h.compression));
+  // A rendition has no `.zmbc` format/compression code to label: say what the
+  // container is rather than printing the zeros that stand in for them.
+  setText("info-pixel-format", isMkvUrl(state.url) ? "AV1" : pixelFormatLabel(h.pixel_format));
+  setText("info-compression", isMkvUrl(state.url) ? "—" : compressionLabel(h.compression));
   setText("info-audio", audioLabel(h.audio_codec));
   renderReportLink();
 
@@ -940,14 +1037,15 @@ function showPreviewGop(gop: number): void {
 // ── Live preview setup ─────────────────────────────────────────────────
 
 function setupLivePreview(): void {
-  const decoder = state.decoder;
   const header = state.header;
-  if (!decoder || !header) return;
+  if (!header) return;
 
-  const frameCount = decoder.frameCount;
-  if (frameCount === 0) return;
+  // A `.zmbc` counts its frames in the decoder; a rendition is counted by its
+  // catalog row, which `loadMetaFromCatalog` has already read.
+  const frameCount = state.decoder?.frameCount ?? _renditionFrameCount;
+  if (!state.decoder && frameCount === 0 && _renditionGopCount === 0) return;
 
-  _gopLayout = computeGopLayout(decoder, header, frameCount);
+  _gopLayout = computeGopLayout(state.decoder, header, frameCount);
   const gopCount = _gopLayout.gopCount;
 
   // Restore the saved selection — GOP preferred (it maps 1:1 to a thumbgrid
@@ -1013,7 +1111,7 @@ function deriveThumbgridUrl(): string | null {
   if (typeof state.meta?.thumbnail === "string" && state.meta.thumbnail) {
     return join(mediaBase(), state.meta.thumbnail);
   }
-  const derived = state.url.replace(/\.zmbc(?:[?#].*)?$/, "-thumbgrid.avif");
+  const derived = state.url.replace(/\.(zmbc|mkv)(?:[?#].*)?$/, "-thumbgrid.avif");
   return derived !== state.url ? join(mediaBase(), derived) : null;
 }
 
@@ -1508,6 +1606,8 @@ function cleanupDecoder(): void {
   _gopLayout = null;
   _thumbGrid = null;
   _thumbGridLoaded = false;
+  _renditionFrameCount = 0;
+  _renditionGopCount = 0;
   // Cancel the deferred auto-search (it may be pending if a later init step
   // threw, and must not fire on detached DOM after teardown).
   if (_autoSearchTimer) {
