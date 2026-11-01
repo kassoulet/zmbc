@@ -377,13 +377,11 @@ router.onRoute(async (path, query) => {
     if (!m) return;
     m.renderAbout(root);
   } else if (path === "/admin-video") {
-    // Admin-only, single video: `/admin-video?key=<object key>`. Deliberately
-    // ONE segment: the build uses a relative `base`, so `index.html` served
-    // from `/admin/video` resolves its assets under `/admin/assets/`, the
-    // static host answers those with the SPA fallback, and the module scripts
-    // then refuse to execute — the page was blank while every single-segment
-    // route worked. Any new route has to stay flat until the build base is
-    // separated from the GitHub Pages landing build.
+    // Admin-only, single video: `/admin-video?key=<object key>`. Flat, but no
+    // longer for the reason it had to be: the build base is root-absolute
+    // (see `BASE` in vite.config.ts), so assets resolve from `/assets/` at any
+    // depth. It keeps its one-segment name because that is the URL the admin
+    // table links to, not because `/admin/video` would fail to boot.
     root.classList.add("admin");
     const m = await lazy(loadAdmin);
     if (!m) return;

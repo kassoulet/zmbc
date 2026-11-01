@@ -13,13 +13,15 @@ written by an older release may need to be re-encoded.
 
 ### Fixed
 
-- **The admin page per video loads.** The build uses a relative `base`, so an
-  `index.html` served from a two-segment path resolves its assets beneath that
-  path (`/admin/assets/…`), the static host answers them with the SPA fallback,
-  and the module scripts refuse to execute — `/admin/video?key=…` was a blank
-  page while every single-segment route worked. It is now
-  `/admin-video?key=…`, and the router records why routes stay flat until the
-  build base is separated from the GitHub Pages landing build.
+- **The admin page per video loads, and nested routes are safe again.** The
+  build used a relative `base`, so an `index.html` served from a two-segment
+  path resolved its assets beneath that path (`/admin/assets/…`), the static
+  host answered them with the SPA fallback, and the module scripts refused to
+  execute — `/admin/video?key=…` was a blank page while every single-segment
+  route worked. The page is now `/admin-video?key=…`, and the base is
+  root-absolute for every build except the GitHub Pages landing one, which is
+  served from a subpath and keeps a relative base (`ZMBC_BASE` overrides
+  either). The injected `zmbc-config.js` follows the same base.
 
 ### Changed
 

@@ -349,11 +349,34 @@ function buildWindowInjection(): Plugin {
     transformIndexHtml: {
       order: "pre",
       handler() {
-        return [{ tag: "script", attrs: { src: "./zmbc-config.js" }, injectTo: "head-prepend" }];
+        // Absolute under the root base: a relative `./zmbc-config.js` from a
+        // nested route fetched `/admin/zmbc-config.js`, which the SPA fallback
+        // answers with index.html.
+        return [{ tag: "script", attrs: { src: `${BASE}zmbc-config.js` }, injectTo: "head-prepend" }];
       },
     },
   };
 }
+
+/** True for the same values `src/features.ts` accepts ("1"/"true"/"yes"/"on"). */
+const truthy = (raw: string | undefined): boolean =>
+  ["1", "true", "yes", "on"].includes((raw || "").trim().toLowerCase());
+
+/**
+ * Where the built app is served from.
+ *
+ * The deployable SPA is served from its domain root, so its asset URLs must be
+ * absolute: with a relative base, `index.html` answered for a two-segment route
+ * (`/admin/video?key=…`) resolves `assets/…` *under that route*, the static
+ * host answers those with its SPA fallback (`/* → index.html`), and the module
+ * script is refused as `text/html` — the app never boots and the page is
+ * blank while every single-segment route works.
+ *
+ * The GitHub Pages landing site is the exception: it is served from a subpath
+ * (`/zmbc/`), where a relative base is exactly right. `ZMBC_BASE` overrides
+ * both for any other subpath deployment.
+ */
+const BASE = process.env.ZMBC_BASE || (truthy(process.env.ZMBC_LANDING) ? "./" : "/");
 
 function guardMediaBaseUrl(): Plugin {
   return {
@@ -497,7 +520,8 @@ export default defineConfig({
       JSON.stringify(process.env.ZMBC_LANDING || ""),
   },
   plugins: [versionsPlugin(), cspMetaTag(), generateHeadersFile(), devWindowInjection(), buildWindowInjection(), guardMediaBaseUrl()],
-  base: "./",
+  // Root-absolute except for the landing build — see `BASE` above.
+  base: BASE,
   build: {
     target: "es2022",
   },
