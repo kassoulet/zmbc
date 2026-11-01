@@ -19,6 +19,8 @@ const FIXTURE_BYTES = readFileSync(
 test.use({ bypassCSP: true });
 
 const KEY = "lowres-stream/u/user_x/abc-tiny_opus_8gops.zmbc";
+/** What `/api/presign-upload` names in `headers`; the page must send it. */
+const MEDIA_CACHE_CONTROL = "public, max-age=86400";
 
 test("uploads through the Worker presign + upload-complete API", async ({ page }) => {
   test.setTimeout(90_000);
@@ -43,6 +45,8 @@ test("uploads through the Worker presign + upload-complete API", async ({ page }
   });
 
   const calls: string[] = [];
+  /** The `Cache-Control` each presigned PUT actually carried. */
+  const putCacheControl: Record<string, string | undefined> = {};
   await page.route("https://api.example/**", async (route) => {
     const req = route.request();
     const path = new URL(req.url()).pathname;
@@ -65,7 +69,12 @@ test("uploads through the Worker presign + upload-complete API", async ({ page }
           url: `https://r2.example/${target}`,
           method: "PUT",
           key: KEY,
-          headers: { "Content-Type": String(body.content_type) },
+          headers: {
+            "Content-Type": String(body.content_type),
+            // Signed by the Worker; the browser is the only party that can set
+            // it now that nothing is copied server-side.
+            "Cache-Control": MEDIA_CACHE_CONTROL,
+          },
         }),
       });
     }
@@ -86,7 +95,9 @@ test("uploads through the Worker presign + upload-complete API", async ({ page }
   });
   await page.route("https://r2.example/**", async (route) => {
     const req = route.request();
-    calls.push(`${req.method()}:${new URL(req.url()).pathname}`);
+    const path = new URL(req.url()).pathname;
+    calls.push(`${req.method()}:${path}`);
+    if (req.method() === "PUT") putCacheControl[path] = req.headers()["cache-control"];
     await route.fulfill({ status: 200, body: "" });
   });
 
@@ -115,6 +126,17 @@ test("uploads through the Worker presign + upload-complete API", async ({ page }
     "PUT:/report",
     `complete:${KEY}`,
   ]);
+
+  // Every PUT sends exactly the Cache-Control the grant signed. The presigned
+  // PUT is the only place that metadata can be set (see presign.ts), and R2
+  // rejects the request outright if a signed header is absent — so a page that
+  // dropped it would fail every upload, not just lose the cache policy.
+  expect(putCacheControl).toEqual({
+    "/zmbc": MEDIA_CACHE_CONTROL,
+    "/grid": MEDIA_CACHE_CONTROL,
+    "/poster": MEDIA_CACHE_CONTROL,
+    "/report": MEDIA_CACHE_CONTROL,
+  });
 });
 
 // ── Failure reporting ───────────────────────────────────────────────────
