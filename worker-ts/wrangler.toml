@@ -113,10 +113,16 @@ R2_ENDPOINT = "https://ACCOUNT_ID.r2.cloudflarestorage.com"
 R2_BUCKET_NAME = "zmbc-media"
 R2_PUBLIC_URL = "https://media.lowres.stream"
 DEV_ORIGIN = "http://localhost:5173"
+# publish an upload with a server-side COPY over the S3 endpoint above instead
+# of streaming it through the Worker (s3.ts `publishCopy`). A binding has no
+# copy of its own, so without this a 1 GiB rendition crosses the isolate.
+# R2's COPY has no x-amz-copy-source-if-match, so the etag precondition is
+# verified after the copy rather than as a conditional request.
+R2_SERVER_SIDE_COPY = "1"
 
 # Production environment - must redefine all bindings
 [env.production]
-vars = { R2_PREFIX = "lowres-stream/", R2_REGION = "auto", R2_ENDPOINT = "https://ACCOUNT_ID.r2.cloudflarestorage.com", R2_BUCKET_NAME = "zmbc-media", R2_PUBLIC_URL = "https://media.lowres.stream", DEV_ORIGIN = "http://localhost:5173" }
+vars = { R2_PREFIX = "lowres-stream/", R2_REGION = "auto", R2_ENDPOINT = "https://ACCOUNT_ID.r2.cloudflarestorage.com", R2_BUCKET_NAME = "zmbc-media", R2_PUBLIC_URL = "https://media.lowres.stream", DEV_ORIGIN = "http://localhost:5173", R2_SERVER_SIDE_COPY = "1" }
 
 [[env.production.ratelimits]]
 name = "RATE_LIMITER"
@@ -180,7 +186,8 @@ vars = {
   ZMBC_S3_UPLOAD_URL = "https://api.lowres.stream",
   ZMBC_S3_UPLOAD_BUCKET = "zmbc-media",
   VITE_SITE_TITLE = "lowres.stream (staging)",
-  ZMBC_TURNSTILE_SITE_KEY = ""
+  ZMBC_TURNSTILE_SITE_KEY = "",
+  R2_SERVER_SIDE_COPY = "1"
 }
 
 [[env.staging.ratelimits]]

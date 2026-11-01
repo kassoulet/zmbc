@@ -950,6 +950,42 @@ describe('upload-complete publish metadata', () => {
     }
   });
 
+  it('answers before the retained source copy finishes, then publishes it in the background', async () => {
+    const stem = key.slice(0, -'.zmbc'.length);
+    const source = `${stem}-source.avi`;
+    const stagedSource = stagingKey(source, 'lowres-stream/');
+    const { env, bucket } = setup({
+      routes: happyRoutes(),
+      objects: { ...objectsFor(key), [stagedSource]: new Uint8Array([1, 2, 3]) },
+    });
+    // A copy that never finishes until the test says so: if the handler
+    // awaited it, this request could not return at all — which is exactly
+    // what an uploader saw when the client gave up on the response.
+    let release!: () => void;
+    const gate = new Promise<void>((r) => (release = r));
+    const put = bucket.put.bind(bucket);
+    bucket.put = (async (k: string, b: Uint8Array, o: unknown) => {
+      if (k === source) await gate;
+      return put(k, b, o as never);
+    }) as typeof bucket.put;
+
+    const pending: Promise<unknown>[] = [];
+    const ctx = { waitUntil: (p: Promise<unknown>) => pending.push(p) };
+    const res = await uploadComplete(
+      jsonRequest('/api/upload-complete', { token: tokenA, origin: TEST_ORIGIN, body: { key, title: 'x' } }),
+      env,
+      ctx
+    );
+    expect(res.status).toBe(200);
+    expect(await bucket.get(source), 'not copied before the response').toBeNull();
+    expect(pending.length, 'the copy was handed to the runtime').toBe(1);
+
+    release();
+    await pending[0];
+    expect(await bucket.head(source), 'published in the background').not.toBeNull();
+    expect(await bucket.get(stagedSource), 'staging is cleaned up').toBeNull();
+  });
+
   it('records the upload in the modification trail', async () => {
     const { env, d1 } = setup({
       routes: [

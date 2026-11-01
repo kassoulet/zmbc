@@ -186,7 +186,7 @@ async function resolveShortIdAndRender(container: HTMLElement, shortId: string, 
           <canvas id="canvas" tabindex="0" role="button" aria-label="Play video"></canvas>
           <div class="kbd-hints" id="kbd-hints">
             <span>Space: Play/Pause</span>
-            <span>← →: GOP</span>
+            <span>← →: Seek 5 s</span>
             <span>F: Fullscreen</span>
             <span>F1: Details</span>
           </div>
@@ -430,6 +430,9 @@ export function buildWatchSubtitleParts(meta: Record<string, unknown>): string[]
  *  just the viewport, so the labels/controls are available in fullscreen —
  *  they float over the video and auto-hide on idle (see the `:fullscreen`
  *  chrome CSS + `.chrome-hidden`). */
+/** Seconds one ←/→ press seeks. */
+const SEEK_STEP_SECS = 5;
+
 function toggleWatchFullscreen(): void {
   const target = document.getElementById("watch-app");
   if (document.fullscreenElement) {
@@ -503,7 +506,7 @@ export function renderWatch(container: HTMLElement, url: string, query?: URLSear
              goes idle (see the auto-hide logic in bindEvents). -->
         <div class="kbd-hints" id="kbd-hints">
           <span>Space: Play/Pause</span>
-          <span>← →: GOP</span>
+          <span>← →: Seek 5 s</span>
           <span>F: Fullscreen</span>
           <span>F1: Details</span>
         </div>
@@ -702,23 +705,16 @@ class WatchApp {
         this.togglePlay();
         break;
       case "ArrowLeft":
-        // Step to the start of the previous GOP (no prev button — keyboard
-        // only). Seeking keeps playing — the seek gate in seekTo() holds the
-        // frame until the target GOP's audio lands (native-video behaviour).
+        // Seek back a fixed step. It used to jump a whole GOP, but a GOP is up
+        // to 255 frames — seconds of footage, too coarse to be "back a bit".
+        // Seeking keeps playing: the seek gate in seekTo() holds the frame
+        // until the target GOP's audio lands (native-video behaviour).
         e.preventDefault();
-        const gopStart = this.decoder.currentGopStartFrame;
-        this.seekTo(
-          gopStart > 0 ? this.decoder.gopStartFrameOf(gopStart - 1) : 0
-        );
+        this.seekBy(-SEEK_STEP_SECS);
         break;
       case "ArrowRight":
-        // Step to the start of the next GOP (no next button — keyboard
-        // only). Seeking keeps playing, like the scrubber.
         e.preventDefault();
-        const nextGop = this.decoder.currentGopStartFrame + this.decoder.currentGopFrameCount;
-        this.seekTo(
-          nextGop < this.decoder.frameCount ? nextGop : this.decoder.frameCount - 1
-        );
+        this.seekBy(SEEK_STEP_SECS);
         break;
       case "f":
       case "F":
@@ -1361,6 +1357,15 @@ class WatchApp {
     }
 
     this.animId = requestAnimationFrame((t) => this.loop(t));
+  }
+
+  /** Seek `secs` forward (negative = back), rounded to whole frames with the
+   *  file's own framerate so a key press lands where the hints say it does. */
+  private seekBy(secs: number): void {
+    const num = this.header?.framerate_num ?? 0;
+    const den = this.header?.framerate_den ?? 0;
+    if (num <= 0 || den <= 0) return;
+    this.seekTo(this.currentFrame + Math.round((secs * num) / den));
   }
 
   private seekTo(frame: number): void {

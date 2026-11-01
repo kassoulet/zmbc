@@ -5,7 +5,7 @@
 // signs.
 
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { S3ObjectStore, copyObject, devS3, objectStore } from '../s3';
+import { S3ObjectStore, copyObject, devS3, objectStore, publishCopy } from '../s3';
 import { FakeR2, makeEnv } from './helpers';
 
 const ENDPOINT = 'http://localhost:9000';
@@ -268,5 +268,133 @@ describe('copyObject', () => {
       await copyObject(bucket as never, 'staged.zmbc', 'published.zmbc', { etagMatch: 'etag-new' })
     ).toBeNull();
     expect(bucket.objects.has('published.zmbc')).toBe(false);
+  });
+});
+
+describe('publishCopy', () => {
+  const STAGED = 'lowres-stream/incoming/u/u1/x.zmbc';
+  const FINAL = 'lowres-stream/u/u1/x.zmbc';
+
+  /** Production: the binding is what the handler reads, the bucket's S3
+   *  endpoint is what copies. */
+  function prodEnv(overrides: Record<string, unknown> = {}) {
+    return {
+      ...devEnv(),
+      ENVIRONMENT: '',
+      R2_ENDPOINT: ENDPOINT,
+      R2_SERVER_SIDE_COPY: undefined,
+      ...overrides,
+    } as Parameters<typeof objectStore>[0];
+  }
+
+  /** Stub `fetch` the way R2 answers a COPY (a result document) and a HEAD. */
+  function stubCopyFetch(): Call[] {
+    const calls: Call[] = [];
+    vi.stubGlobal('fetch', async (url: string, init: RequestInit = {}) => {
+      const method = init.method || 'GET';
+      calls.push({
+        url: String(url),
+        method,
+        headers: new Headers(init.headers as HeadersInit),
+      });
+      if (method === 'HEAD') {
+        return new Response(null, {
+          status: 200,
+          headers: { etag: '"etag-new"', 'content-length': '3' },
+        });
+      }
+      if (method === 'DELETE') return new Response(null, { status: 204 });
+      return new Response(
+        '<CopyObjectResult><ETag>&quot;etag-new&quot;</ETag></CopyObjectResult>',
+        { status: 200 }
+      );
+    });
+    return calls;
+  }
+
+  it('copies inside the bucket when R2_SERVER_SIDE_COPY is on', async () => {
+    const calls = stubCopyFetch();
+    const bucket = new FakeR2();
+    bucket.put(STAGED, new Uint8Array([7, 8, 9]), 'etag-new');
+
+    const published = await publishCopy(
+      prodEnv({ R2_SERVER_SIDE_COPY: '1' }),
+      bucket as never,
+      STAGED,
+      FINAL,
+      { etagMatch: 'etag-new', httpMetadata: { contentType: 'application/octet-stream' } }
+    );
+
+    // One PUT naming the source, then a HEAD of the destination for its real
+    // etag. Nothing was read or written through the binding: a gigabyte-scale
+    // video never passes through the Worker.
+    expect(calls.map((c) => c.method)).toEqual(['PUT', 'HEAD']);
+    expect(calls[0].url).toBe(`${ENDPOINT}/${BUCKET}/${FINAL}`);
+    expect(calls[0].headers.get('x-amz-copy-source')).toBe(`/${BUCKET}/${STAGED}`);
+    expect(calls[0].headers.get('x-amz-metadata-directive')).toBe('REPLACE');
+    expect(calls[0].headers.get('content-type')).toBe('application/octet-stream');
+    // R2 implements no conditional COPY (unlike PutObject), so sending this
+    // header would fail the request outright.
+    expect(calls[0].headers.get('x-amz-copy-source-if-match')).toBeNull();
+    expect(calls[1].url).toBe(`${ENDPOINT}/${BUCKET}/${FINAL}`);
+    expect(published).toEqual({ httpEtag: '"etag-new"' });
+    expect(bucket.objects.has(FINAL)).toBe(false);
+  });
+
+  it('discards the copy when a re-PUT landed while it ran', async () => {
+    const calls = stubCopyFetch();
+    const bucket = new FakeR2();
+    // The staging object is no longer the version the handler validated.
+    bucket.put(STAGED, new Uint8Array([1]), 'etag-other');
+
+    const published = await publishCopy(
+      prodEnv({ R2_SERVER_SIDE_COPY: '1' }),
+      bucket as never,
+      STAGED,
+      FINAL,
+      { etagMatch: 'etag-new' }
+    );
+
+    expect(published).toBeNull();
+    expect(calls.map((c) => c.method)).toEqual(['PUT', 'DELETE']);
+    expect(calls[1].url).toBe(`${ENDPOINT}/${BUCKET}/${FINAL}`);
+  });
+
+  it('streams through the binding when the deployment has not opted in', async () => {
+    const calls = stubCopyFetch();
+    const bucket = new FakeR2();
+    bucket.put(STAGED, new Uint8Array([7, 8, 9]), 'etag-new');
+
+    const published = await publishCopy(prodEnv(), bucket as never, STAGED, FINAL, {
+      etagMatch: 'etag-new',
+    });
+
+    expect(calls).toHaveLength(0);
+    expect(published?.httpEtag).toBe(`etag-copy-${FINAL}`);
+    expect([...(bucket.objects.get(FINAL)!.body as Uint8Array)]).toEqual([7, 8, 9]);
+  });
+
+  it('falls back to the binding when the endpoint refuses the copy', async () => {
+    const logged = vi.spyOn(console, 'error').mockImplementation(() => {});
+    vi.stubGlobal(
+      'fetch',
+      async () =>
+        new Response('<Error><Code>AccessDenied</Code></Error>', { status: 403 })
+    );
+    const bucket = new FakeR2();
+    bucket.put(STAGED, new Uint8Array([7, 8, 9]), 'etag-new');
+
+    const published = await publishCopy(
+      prodEnv({ R2_SERVER_SIDE_COPY: '1' }),
+      bucket as never,
+      STAGED,
+      FINAL,
+      { etagMatch: 'etag-new' }
+    );
+
+    // Slow, but the upload still completes; the failure is logged.
+    expect(published?.httpEtag).toBe(`etag-copy-${FINAL}`);
+    expect(bucket.objects.has(FINAL)).toBe(true);
+    expect(logged).toHaveBeenCalled();
   });
 });

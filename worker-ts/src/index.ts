@@ -10,6 +10,7 @@
 //   unauthenticated R2-writing decode oracle.
 
 import { Hono } from 'hono';
+import type { Context } from 'hono';
 import { Env } from './utils';
 
 import { getCatalog } from './catalog';
@@ -53,6 +54,23 @@ function corsHeaders(req: Request, env: Env): Record<string, string> {
   };
 }
 
+/**
+ * The runtime's ExecutionContext, when there is one.
+ *
+ * `c.executionCtx` throws outside a Worker (the vitest harness calls
+ * `app.fetch` directly), and the routes that pass it on treat `undefined` as
+ * "run the best-effort work inline instead of deferring it".
+ */
+function executionCtx(
+  c: Context<{ Bindings: Env }>
+): Context<{ Bindings: Env }>['executionCtx'] | undefined {
+  try {
+    return c.executionCtx;
+  } catch {
+    return undefined;
+  }
+}
+
 // Preflight for every API route.
 app.options('/api/*', (c) => new Response(null, { status: 204, headers: corsHeaders(c.req.raw, c.env) }));
 
@@ -80,7 +98,7 @@ app.get('/api/auth/me', async (c) => me(c.req.raw, c.env));
 
 // Upload endpoints (session-gated)
 app.post('/api/presign-upload', async (c) => presignUpload(c.req.raw, c.env));
-app.post('/api/upload-complete', async (c) => uploadComplete(c.req.raw, c.env));
+app.post('/api/upload-complete', async (c) => uploadComplete(c.req.raw, c.env, executionCtx(c)));
 // Quota pre-check the frontend calls before starting an upload/transcode.
 // It answers from the same hourly/daily counters presign enforces, but
 // strictly read-only: it spends no quota and mints no pending_uploads grant,

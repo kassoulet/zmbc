@@ -28,6 +28,16 @@ export const TIMEOUT_FILE_PROBE = 3_000;
  *  covers server-side latency without letting the user wait indefinitely. */
 export const TIMEOUT_S3_PRESIGNED = 15_000;
 
+/** Timeout for `POST /api/upload-complete` (5 min).
+ *
+ *  Not a presign: the Worker has already received the whole file and now
+ *  validates it and copies it out of staging through itself before it can
+ *  write the catalog row, so this call is seconds-to-minutes on a large
+ *  upload. Sharing the 15 s presign budget made a big upload look like an API
+ *  that never answered — the browser aborted while the Worker was still
+ *  copying. */
+export const TIMEOUT_UPLOAD_COMPLETE = 300_000;
+
 /** Timeout for Pouët API queries (search + prod fetch — 15s). The Pouët
  *  API is an external service that can be slow or rate-limited, so the
  *  timeout is generous. */

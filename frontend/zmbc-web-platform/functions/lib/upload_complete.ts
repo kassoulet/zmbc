@@ -32,7 +32,7 @@ export { stagingKey } from './utils';
 import { authenticate, verifyCSRF } from './auth';
 import { metadataError, readJsonObject } from './metadata';
 import { MKV_SCAN_BYTES, checkAv1Matroska } from './matroska';
-import { copyObject, objectStore, trashKey, moveToTrash, listRetainedSources } from './s3';
+import { copyObject, objectStore, publishCopy, trashKey, moveToTrash, listRetainedSources } from './s3';
 import { SIDECARS } from './report';
 import { audit } from './audit';
 
@@ -504,28 +504,95 @@ async function publishEncodingReport(
  * way, and a missing source only means re-encoding needs the original file
  * again. Returns the published keys.
  */
-async function publishRetainedSources(
+/**
+ * What deferred work needs from the request's ExecutionContext: `waitUntil`
+ * and nothing else. Structural on purpose — the global `ExecutionContext`
+ * name collides with the copy Hono's types resolve (a different
+ * `workers-types` version), and a test double only has to provide this.
+ */
+export interface DeferContext {
+  waitUntil(promise: Promise<unknown>): void;
+}
+
+/** One staged source capture and the key it publishes to. */
+interface RetainedSource {
+  staged: string;
+  final: string;
+}
+
+/**
+ * The source captures staged beside `stem`, and where each one publishes.
+ *
+ * A listing, not a copy: a capture can be 2 GiB, so the caller does the copies
+ * after the response and only needs the keys up front for the audit trail.
+ */
+async function retainedSourcePlan(
   bucket: ReturnType<typeof objectStore>,
   stem: string,
   prefix: string
-): Promise<string[]> {
+): Promise<RetainedSource[]> {
   const stagedStem = stagingKey(stem, prefix);
-  const published: string[] = [];
+  const plan: RetainedSource[] = [];
+  for (const staged of await listRetainedSources(bucket, stagedStem)) {
+    const suffix = sourceSuffix(staged, stagedStem);
+    if (suffix) plan.push({ staged, final: stem + suffix });
+  }
+  return plan;
+}
+
+/** {@link retainedSourcePlan}, logging instead of throwing: a listing error
+ *  leaves the captures staged for the sweep, it does not fail the upload. */
+async function retainedSourcePlanBestEffort(
+  bucket: ReturnType<typeof objectStore>,
+  stem: string,
+  prefix: string,
+  key: string
+): Promise<RetainedSource[]> {
   try {
-    for (const stagedKey of await listRetainedSources(bucket, stagedStem)) {
-      const suffix = sourceSuffix(stagedKey, stagedStem);
-      if (!suffix) continue;
-      const final = stem + suffix;
-      await copyObject(bucket, stagedKey, final, {
+    return await retainedSourcePlan(bucket, stem, prefix);
+  } catch (e) {
+    console.error('[upload-complete] could not list the retained sources', key, e);
+    return [];
+  }
+}
+
+/**
+ * Publish the planned captures and drop their staged copies. Best-effort by
+ * design: a missing source only means re-encoding needs the original file
+ * again, and it runs after the response (`defer`), so a slow copy can never
+ * hold the uploader's request open.
+ */
+async function publishRetainedSources(
+  bucket: ReturnType<typeof objectStore>,
+  plan: RetainedSource[]
+): Promise<void> {
+  try {
+    for (const { staged, final } of plan) {
+      await copyObject(bucket, staged, final, {
         httpMetadata: { contentType: SOURCE_AVI_CONTENT_TYPE, cacheControl: MEDIA_CACHE_CONTROL },
       });
-      await bucket.delete(stagedKey);
-      published.push(final);
+      await bucket.delete(staged);
     }
   } catch (e) {
     console.error('[upload-complete] retained source publish failed:', e);
   }
-  return published;
+}
+
+/**
+ * Run best-effort work after the response when the runtime allows it.
+ *
+ * `upload-complete` copies the staged video through the Worker, and — when the
+ * uploader kept it — the source capture on top of that, up to 2 GiB. The video
+ * copy is part of the upload's contract; the source is a convenience, so it
+ * runs in `waitUntil` rather than making the uploader wait for a second
+ * gigabyte. Without an ExecutionContext (tests) it simply runs inline.
+ */
+async function defer(ctx: DeferContext | undefined, work: Promise<unknown>): Promise<void> {
+  if (ctx) {
+    ctx.waitUntil(work);
+    return;
+  }
+  await work;
 }
 
 /**
@@ -548,7 +615,8 @@ async function completeAv1Upload(
   uploader: string,
   staged: string,
   prefix: string,
-  replacement: Replacement | null
+  replacement: Replacement | null,
+  ctx: DeferContext | undefined
 ): Promise<Response> {
   const db = env.ZMBC_D1;
   const bucket = objectStore(env);
@@ -610,8 +678,10 @@ async function completeAv1Upload(
   }
 
   // Publish exactly the bytes the check read (`etagMatch`): a second PUT in
-  // between fails the precondition instead of slipping through.
-  const published = await copyObject(bucket, staged, key, {
+  // between fails the precondition instead of slipping through. `publishCopy`
+  // copies this video inside the bucket where the deployment can (no gigabyte
+  // through the isolate); it still honours the etag.
+  const published = await publishCopy(env, bucket, staged, key, {
     httpMetadata: { contentType: 'video/x-matroska', cacheControl: MEDIA_CACHE_CONTROL },
     etagMatch: object.etag,
   });
@@ -635,7 +705,11 @@ async function completeAv1Upload(
   }
   await publishEncodingReport(bucket, stagedReport, finalReport);
   // The capture the rendition was encoded from, when the uploader kept it.
-  const sources = await publishRetainedSources(bucket, key.replace(/\.mkv$/, ''), prefix);
+  // Listed now (cheap), copied after the response (see `defer`).
+  const sourcePlan = await retainedSourcePlanBestEffort(
+    bucket, key.replace(/\.mkv$/, ''), prefix, key
+  );
+  const sourceKeys = sourcePlan.map((s) => s.final);
 
   const visibility =
     body.visibility && VISIBILITIES.has(body.visibility)
@@ -702,17 +776,18 @@ async function completeAv1Upload(
       media_type: 'av1_mkv',
       size: object.size,
       gop_count: gopCount,
-      ...(sources.length ? { sources } : {}),
+      ...(sourceKeys.length ? { sources: sourceKeys } : {}),
       ...(replacement ? { replaced: replacement.oldKey } : {}),
     },
   });
-  if (replacement) await retireObjects(env, replacement, key);
+  if (replacement) await defer(ctx, retireObjects(env, replacement, key));
   await Promise.allSettled([
     bucket.delete(staged),
     bucket.delete(stagedGrid),
     bucket.delete(stagedPoster),
     bucket.delete(stagedReport),
   ]);
+  await defer(ctx, publishRetainedSources(bucket, sourcePlan));
 
   const response: Av1CompleteResponse = {
     key,
@@ -728,7 +803,11 @@ async function completeAv1Upload(
   return jsonResponse(200, response);
 }
 
-export async function uploadComplete(req: Request, env: Env): Promise<Response> {
+export async function uploadComplete(
+  req: Request,
+  env: Env,
+  ctx?: DeferContext
+): Promise<Response> {
   // ── Auth first (never parse the body before auth) ──────────────────
   const payload = await authenticate(env, req);
   if (!payload) {
@@ -805,7 +884,7 @@ export async function uploadComplete(req: Request, env: Env): Promise<Response> 
   // browser staged its in-pass thumbgrid (the grid's presence is the signal).
   if (isAv1) {
     return completeAv1Upload(
-      env, body, userId, uploader, stagingKey(body.key, prefix), prefix, replacement
+      env, body, userId, uploader, stagingKey(body.key, prefix), prefix, replacement, ctx
     );
   }
 
@@ -879,8 +958,10 @@ export async function uploadComplete(req: Request, env: Env): Promise<Response> 
 
   // ── Publish exactly the validated version ──────────────────────────
   // `etagMatch` pins the copy to the object the parse read; a re-PUT in
-  // between fails the precondition instead of slipping through.
-  const published = await copyObject(bucket, staged, body.key, {
+  // between fails the precondition instead of slipping through. `publishCopy`
+  // copies the video inside the bucket where the deployment can, so a 1 GiB
+  // rendition never streams through the Worker.
+  const published = await publishCopy(env, bucket, staged, body.key, {
     httpMetadata: { contentType: 'application/octet-stream', cacheControl: MEDIA_CACHE_CONTROL },
     etagMatch: object.etag,
   });
@@ -905,7 +986,11 @@ export async function uploadComplete(req: Request, env: Env): Promise<Response> 
   }
   await publishEncodingReport(bucket, stagedReport, finalReport);
   // The capture the `.zmbc` was encoded from, when the uploader kept it.
-  const sources = await publishRetainedSources(bucket, body.key.replace(/\.zmbc$/, ''), prefix);
+  // Listed now (cheap), copied after the response (see `defer`).
+  const sourcePlan = await retainedSourcePlanBestEffort(
+    bucket, body.key.replace(/\.zmbc$/, ''), prefix, body.key
+  );
+  const sourceKeys = sourcePlan.map((s) => s.final);
 
   const now = nowSecs();
   const frameCount = parsed.frame_count;
@@ -978,17 +1063,18 @@ export async function uploadComplete(req: Request, env: Env): Promise<Response> 
       size: object.size,
       frame_count: frameCount,
       gop_count: parsed.gop_count,
-      ...(sources.length ? { sources } : {}),
+      ...(sourceKeys.length ? { sources: sourceKeys } : {}),
       ...(replacement ? { replaced: replacement.oldKey } : {}),
     },
   });
-  if (replacement) await retireObjects(env, replacement, body.key);
+  if (replacement) await defer(ctx, retireObjects(env, replacement, body.key));
   await Promise.allSettled([
     bucket.delete(staged),
     bucket.delete(stagedGrid),
     bucket.delete(stagedPoster),
     bucket.delete(stagedReport),
   ]);
+  await defer(ctx, publishRetainedSources(bucket, sourcePlan));
 
   const response: UploadCompleteResponse = {
     key: body.key,

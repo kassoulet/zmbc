@@ -501,11 +501,60 @@ export function renderAv1Player(container: HTMLElement, url: string): Av1View {
     volumeLabel.textContent = value < 0.01 ? "🔇" : value < 0.4 ? "🔉" : "🔊";
   });
 
-  btnFullscreen.addEventListener("click", () => {
+  /** Fullscreen whatever is showing the picture: the canvas while the
+   *  WebCodecs path draws, the `<video>` once the engine fell back to it. */
+  const toggleFullscreen = (): void => {
     const target: HTMLElement = video.hidden ? canvas : video;
     if (document.fullscreenElement) void document.exitFullscreen();
     else void target.requestFullscreen?.();
-  });
+  };
+  btnFullscreen.addEventListener("click", toggleFullscreen);
+
+  /** Seconds one ←/→ press seeks. */
+  const SEEK_STEP_SECS = 5;
+
+  /** Seek by `secs` on whichever path is live, clamped to the media. */
+  const seekBy = (secs: number): void => {
+    if (!video.hidden) {
+      const end = Number.isFinite(video.duration) ? video.duration : 0;
+      const target = video.currentTime + secs;
+      video.currentTime = Math.max(0, end > 0 ? Math.min(target, end) : target);
+      return;
+    }
+    const target = Math.max(0, Math.min(player.currentTimeSecs + secs, Math.max(0, durationSecs)));
+    player.seek(target);
+  };
+
+  /** Transport keys, matching the `.zmbc` player: Space play/pause, ←/→ seek
+   *  5 s, F fullscreen. On `document` so the picture needs no focus; a
+   *  focused control keeps its own keys, and an already-handled key (the
+   *  canvas' own Space) is left alone so it cannot toggle twice. */
+  const onTransportKeydown = (event: KeyboardEvent): void => {
+    if (event.defaultPrevented) return;
+    const target = event.target as HTMLElement | null;
+    if (target && /^(INPUT|SELECT|TEXTAREA|BUTTON)$/.test(target.tagName)) return;
+    switch (event.key) {
+      case " ":
+        event.preventDefault();
+        togglePlay();
+        break;
+      case "ArrowLeft":
+        event.preventDefault();
+        seekBy(-SEEK_STEP_SECS);
+        break;
+      case "ArrowRight":
+        event.preventDefault();
+        seekBy(SEEK_STEP_SECS);
+        break;
+      case "f":
+      case "F":
+        if (!event.ctrlKey) toggleFullscreen();
+        break;
+      default:
+        break;
+    }
+  };
+  document.addEventListener("keydown", onTransportKeydown);
 
   // `<video>` drives its own transport; mirror it into the same controls.
   const onVideoTime = (): void => {
@@ -533,6 +582,7 @@ export function renderAv1Player(container: HTMLElement, url: string): Av1View {
       destroyed = true;
       window.removeEventListener("resize", onResize);
       document.removeEventListener("keydown", onDetailsKeydown);
+      document.removeEventListener("keydown", onTransportKeydown);
       window.clearInterval(bufferTimer);
       detachChromeIdle();
       player.destroy();

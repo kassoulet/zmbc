@@ -752,6 +752,13 @@ export class Player {
     this.animId = requestAnimationFrame(() => this.playLoop());
   }
 
+  /** Frames in one ←/→ press: 5 s at the file's own framerate. */
+  private seekStepFrames(): number {
+    const num = this.header?.framerate_num ?? 0;
+    const den = this.header?.framerate_den ?? 0;
+    return num > 0 && den > 0 ? Math.round((5 * num) / den) : 0;
+  }
+
   private seekTo(frame: number): void {
     const max = this.decoder.frameCount;
     frame = Math.max(0, Math.min(max > 0 ? max - 1 : 0, frame));
@@ -1026,8 +1033,10 @@ export class Player {
       switch (e.key) {
         case " ": e.preventDefault(); this.togglePlay(); break;
         // Arrow-key seeking keeps playing, like the scrubber (native behaviour).
-        case "ArrowRight": this.seekTo(Math.min(max > 0 ? max - 1 : 0, this.currentFrame + 1)); break;
-        case "ArrowLeft": this.seekTo(Math.max(0, this.currentFrame - 1)); break;
+        // A whole 5 s step, not one frame: one pressed arrow that moves a
+        // single frame reads as a broken key.
+        case "ArrowRight": this.seekTo(Math.min(max > 0 ? max - 1 : 0, this.currentFrame + this.seekStepFrames())); break;
+        case "ArrowLeft": this.seekTo(Math.max(0, this.currentFrame - this.seekStepFrames())); break;
         case "f":
         case "F":
           if (!e.ctrlKey) this.toggleFullscreen();
