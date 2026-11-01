@@ -3642,6 +3642,40 @@ html.colour-rainbow {
   margin-bottom: 12px;
 }
 
+/* Shown in place of the strip while a queued regeneration is being rendered:
+   the sheet is missing (or still the old one) until the sync service writes
+   it, so a spinner is the only honest thing to draw there. */
+.studio-thumb-grid-loading {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  min-height: 84px;
+  border: 1px dashed var(--border);
+  border-radius: 4px;
+  background: rgba(0, 0, 0, 0.22);
+  font-size: 12px;
+  color: var(--text-muted);
+}
+
+.studio-thumb-grid-spinner {
+  display: inline-block;
+  width: 14px;
+  height: 14px;
+  border: 2px solid color-mix(in srgb, var(--accent) 20%, transparent);
+  border-top-color: var(--accent);
+  border-radius: 50%;
+  animation: studioThumbgridSpin 0.7s linear infinite;
+}
+
+@keyframes studioThumbgridSpin {
+  to { transform: rotate(360deg); }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .studio-thumb-grid-spinner { animation-duration: 2.4s; }
+}
+
 /* Compact scroll strip: the grid is many rows tall (one per GOP), so it
    lives inside a max-height scroll container (~5 rows visible). The border
    and radius live here so they don't scroll with the content. */

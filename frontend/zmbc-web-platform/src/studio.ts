@@ -136,6 +136,27 @@ let _thumbGrid: ThumbnailGrid | null = null;
  *  show the right placeholder. */
 let _thumbGridLoaded = false;
 
+/** True while a queued regeneration is being rendered server-side: the strip
+ *  shows a spinner, not the (missing or still-stale) sheet, until a grid
+ *  actually arrives. */
+let _thumbGridPending = false;
+
+/** Cache-buster appended to the grid URL while pending. The sync service
+ *  rewrites the same object key, so a plain reload can answer with the old
+ *  AVIF from the browser or the edge cache — and an old sheet would look like
+ *  a successful regeneration. 0 = no buster. */
+let _thumbGridBust = 0;
+
+/** Bumped by every regeneration request and by teardown, so a poll loop that
+ *  is still sleeping knows it has been superseded and stops. */
+let _thumbGridPollToken = 0;
+
+/** Re-read delays after a regeneration is queued: ~90 s in total. The sync
+ *  service answers its queue every few seconds, so most grids land on the
+ *  first or second attempt; the tail covers a large video's AVIF render or a
+ *  busy poll. */
+const THUMBGRID_POLL_DELAYS_MS = [2000, 5000, 10_000, 20_000, 30_000, 30_000];
+
 /**
  * Compute the per-GOP layout from the decoder's ZIDX index (most faithful:
  * real per-GOP frame counts) with the header's `gop_count` as the count
@@ -756,8 +777,12 @@ async function loadMetaFromCatalog(): Promise<void> {
   const api = apiBase();
   if (api) {
     try {
-      // Fetch from Worker catalog API
+      // Fetch from Worker catalog API. The cookie goes with it: a video the
+      // public catalog hides (private) still prefills for its uploader or an
+      // admin, and that answer is only given to a request that carries the
+      // session.
       const resp = await fetch(`${api}/api/catalog?key=${encodeURIComponent(fullKey)}&limit=1`, {
+        credentials: "include",
         signal: AbortSignal.timeout(TIMEOUT_META_SIDECAR),
       });
       if (resp.ok) {
@@ -1149,12 +1174,68 @@ function positionCellOverlay(
   el.style.top = `calc(${row} * 100% / ${grid.rows})`;
 }
 
+/** Reveal the strip area with a spinner: a queued regeneration is rendering
+ *  the sheet server-side, so there is nothing to show in its place yet. */
+function showThumbgridSpinner(): void {
+  const host = document.getElementById("studio-thumb-grid");
+  if (!host) return;
+  host.style.display = "block";
+  // Idempotent: the poll calls this on every attempt.
+  if (host.querySelector(".studio-thumb-grid-loading")) return;
+  host.innerHTML = `
+    <div class="studio-thumb-grid-loading" role="status" aria-live="polite">
+      <span class="studio-thumb-grid-spinner" aria-hidden="true"></span>
+      Rendering thumbgrid…
+    </div>
+    <span class="studio-thumb-grid-hint">This usually takes a few seconds</span>
+  `;
+}
+
+/** The grid URL, with the pending cache-buster when one is set. */
+function thumbgridUrlForLoad(): string | null {
+  const url = deriveThumbgridUrl();
+  if (!url || !_thumbGridBust) return url;
+  return `${url}${url.includes("?") ? "&" : "?"}v=${_thumbGridBust}`;
+}
+
+/** Re-read the grid until the regenerated sheet appears, then let the normal
+ *  strip take over. Stops as soon as it is superseded (a second request, a
+ *  view teardown) and gives up — with the retry button back — rather than
+ *  spinning forever if the render never lands. */
+async function pollForRegeneratedGrid(token: number): Promise<void> {
+  for (const delay of THUMBGRID_POLL_DELAYS_MS) {
+    await new Promise((resolve) => setTimeout(resolve, delay));
+    if (token !== _thumbGridPollToken || !_thumbGridPending) return;
+    await setupThumbgridStrip();
+    // setupThumbgridStrip clears the flag when it paints a grid.
+    if (token !== _thumbGridPollToken || !_thumbGridPending) return;
+  }
+
+  // Still queued after ~90 s: say so instead of leaving a spinner behind.
+  _thumbGridPending = false;
+  const host = document.getElementById("studio-thumb-grid");
+  if (host) {
+    host.innerHTML = "";
+    host.style.display = "none";
+  }
+  const regenBtn = document.getElementById("studio-thumb-regen-btn") as HTMLButtonElement | null;
+  if (regenBtn) {
+    regenBtn.style.display = "inline-flex";
+    regenBtn.disabled = false;
+  }
+  const statusEl = document.getElementById("studio-save-status");
+  if (statusEl) {
+    statusEl.textContent = "⏳ Still rendering on the server — reload to pick up the new grid";
+    statusEl.className = "studio-save-status";
+  }
+}
+
 /** Build the clickable thumbgrid strip (one cell per GOP, exactly the
  *  image the browse cards clip). Hidden entirely when the grid is missing. */
 async function setupThumbgridStrip(): Promise<void> {
   const host = document.getElementById("studio-thumb-grid");
   if (!host || !_gopLayout) return;
-  const url = deriveThumbgridUrl();
+  const url = thumbgridUrlForLoad();
   if (!url) {
     // No grid URL derivable (no sidecar thumbnail, non-.zmbc url) — the
     // grid is definitively absent, so drop the "Loading…" placeholder.
@@ -1170,6 +1251,13 @@ async function setupThumbgridStrip(): Promise<void> {
   // Probe complete — either we have a usable grid or the file is absent.
   _thumbGridLoaded = true;
   if (!grid || grid.thumbCount < 1) {
+    // While a regeneration is queued the sheet legitimately does not exist
+    // yet: keep the spinner (every attempt is cache-busted, so an old sheet
+    // never passes for the new one) instead of declaring the grid absent.
+    if (_thumbGridPending) {
+      showThumbgridSpinner();
+      return;
+    }
     // Absent grid: re-render so the preview swaps "Loading…" → "No
     // thumbgrid available".
     showPreviewGop(state.previewGop);
@@ -1179,6 +1267,17 @@ async function setupThumbgridStrip(): Promise<void> {
     return;
   }
   _thumbGrid = grid;
+  // A regenerated grid has arrived: drop the pending state (and the
+  // cache-buster, so later loads read the sheet the normal way) and say so.
+  if (_thumbGridPending) {
+    _thumbGridPending = false;
+    _thumbGridBust = 0;
+    const statusEl = document.getElementById("studio-save-status");
+    if (statusEl) {
+      statusEl.textContent = "✅ Thumbgrid regenerated";
+      statusEl.className = "studio-save-status success";
+    }
+  }
 
   // The grid just became available — re-render the current GOP's cell so
   // the preview shows the real image instead of the "Loading…" placeholder.
@@ -1484,14 +1583,17 @@ async function regenerateThumbgrid(): Promise<void> {
       statusEl.textContent = data.message || "✅ Thumbgrid regeneration requested";
       statusEl.className = "studio-save-status success";
     }
-    // Hide the button since regeneration was requested
+    // Hide the button since regeneration was requested, and put the strip into
+    // its pending state: the spinner stays until the sheet actually appears,
+    // because the sync side renders a queued grid within seconds — not
+    // instantly — and a single early reload used to repaint the old (or
+    // missing) grid as if it had worked.
     if (btn) btn.style.display = "none";
-    // The sync side renders a queued grid within seconds, but not instantly:
-    // one reload at 2 s raced it and repainted the old (or missing) grid, so
-    // re-check a few times and let the last one settle.
-    for (const delay of [3000, 8000, 15_000, 25_000]) {
-      setTimeout(() => void setupThumbgridStrip(), delay);
-    }
+    _thumbGridPending = true;
+    _thumbGridBust = Date.now();
+    const token = ++_thumbGridPollToken;
+    showThumbgridSpinner();
+    void pollForRegeneratedGrid(token);
   } catch (e: any) {
     if (statusEl) {
       statusEl.textContent = `❌ Regeneration failed: ${e.message}`;
@@ -1619,6 +1721,11 @@ function cleanupDecoder(): void {
   _gopLayout = null;
   _thumbGrid = null;
   _thumbGridLoaded = false;
+  // Stop any regeneration poll: its token no longer matches, so a sleeping
+  // loop exits instead of touching detached DOM.
+  _thumbGridPending = false;
+  _thumbGridBust = 0;
+  _thumbGridPollToken++;
   _renditionFrameCount = 0;
   _renditionGopCount = 0;
   // Cancel the deferred auto-search (it may be pending if a later init step

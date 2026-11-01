@@ -13,6 +13,12 @@ written by an older release may need to be re-encoded.
 
 ### Fixed
 
+- **The studio's thumbgrid strip spins until the new grid exists.** Queuing a
+  regeneration used to re-read the sheet on a fixed timer and repaint the old
+  (or missing) grid, which looked like a finished render. The strip now shows a
+  spinner and re-reads with a cache-buster until a grid actually arrives, then
+  says so; after ~90 s it stops and asks for a reload instead of spinning on.
+
 - **The studio can prefill a private video.** The keyed catalog lookup
   (`GET /api/catalog?key=…`) answered from `catalog_public`, which drops every
   row above the private visibility ceiling — including, to its own uploader, the
