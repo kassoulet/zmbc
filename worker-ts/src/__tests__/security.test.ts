@@ -14,7 +14,7 @@ import { updateVideoVisibility, deleteVideo, toggleAdmin, backfillShortIds, reso
 import { updateMetadata } from '../update_metadata';
 import { metadataError } from '../metadata';
 import { rateLimit } from '../ratelimit';
-import { ipKey, stagingKey } from '../utils';
+import { ipKey } from '../utils';
 import {
   FakeD1,
   FakeR2,
@@ -57,24 +57,27 @@ async function completeWith(bucket: FakeR2, d1 = new FakeD1({ routes: completeRo
 }
 
 describe('upload staging', () => {
-  it('publishes the validated staging object to the final key, then clears staging', async () => {
+  it('catalogues the object the browser PUT at its final key, without copying it', async () => {
     const bucket = new FakeR2();
     // gopCount=2, framesPerGop=100 (default) → frameCount=200 to match index sum
-    bucket.put(stagingKey(KEY, P), buildZmbc({ gopCount: 2, frameCount: 200 }));
+    bucket.put(KEY, buildZmbc({ gopCount: 2, frameCount: 200 }));
     const { res } = await completeWith(bucket);
     expect(res.status).toBe(200);
+    // The presigned URL names this key, so what was validated is what is
+    // served: nothing was copied and nothing was cleared.
     expect(bucket.objects.has(KEY)).toBe(true);
-    expect(bucket.objects.has(stagingKey(KEY, P))).toBe(false);
   });
 
-  it('refuses (409) when the staged object changes between validation and copy', async () => {
+  it('refuses (409) when a re-PUT lands between the read and the write', async () => {
     const bucket = new FakeR2();
-    bucket.put(stagingKey(KEY, P), buildZmbc({ gopCount: 2, frameCount: 200 }));
-    const realGet = bucket.get.bind(bucket);
-    let calls = 0;
-    bucket.get = async (k: string, o?: Parameters<FakeR2['get']>[1]) => {
-      if (++calls === 2) bucket.objects.get(k)!.etag = 'etag-re-put'; // re-PUT lands mid-flight
-      return realGet(k, o);
+    bucket.put(KEY, buildZmbc({ gopCount: 2, frameCount: 200 }));
+    const realHead = bucket.head.bind(bucket);
+    bucket.head = async (k: string) => {
+      // The bytes are already at the final key, so the check is a re-read of
+      // the metadata: a second PUT changes the etag under it.
+      const object = (await realHead(k)) as { etag: string } | null;
+      if (k === KEY && object) return { ...object, etag: 'etag-re-put' };
+      return object;
     };
     const { res } = await completeWith(bucket);
     expect(res.status).toBe(409);
@@ -83,19 +86,21 @@ describe('upload staging', () => {
 
   it('deletes a rejected upload instead of leaving it on the bucket', async () => {
     const bucket = new FakeR2();
-    bucket.put(stagingKey(KEY, P), new Uint8Array(200)); // not a .zmbc
+    bucket.put(KEY, new Uint8Array(200)); // not a .zmbc
     const { res } = await completeWith(bucket);
     expect(res.status).toBe(422);
     expect(bucket.objects.size).toBe(0);
   });
 
-  it('unpublishes the copy when the catalog write fails, keeping staging for a retry', async () => {
+  it('deletes the upload when the catalog write fails, so nothing uncatalogued is left serving', async () => {
     const bucket = new FakeR2();
-    bucket.put(stagingKey(KEY, P), buildZmbc({ gopCount: 2, frameCount: 200 }));
+    bucket.put(KEY, buildZmbc({ gopCount: 2, frameCount: 200 }));
     const { res } = await completeWith(bucket, new FakeD1({ routes: completeRoutes(), failBatch: true }));
     expect(res.status).toBe(500);
+    // The bytes are already at their final key, so keeping them would serve an
+    // object no catalog row accounts for. They are dropped instead; the grant
+    // is unconsumed, so the uploader presigns and sends the file again.
     expect(bucket.objects.has(KEY)).toBe(false);
-    expect(bucket.objects.has(stagingKey(KEY, P))).toBe(true);
   });
 });
 

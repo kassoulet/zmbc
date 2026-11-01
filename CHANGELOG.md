@@ -131,6 +131,15 @@ written by an older release may need to be re-encoded.
 
 ### Changed
 
+- **An upload goes straight to the bucket.** A presigned URL now signs the
+  object's final key, so the browser PUTs the video, its thumbnails, its
+  encoding report and a retained source capture directly where they are served
+  from — no byte of an upload passes through the Worker. `upload-complete`
+  therefore validates the object already at its final key (re-reading the
+  metadata, so a second PUT during validation is refused rather than
+  catalogued) instead of copying a staged object into place, and a refused
+  upload is deleted at its final keys. The `incoming/` staging prefix and the
+  copy that published it are gone.
 - **`upload-complete` publishes an upload with a server-side copy.** A bucket
   binding has no copy of its own, so publishing streamed the whole validated
   video through the Worker — a 1 GiB rendition crossed the isolate before the

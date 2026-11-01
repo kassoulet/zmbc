@@ -18,7 +18,7 @@
 
 import { describe, it, expect, beforeEach, vi } from 'vitest';
 import { presignUpload } from '../presign';
-import { MAX_UPLOAD_BYTES, MAX_SOURCE_AVI_BYTES, MAX_SOURCE_PARTS, SOURCE_AVI_CONTENT_TYPE, PRESIGN_TTL_SECS, COMPLETE_WINDOW_SECS, UPLOAD_HOURLY_LIMIT, UPLOAD_DAILY_LIMIT, stagingKey, sanitizeStem } from '../utils';
+import { MAX_UPLOAD_BYTES, MAX_SOURCE_AVI_BYTES, MAX_SOURCE_PARTS, SOURCE_AVI_CONTENT_TYPE, PRESIGN_TTL_SECS, COMPLETE_WINDOW_SECS, UPLOAD_HOURLY_LIMIT, UPLOAD_DAILY_LIMIT, MEDIA_CACHE_CONTROL, sanitizeStem } from '../utils';
 import { generateJWT } from '../auth';
 import {
   D1Route,
@@ -334,19 +334,23 @@ describe('presign key policy', () => {
     expect(d1.executed.some((s) => SQL.pendingInsert.test(s.sql))).toBe(false);
   });
 
-  it('issues a PUT against the exact staging twin of the key, with no prefix policy', async () => {
+  it('issues a PUT against the exact final key, with no prefix policy', async () => {
     const { env } = setup();
     const { json } = await post(env, { filename: 'a.avi', file_size: 4096, content_type: OCTET });
     const url = new URL(json.url as string);
 
     expect(json.method).toBe('PUT');
-    // The URL writes staging; the handle (`key`) stays the final key.
-    expect(url.pathname).toBe(`/zmbc-media/${stagingKey(json.key as string, 'lowres-stream/')}`);
+    // The URL names the FINAL key: the PUT lands where the object is served,
+    // and nothing is copied afterwards.
+    expect(url.pathname).toBe(`/zmbc-media/${json.key as string}`);
     expect(json.key).toMatch(/^lowres-stream\/u\//);
     // SigV4 query auth only — a `policy` document would imply a prefix grant.
     expect(url.searchParams.get('X-Amz-Algorithm')).toBe('AWS4-HMAC-SHA256');
-    // Size and type are signed, so R2 refuses any other PUT.
-    expect(url.searchParams.get('X-Amz-SignedHeaders')).toBe('content-length;content-type;host');
+    // Size, type and cache policy are signed, so R2 refuses any other PUT.
+    expect(url.searchParams.get('X-Amz-SignedHeaders')).toBe(
+      'cache-control;content-length;content-type;host'
+    );
+    expect((json.headers as Record<string, string>)['Cache-Control']).toBe(MEDIA_CACHE_CONTROL);
     expect(url.searchParams.get('X-Amz-Signature')).toMatch(/^[0-9a-f]{64}$/);
     expect(url.searchParams.has('policy')).toBe(false);
     expect(url.search).not.toContain('starts-with');
@@ -431,7 +435,11 @@ describe('presign request validation', () => {
     expect(res.status).toBe(200);
     const key = json.key as string;
     expect(key).toMatch(new RegExp(`^lowres-stream/u/${USER_A}/[0-9a-f]{6}-capture\\.mkv$`));
-    expect(json.headers).toEqual({ 'Content-Type': MATROSKA });
+    expect(json.headers).toEqual({
+      'Content-Type': MATROSKA,
+      // Signed, so the browser can only store the object with this policy.
+      'Cache-Control': MEDIA_CACHE_CONTROL,
+    });
     // The rendition's in-pass grid attaches to the `.mkv`, exactly like a
     // `.zmbc`'s — same `<stem>-thumbgrid.avif` convention.
     expect(json.thumbgrid_key).toBe(key.replace(/\.mkv$/, '-thumbgrid.avif'));

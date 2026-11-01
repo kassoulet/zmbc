@@ -4,7 +4,8 @@
 // `.mkv` rendition is validated with a bounded Matroska walk and catalogued
 // too (`completeAv1Upload`): whatever a user uploads and we accept, they can
 // watch and find in browse. The in-pass thumbgrid the browser captured while
-// encoding is published beside it when staged; without one the card has no
+// encoding report is PUT beside it when the client writes one; without one the
+// card has no
 // thumbnail until catalog-sync renders a grid.
 //
 // Called after the browser completes the direct-to-R2 presigned PUT. This is
@@ -24,15 +25,13 @@
 //   `rank_status` / `uploader` / arbitrary `thumbnail`; visibility is an
 //   enum; catalog + meta are written in one `db.batch`.
 
-import { Env, jsonResponse, nowSecs, durationMS, MAX_UPLOAD_BYTES, MAX_THUMBGRID_BYTES, MAX_POSTER_BYTES, MAX_REPORT_BYTES, SOURCE_AVI_CONTENT_TYPE, posterKey, reportKey, sourceSuffix, stagingKey as _stagingKey, generateShortId } from './utils';
+import { Env, jsonResponse, nowSecs, durationMS, MAX_UPLOAD_BYTES, MAX_THUMBGRID_BYTES, MAX_POSTER_BYTES, MAX_REPORT_BYTES, posterKey, reportKey, sourceSuffix, generateShortId } from './utils';
 
-const stagingKey = _stagingKey;
 
-export { stagingKey } from './utils';
 import { authenticate, verifyCSRF } from './auth';
 import { metadataError, readJsonObject } from './metadata';
 import { MKV_SCAN_BYTES, checkAv1Matroska } from './matroska';
-import { copyObject, objectStore, publishCopy, trashKey, moveToTrash, listRetainedSources } from './s3';
+import { objectStore, trashKey, moveToTrash, listRetainedSources } from './s3';
 import { SIDECARS } from './report';
 import { audit } from './audit';
 
@@ -271,7 +270,7 @@ export function makeMediaId(title: string, key: string): string {
  *  the operator tooling's recompress rewrites a key in place and purges the edge, so
  *  one day bounds how long a browser may still hold Range responses of the
  *  old bytes (per-GOP CRC-32C catches a mix), while replays stay free. */
-export const MEDIA_CACHE_CONTROL = 'public, max-age=86400';
+export { MEDIA_CACHE_CONTROL } from './utils';
 
 /** `catalog_meta` upsert, shared by the `.zmbc` and AV1 paths. */
 const META_UPSERT_SQL = `
@@ -461,32 +460,45 @@ async function retireObjects(env: Env, replacement: Replacement, newKey: string)
 }
 
 /**
- * Publish the client-written encoding report (`<stem>.report.json`) beside the
- * video, when the upload staged one.
+ * Check the client-written encoding report (`<stem>.report.json`) the upload
+ * PUT beside the video.
  *
- * Best-effort by design: the report documents what the client encoded, it is
- * never read back for catalog fields, so an absent or oversized one leaves the
- * video catalogued without it rather than failing the upload. An oversized
- * staging object is deleted so a rejected report does not linger on the bucket.
+ * Nothing is published here: the report is written straight to its final key
+ * and is never read back for catalog fields. It is size-capped all the same,
+ * and an oversized one is deleted so a rejected report does not linger on the
+ * public bucket. Best-effort by design: an absent report leaves the video
+ * catalogued without one.
  */
-async function publishEncodingReport(
+async function checkEncodingReport(
   bucket: ReturnType<typeof objectStore>,
-  staged: string,
-  final: string
+  key: string
 ): Promise<void> {
   try {
-    const report = await bucket.head(staged);
-    if (!report) return;
-    if (report.size > MAX_REPORT_BYTES) {
-      await bucket.delete(staged);
-      return;
-    }
-    await copyObject(bucket, staged, final, {
-      httpMetadata: { contentType: 'application/json', cacheControl: MEDIA_CACHE_CONTROL },
-    });
+    const report = await bucket.head(key);
+    if (report && report.size > MAX_REPORT_BYTES) await bucket.delete(key);
   } catch (e) {
-    console.error('[upload-complete] encoding report publish failed:', e);
+    console.error('[upload-complete] encoding report check failed:', e);
   }
+}
+
+/**
+ * Confirm the object at `key` is still the one that was validated, and return
+ * its etag.
+ *
+ * The PUT lands at its final key, so there is no copy and no conditional copy
+ * to pin it: a second PUT during the validation would leave the catalog row
+ * describing bytes that are no longer there. Re-reading the metadata catches
+ * that and asks the uploader to send it again, which is the guarantee the
+ * staging copy's `x-amz-copy-source-if-match` used to provide.
+ */
+async function stillMatches(
+  bucket: ReturnType<typeof objectStore>,
+  key: string,
+  etag: string
+): Promise<{ httpEtag: string } | null> {
+  const current = await bucket.head(key);
+  if (!current || current.etag !== etag) return null;
+  return { httpEtag: current.httpEtag };
 }
 
 /**
@@ -514,42 +526,22 @@ export interface DeferContext {
   waitUntil(promise: Promise<unknown>): void;
 }
 
-/** One staged source capture and the key it publishes to. */
-interface RetainedSource {
-  staged: string;
-  final: string;
-}
-
 /**
- * The source captures staged beside `stem`, and where each one publishes.
+ * The source captures the uploader kept beside `stem`.
  *
- * A listing, not a copy: a capture can be 2 GiB, so the caller does the copies
- * after the response and only needs the keys up front for the audit trail.
+ * Each one is PUT straight at its final key (`<stem>-source.avi`, or one
+ * `-source-<part>.avi` per part of a joined capture), so there is nothing to
+ * copy or publish here: a listing finds however many parts arrived, for the
+ * audit trail. Keys are checked against the source pattern, so a listing can
+ * never pick up an object that is not a retained capture.
  */
-async function retainedSourcePlan(
+async function retainedSourceKeys(
   bucket: ReturnType<typeof objectStore>,
   stem: string,
-  prefix: string
-): Promise<RetainedSource[]> {
-  const stagedStem = stagingKey(stem, prefix);
-  const plan: RetainedSource[] = [];
-  for (const staged of await listRetainedSources(bucket, stagedStem)) {
-    const suffix = sourceSuffix(staged, stagedStem);
-    if (suffix) plan.push({ staged, final: stem + suffix });
-  }
-  return plan;
-}
-
-/** {@link retainedSourcePlan}, logging instead of throwing: a listing error
- *  leaves the captures staged for the sweep, it does not fail the upload. */
-async function retainedSourcePlanBestEffort(
-  bucket: ReturnType<typeof objectStore>,
-  stem: string,
-  prefix: string,
   key: string
-): Promise<RetainedSource[]> {
+): Promise<string[]> {
   try {
-    return await retainedSourcePlan(bucket, stem, prefix);
+    return await listRetainedSources(bucket, stem);
   } catch (e) {
     console.error('[upload-complete] could not list the retained sources', key, e);
     return [];
@@ -557,43 +549,13 @@ async function retainedSourcePlanBestEffort(
 }
 
 /**
- * Publish the planned captures and drop their staged copies. Best-effort by
- * design: a missing source only means re-encoding needs the original file
- * again, and it runs after the response (`defer`), so a slow copy can never
- * hold the uploader's request open.
- *
- * A capture is the largest object an upload produces — up to 2 GiB, bigger
- * than the rendition it was encoded into — so `publishCopy` copies it inside
- * the bucket wherever the deployment has its S3 endpoint, rather than pushing
- * a second gigabyte through the Worker even in the background.
- */
-async function publishRetainedSources(
-  env: Env,
-  bucket: ReturnType<typeof objectStore>,
-  plan: RetainedSource[]
-): Promise<void> {
-  try {
-    for (const { staged, final } of plan) {
-      await publishCopy(env, bucket, staged, final, {
-        httpMetadata: { contentType: SOURCE_AVI_CONTENT_TYPE, cacheControl: MEDIA_CACHE_CONTROL },
-      });
-      await bucket.delete(staged);
-    }
-  } catch (e) {
-    console.error('[upload-complete] retained source publish failed:', e);
-  }
-}
-
-/**
  * Run best-effort work after the response when the runtime allows it.
  *
- * `upload-complete` copies the staged video — and, when the uploader kept it,
- * the source capture on top of that, up to 2 GiB — before it can answer. Both
- * copies are server-side where the deployment has the bucket's S3 endpoint
- * (s3.ts `publishCopy`), but a binding-only deployment streams them, and the
- * source is a convenience rather than part of the upload's contract: it runs
- * in `waitUntil` so the uploader never waits for a second gigabyte. Without an
- * ExecutionContext (tests) it simply runs inline.
+ * `upload-complete` no longer moves any object: every upload is PUT straight
+ * at its final key by the browser (`presign.ts`), so what is validated here is
+ * already what will be served. The only deferred work left is retiring the
+ * rendition a replacement superseded. Without an ExecutionContext (tests) it
+ * simply runs inline.
  */
 async function defer(ctx: DeferContext | undefined, work: Promise<unknown>): Promise<void> {
   if (ctx) {
@@ -621,7 +583,6 @@ async function completeAv1Upload(
   body: UploadCompleteRequest,
   userId: string,
   uploader: string,
-  staged: string,
   prefix: string,
   replacement: Replacement | null,
   ctx: DeferContext | undefined
@@ -630,21 +591,20 @@ async function completeAv1Upload(
   const bucket = objectStore(env);
   const key = body.key;
 
-  // Grid/poster the browser staged beside the `.mkv` (absent for a plain
-  // `.mkv`, which is catalogued without a thumbnail).
+  // Grid/poster beside the `.mkv` (absent for a plain `.mkv`, which is
+  // catalogued without a thumbnail). The browser PUTs each of these at its
+  // final key, so nothing below copies an object.
   const finalGrid = `${key.replace(/\.mkv$/, '')}-thumbgrid.avif`;
-  const stagedGrid = stagingKey(finalGrid, prefix);
   const finalPoster = posterKey(key);
-  const stagedPoster = stagingKey(finalPoster, prefix);
   const finalReport = reportKey(key);
-  const stagedReport = stagingKey(finalReport, prefix);
 
+  // A refused upload is deleted at its final keys, never left serving.
   const reject = async (status: number, payload: unknown): Promise<Response> => {
     await Promise.allSettled([
-      bucket.delete(staged),
-      bucket.delete(stagedGrid),
-      bucket.delete(stagedPoster),
-      bucket.delete(stagedReport),
+      bucket.delete(key),
+      bucket.delete(finalGrid),
+      bucket.delete(finalPoster),
+      bucket.delete(finalReport),
     ]);
     return jsonResponse(status, payload);
   };
@@ -652,7 +612,7 @@ async function completeAv1Upload(
   // Head only: `Info`/`Tracks` precede the first `Cluster`, so the first
   // `MKV_SCAN_BYTES` decide the question and `object.size` still reports the
   // full object's size. A rendition is far too large to buffer.
-  const object = await bucket.get(staged, { range: { offset: 0, length: MKV_SCAN_BYTES } });
+  const object = await bucket.get(key, { range: { offset: 0, length: MKV_SCAN_BYTES } });
   if (!object) {
     return jsonResponse(404, { error: 'object not found' });
   }
@@ -685,39 +645,28 @@ async function completeAv1Upload(
     return reject(409, { error: 'already uploaded', key: duplicate.object_key });
   }
 
-  // Publish exactly the bytes the check read (`etagMatch`): a second PUT in
-  // between fails the precondition instead of slipping through. `publishCopy`
-  // copies this video inside the bucket where the deployment can (no gigabyte
-  // through the isolate); it still honours the etag.
-  const published = await publishCopy(env, bucket, staged, key, {
-    httpMetadata: { contentType: 'video/x-matroska', cacheControl: MEDIA_CACHE_CONTROL },
-    etagMatch: object.etag,
-  });
+  // The PUT landed here, so what the check read is what will be served — there
+  // is nothing to publish. `stillMatches` re-reads the metadata so a re-PUT
+  // during the check is refused rather than catalogued.
+  const published = await stillMatches(bucket, key, object.etag);
   if (!published) {
     return reject(409, { error: 'upload changed during validation — upload again' });
   }
 
-  const grid = await bucket.head(stagedGrid);
+  // The sidecars are already at their final keys; only their size caps still
+  // apply, and an oversized one is deleted rather than left on the bucket.
+  const grid = await bucket.head(finalGrid);
   let thumbnail = '';
-  if (grid && grid.size <= MAX_THUMBGRID_BYTES) {
-    await copyObject(bucket, stagedGrid, finalGrid, {
-      httpMetadata: { contentType: 'image/avif', cacheControl: MEDIA_CACHE_CONTROL },
-    });
-    thumbnail = finalGrid;
+  if (grid) {
+    if (grid.size <= MAX_THUMBGRID_BYTES) thumbnail = finalGrid;
+    else await bucket.delete(finalGrid);
   }
-  const poster = await bucket.head(stagedPoster);
-  if (poster && poster.size <= MAX_POSTER_BYTES) {
-    await copyObject(bucket, stagedPoster, finalPoster, {
-      httpMetadata: { contentType: 'image/avif', cacheControl: MEDIA_CACHE_CONTROL },
-    });
-  }
-  await publishEncodingReport(bucket, stagedReport, finalReport);
-  // The capture the rendition was encoded from, when the uploader kept it.
-  // Listed now (cheap), copied after the response (see `defer`).
-  const sourcePlan = await retainedSourcePlanBestEffort(
-    bucket, key.replace(/\.mkv$/, ''), prefix, key
-  );
-  const sourceKeys = sourcePlan.map((s) => s.final);
+  const poster = await bucket.head(finalPoster);
+  if (poster && poster.size > MAX_POSTER_BYTES) await bucket.delete(finalPoster);
+  await checkEncodingReport(bucket, finalReport);
+  // The captures the uploader kept are already at their final keys
+  // (`-source.avi`, one per part); a listing names them for the audit trail.
+  const sourceKeys = await retainedSourceKeys(bucket, key.replace(/\.mkv$/, ''), key);
 
   const visibility =
     body.visibility && VISIBILITIES.has(body.visibility)
@@ -768,6 +717,8 @@ async function completeAv1Upload(
     ]);
   } catch (e) {
     console.error('upload-complete AV1 catalog write failed', key, e);
+    // Nothing is left at a reachable key without a catalog row: the upload is
+    // dropped and the uploader presigns again.
     await Promise.allSettled([
       bucket.delete(key),
       bucket.delete(finalGrid),
@@ -789,13 +740,6 @@ async function completeAv1Upload(
     },
   });
   if (replacement) await defer(ctx, retireObjects(env, replacement, key));
-  await Promise.allSettled([
-    bucket.delete(staged),
-    bucket.delete(stagedGrid),
-    bucket.delete(stagedPoster),
-    bucket.delete(stagedReport),
-  ]);
-  await defer(ctx, publishRetainedSources(env, bucket, sourcePlan));
 
   const response: Av1CompleteResponse = {
     key,
@@ -891,34 +835,28 @@ export async function uploadComplete(
   // An AV1 `.mkv` rendition: checked and stored. Catalogued too when the
   // browser staged its in-pass thumbgrid (the grid's presence is the signal).
   if (isAv1) {
-    return completeAv1Upload(
-      env, body, userId, uploader, stagingKey(body.key, prefix), prefix, replacement, ctx
-    );
+    return completeAv1Upload(env, body, userId, uploader, prefix, replacement, ctx);
   }
 
   // ── Read + validate the object ──────────────────────────────────────
-  // Head only: the parse needs < 330 KiB, so object size never
-  // touches Worker memory. `object.size` is still the full object's size.
-  // The upload sits at its staging twin (utils.stagingKey).
-  const staged = stagingKey(body.key, prefix);
+  // Head only: the parse needs < 330 KiB, so object size never touches Worker
+  // memory. `object.size` is still the full object's size. The upload was PUT
+  // at its final key, so this reads what will actually be served.
   const finalGrid = `${body.key.slice(0, -'.zmbc'.length)}-thumbgrid.avif`;
-  const stagedGrid = stagingKey(finalGrid, prefix);
   const finalPoster = posterKey(body.key);
-  const stagedPoster = stagingKey(finalPoster, prefix);
   const finalReport = reportKey(body.key);
-  const stagedReport = stagingKey(finalReport, prefix);
-  // A rejected upload is deleted, never left on the public bucket.
+  // A refused upload is deleted at its final keys, never left serving.
   const reject = async (status: number, payload: unknown): Promise<Response> => {
     await Promise.allSettled([
-      bucket.delete(staged),
-      bucket.delete(stagedGrid),
-      bucket.delete(stagedPoster),
-      bucket.delete(stagedReport),
+      bucket.delete(body.key),
+      bucket.delete(finalGrid),
+      bucket.delete(finalPoster),
+      bucket.delete(finalReport),
     ]);
     return jsonResponse(status, payload);
   };
 
-  const object = await bucket.get(staged, { range: { offset: 0, length: HEAD_READ_BYTES } });
+  const object = await bucket.get(body.key, { range: { offset: 0, length: HEAD_READ_BYTES } });
   if (!object) {
     return jsonResponse(404, { error: 'object not found' });
   }
@@ -964,41 +902,30 @@ export async function uploadComplete(
       ? body.visibility
       : replacement?.visibility || 'public';
 
-  // ── Publish exactly the validated version ──────────────────────────
-  // `etagMatch` pins the copy to the object the parse read; a re-PUT in
-  // between fails the precondition instead of slipping through. `publishCopy`
-  // copies the video inside the bucket where the deployment can, so a 1 GiB
-  // rendition never streams through the Worker.
-  const published = await publishCopy(env, bucket, staged, body.key, {
-    httpMetadata: { contentType: 'application/octet-stream', cacheControl: MEDIA_CACHE_CONTROL },
-    etagMatch: object.etag,
-  });
+  // ── Confirm the validated version is the one at the key ────────────
+  // There is nothing to publish: the bytes are already here, and the catalog
+  // row describes what the parse read. `stillMatches` re-reads the metadata so
+  // a re-PUT during the parse is refused instead of catalogued.
+  const published = await stillMatches(bucket, body.key, object.etag);
   if (!published) {
     return reject(409, { error: 'upload changed during validation — upload again' });
   }
-  const grid = await bucket.head(stagedGrid);
+  // The sidecars are already at their final keys; only their size caps still
+  // apply, and an oversized one is deleted rather than left on the bucket.
+  const grid = await bucket.head(finalGrid);
   let thumbnail = '';
-  if (grid && grid.size <= MAX_THUMBGRID_BYTES) {
-    await copyObject(bucket, stagedGrid, finalGrid, {
-      httpMetadata: { contentType: 'image/avif', cacheControl: MEDIA_CACHE_CONTROL },
-    });
-    thumbnail = finalGrid;
+  if (grid) {
+    if (grid.size <= MAX_THUMBGRID_BYTES) thumbnail = finalGrid;
+    else await bucket.delete(finalGrid);
   }
   // The browse-card poster. Optional — browse falls back to the
   // grid when it 404s — and size-capped like the grid.
-  const poster = await bucket.head(stagedPoster);
-  if (poster && poster.size <= MAX_POSTER_BYTES) {
-    await copyObject(bucket, stagedPoster, finalPoster, {
-      httpMetadata: { contentType: 'image/avif', cacheControl: MEDIA_CACHE_CONTROL },
-    });
-  }
-  await publishEncodingReport(bucket, stagedReport, finalReport);
-  // The capture the `.zmbc` was encoded from, when the uploader kept it.
-  // Listed now (cheap), copied after the response (see `defer`).
-  const sourcePlan = await retainedSourcePlanBestEffort(
-    bucket, body.key.replace(/\.zmbc$/, ''), prefix, body.key
-  );
-  const sourceKeys = sourcePlan.map((s) => s.final);
+  const poster = await bucket.head(finalPoster);
+  if (poster && poster.size > MAX_POSTER_BYTES) await bucket.delete(finalPoster);
+  await checkEncodingReport(bucket, finalReport);
+  // The captures the uploader kept are already at their final keys
+  // (`-source.avi`, one per part); a listing names them for the audit trail.
+  const sourceKeys = await retainedSourceKeys(bucket, body.key.replace(/\.zmbc$/, ''), body.key);
 
   const now = nowSecs();
   const frameCount = parsed.frame_count;
@@ -1053,7 +980,8 @@ export async function uploadComplete(
   } catch (e) {
     // Logged (visible in `wrangler tail`), never echoed — D1 messages leak schema.
     console.error('upload-complete catalog write failed', body.key, e);
-    // Unpublish; staging stays so the client can simply retry.
+    // Nothing is left at a reachable key without a catalog row: the upload is
+    // dropped and the uploader presigns again.
     await Promise.allSettled([
       bucket.delete(body.key),
       bucket.delete(finalGrid),
@@ -1076,13 +1004,6 @@ export async function uploadComplete(
     },
   });
   if (replacement) await defer(ctx, retireObjects(env, replacement, body.key));
-  await Promise.allSettled([
-    bucket.delete(staged),
-    bucket.delete(stagedGrid),
-    bucket.delete(stagedPoster),
-    bucket.delete(stagedReport),
-  ]);
-  await defer(ctx, publishRetainedSources(env, bucket, sourcePlan));
 
   const response: UploadCompleteResponse = {
     key: body.key,

@@ -390,6 +390,13 @@ export function posterKey(videoKey: string): string {
  *  hundred GOPs; a megabyte-scale one is not a report. */
 export const MAX_REPORT_BYTES = 4 * 1024 * 1024;
 
+/** `Cache-Control` every media object is stored with. A day bounds how long a
+ *  browser may still hold Range responses of the old bytes (per-GOP CRC-32C
+ *  catches a mix), while replays stay free. It is a SIGNED header on the
+ *  presigned PUT (presign.ts): the browser writes the object at its final key,
+ *  so this metadata can only be set there. */
+export const MEDIA_CACHE_CONTROL = 'public, max-age=86400';
+
 /** Bucket key of a video's encoding report — `<stem>.report.json` beside the
  *  video, so a `.zmbc` and its AV1 rendition do not share one. */
 export function reportKey(videoKey: string): string {
