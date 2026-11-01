@@ -29,7 +29,7 @@ import { gopAudioOffset, resyncFrame } from "zmbc-web-player-shared/audio-sync";
 import { escapeHtml } from "zmbc-web-player-shared/dom";
 import { PerfConsole, perfConsoleEnabled, type PerfSnapshot } from "zmbc-web-player-shared/perf-console";
 import { pixelFormatLabel, audioLabel, compressionLabel } from "zmbc-web-player-shared/format-helpers";
-import { navigate } from "./router";
+import { navigate, routeHref } from "./router";
 import { loadEntryById, loadManifest } from "./manifest";
 import { getGridCell, loadServerThumbgrid, type ThumbnailGrid } from "zmbc-web-player-shared/thumbnail-grid";
 import { markWatched } from "zmbc-web-player-shared/user-preferences";
@@ -178,7 +178,7 @@ async function resolveShortIdAndRender(container: HTMLElement, shortId: string, 
           <span class="watch-header-spacer" aria-hidden="true"></span>
           <span id="watch-subtitle" class="watch-subtitle" style="display:none"></span>
           <a id="watch-pouet" class="pouet-link-header" target="_blank" rel="noopener noreferrer" hidden title="Comment on this production on Pouët" aria-label="Comment on Pouët">💬</a>
-          ${isStudioEnabled() ? `<a href="/studio?url=${encodeURIComponent(normalizedUrl)}" class="studio-btn-header requires-auth" title="Edit video metadata" aria-label="Edit video metadata">✏️</a>` : ""}
+          ${isStudioEnabled() ? `<a href="${routeHref(`/studio?url=${encodeURIComponent(normalizedUrl)}`)}" class="studio-btn-header requires-auth" title="Edit video metadata" aria-label="Edit video metadata">✏️</a>` : ""}
           <div id="watch-auth-btn"></div>
           <div id="settings-slot"></div>
         </header>
@@ -495,7 +495,7 @@ export function renderWatch(container: HTMLElement, url: string, query?: URLSear
         <!-- hidden until a real pouet.net href is assigned (no href="#" placeholder:
              an anchor without href is not clickable, so a bug can never scroll-to-top) -->
         <a id="watch-pouet" class="pouet-link-header" target="_blank" rel="noopener noreferrer" hidden title="Comment on this production on Pouët" aria-label="Comment on Pouët">💬</a>
-        ${isStudioEnabled() ? `<a href="/studio?url=${encodeURIComponent(url)}" class="studio-btn-header requires-auth" title="Edit video metadata" aria-label="Edit video metadata">✏️</a>` : ""}
+        ${isStudioEnabled() ? `<a href="${routeHref(`/studio?url=${encodeURIComponent(url)}`)}" class="studio-btn-header requires-auth" title="Edit video metadata" aria-label="Edit video metadata">✏️</a>` : ""}
         ${rawResolveUrl ? `<button id="debug-resolve" class="debug-resolve" title="Raw resolve URL (dev)" aria-label="Raw resolve URL (dev)">⚙</button>` : ""}
         <div id="watch-auth-btn"></div>
         <div id="settings-slot"></div>

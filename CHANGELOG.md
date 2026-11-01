@@ -19,9 +19,9 @@ written by an older release may need to be re-encoded.
   host answered them with the SPA fallback, and the module scripts refused to
   execute — `/admin/video?key=…` was a blank page while every single-segment
   route worked. The page is now `/admin-video?key=…`, and the base is
-  root-absolute for every build except the GitHub Pages landing one, which is
-  served from a subpath and keeps a relative base (`ZMBC_BASE` overrides
-  either). The injected `zmbc-config.js` follows the same base.
+  root-absolute for every build: the GitHub Pages landing one derives its
+  prefix from the Pages repository (`/zmbc/`), and `ZMBC_BASE` overrides any
+  of them. The injected `zmbc-config.js` follows the same base.
 
 ### Changed
 
@@ -34,6 +34,15 @@ written by an older release may need to be re-encoded.
 
 - **The admin page's studio link works for AV1 renditions too.** It no longer
   reads ".zmbc only": the studio reads a rendition's header from the container.
+
+- **No link in the app escapes a subpath deploy.** The landing page's player and
+  encoder links, its two demo iframes, the browse grid's filter URL, the
+  settings menu's nav links and the "back to browse" buttons were written as
+  root paths (`/player`, `/?page=2`, …), so a deployment mounted at `/zmbc/`
+  sent them to the domain root. They all go through the router's mount path
+  now, which is also why the landing build no longer needs a relative base: its
+  bundled demo resolves under the prefix, and the demo's own fetch stays
+  inside it.
 
 - **An AV1 rendition costs one range request per indexed cluster.** The player
   used to probe every Matroska `Cluster` with a 64-byte read for its element

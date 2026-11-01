@@ -18,7 +18,9 @@ const { navigate, loadManifest } = vi.hoisted(() => ({
   loadManifest: vi.fn(),
 }));
 
-vi.mock("../src/router", () => ({ navigate }));
+// routeHref is part of the surface browse.ts uses to keep its URL sync inside
+// a subpath mount; without it the mock makes every render throw.
+vi.mock("../src/router", () => ({ navigate, routeHref: (p: string) => p }));
 vi.mock("../src/manifest", async (importOriginal) => {
   const mod = await importOriginal<typeof import("../src/manifest")>();
   return { ...mod, loadManifest };

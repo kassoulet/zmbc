@@ -67,7 +67,7 @@ export function renderAdmin(container: HTMLElement): void {
     container.innerHTML = `
       <div class="admin-page">
         <div class="admin-topbar">
-          <a href="/" class="back-btn" aria-label="Back to Browse">←</a>
+          <a href="${routeHref("/")}" class="back-btn" aria-label="Back to Browse">←</a>
           <div id="admin-auth-btn"></div>
           <div id="settings-slot"></div>
         </div>

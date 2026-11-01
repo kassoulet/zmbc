@@ -6,6 +6,7 @@
 import { Decoder } from "zmbc-web-player-shared/decoder";
 import { escapeHtml } from "zmbc-web-player-shared/dom";
 import { renderAuthButton } from "./auth";
+import { routeHref } from "./router";
 import {
   components as verComponents,
   versionNotes,
@@ -16,7 +17,9 @@ import {
 
 // ── Demo state ──────────────────────────────────────────────────────────
 
-const DEMO_URL = "/data/demo.zmbc";
+// Mount-path aware: the demo ships in `public/data/`, so on a subpath deploy
+// (`/zmbc/`) it is served from `/zmbc/data/demo.zmbc`.
+const DEMO_URL = routeHref("/data/demo.zmbc");
 
 interface DemoState {
   decoder: Decoder | null;
@@ -232,7 +235,7 @@ export function renderAbout(container: HTMLElement): void {
   container.innerHTML = `
     <div class="about-page">
       <div class="about-topbar">
-        <a href="/" class="back-btn" aria-label="Back to Browse">←</a>
+        <a href="${routeHref("/")}" class="back-btn" aria-label="Back to Browse">←</a>
         <span class="watch-header-spacer" aria-hidden="true"></span>
         <div id="about-auth-btn"></div>
         <div id="settings-slot"></div>
@@ -335,7 +338,7 @@ export function renderAbout(container: HTMLElement): void {
         <div class="about-card about-versions" id="about-versions"></div>
 
         <div class="about-links">
-          <a href="/" class="about-btn-primary">← Back to Browse</a>
+          <a href="${routeHref("/")}" class="about-btn-primary">← Back to Browse</a>
           <a href="https://github.com/kassoulet/zmbc" class="about-btn-secondary" target="_blank" rel="noopener">GitHub ↗</a>
         </div>
 

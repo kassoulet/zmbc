@@ -7,7 +7,7 @@
  * party, year), active filter chips, result count.
  */
 
-import { navigate } from "./router";
+import { navigate, routeHref } from "./router";
 import { loadManifest, entryPlatforms, entryGroups, entryId, type ManifestEntry } from "./manifest";
 import { Decoder, ZmbcMetadata } from "zmbc-web-player-shared/decoder";
 import { isStudioEnabled, isUploadEnabled } from "./features";
@@ -1173,7 +1173,9 @@ function syncBrowseUrl(push: boolean): void {
   const params = browseParams();
   // Only include page if > 1 (page 1 is implicit)
   if (_page <= 1) params.delete("page");
-  const url = `/?${params.toString()}`;
+  // Mount-path aware: on a subpath deploy the browse grid lives at
+  // `/zmbc/`, not at the domain root.
+  const url = `${routeHref("/")}?${params.toString()}`;
   if (window.location.pathname + window.location.search === url) return;
   try {
     if (push) window.history.pushState(null, "", url);

@@ -9,7 +9,7 @@
 
 import "./style.css";
 import "./signal.css";
-import { router, navigate, beginNavigation } from "./router";
+import { router, navigate, routeHref, beginNavigation } from "./router";
 import { loadEntryById } from "./manifest";
 import { renderBrowse, type BrowseUrlFilters } from "./browse";
 import { renderWatch } from "./watch";
@@ -159,7 +159,7 @@ function renderFeatureDisabled(
     <div class="browse">
       <div class="empty">
         <p>${message}</p>
-        <p><a href="/">← Back to the catalog</a></p>
+        <p><a href="${routeHref("/")}">← Back to the catalog</a></p>
       </div>
     </div>
   `;
@@ -574,7 +574,9 @@ async function openSettingsPopup(): Promise<void> {
     const a = document.createElement("a");
     a.className = "settings-popup-link";
     if (link.href === "/studio" || link.href === "/upload") a.classList.add("requires-auth");
-    a.href = link.href;
+    // NAV_LINKS are app routes: prefix them with the mount path so they still
+    // resolve on a subpath deploy.
+    a.href = routeHref(link.href);
     a.textContent = link.label;
     a.addEventListener("click", closeSettingsPopup);
     navSection.appendChild(a);

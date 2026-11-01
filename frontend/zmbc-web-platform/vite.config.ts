@@ -373,10 +373,31 @@ const truthy = (raw: string | undefined): boolean =>
  * blank while every single-segment route works.
  *
  * The GitHub Pages landing site is the exception: it is served from a subpath
- * (`/zmbc/`), where a relative base is exactly right. `ZMBC_BASE` overrides
- * both for any other subpath deployment.
+ * (`/zmbc/`), and it used to get a relative base (`./`). That kept its assets
+ * working but left the router with no prefix to work with — `routeBase()`
+ * reads "" from a relative base — so every link the page rendered (`/player`,
+ * `/encode`) escaped to the domain root and any route but the served document
+ * fell through to the gallery. The landing build now derives its prefix from
+ * the Pages repository and uses it like any other subpath deployment.
+ * `ZMBC_BASE` overrides both.
  */
-const BASE = process.env.ZMBC_BASE || (truthy(process.env.ZMBC_LANDING) ? "./" : "/");
+const BASE = process.env.ZMBC_BASE || (truthy(process.env.ZMBC_LANDING) ? pagesSiteBase() : "/");
+
+/**
+ * The subpath this build is deployed to on GitHub Pages.
+ *
+ * A Pages project site lives at `https://<owner>.github.io/<repo>/`, so the
+ * repository name IS the mount path: `/zmbc/` here. `GITHUB_REPOSITORY`
+ * (`owner/repo`) is set in Actions; a landing build run locally falls back to
+ * the git remote, and a `<owner>.github.io` user site is served from the root.
+ */
+function pagesSiteBase(): string {
+  const fromEnv = (process.env.GITHUB_REPOSITORY || "").split("/")[1] || "";
+  const fromRemote = gitRepoUrl().split("/").filter(Boolean).pop() || "";
+  const repo = fromEnv || fromRemote;
+  if (!repo || repo.toLowerCase().endsWith(".github.io")) return "/";
+  return `/${repo}/`;
+}
 
 function guardMediaBaseUrl(): Plugin {
   return {
