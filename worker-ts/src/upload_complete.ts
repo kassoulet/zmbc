@@ -561,14 +561,20 @@ async function retainedSourcePlanBestEffort(
  * design: a missing source only means re-encoding needs the original file
  * again, and it runs after the response (`defer`), so a slow copy can never
  * hold the uploader's request open.
+ *
+ * A capture is the largest object an upload produces — up to 2 GiB, bigger
+ * than the rendition it was encoded into — so `publishCopy` copies it inside
+ * the bucket wherever the deployment has its S3 endpoint, rather than pushing
+ * a second gigabyte through the Worker even in the background.
  */
 async function publishRetainedSources(
+  env: Env,
   bucket: ReturnType<typeof objectStore>,
   plan: RetainedSource[]
 ): Promise<void> {
   try {
     for (const { staged, final } of plan) {
-      await copyObject(bucket, staged, final, {
+      await publishCopy(env, bucket, staged, final, {
         httpMetadata: { contentType: SOURCE_AVI_CONTENT_TYPE, cacheControl: MEDIA_CACHE_CONTROL },
       });
       await bucket.delete(staged);
@@ -581,11 +587,13 @@ async function publishRetainedSources(
 /**
  * Run best-effort work after the response when the runtime allows it.
  *
- * `upload-complete` copies the staged video through the Worker, and — when the
- * uploader kept it — the source capture on top of that, up to 2 GiB. The video
- * copy is part of the upload's contract; the source is a convenience, so it
- * runs in `waitUntil` rather than making the uploader wait for a second
- * gigabyte. Without an ExecutionContext (tests) it simply runs inline.
+ * `upload-complete` copies the staged video — and, when the uploader kept it,
+ * the source capture on top of that, up to 2 GiB — before it can answer. Both
+ * copies are server-side where the deployment has the bucket's S3 endpoint
+ * (s3.ts `publishCopy`), but a binding-only deployment streams them, and the
+ * source is a convenience rather than part of the upload's contract: it runs
+ * in `waitUntil` so the uploader never waits for a second gigabyte. Without an
+ * ExecutionContext (tests) it simply runs inline.
  */
 async function defer(ctx: DeferContext | undefined, work: Promise<unknown>): Promise<void> {
   if (ctx) {
@@ -787,7 +795,7 @@ async function completeAv1Upload(
     bucket.delete(stagedPoster),
     bucket.delete(stagedReport),
   ]);
-  await defer(ctx, publishRetainedSources(bucket, sourcePlan));
+  await defer(ctx, publishRetainedSources(env, bucket, sourcePlan));
 
   const response: Av1CompleteResponse = {
     key,
@@ -1074,7 +1082,7 @@ export async function uploadComplete(
     bucket.delete(stagedPoster),
     bucket.delete(stagedReport),
   ]);
-  await defer(ctx, publishRetainedSources(bucket, sourcePlan));
+  await defer(ctx, publishRetainedSources(env, bucket, sourcePlan));
 
   const response: UploadCompleteResponse = {
     key: body.key,

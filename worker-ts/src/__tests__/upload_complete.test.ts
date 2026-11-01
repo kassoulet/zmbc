@@ -19,7 +19,7 @@
 // when the browser staged one, without otherwise. What a user uploads, they
 // can watch and find in browse.
 
-import { describe, it, expect, beforeEach } from 'vitest';
+import { describe, it, expect, beforeEach, vi } from 'vitest';
 import { uploadComplete, makeMediaId, MEDIA_CACHE_CONTROL } from '../upload_complete';
 import { MAX_UPLOAD_BYTES, SOURCE_AVI_CONTENT_TYPE, stagingKey } from '../utils';
 import { generateJWT } from '../auth';
@@ -934,6 +934,52 @@ describe('upload-complete publish metadata', () => {
     expect(await bucket.get(stagedSource), 'staging is cleaned up').toBeNull();
     expect(puts.has(decoy), 'not a source part').toBe(false);
     expect(await bucket.get(stagingKey(decoy, 'lowres-stream/'))).not.toBeNull();
+  });
+
+  it('copies a retained source inside the bucket when server-side copy is on', async () => {
+    const stem = key.slice(0, -'.zmbc'.length);
+    const source = `${stem}-source.avi`;
+    const stagedSource = stagingKey(source, 'lowres-stream/');
+    const { env, bucket } = setup({
+      routes: happyRoutes(),
+      objects: { ...objectsFor(key), [stagedSource]: new Uint8Array([1, 2, 3]) },
+    });
+    // The deployment has the bucket's own S3 endpoint (wrangler.toml).
+    (env as unknown as Record<string, unknown>).R2_SERVER_SIDE_COPY = '1';
+
+    const copies: Array<{ method: string; source: string }> = [];
+    vi.stubGlobal('fetch', async (_url: string, init: RequestInit = {}) => {
+      const method = init.method || 'GET';
+      copies.push({
+        method,
+        source: new Headers(init.headers as HeadersInit).get('x-amz-copy-source') || '',
+      });
+      if (method === 'HEAD') {
+        return new Response(null, {
+          status: 200,
+          headers: { etag: '"source-etag"', 'content-length': '3' },
+        });
+      }
+      return new Response(
+        '<CopyObjectResult><ETag>&quot;source-etag&quot;</ETag></CopyObjectResult>',
+        { status: 200 }
+      );
+    });
+
+    try {
+      expect((await complete(env, { key, title: 'x' })).res.status).toBe(200);
+    } finally {
+      vi.unstubAllGlobals();
+    }
+
+    // The bucket copied the capture itself, so a 2 GiB source never passes
+    // through the Worker and its staging copy is still dropped.
+    expect(copies.filter((c) => c.source.endsWith(stagedSource)).map((c) => c.method)).toEqual([
+      'PUT',
+    ]);
+    expect(bucket.reads, 'the source was never read through the binding').not.toContain(stagedSource);
+    expect(bucket.objects.has(source), 'nothing streamed into the final key').toBe(false);
+    expect(await bucket.get(stagedSource), 'staging is cleaned up').toBeNull();
   });
 
   it('publishes every part of a joined uploads source', async () => {
