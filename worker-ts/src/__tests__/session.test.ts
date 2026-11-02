@@ -175,7 +175,7 @@ describe('Worker costs', () => {
     expect(spy).toHaveBeenCalledTimes(1);
   });
 
-  it('adminStats issues its four aggregates concurrently', async () => {
+  it('adminStats issues its aggregates concurrently', async () => {
     let inFlight = 0;
     let peak = 0;
     const count = (row: Record<string, unknown>) => () => {
@@ -190,12 +190,30 @@ describe('Worker costs', () => {
         { match: /COUNT\(\*\) as count FROM catalog WHERE status/, rows: count({ count: 7 }) },
         { match: /SUM\(size\)/, rows: count({ total: 1234 }) },
         { match: /moderated = 1/, rows: count({ count: 2 }) },
+        // Watch telemetry (watch.ts watchTotals): viewers, today, and the
+        // all-time total, then the top-videos rollup through `.all()`.
+        // Anchored: the top-videos rollup also contains the distinct-viewer
+        // expression, and an unanchored pattern answered it with the total.
+        { match: /^SELECT COUNT\(DISTINCT COALESCE\(user_id, ip\)\) AS count FROM watch_events$/, rows: count({ count: 5 }) },
+        { match: /^SELECT COUNT\(\*\) AS count FROM watch_events WHERE created_at >= \?1$/, rows: count({ count: 3 }) },
+        { match: /^SELECT w\.object_key, m\.title, COUNT\(\*\) AS watches/, rows: count({ object_key: 'a.zmbc', title: null, watches: 6, viewers: 5 }) },
+        { match: /^SELECT COUNT\(\*\) AS count FROM watch_events$/, rows: count({ count: 9 }) },
       ],
     });
     const env = makeEnv({ d1 });
     const token = await generateJWT(env, USER_A, 'a', 'b', true);
     const resp = await adminStats(cookieReq(token, { method: 'GET' }), env);
-    expect(await resp.json()).toEqual({ totalUsers: 4, totalVideos: 7, totalStorageBytes: 1234, moderatedVideos: 2 });
-    expect(peak).toBe(4);
+    expect(await resp.json()).toEqual({
+      totalUsers: 4,
+      totalVideos: 7,
+      totalStorageBytes: 1234,
+      moderatedVideos: 2,
+      totalWatches: 9,
+      uniqueViewers: 5,
+      watchesToday: 3,
+      topWatches: [{ object_key: 'a.zmbc', title: null, watches: 6, viewers: 5 }],
+    });
+    // Four platform aggregates plus the four watch queries, all in one batch.
+    expect(peak).toBe(8);
   });
 });

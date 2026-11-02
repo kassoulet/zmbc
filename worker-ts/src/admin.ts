@@ -18,6 +18,7 @@ import { listRetainedSources } from './s3';
 import { readJsonObject } from './metadata';
 import { copyObject, objectStore, trashKey, moveToTrash } from './s3';
 import { audit } from './audit';
+import { watchTotals } from './watch';
 
 /** FNV-1a 32-bit hash, returns low 16 bits as 4 hex chars. */
 function fnv1a16(input: string): string {
@@ -294,13 +295,15 @@ export async function adminStats(req: Request, env: Env): Promise<Response> {
     return jsonResponse(403, { error: 'origin verification failed' });
   }
 
-  // The four aggregates run concurrently, not one round trip each.
+  // The aggregates run concurrently, not one round trip each. `watchTotals`
+  // adds its own four in the same batch (watch.ts).
   const db = env.ZMBC_D1;
-  const [users, videos, storage, moderated] = await Promise.all([
+  const [users, videos, storage, moderated, watches] = await Promise.all([
     db.prepare('SELECT COUNT(*) as count FROM users').first<{ count: number }>(),
     db.prepare("SELECT COUNT(*) as count FROM catalog WHERE status = 'done'").first<{ count: number }>(),
     db.prepare("SELECT SUM(size) as total FROM catalog WHERE status = 'done'").first<{ total: number }>(),
     db.prepare('SELECT COUNT(*) as count FROM catalog WHERE moderated = 1').first<{ count: number }>(),
+    watchTotals(env, Math.floor(Date.now() / 1000)),
   ]);
 
   return jsonResponse(200, {
@@ -308,6 +311,10 @@ export async function adminStats(req: Request, env: Env): Promise<Response> {
     totalVideos: videos?.count || 0,
     totalStorageBytes: storage?.total || 0,
     moderatedVideos: moderated?.count || 0,
+    totalWatches: watches.totalWatches,
+    uniqueViewers: watches.uniqueViewers,
+    watchesToday: watches.watchesToday,
+    topWatches: watches.topWatches,
   });
 }
 

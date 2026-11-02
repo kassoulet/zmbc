@@ -40,6 +40,7 @@ import { Av1MkvPlayer, type Av1PlayerStatus } from "zmbc-web-player-shared/av1-m
 import { formatLatencyStats } from "zmbc-web-player-shared/details-overlay";
 import { escapeHtml } from "zmbc-web-player-shared/dom";
 import { isCrtEnabled } from "./features";
+import { traceWatch } from "./watch-trace";
 import {
   BUFFER_PLOT_SAMPLE_MS,
   BufferHealthTrace,
@@ -457,14 +458,18 @@ export function renderAv1Player(container: HTMLElement, url: string): Av1View {
 
   const togglePlay = (): void => {
     if (!video.hidden) {
-      if (video.paused) void video.play();
-      else video.pause();
+      if (video.paused) {
+        // One watch per video per page load; the helper dedupes.
+        traceWatch(url);
+        void video.play();
+      } else video.pause();
       return;
     }
     if (player.isPlaying) {
       player.pause();
       btnPlay.textContent = "▶ Play";
     } else {
+      traceWatch(url);
       player.play();
       btnPlay.textContent = "❚❚ Pause";
     }
@@ -564,6 +569,8 @@ export function renderAv1Player(container: HTMLElement, url: string): Av1View {
   };
   video.addEventListener("timeupdate", onVideoTime);
   video.addEventListener("play", () => {
+    // The fallback `<video>` starts from its own native controls too.
+    traceWatch(url);
     btnPlay.textContent = "❚❚ Pause";
   });
   video.addEventListener("pause", () => {

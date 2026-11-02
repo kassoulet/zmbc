@@ -22,6 +22,7 @@ import { requireAdmin } from './admin_auth';
 import { verifyCSRF } from './auth';
 import { objectStore } from './s3';
 import { AUDIT_RETENTION_SECS } from './audit';
+import { WATCH_RETENTION_SECS } from './watch';
 
 export interface BucketObject {
   key: string;
@@ -240,6 +241,8 @@ export async function pruneD1(env: Env, nowSecs: number): Promise<void> {
     db.prepare('DELETE FROM pending_uploads WHERE expires_at < ?1').bind(nowSecs - 7 * DAY),
     // The modification trail is history, not an archive: half a year of it.
     db.prepare('DELETE FROM audit_log WHERE created_at < ?1').bind(nowSecs - AUDIT_RETENTION_SECS),
+    // Watch events carry raw addresses: same half year, then gone.
+    db.prepare('DELETE FROM watch_events WHERE created_at < ?1').bind(nowSecs - WATCH_RETENTION_SECS),
   ]);
 }
 

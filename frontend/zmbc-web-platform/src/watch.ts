@@ -37,6 +37,7 @@ import { TIMEOUT_META_SIDECAR } from "zmbc-web-player-shared/timeouts";
 import { apiBase } from "./media-base";
 import { isCrtEnabled, isStudioEnabled } from "./features";
 import { renderAuthButton } from "./auth";
+import { traceWatch } from "./watch-trace";
 
 /** How many decode-time samples to keep for the rolling FPS estimate. */
 const TIMING_WINDOW = 120;
@@ -1147,6 +1148,10 @@ class WatchApp {
     this.playing = !this.playing;
     this.updatePlayButton();
     if (this.playing) {
+      // One watch per video per page load — the helper dedupes resuming
+      // after a pause. Fired from the play path, not from init: loading a
+      // page and leaving is not a watch.
+      traceWatch(this.url);
       // Resume audio from wherever pause() suspended it (mid-GOP
       // pause/resume stays in sync with the frame). If this is the first
       // play after loading, schedule the active GOP immediately; later GOPs

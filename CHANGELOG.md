@@ -11,6 +11,14 @@ written by an older release may need to be re-encoded.
 
 ## [Unreleased]
 
+### Added
+
+- **Watch stats.** The web player records a watch when playback starts — the
+  account when one is signed in, the client address otherwise — so the server
+  can answer how often a video is watched and by whom. The admin Stats tab
+  shows the totals, the most-watched videos and the recent watch trace; events
+  are pruned after 180 days.
+
 ### Fixed
 
 - **The browse card shows the thumbnail that was picked.** A card at rest shows

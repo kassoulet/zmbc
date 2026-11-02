@@ -75,14 +75,16 @@ describe('digest watermark', () => {
 });
 
 describe('pruneD1', () => {
-  it('drops ended rate-limit windows, long-dead grants and stale audit rows', async () => {
-    const d1 = new FakeD1({ routes: [{ match: /^DELETE FROM (rate_limits|pending_uploads|audit_log)/, rows: [] }] });
+  it('drops ended rate-limit windows, long-dead grants, stale audit rows and old watches', async () => {
+    const d1 = new FakeD1({ routes: [{ match: /^DELETE FROM (rate_limits|pending_uploads|audit_log|watch_events)/, rows: [] }] });
     await pruneD1(makeEnv({ d1 }), 1_000_000);
     expect(d1.batches[0].map((s) => [s.sql, s.params[0]])).toEqual([
       ['DELETE FROM rate_limits WHERE window_start < ?1', 1_000_000 - 2 * 86400],
       ['DELETE FROM pending_uploads WHERE expires_at < ?1', 1_000_000 - 7 * 86400],
       // Half a year of trail, then it goes.
       ['DELETE FROM audit_log WHERE created_at < ?1', 1_000_000 - 180 * 86400],
+      // Watch events hold raw addresses: the same half year.
+      ['DELETE FROM watch_events WHERE created_at < ?1', 1_000_000 - 180 * 86400],
     ]);
   });
 });

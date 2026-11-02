@@ -36,6 +36,7 @@ import {
 import { requireAdmin } from './admin_auth';
 import { isAllowedOrigin } from './auth';
 import { adminReport, runReport, pruneD1 } from './report';
+import { recordWatch, listWatch } from './watch';
 
 const app = new Hono<{ Bindings: Env }>();
 
@@ -90,6 +91,10 @@ app.get('/health', (c) => c.text('ok'));
 // Public catalog API
 app.get('/api/catalog', async (c) => getCatalog(c.req.raw, c.env));
 
+// Public: record one watch (`watch.ts`). The player fires it once per
+// playback start; the response is irrelevant to it (202).
+app.post('/api/watch', async (c) => recordWatch(c.req.raw, c.env));
+
 // Auth endpoints
 app.post('/api/auth/register', async (c) => register(c.req.raw, c.env));
 app.post('/api/auth/login', async (c) => login(c.req.raw, c.env));
@@ -130,6 +135,7 @@ app.post('/api/admin/report', async (c) => adminReport(c.req.raw, c.env));
 app.post('/api/admin/thumbgrid/regenerate', async (c) => regenerateThumbgrid(c.req.raw, c.env));
 app.post('/api/admin/backfill', async (c) => backfillShortIds(c.req.raw, c.env));
 app.get('/api/admin/audit', async (c) => listAudit(c.req.raw, c.env));
+app.get('/api/admin/watch', async (c) => listWatch(c.req.raw, c.env));
 
 // Public: resolve short ID to full video URL
 app.get('/api/resolve', async (c) => resolveShortId(c.req.raw, c.env));

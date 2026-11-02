@@ -7352,7 +7352,8 @@ html.colour-rainbow {
   margin-bottom: 16px;
 }
 
-.admin-panel-header h2 {
+.admin-panel-header h2,
+.admin-panel-header h3 {
   margin: 0;
   font-size: 20px;
   font-weight: 600;
@@ -7693,6 +7694,53 @@ html.colour-rainbow {
   color: var(--text-muted);
   text-transform: uppercase;
   letter-spacing: 0.5px;
+}
+
+/* Watches per video (Stats tab): one bar per video, scaled to the busiest. */
+.admin-watch-chart {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  margin-top: 16px;
+  max-width: 900px;
+}
+
+.admin-watch-row {
+  display: grid;
+  grid-template-columns: minmax(140px, 260px) 1fr auto;
+  align-items: center;
+  gap: 12px;
+  font-size: 13px;
+}
+
+.admin-watch-label {
+  color: var(--text);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.admin-watch-track {
+  display: block;
+  height: 12px;
+  background: var(--bg-card);
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  overflow: hidden;
+}
+
+.admin-watch-bar {
+  display: block;
+  height: 100%;
+  min-width: 2px;
+  background: var(--accent);
+  border-radius: 6px;
+}
+
+.admin-watch-value {
+  color: var(--text-muted);
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
 }
 
 /* Menu popup admin link */

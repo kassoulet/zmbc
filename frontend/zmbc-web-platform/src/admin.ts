@@ -670,12 +670,119 @@ async function loadStats(container: HTMLElement): Promise<void> {
           <span class="admin-stat-value">${stats.moderatedVideos ?? 0}</span>
           <span class="admin-stat-label">Moderated Videos</span>
         </div>
+        <div class="admin-stat-card">
+          <span class="admin-stat-value">${stats.totalWatches ?? 0}</span>
+          <span class="admin-stat-label">Watches</span>
+        </div>
+        <div class="admin-stat-card">
+          <span class="admin-stat-value">${stats.uniqueViewers ?? 0}</span>
+          <span class="admin-stat-label">Unique Viewers</span>
+        </div>
+        <div class="admin-stat-card">
+          <span class="admin-stat-value">${stats.watchesToday ?? 0}</span>
+          <span class="admin-stat-label">Watches Today</span>
+        </div>
       </div>
+      ${topWatchedHtml(stats.topWatches ?? [])}
       <div class="admin-report"></div>
+      <div class="admin-watch-trace"></div>
     `;
     await loadReport(containerEl.querySelector(".admin-report") as HTMLElement, "GET");
+    await loadWatchTrace(containerEl.querySelector(".admin-watch-trace") as HTMLElement);
   } catch (err: any) {
     containerEl.innerHTML = `<p class="admin-error">Failed to load stats: ${escapeHtml(err.message)}</p>`;
+  }
+}
+
+interface WatchTotal {
+  object_key: string;
+  /** Catalogue title; absent for a direct URL that was never catalogued. */
+  title?: string | null;
+  watches: number;
+  viewers: number;
+}
+
+/**
+ * Watches per video: one bar per video, scaled to the busiest so the shape of
+ * the distribution reads at a glance. The count and viewer number stay beside
+ * each bar — the chart illustrates the `topWatches` numbers, it does not
+ * replace them.
+ */
+function topWatchedHtml(top: WatchTotal[]): string {
+  if (top.length === 0) return "";
+  const max = Math.max(...top.map((t) => t.watches), 1);
+  return `
+    <div class="admin-panel-header"><h3>Watches per video</h3></div>
+    <div class="admin-watch-chart" role="list">
+      ${top
+        .map((t) => {
+          const label = t.title?.trim() || t.object_key;
+          // Floor the width so a single watch is still a visible bar.
+          const width = Math.max(2, Math.round((t.watches / max) * 100));
+          return `<div class="admin-watch-row" role="listitem">
+        <span class="admin-watch-label">${escapeHtml(label)}</span>
+        <span class="admin-watch-track"><span class="admin-watch-bar" style="width:${width}%"></span></span>
+        <span class="admin-watch-value">${t.watches} ${t.watches === 1 ? "watch" : "watches"} · ${t.viewers} ${t.viewers === 1 ? "viewer" : "viewers"}</span>
+      </div>`;
+        })
+        .join("\n      ")}
+    </div>`;
+}
+
+interface AdminWatchEntry {
+  id: number;
+  created_at: number;
+  object_key: string;
+  user_id: string | null;
+  name: string | null;
+  ip: string;
+}
+
+/**
+ * The watch trace (`GET /api/admin/watch`, Worker watch.ts): who watched
+ * what, newest first. The address is the anonymous viewer's only identity;
+ * a signed-in one also shows the account. Kept 180 days.
+ */
+export async function loadWatchTrace(el: HTMLElement): Promise<void> {
+  el.innerHTML = '<p class="admin-loading">Loading watches…</p>';
+
+  try {
+    const base = apiBase(); // "" = same-origin (dev server proxy)
+    const response = await apiFetch(`${base}/api/admin/watch?limit=50`);
+    if (!response.ok) throw new Error("Failed to load watches");
+
+    const data = (await response.json()) as { entries?: AdminWatchEntry[] };
+    const entries = data.entries ?? [];
+
+    el.innerHTML = `
+      <div class="admin-panel-header">
+        <h3>Recent watches</h3>
+        <span class="admin-note">Kept 180 days</span>
+      </div>
+      ${entries.length === 0
+        ? '<p class="admin-note">No watch recorded yet.</p>'
+        : `<div class="admin-table-container">
+            <table class="admin-table">
+              <thead>
+                <tr><th>When</th><th>Video</th><th>Viewer</th><th>Address</th></tr>
+              </thead>
+              <tbody>
+                ${entries
+                  .map(
+                    (e) => `<tr>
+                  <td>${escapeHtml(new Date(e.created_at * 1000).toLocaleString())}</td>
+                  <td><code class="admin-note-sm">${escapeHtml(e.object_key)}</code></td>
+                  <td>${e.name ? escapeHtml(e.name) : e.user_id ? `<code class="admin-note-sm">${escapeHtml(e.user_id)}</code>` : "anonymous"}</td>
+                  <td><code class="admin-note-sm">${escapeHtml(e.ip)}</code></td>
+                </tr>`,
+                  )
+                  .join("\n                ")}
+              </tbody>
+            </table>
+          </div>`}
+    `;
+  } catch (err: any) {
+    el.innerHTML = `<p class="admin-error">Failed to load watches: ${escapeHtml(err.message)}</p>`;
   }
 }
 

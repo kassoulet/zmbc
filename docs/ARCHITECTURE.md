@@ -471,6 +471,13 @@ media bucket.
   best-effort by contract: a failed row is logged, never surfaced as a failed
   upload or edit. Read it with `GET /api/admin/audit[?key=…&limit=…]`
   (admin-only); rows older than 180 days are pruned with the daily job.
+- **Watch telemetry** (`src/watch.ts`, D1 `watch_events`, migration 0016): the
+  web player posts one event per playback start to `POST /api/watch` —
+  origin-checked and rate-limited per network, because most viewers are
+  anonymous. Each row carries the video's object key, the session account when
+  there is one, and the client address; the admin Stats tab shows the totals
+  and the trace (`GET /api/admin/watch`, admin-only). Raw addresses are
+  personal data, so rows are pruned after 180 days with the same daily job.
 - **Daily operator report** (`src/report.ts`, Cron Trigger `0 6 * * *`): sweeps
   the bucket against the catalog — **orphans** (objects that are no catalogued
   `.zmbc`, sidecar, thumbnail, manifest or in-flight upload) and **missing**

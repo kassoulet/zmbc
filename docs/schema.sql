@@ -174,6 +174,23 @@ CREATE TABLE IF NOT EXISTS audit_log (
 CREATE INDEX IF NOT EXISTS idx_audit_log_created ON audit_log(created_at);
 CREATE INDEX IF NOT EXISTS idx_audit_log_object ON audit_log(object_key);
 
+-- Watch telemetry (migration 0016, worker-ts/src/watch.ts): one row per
+-- playback the web player starts. `user_id` is the session account (NULL for
+-- anonymous), `ip` the client address the Worker saw, `object_key` the video's
+-- bucket key. Raw addresses are personal data: rows are deleted after 180 days
+-- (report.ts: pruneD1).
+CREATE TABLE IF NOT EXISTS watch_events (
+    id         INTEGER PRIMARY KEY AUTOINCREMENT,
+    created_at INTEGER NOT NULL,  -- unix seconds
+    object_key TEXT NOT NULL,
+    user_id    TEXT,              -- session account, NULL for anonymous
+    ip         TEXT NOT NULL      -- client address, 'unknown' if unavailable
+);
+
+CREATE INDEX IF NOT EXISTS idx_watch_events_created ON watch_events(created_at);
+CREATE INDEX IF NOT EXISTS idx_watch_events_object ON watch_events(object_key, created_at);
+CREATE INDEX IF NOT EXISTS idx_watch_events_user ON watch_events(user_id, created_at);
+
 -- View for the public catalog API (joins catalog + catalog_meta)
 CREATE VIEW IF NOT EXISTS catalog_public AS
 SELECT
