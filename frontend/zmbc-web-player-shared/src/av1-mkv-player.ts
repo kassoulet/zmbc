@@ -83,6 +83,7 @@ import {
   type MkvCue,
 } from "./mkv-demux";
 import { av1CodecStringFor } from "./av1-codec";
+import { canStreamFromSample } from "./stream-viability";
 
 /** How much of the head to read looking for `Info`/`Tracks`. Mirrors the upload
  *  check's `MKV_SCAN_BYTES`; a muxer that puts a big attachment before `Tracks`
@@ -147,6 +148,10 @@ export type Av1PlayerStatus =
 
 export interface Av1PlayerCallbacks {
   onStatus?: (status: Av1PlayerStatus) => void;
+  /** The head read measured a link too slow to stream this file, so the
+   *  whole object is being downloaded now and will play from memory. Called
+   *  before the download starts, so a view can say why it is waiting. */
+  onSlowLink?: (info: { measuredBps: number; requiredBps: number }) => void;
   /** The picture advanced; `seconds` is the shown frame's media time. */
   onTime?: (seconds: number) => void;
   onEnded?: () => void;
@@ -242,6 +247,21 @@ export function browserAv1Env(): Av1PlayerEnv {
 // ── Range fetching ────────────────────────────────────────────────────────
 
 /**
+ * One byte source the player reads through: a ranged reader over HTTP
+ * (`HttpRangeSource`) or a file already in memory (`LocalFileSource`, the
+ * slow-link fallback).
+ */
+export interface Av1ByteSource {
+  /** Total object size in bytes; null until the source knows it. */
+  readonly size: number | null;
+  /** Network bytes this source consumed — the whole file for a local one. */
+  bytesFetched: number;
+  /** Requests issued to the network. */
+  requests: number;
+  read(offset: number, length: number): Promise<Uint8Array>;
+}
+
+/**
  * A byte-range reader, one exact request per call.
  *
  * Deliberately shaped like `ZmbcRemoteFile`: it asks for a span and **refuses a
@@ -249,7 +269,7 @@ export function browserAv1Env(): Av1PlayerEnv {
  * the player download the entire object on open — the failure the `.zmbc` path
  * already guards against.
  */
-export class HttpRangeSource {
+export class HttpRangeSource implements Av1ByteSource {
   /** Total object size, from `Content-Range`. */
   size: number | null = null;
   /** Bytes the client actually consumed, for the seek-cost accounting. */
@@ -289,6 +309,28 @@ export class HttpRangeSource {
   }
 }
 
+/**
+ * A byte source over a file already resident — the fallback taken when the
+ * head read measured a link too slow to stream it. Reads are slices of the same
+ * buffer; the accounting reports the single download that preceded them, and
+ * `requests` stays 0 because this source issues none.
+ */
+export class LocalFileSource implements Av1ByteSource {
+  readonly size: number;
+  readonly bytesFetched: number;
+  readonly requests = 0;
+
+  constructor(private readonly data: Uint8Array) {
+    this.size = data.length;
+    this.bytesFetched = data.length;
+  }
+
+  async read(offset: number, length: number): Promise<Uint8Array> {
+    if (length <= 0 || offset >= this.data.length) return new Uint8Array(0);
+    return this.data.slice(offset, Math.min(offset + length, this.data.length));
+  }
+}
+
 // ── The player ────────────────────────────────────────────────────────────
 
 export class Av1MkvPlayer {
@@ -298,11 +340,17 @@ export class Av1MkvPlayer {
   private readonly renderer: Renderer;
   private readonly callbacks: Av1PlayerCallbacks;
   private readonly env: Av1PlayerEnv;
-  private source: HttpRangeSource | null = null;
+  private source: Av1ByteSource | null = null;
 
   private header: MkvHeader | null = null;
   /** The head read, kept so a small file's `Cues` needs no second request. */
   private headBytes: Uint8Array | null = null;
+  /** What the head read cost and how long it took — the sample the slow-link
+   *  decision is made from (see `needsLocalDownload`). */
+  private headReadBytes = 0;
+  private headReadMs = 0;
+  /** True once the file was downloaded and is served from memory. */
+  private localSource = false;
   /** The container's own keyframe index, from `Cues`, sorted by time. Empty
    *  for a file muxed without one — then seeking stays linear. */
   private cues: MkvCue[] = [];
@@ -445,6 +493,20 @@ export class Av1MkvPlayer {
       }
       this.header = header;
 
+      // The head read doubles as the link measurement. If it arrived slower
+      // than this file's average bitrate, streaming would stall at the next
+      // cluster, so download the object once and read it from memory instead
+      // — the same decision the `.zmbc` player takes on its first GOP batch.
+      const headCost = this.source!.bytesFetched;
+      if (this.needsLocalDownload()) {
+        this.callbacks.onSlowLink?.({
+          measuredBps: this.headDownloadBps,
+          requiredBps: this.streamRequiredBps,
+        });
+        this.source = new LocalFileSource(await this.downloadWholeFile(url));
+        this.localSource = true;
+      }
+
       const codec = av1CodecStringFor(header, null);
       if (!codec) {
         return this.report({
@@ -499,7 +561,7 @@ export class Av1MkvPlayer {
         frameDurationMs: header.video?.defaultDurationNs
           ? header.video.defaultDurationNs / 1e6
           : undefined,
-        headBytes: this.source.bytesFetched,
+        headBytes: headCost,
         softwareDecode: this.video !== this.env.video ? true : undefined,
       };
       this.callbacks.onStatus?.(ready);
@@ -512,8 +574,11 @@ export class Av1MkvPlayer {
 
   /** Parse the head, growing the window once if the muxer front-loads junk. */
   private async readHead(): Promise<MkvHeader> {
+    const started = this.env.now();
     const first = await this.source!.read(0, HEAD_BYTES);
     this.headBytes = first;
+    this.headReadBytes = first.length;
+    this.headReadMs = this.env.now() - started;
     try {
       return parseMkvHeader(first, this.fileSize(first));
     } catch (e) {
@@ -525,8 +590,48 @@ export class Av1MkvPlayer {
       if (!(e instanceof MkvError) || notEbml || first.length >= HEAD_BYTES_RETRY) throw e;
       const bigger = await this.source!.read(0, HEAD_BYTES_RETRY);
       this.headBytes = bigger;
+      // The retry re-reads the head: the whole attempt is the sample.
+      this.headReadBytes = bigger.length;
+      this.headReadMs = this.env.now() - started;
       return parseMkvHeader(bigger, this.fileSize(bigger));
     }
+  }
+
+  /** Fetch the entire object with one plain request — the slow-link fallback. */
+  private async downloadWholeFile(url: string): Promise<Uint8Array> {
+    const response = await this.env.fetch(url);
+    if (!response.ok) {
+      throw new Error(`HTTP ${response.status} ${response.statusText} for ${url}`);
+    }
+    return new Uint8Array(await response.arrayBuffer());
+  }
+
+  /** Bytes per second measured on the head read (0 = unknown). */
+  get headDownloadBps(): number {
+    return this.headReadMs > 0 ? (this.headReadBytes * 1000) / this.headReadMs : 0;
+  }
+
+  /** Average bytes per second this file needs while it plays (0 = unknown). */
+  get streamRequiredBps(): number {
+    const size = this.source?.size ?? 0;
+    const duration = this.durationSecs;
+    return size > 0 && duration > 0 ? size / duration : 0;
+  }
+
+  /** Whether the head read was too slow to stream this file. */
+  needsLocalDownload(): boolean {
+    if (this.localSource) return false;
+    return !canStreamFromSample(
+      this.headReadBytes,
+      this.headReadMs,
+      this.source?.size ?? 0,
+      this.durationSecs,
+    );
+  }
+
+  /** `"local"` once the file was downloaded instead of range-streamed. */
+  get sourceMode(): "range" | "local" {
+    return this.localSource ? "local" : "range";
   }
 
   /** The object's size for the Segment-size rule; the head read is a floor when

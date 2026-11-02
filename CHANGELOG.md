@@ -24,6 +24,12 @@ written by an older release may need to be re-encoded.
   time are plain sums of what the server already knows — the player reports no
   duration and makes no second request.
 
+- **A slow link downloads instead of stalling.** The first chunk the stream
+  fetches is also the measurement: if its speed cannot cover the video's
+  average bitrate, the watch page says what it measured and downloads the file
+  once, then plays from the local copy rather than stalling at the next GOP.
+  The AV1 rendition takes the same decision on its head read.
+
 ### Fixed
 
 - **The browse card shows the thumbnail that was picked.** A card at rest shows

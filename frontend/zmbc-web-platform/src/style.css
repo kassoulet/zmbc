@@ -1449,6 +1449,13 @@ html.colour-rainbow {
   display: none;
 }
 
+/* Informational state of the same popup: a slow link being switched from
+   streaming to a local download is not an error. */
+.error-popup.info {
+  border-color: var(--accent);
+  color: var(--text);
+}
+
 /* ── CRT selector ───────────────────────────────────────────────────── */
 
 .control-select {

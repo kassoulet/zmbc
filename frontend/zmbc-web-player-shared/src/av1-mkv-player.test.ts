@@ -338,6 +338,127 @@ function makeHarness(
   };
 }
 
+// ── Slow-link fallback ─────────────────────────────────────────────────────
+
+/**
+ * Serve `bytes` at a fixed rate, advancing the injected clock by the time each
+ * transfer would take, so the head read's measured speed is exactly
+ * `bytesPerSec`. A request with no `Range` header is the whole-file download
+ * the fallback issues.
+ */
+function slowServer(bytes: Uint8Array, bytesPerSec: number) {
+  const requests: { range: string | null }[] = [];
+  const clock = { ms: 0 };
+  const fetchImpl = async (
+    _url: string | URL | Request,
+    init?: RequestInit,
+  ): Promise<Response> => {
+    const range = new Headers(init?.headers).get("Range");
+    requests.push({ range });
+    if (!range) {
+      clock.ms += (bytes.length / bytesPerSec) * 1000;
+      return new Response(bytes.slice(), { status: 200 });
+    }
+    const match = /bytes=(\d+)-(\d+)/.exec(range)!;
+    const start = Number(match[1]);
+    const end = Math.min(Number(match[2]), bytes.length - 1);
+    clock.ms += ((end - start + 1) / bytesPerSec) * 1000;
+    return new Response(bytes.subarray(start, end + 1).slice(), {
+      status: 206,
+      headers: { "Content-Range": `bytes ${start}-${end}/${bytes.length}` },
+    });
+  };
+  return { requests, clock, fetchImpl };
+}
+
+function slowLinkPlayer(bytes: Uint8Array, bytesPerSec: number) {
+  const server = slowServer(bytes, bytesPerSec);
+  const videoLog: VideoLog = {
+    configured: [],
+    chunks: [],
+    resets: 0,
+    flushes: 0,
+    closed: 0,
+  };
+  const statuses: Av1PlayerStatus[] = [];
+  const slow: { measuredBps: number; requiredBps: number }[] = [];
+  const renderer = {
+    setViewport: () => {},
+    uploadFrame: () => {},
+  } as unknown as Renderer;
+  const env: Av1PlayerEnv = {
+    video: fakeVideo(videoLog),
+    opus: null,
+    fetch: server.fetchImpl as unknown as typeof fetch,
+    now: () => server.clock.ms,
+    scheduleFrame: () => 1,
+    cancelFrame: () => {},
+  };
+  const player = new Av1MkvPlayer(
+    renderer,
+    {
+      onStatus: (status) => statuses.push(status),
+      onSlowLink: (info) => slow.push(info),
+    },
+    env,
+  );
+  return { player, server, statuses, slow };
+}
+
+/**
+ * Extend a fixture with a trailing EBML `Void` element.
+ *
+ * Every committed AV1 fixture is smaller than `HEAD_BYTES` (256 KiB), so the
+ * head read delivers the whole file and there is nothing left to stream —
+ * correctly judged viable at any speed. Padding past the head window is what
+ * makes the slow-link branch reachable with a real demuxable stream: the
+ * element is legal EBML, sits after the Segment, and only moves `size`.
+ */
+function padFixture(bytes: Uint8Array, total: number): Uint8Array {
+  const out = new Uint8Array(total);
+  out.set(bytes);
+  const tail = total - bytes.length;
+  if (tail >= 9) {
+    out[bytes.length] = 0xec; // Void
+    out[bytes.length + 1] = 0x01; // 8-byte size field follows
+    let payload = tail - 9;
+    for (let i = 0; i < 7; i++) {
+      out[bytes.length + 2 + (6 - i)] = payload & 0xff;
+      payload = Math.floor(payload / 256);
+    }
+  }
+  return out;
+}
+
+describe("slow link", () => {
+  it("downloads the object once and plays it locally when the head read is too slow", async () => {
+    const bytes = padFixture(fixture("av1-opus.mkv"), 4 * 1024 * 1024);
+    const { player, server, slow } = slowLinkPlayer(bytes, 1024);
+    const status = await player.open("https://example.test/v.mkv");
+    expect(status.kind).toBe("ready");
+    expect(player.streamRequiredBps).toBeGreaterThan(0);
+    expect(slow).toHaveLength(1);
+    expect(slow[0].measuredBps).toBeLessThan(slow[0].requiredBps);
+    expect(player.sourceMode).toBe("local");
+    // Exactly one plain GET — the whole object.
+    expect(server.requests.filter((r) => r.range === null)).toHaveLength(1);
+    expect(player.bytesFetched).toBe(bytes.length);
+    expect(player.requestCount).toBe(0);
+    player.destroy();
+  });
+
+  it("keeps range-streaming when the head read is fast enough", async () => {
+    const bytes = fixture("av1-opus.mkv");
+    const { player, server, slow } = slowLinkPlayer(bytes, 100 * 1024 * 1024);
+    const status = await player.open("https://example.test/v.mkv");
+    expect(status.kind).toBe("ready");
+    expect(slow).toHaveLength(0);
+    expect(player.sourceMode).toBe("range");
+    expect(server.requests.every((r) => r.range !== null)).toBe(true);
+    player.destroy();
+  });
+});
+
 const globalAny = globalThis as Record<string, unknown>;
 let savedAudioContext: unknown;
 

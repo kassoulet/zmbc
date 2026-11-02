@@ -451,6 +451,11 @@ async function fetchRange(url: string, start: number, end?: number, kind = "vide
   return buf;
 }
 
+// The slow-link decision lives in its own module (the AV1 engine needs the
+// same comparison without pulling this file's wasm glue into its bundle).
+import { canStreamFromSample } from "./stream-viability";
+export { MIN_SPEED_SAMPLE_MS, STREAM_SPEED_MARGIN, canStreamFromSample } from "./stream-viability";
+
 // ── Remote file: range-request streaming ────────────────────────────────────
 
 /**
@@ -487,6 +492,11 @@ export class ZmbcRemoteFile {
    *  the ONLY byte span cached here: GOP batches fetch exact spans and the
    *  decoder's `_gopBuffer` retains those bytes. */
   private _initialChunk: Uint8Array | null = null;
+  /** Bytes the first chunk delivered (header + index + first GOPs) and how
+   *  long it took, for the speed estimate that decides whether this link can
+   *  stream the file. `initialChunkMs` is 0 when the read failed. */
+  initialChunkBytes: number = 0;
+  initialChunkMs: number = 0;
 
   private constructor(url: string) {
     this.url = url;
@@ -519,6 +529,7 @@ export class ZmbcRemoteFile {
     policy: Required<DecoderFetchPolicy> = DEFAULT_FETCH_POLICY,
   ): Promise<ZmbcRemoteFile> {
     const rf = new ZmbcRemoteFile(url);
+    const startedAt = performance.now();
     const initialReadSize = policy.minBatchFetchSize;
 
     let initial: Uint8Array;
@@ -585,6 +596,10 @@ export class ZmbcRemoteFile {
     rf._initialChunk = initial;
     await rf.fetchFooterIndex(initial);
     await rf._extendInitialReadToPolicySpan(policy);
+    // The whole first chunk, however many requests it took, is one sample of
+    // this link's download speed.
+    rf.initialChunkBytes = rf._initialChunk.length;
+    rf.initialChunkMs = performance.now() - startedAt;
     return rf;
   }
 
@@ -2676,6 +2691,60 @@ export class Decoder {
 
   get bandwidthEstimate(): number {
     return this._bandwidthBps;
+  }
+
+  /** Download speed measured on the first chunk, bytes per second (0 when the
+   *  load was not a streaming one or nothing was measured). */
+  get initialDownloadBps(): number {
+    const rf = this.remote;
+    if (!rf || rf.initialChunkMs <= 0) return 0;
+    return (rf.initialChunkBytes * 1000) / rf.initialChunkMs;
+  }
+
+  /** Average bytes per second this file needs while it plays. 0 = unknown. */
+  get streamRequiredBps(): number {
+    const h = this._header;
+    const size = this.remote?.fileSize ?? 0;
+    if (!h || h.framerate_num <= 0 || size <= 0) return 0;
+    const durationSecs = (this.frameCount * h.framerate_den) / h.framerate_num;
+    return durationSecs > 0 ? size / durationSecs : 0;
+  }
+
+  /**
+   * True when the first chunk arrived too slowly to stream this file: the
+   * measured rate cannot cover the file's average bitrate plus headroom, so a
+   * range-request playback would stall at the first GOP it cannot fetch in
+   * time. `loadFull()` is the caller's answer.
+   */
+  needsLocalDownload(): boolean {
+    const h = this._header;
+    if (!this._streaming || !this.remote || !h || h.framerate_num <= 0) return false;
+    const durationSecs = (this.frameCount * h.framerate_den) / h.framerate_num;
+    return !canStreamFromSample(
+      this.remote.initialChunkBytes,
+      this.remote.initialChunkMs,
+      this.remote.fileSize,
+      durationSecs,
+    );
+  }
+
+  /**
+   * Give up range streaming and load the whole file into memory.
+   *
+   * The player calls this when `needsLocalDownload()` says the link cannot
+   * keep up: one sequential download replaces a fetch pattern the connection
+   * would lose a race against, and once it lands playback has no network
+   * dependency. Streaming state is dropped first — the remote handle, the GOP
+   * byte cache prepared from it — so nothing stale is served against the new
+   * buffer, and the worker's old decoder is replaced by `loadFromArrayBuffer`.
+   */
+  async loadFull(url: string): Promise<HeaderInfo> {
+    this._streaming = false;
+    this.remote = null;
+    this.resetStreamingState();
+    this._gopBuffer.clear();
+    this._gopBufferOrder = [];
+    return this.load(url);
   }
 
   /** Record a completed fetch and update the bandwidth estimate.

@@ -427,6 +427,12 @@ export function buildWatchSubtitleParts(meta: Record<string, unknown>): string[]
   return buildWatchSubtitleTags(meta).map((tag) => tag.text);
 }
 
+/** Bytes per second as MB/s — the unit a viewer compares with their link. */
+function formatRate(bytesPerSec: number): string {
+  if (!Number.isFinite(bytesPerSec) || bytesPerSec <= 0) return "unknown speed";
+  return `${(bytesPerSec / (1024 * 1024)).toFixed(1)} MB/s`;
+}
+
 /** Fullscreen the WHOLE watch app (header + controls + video) instead of
  *  just the viewport, so the labels/controls are available in fullscreen —
  *  they float over the video and auto-hide on idle (see the `:fullscreen`
@@ -830,6 +836,12 @@ class WatchApp {
     this._loadServerThumbgrid();
     await this.decoder.initWasm();
     this.header = await this.decoder.loadStreaming(this.url);
+    // The first chunk is also the link measurement: if it arrived slower than
+    // this file's average bitrate, streaming from here would stall on the
+    // next GOP. Download the file once and play from the local copy instead.
+    if (this.decoder.needsLocalDownload()) {
+      await this._downloadLocally();
+    }
     // Pin viewport to the header's max dimensions so multi-res files
     // don't cause the canvas to resize between GOPs of different sizes.
     this.renderer.setViewport(this.header.width, this.header.height);
@@ -884,6 +896,34 @@ class WatchApp {
     // the grid was skipped. Now that the decoder header is present, retry
     // once. No-op when the early call already loaded a grid.
     if (!this._thumbGrid) this._loadServerThumbgrid();
+  }
+
+  /**
+   * The first chunk arrived slower than this file's average bitrate, so
+   * range streaming would stall. Say so — with the measured rate, so the
+   * number is auditable — then fetch the file once and play from the local
+   * copy. There is no second mode switch after this: the rest of `init()`
+   * runs against the full-file decoder.
+   */
+  private async _downloadLocally(): Promise<void> {
+    const popup = document.getElementById("error-popup");
+    if (popup) {
+      popup.classList.add("info");
+      popup.textContent =
+        `Your connection (${formatRate(this.decoder.initialDownloadBps)}) is too slow to stream this video ` +
+        `(it needs about ${formatRate(this.decoder.streamRequiredBps)}). ` +
+        `Downloading it for uninterrupted playback…`;
+      popup.hidden = false;
+    }
+    setWatchState("downloading");
+    try {
+      this.header = await this.decoder.loadFull(this.url);
+    } finally {
+      if (popup) {
+        popup.hidden = true;
+        popup.classList.remove("info");
+      }
+    }
   }
 
   /** Fetch the .meta.json sidecar and update the header with metadata. */

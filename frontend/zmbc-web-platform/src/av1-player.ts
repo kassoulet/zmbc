@@ -105,6 +105,12 @@ function formatBytes(bytes: number): string {
   return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
 }
 
+/** Bytes per second as MB/s — the unit a viewer compares with their link. */
+function formatRate(bytesPerSec: number): string {
+  if (!Number.isFinite(bytesPerSec) || bytesPerSec <= 0) return "unknown speed";
+  return `${(bytesPerSec / (1024 * 1024)).toFixed(1)} MB/s`;
+}
+
 /** One row in the F1 details overlay (same markup as the shared overlay). */
 function detailRow(label: string, value: string): string {
   return (
@@ -167,6 +173,15 @@ export function renderAv1Player(container: HTMLElement, url: string): Av1View {
   const renderer = new Renderer(canvas);
   const player = new Av1MkvPlayer(renderer, {
     onStatus: (status) => applyStatus(status),
+    // The head read measured a link too slow to stream this file: the engine
+    // is downloading the whole object and will play it from memory. Say so
+    // while it waits — the `ready` status that follows replaces this line.
+    onSlowLink: ({ measuredBps, requiredBps }) => {
+      setStatusText(
+        `Your connection (${formatRate(measuredBps)}) is too slow to stream this video ` +
+          `(it needs about ${formatRate(requiredBps)}). Downloading it for uninterrupted playback…`,
+      );
+    },
     onTime: (seconds) => {
       if (destroyed || scrubbing) return;
       scrubber.value = String(Math.round(seconds * 1000));
@@ -244,7 +259,7 @@ export function renderAv1Player(container: HTMLElement, url: string): Av1View {
         ),
       ],
       stream: [
-        detailRow("Mode", "Bounded range requests"),
+        detailRow("Mode", player.sourceMode === "local" ? "Local download (in memory)" : "Bounded range requests"),
         detailRow(
           "Decoder",
           (s.softwareDecode ? "dav1d (wasm, software)" : "WebCodecs VideoDecoder") +
