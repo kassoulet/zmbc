@@ -476,8 +476,11 @@ media bucket.
   origin-checked and rate-limited per network, because most viewers are
   anonymous. Each row carries the video's object key, the session account when
   there is one, and the client address; the admin Stats tab shows the totals
-  and the trace (`GET /api/admin/watch`, admin-only). Raw addresses are
-  personal data, so rows are pruned after 180 days with the same daily job.
+  and the trace (`GET /api/admin/watch`, admin-only). The Worker stamps each
+  event with the catalogued video's runtime, so watch time is a server-side
+  sum — the client reports no duration and sends no second request. Raw
+  addresses are personal data, so rows are pruned after 180 days with the same
+  daily job.
 - **Daily operator report** (`src/report.ts`, Cron Trigger `0 6 * * *`): sweeps
   the bucket against the catalog — **orphans** (objects that are no catalogued
   `.zmbc`, sidecar, thumbnail, manifest or in-flight upload) and **missing**

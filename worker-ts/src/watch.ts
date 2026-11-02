@@ -64,8 +64,17 @@ export async function recordWatch(req: Request, env: Env): Promise<Response> {
   const user = await authenticate(env, req).catch(() => null);
   const now = Math.floor(Date.now() / 1000);
   try {
+    // Watch time is counted here, at the Worker: the row takes the runtime of
+    // the catalogued video (`catalog.duration_ms`), so the client never reports
+    // a duration and no second request is needed. `${prefix}/x.zmbc` with no
+    // catalog row (a direct URL) records 0 seconds — an unknown runtime is not
+    // guessed.
     await env.ZMBC_D1
-      .prepare('INSERT INTO watch_events (created_at, object_key, user_id, ip) VALUES (?1, ?2, ?3, ?4)')
+      .prepare(
+        `INSERT INTO watch_events (created_at, object_key, user_id, ip, duration_secs)
+         SELECT ?1, ?2, ?3, ?4,
+                COALESCE(CAST(ROUND((SELECT duration_ms FROM catalog WHERE object_key = ?2) / 1000.0) AS INTEGER), 0)`
+      )
       .bind(now, key, user?.sub ?? null, ip)
       .run();
   } catch (e) {
@@ -86,9 +95,17 @@ export interface WatchTotals {
   uniqueViewers: number;
   /** Watches since 00:00 UTC. */
   watchesToday: number;
+  /** Total watch time: the sum of each event's stamped runtime. */
+  totalWatchSeconds: number;
   /** Most-watched videos, with the catalogue title when the row has one (a
    *  direct URL that was never catalogued has only its key). */
-  topWatches: { object_key: string; title: string | null; watches: number; viewers: number }[];
+  topWatches: {
+    object_key: string;
+    title: string | null;
+    watches: number;
+    viewers: number;
+    seconds: number;
+  }[];
 }
 
 const TOP_WATCHED = 10;
@@ -96,8 +113,10 @@ const TOP_WATCHED = 10;
 export async function watchTotals(env: Env, nowSecs: number): Promise<WatchTotals> {
   const db = env.ZMBC_D1;
   const dayStart = nowSecs - (nowSecs % 86400);
-  const [total, viewers, today, top] = await Promise.all([
-    db.prepare('SELECT COUNT(*) AS count FROM watch_events').first<{ count: number }>(),
+  const [totals, viewers, today, top] = await Promise.all([
+    db
+      .prepare('SELECT COUNT(*) AS count, COALESCE(SUM(duration_secs), 0) AS seconds FROM watch_events')
+      .first<{ count: number; seconds: number }>(),
     db
       .prepare('SELECT COUNT(DISTINCT COALESCE(user_id, ip)) AS count FROM watch_events')
       .first<{ count: number }>(),
@@ -108,23 +127,26 @@ export async function watchTotals(env: Env, nowSecs: number): Promise<WatchTotal
     db
       .prepare(
         `SELECT w.object_key, m.title, COUNT(*) AS watches,
-                COUNT(DISTINCT COALESCE(w.user_id, w.ip)) AS viewers
+                COUNT(DISTINCT COALESCE(w.user_id, w.ip)) AS viewers,
+                COALESCE(SUM(w.duration_secs), 0) AS seconds
            FROM watch_events w LEFT JOIN catalog_meta m ON m.object_key = w.object_key
           GROUP BY w.object_key ORDER BY watches DESC, w.object_key LIMIT ?1`
       )
       .bind(TOP_WATCHED)
-      .all<{ object_key: string; title: string | null; watches: number; viewers: number }>(),
+      .all<{ object_key: string; title: string | null; watches: number; viewers: number; seconds: number }>(),
   ]);
 
   return {
-    totalWatches: Number(total?.count || 0),
+    totalWatches: Number(totals?.count || 0),
     uniqueViewers: Number(viewers?.count || 0),
     watchesToday: Number(today?.count || 0),
+    totalWatchSeconds: Number(totals?.seconds || 0),
     topWatches: (top.results ?? []).map((r) => ({
       object_key: String(r.object_key),
       title: r.title == null ? null : String(r.title),
       watches: Number(r.watches || 0),
       viewers: Number(r.viewers || 0),
+      seconds: Number(r.seconds || 0),
     })),
   };
 }

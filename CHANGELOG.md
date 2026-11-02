@@ -19,6 +19,11 @@ written by an older release may need to be re-encoded.
   shows the totals, the most-watched videos and the recent watch trace; events
   are pruned after 180 days.
 
+- **Watch time is counted server-side.** When it records a watch, the Worker
+  stamps it with the catalogued video's runtime, so total and per-video watch
+  time are plain sums of what the server already knows — the player reports no
+  duration and makes no second request.
+
 ### Fixed
 
 - **The browse card shows the thumbnail that was picked.** A card at rest shows

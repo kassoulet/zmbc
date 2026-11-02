@@ -314,6 +314,7 @@ export async function adminStats(req: Request, env: Env): Promise<Response> {
     totalWatches: watches.totalWatches,
     uniqueViewers: watches.uniqueViewers,
     watchesToday: watches.watchesToday,
+    totalWatchSeconds: watches.totalWatchSeconds,
     topWatches: watches.topWatches,
   });
 }

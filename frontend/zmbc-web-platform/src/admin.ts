@@ -682,6 +682,10 @@ async function loadStats(container: HTMLElement): Promise<void> {
           <span class="admin-stat-value">${stats.watchesToday ?? 0}</span>
           <span class="admin-stat-label">Watches Today</span>
         </div>
+        <div class="admin-stat-card">
+          <span class="admin-stat-value">${formatWatchDuration(stats.totalWatchSeconds ?? 0)}</span>
+          <span class="admin-stat-label">Watch Time</span>
+        </div>
       </div>
       ${topWatchedHtml(stats.topWatches ?? [])}
       <div class="admin-report"></div>
@@ -700,6 +704,18 @@ interface WatchTotal {
   title?: string | null;
   watches: number;
   viewers: number;
+  /** Watch time: the summed runtime the Worker stamped on each event. */
+  seconds?: number;
+}
+
+/** Compact watch time for a stat card or a chart row. */
+function formatWatchDuration(seconds: number): string {
+  if (!Number.isFinite(seconds) || seconds <= 0) return "0 s";
+  if (seconds < 60) return `${Math.round(seconds)} s`;
+  if (seconds < 3600) return `${Math.round(seconds / 60)} min`;
+  const hours = Math.floor(seconds / 3600);
+  const mins = Math.round((seconds % 3600) / 60);
+  return mins > 0 ? `${hours} h ${mins} min` : `${hours} h`;
 }
 
 /**
@@ -722,7 +738,7 @@ function topWatchedHtml(top: WatchTotal[]): string {
           return `<div class="admin-watch-row" role="listitem">
         <span class="admin-watch-label">${escapeHtml(label)}</span>
         <span class="admin-watch-track"><span class="admin-watch-bar" style="width:${width}%"></span></span>
-        <span class="admin-watch-value">${t.watches} ${t.watches === 1 ? "watch" : "watches"} · ${t.viewers} ${t.viewers === 1 ? "viewer" : "viewers"}</span>
+        <span class="admin-watch-value">${t.watches} ${t.watches === 1 ? "watch" : "watches"} · ${t.viewers} ${t.viewers === 1 ? "viewer" : "viewers"} · ${formatWatchDuration(t.seconds ?? 0)}</span>
       </div>`;
         })
         .join("\n      ")}

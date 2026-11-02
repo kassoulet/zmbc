@@ -174,17 +174,20 @@ CREATE TABLE IF NOT EXISTS audit_log (
 CREATE INDEX IF NOT EXISTS idx_audit_log_created ON audit_log(created_at);
 CREATE INDEX IF NOT EXISTS idx_audit_log_object ON audit_log(object_key);
 
--- Watch telemetry (migration 0016, worker-ts/src/watch.ts): one row per
+-- Watch telemetry (migrations 0016/0017, worker-ts/src/watch.ts): one row per
 -- playback the web player starts. `user_id` is the session account (NULL for
 -- anonymous), `ip` the client address the Worker saw, `object_key` the video's
--- bucket key. Raw addresses are personal data: rows are deleted after 180 days
+-- bucket key. `duration_secs` is the video's runtime, stamped by the Worker from
+-- the catalog at insert time (the client sends no duration), so watch time is a
+-- plain SUM. Raw addresses are personal data: rows are deleted after 180 days
 -- (report.ts: pruneD1).
 CREATE TABLE IF NOT EXISTS watch_events (
-    id         INTEGER PRIMARY KEY AUTOINCREMENT,
-    created_at INTEGER NOT NULL,  -- unix seconds
-    object_key TEXT NOT NULL,
-    user_id    TEXT,              -- session account, NULL for anonymous
-    ip         TEXT NOT NULL      -- client address, 'unknown' if unavailable
+    id            INTEGER PRIMARY KEY AUTOINCREMENT,
+    created_at    INTEGER NOT NULL,  -- unix seconds
+    object_key    TEXT NOT NULL,
+    user_id       TEXT,              -- session account, NULL for anonymous
+    ip            TEXT NOT NULL,     -- client address, 'unknown' if unavailable
+    duration_secs INTEGER NOT NULL DEFAULT 0  -- runtime stamped from catalog
 );
 
 CREATE INDEX IF NOT EXISTS idx_watch_events_created ON watch_events(created_at);

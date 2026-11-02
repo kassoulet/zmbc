@@ -196,8 +196,8 @@ describe('Worker costs', () => {
         // expression, and an unanchored pattern answered it with the total.
         { match: /^SELECT COUNT\(DISTINCT COALESCE\(user_id, ip\)\) AS count FROM watch_events$/, rows: count({ count: 5 }) },
         { match: /^SELECT COUNT\(\*\) AS count FROM watch_events WHERE created_at >= \?1$/, rows: count({ count: 3 }) },
-        { match: /^SELECT w\.object_key, m\.title, COUNT\(\*\) AS watches/, rows: count({ object_key: 'a.zmbc', title: null, watches: 6, viewers: 5 }) },
-        { match: /^SELECT COUNT\(\*\) AS count FROM watch_events$/, rows: count({ count: 9 }) },
+        { match: /^SELECT w\.object_key, m\.title, COUNT\(\*\) AS watches/, rows: count({ object_key: 'a.zmbc', title: null, watches: 6, viewers: 5, seconds: 4200 }) },
+        { match: /^SELECT COUNT\(\*\) AS count, COALESCE\(SUM\(duration_secs\), 0\) AS seconds FROM watch_events$/, rows: count({ count: 9, seconds: 5400 }) },
       ],
     });
     const env = makeEnv({ d1 });
@@ -211,7 +211,8 @@ describe('Worker costs', () => {
       totalWatches: 9,
       uniqueViewers: 5,
       watchesToday: 3,
-      topWatches: [{ object_key: 'a.zmbc', title: null, watches: 6, viewers: 5 }],
+      totalWatchSeconds: 5400,
+      topWatches: [{ object_key: 'a.zmbc', title: null, watches: 6, viewers: 5, seconds: 4200 }],
     });
     // Four platform aggregates plus the four watch queries, all in one batch.
     expect(peak).toBe(8);
