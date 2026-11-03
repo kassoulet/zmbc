@@ -162,8 +162,8 @@ interface UploadState {
    *  have to be held here; only references are kept, never the bytes. Empty
    *  for a `.zmbc`/`.mkv` upload, which has no AVI source. */
   sourceFiles: File[];
-  /** Upload the source AVI(s) beside the rendition (the "Keep the original
-   *  .avi" checkbox, on by default). */
+  /** Upload the source AVI(s) beside the rendition (the "Upload the source
+   *  .avi" checkbox, off by default). */
   keepSource: boolean;
   /** How many source parts were staged with the upload (0 when the user
    *  opted out, or when the source PUT failed). */
@@ -288,7 +288,7 @@ const DEFAULT_STATE: UploadState = {
   aviMetas: [],
   preferAv1: false,
   sourceFiles: [],
-  keepSource: true,
+  keepSource: false,
   sourceKept: 0,
   av1EncodeSupported: false,
   encoding: false,
@@ -558,7 +558,7 @@ export async function renderUpload(container: HTMLElement): Promise<void> {
     state.gopSize = parseInt(gopInput.value, 10) || 0;
   });
 
-  // Keep the original AVI (on by default). The bytes are never read here:
+  // Keep the original AVI (off by default). The bytes are never read here:
   // `state.sourceFiles` holds the `File`s and the upload streams them from
   // disk, exactly like the video body.
   const keepSourceInput = document.getElementById("upload-keep-source") as HTMLInputElement | null;
@@ -803,14 +803,14 @@ const TEMPLATE = `
       </div>
       <!-- The capture is stored beside the rendition, so the encoding can be
            redone later (a smaller bitrate, a newer AV1 encoder) without asking
-           the uploader for the file again. On by default; the size shown is
+           the uploader for the file again. Off by default; the size shown is
            what it adds to the upload. Deliberately OUTSIDE the options block:
            forced transcode settings hide that block, and this is not an
            encoding setting. -->
       <div class="setting-row" id="upload-keep-source-row">
         <label class="setting-label" for="upload-keep-source">Upload the source .avi</label>
         <div class="input-group">
-          <input type="checkbox" id="upload-keep-source" checked />
+          <input type="checkbox" id="upload-keep-source" />
           <span class="input-suffix" id="upload-keep-source-size"></span>
         </div>
         <p class="setting-note">Uploads the capture beside the video, so its encoding can be redone later.</p>

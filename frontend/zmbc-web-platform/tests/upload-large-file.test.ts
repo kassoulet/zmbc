@@ -337,16 +337,16 @@ describe("AVI pre-transcode checks", () => {
 
     const box = container.querySelector<HTMLInputElement>("#upload-keep-source")!;
     expect(container.querySelector<HTMLElement>("#upload-keep-source-row")!.hidden).toBe(false);
-    expect(box.checked).toBe(true); // on by default: re-encoding needs the source
+    expect(box.checked).toBe(false); // off by default: the source doubles the upload
     expect(container.querySelector("#upload-keep-source-size")!.textContent).toBe("1.00 MB");
 
-    // Unticking it is remembered for the next file — the row is redrawn from
+    // Ticking it is remembered for the next file — the row is redrawn from
     // `state.keepSource` on every probe, so this is what proves the change
     // listener reached the state the upload reads.
-    box.checked = false;
+    box.checked = true;
     box.dispatchEvent(new Event("change"));
     await drop(container, avi());
-    expect(container.querySelector<HTMLInputElement>("#upload-keep-source")!.checked).toBe(false);
+    expect(container.querySelector<HTMLInputElement>("#upload-keep-source")!.checked).toBe(true);
   });
 
   it("keeps lossless .zmbc for a sub-2 Mbps source", async () => {
