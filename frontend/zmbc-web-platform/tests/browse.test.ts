@@ -635,7 +635,7 @@ describe("party and year filtering", () => {
 });
 
 // ═══════════════════════════════════════════════════════════════════
-describe("thumbgrid card display (poster first, sheet on demand)", () => {
+describe("thumbgrid card display (selected cell at rest)", () => {
   // Fixed 8-col grid: 10 GOPs of 100 frames each (1000 total) — the cell
   // count equals the manifest `gopCount`; no layout.json sidecar exists.
   const GOP_COUNT = 10;
@@ -691,25 +691,27 @@ describe("thumbgrid card display (poster first, sheet on demand)", () => {
     return { c, card, thumb, poster };
   }
 
-  it("shows the poster <img> and loads neither the sheet nor a HEAD probe", async () => {
-    const { thumb, poster } = await renderThumbgridCard("https://x.com/p1-thumbgrid.avif", "https://x.com/p1.zmbc");
+  it("paints the poster first and starts the selected-cell sheet load immediately", async () => {
+    const sheet = "https://x.com/p1-thumbgrid.avif";
+    const { thumb, poster } = await renderThumbgridCard(sheet, "https://x.com/p1.zmbc");
     expect(poster?.getAttribute("src")).toBe("https://x.com/p1.thumb.avif");
     expect(poster?.getAttribute("loading")).toBe("lazy");
     expect(poster?.getAttribute("decoding")).toBe("async");
     expect([poster?.getAttribute("width"), poster?.getAttribute("height")]).toEqual(["320", "240"]);
-    expect(thumb.getAttribute("style")).toBeNull(); // no inline url()
-    expect(FakeImage.made).toHaveLength(0);
-    expect(fetchMock).not.toHaveBeenCalled();
+    // The sheet is the card's resting image: requested without any hover.
+    expect(sheetLoads(sheet)).toHaveLength(1);
+    expect(thumb.getAttribute("style")).toBeNull(); // poster still covers it
+    expect(fetchMock).not.toHaveBeenCalled(); // no HEAD probe
   });
 
-  it("starts the sheet on pointerenter, keeps the poster until it decodes, then scrubs", async () => {
+  it("shows the picked cell at rest, hides the poster, then scrubs on hover", async () => {
     const sheet = "https://x.com/p2-thumbgrid.avif";
-    const { card, thumb } = await renderThumbgridCard(sheet, "https://x.com/p2.zmbc");
+    const { card, thumb } = await renderThumbgridCard(sheet, "https://x.com/p2.zmbc", { thumbnailGop: 3 });
     card.getBoundingClientRect = () =>
       ({ left: 0, top: 0, width: 200, height: 100, right: 200, bottom: 100 } as DOMRect);
 
-    card.dispatchEvent(new Event("pointerenter"));
-    expect(sheetLoads(sheet)).toHaveLength(1); // before any pointermove
+    // Never hovered: the sheet was loaded for the resting card.
+    expect(sheetLoads(sheet)).toHaveLength(1);
     card.dispatchEvent(new MouseEvent("mousemove", { clientX: 130, clientY: 10 }));
     expect(thumb.classList.contains("scrubbing")).toBe(false); // poster stays
     expect(thumb.style.backgroundImage).toBe("");
@@ -717,9 +719,11 @@ describe("thumbgrid card display (poster first, sheet on demand)", () => {
     sheetLoads(sheet)[0].onload!();
     await flush(4);
     expect(thumb.style.backgroundImage).toContain("p2-thumbgrid.avif");
-    // 10 cells → 8 cols × 2 rows → 800% × 200% sheet; first cell at 0% 0%.
+    // 10 cells → 8 cols × 2 rows → 800% × 200% sheet.
     expect(thumb.style.backgroundSize).toBe("800% 200%");
-    expect(thumb.style.backgroundPosition).toBe("0% 0%");
+    // GOP 3 of 10 → cell 3 → col 3 → 3/7 (the pick, not cell 0).
+    expect(thumb.style.backgroundPosition).toBe(`${(3 / 7) * 100}% 0%`);
+    expect(thumb.classList.contains("sheet-ready")).toBe(true);
 
     // Hover at 65% width → frame 649 → GOP 6 → col 6 → 6/7 → 85.714% 0%.
     card.dispatchEvent(new MouseEvent("mousemove", { clientX: 130, clientY: 10 }));
@@ -727,7 +731,7 @@ describe("thumbgrid card display (poster first, sheet on demand)", () => {
     expect(thumb.style.backgroundPosition).toBe(`${(6 / 7) * 100}% 0%`);
     card.dispatchEvent(new MouseEvent("mouseleave"));
     expect(thumb.classList.contains("scrubbing")).toBe(false);
-    expect(thumb.style.backgroundPosition).toBe("0% 0%");
+    expect(thumb.style.backgroundPosition).toBe(`${(3 / 7) * 100}% 0%`);
   });
 
   it("never fetches the same sheet twice (hover, focus, prefetch)", async () => {

@@ -157,9 +157,11 @@ async function loadThumbnail(url: string, imgEl: HTMLImageElement): Promise<Zmbc
 // card, we display a SINGLE cell — the configured `thumbnailGop` (a GOP,
 // mapped to its sampled cell via `gopStride`, preferred) or legacy
 // `thumbnailKeyframe` (a frame, resolved to its containing cell) from the
-// manifest entry (catalog-sync merges the sidecar), or the first cell —
-// and scrub through cells with the horizontal mouse position (mirroring the
-// watch scrubber).
+// manifest entry (catalog-sync merges the sidecar), or the first cell — as
+// the card's RESTING image, and scrub through cells with the horizontal
+// mouse position (mirroring the watch scrubber). The card never depends on
+// the server-rendered `<stem>.thumb.avif` poster for the selection: that
+// poster is only the fast first paint while the sheet loads.
 //
 // Layout parsing + frame→cell mapping live in the shared
 // `zmbc-web-player-shared/thumbnail-grid` module (`loadServerThumbgrid` +
@@ -193,10 +195,11 @@ async function loadThumbgrid(
 
 // ── Sheet loading ──────────────────────────────────────────────────────
 //
-// A card shows its small `<stem>.thumb.avif` poster; the whole sheet
-// (~56× the pixels) loads only when the card is about to be scrubbed —
-// on pointerenter/focus, or idle-prefetched for cards in the viewport.
-// One fetch per sheet URL, ever: hover and prefetch share `_sheetCache`.
+// A card paints its small `<stem>.thumb.avif` poster first, then the whole
+// sheet (~56× the pixels) once it loads — the sheet's selected cell is the
+// resting image, so it is requested for every card, not only on hover.
+// One fetch per sheet URL, ever: the resting load, hover and idle prefetch
+// share `_sheetCache` (the prefetch is a no-op once the card asked for it).
 
 /** Sheet URL → resolves true once loaded AND decoded (false on error). */
 const _sheetCache = new Map<string, Promise<boolean>>();
@@ -321,11 +324,14 @@ function showPlaceholder(thumbEl: HTMLElement): void {
 }
 
 /**
- * Wire a card's thumbnail: the `<img>` poster shows at rest;
- * the sheet loads on pointerenter/focus (or idle prefetch) and, once
- * decoded, hover scrubs its cells (YouTube-style, like the watch
- * scrubber). Fallback chain: poster → sheet (legacy, no poster yet) →
- * placeholder. The sheet URL goes through `style.setProperty`.
+ * Wire a card's thumbnail: the sheet's SELECTED cell is the resting image
+ * (the GOP `thumbnailGop` / legacy `thumbnailKeyframe` names, else the first
+ * cell), so the card always shows the thumbnail picked in the studio. The
+ * small `<img>` poster paints first as a cheap placeholder and is hidden as
+ * soon as the sheet is ready; the sheet is requested immediately, not just
+ * on hover. Hover then scrubs cells YouTube-style (like the watch scrubber).
+ * Fallback chain: poster → sheet (legacy, no poster yet) → placeholder. The
+ * sheet URL goes through `style.setProperty`.
  */
 async function setupThumbgridCard(
   card: HTMLElement,
@@ -354,6 +360,8 @@ async function setupThumbgridCard(
 
   // Sheet → the element background (sized to show one cell when the grid
   // geometry is known; else the CSS default cover of the whole image).
+  // `sheet-ready` hides the placeholder poster once the selected cell is
+  // actually painted.
   let ready = false;
   const showSheet = (): Promise<boolean> =>
     loadSheet(thumbUrl).then((ok) => {
@@ -365,16 +373,22 @@ async function setupThumbgridCard(
           thumbEl.style.backgroundRepeat = "no-repeat";
           thumbEl.style.backgroundPosition = thumbgridCellPosition(grid, defaultCell);
         }
+        thumbEl.classList.add("sheet-ready");
       }
       return ok;
     });
+
+  // The selected cell is the card's resting image, so start the sheet now —
+  // waiting for pointerenter left the poster (which a studio pick only
+  // refreshes after a server-side re-render) as the only thing on screen.
+  const initialSheet = showSheet();
 
   if (poster) {
     poster.addEventListener("error", () => {
       // No poster (legacy video, not backfilled yet): the sheet is the
       // rest image; no sheet either → placeholder.
       poster.remove();
-      showSheet().then((ok) => {
+      initialSheet.then((ok) => {
         if (!ok) showPlaceholder(thumbEl);
       });
     }, { once: true });
@@ -390,8 +404,8 @@ async function setupThumbgridCard(
     }
   }
 
-  // Start the sheet fetch as the pointer arrives (not on the first move),
-  // so pointer travel hides the latency; the poster stays until it's ready.
+  // The sheet is already loading (it is the resting image); hover/focus just
+  // re-enter the memoized load so a late error can still be retried.
   card.addEventListener("pointerenter", () => void showSheet());
   card.addEventListener("focus", () => void showSheet());
 

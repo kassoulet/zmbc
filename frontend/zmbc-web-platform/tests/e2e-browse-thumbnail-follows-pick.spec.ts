@@ -7,9 +7,9 @@
  * pick a cell → select → save → browse again — and asserts the card's
  * background-position moves to the picked cell's column.
  *
- * The at-rest poster (`<stem>.thumb.avif`) is a separate, server-rendered
- * image; it is served as 404 here so the sheet path (the app's own mapping)
- * is what the assertion exercises.
+ * The at-rest poster (`<stem>.thumb.avif`) is also served as 404 here, so the
+ * assertion exercises the sheet path (the app's own mapping) even while the
+ * card paints its first frame.
  *
  * Run with: npx playwright test tests/e2e-browse-thumbnail-follows-pick.spec.ts
  */

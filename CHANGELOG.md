@@ -32,11 +32,20 @@ written by an older release may need to be re-encoded.
 
 ### Fixed
 
+- **The browse card shows the picked thumbgrid cell itself.** A card at rest
+  used to paint only the server-rendered poster (`<stem>.thumb.avif`) and kept
+  the contact sheet's selected cell for hover, so a fresh studio pick could
+  still show the previous frame. The card now crops the selected cell
+  (`thumbnail_gop`, else `thumbnail_keyframe`, else the first cell) out of the
+  thumbgrid as its resting image; the poster only covers the first paint while
+  that sheet loads.
+
 - **The browse card shows the thumbnail that was picked.** A card at rest shows
   a server-rendered poster (`<stem>.thumb.avif`), and only the hover sheet
   followed `thumbnail_gop`, so choosing a different GOP in the studio left the
   browse page on the previous frame until the video was reprocessed. A save
-  that changes the pick now queues that re-render.
+  that changes the pick now queues that re-render (and the card itself no
+  longer waits for it — see above).
 
 - **A picked thumbnail survives the save.** The studio sent `thumbnail_gop` and
   `thumbnail_keyframe` on every save, but the metadata PATCH built its `UPDATE`

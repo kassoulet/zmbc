@@ -696,10 +696,12 @@ html.colour-rainbow {
   object-fit: cover;
 }
 
-/* Thumbgrid thumbnails: the <img> poster covers the box at
-   rest; while scrubbing, setupThumbgridCard shows one cell of the contact
-   sheet via background-position. A legacy video without a poster shows
-   the sheet's default cell (or a cover of the whole image). */
+/* Thumbgrid thumbnails: setupThumbgridCard paints the selected cell of the
+   contact sheet via background-position — the picked GOP is the resting
+   image, not just a hover preview. The small <img> poster is the first
+   paint and is hidden once the sheet is ready; scrubbing swaps cells. A
+   legacy video without a poster shows the sheet's cell (or a cover of the
+   whole image). */
 .card-thumb.thumbgrid {
   background-position: center;
   background-size: cover;
@@ -713,7 +715,8 @@ html.colour-rainbow {
   object-fit: cover;
 }
 
-.card-thumb.scrubbing > .card-poster {
+.card-thumb.scrubbing > .card-poster,
+.card-thumb.sheet-ready > .card-poster {
   visibility: hidden;
 }
 
