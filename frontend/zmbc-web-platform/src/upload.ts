@@ -48,7 +48,7 @@ import {
   streamProgressFor,
   type EncodeProgressMessage,
 } from "./transcode-progress";
-import { AV1_KEYFRAME_INTERVAL_SECS, AV1_QUANTIZER } from "./av1-encode";
+import { AV1_QUANTIZER, AV1_KEYFRAME_INTERVAL_SECS } from "./av1-encode";
 import {
   analyseZmbcGops,
   buildEncodingReport,
@@ -227,7 +227,7 @@ interface UploadState {
   audioCodec: TranscodeSettings["audioCodec"];
   flacLevel: number;
   opusBitrate: number;
-  /** AV1 video quantizer (lower is better); see `AV1_QUANTIZER`. */
+  /** AV1 quantizer (0–255 qindex, lower is better); see `AV1_QUANTIZER`. */
   av1Quantizer: number;
   /** AV1 keyframe interval in seconds (also the GOP size). */
   av1KeyframeSecs: number;
@@ -776,9 +776,9 @@ const TEMPLATE = `
         <div id="upload-av1-settings">
           <h4 class="upload-settings-subtitle">AV1 + Opus</h4>
           <div class="setting-row">
-            <label class="setting-label" for="upload-av1-quantizer">AV1 quality</label>
+            <label class="setting-label" for="upload-av1-quantizer">AV1 quality (quantizer)</label>
             <div class="range-group">
-              <input type="range" id="upload-av1-quantizer" class="setting-range" min="0" max="63" value="${AV1_QUANTIZER}" />
+              <input type="range" id="upload-av1-quantizer" class="setting-range" min="0" max="255" value="${AV1_QUANTIZER}" />
               <span class="range-value" id="upload-av1-quantizer-val">q${AV1_QUANTIZER}</span>
             </div>
           </div>
@@ -797,7 +797,7 @@ const TEMPLATE = `
             </div>
           </div>
           <p class="setting-note">
-            Constant quantizer: lower is better, q${AV1_QUANTIZER} is the delivery setting. Audio is always Opus at the bitrate above.
+            Constant quantizer: lower is better, q${AV1_QUANTIZER} is the delivery setting. Video is 10-bit 4:4:4 AV1 at speed preset 6. Audio is always Opus at the bitrate above.
           </p>
         </div>
       </div>
@@ -1534,21 +1534,18 @@ async function handleAviFiles(files: File[]): Promise<void> {
 // ── AVI Info Display ───────────────────────────────────────────────────
 
 /**
- * Pick the AV1 video encoder this browser gets, for a source the bitrate rule
- * selected: WebCodecs when its encoder can produce 4:4:4 (single-pixel chroma
- * survives), the bundled wasm rav1e encoder otherwise. Sets
- * `state.preferWasmAv1` and `state.av1EncodeSupported`.
+ * Pick the AV1 video encoder for a source the bitrate rule selected. The
+ * rendition is 10-bit 4:4:4 AV1; no shipping browser's WebCodecs can encode
+ * that (Chrome caps out at 8-bit 4:4:4), so the bundled wasm rav1e encoder is
+ * the encoder. Sets `state.preferWasmAv1` and `state.av1EncodeSupported`.
  *
  * The AV1 module is imported lazily so it stays out of this page's main
  * bundle.
  */
 async function probeAv1Encoder(): Promise<void> {
-  const { av1EncodeSupported, av1WasmEncodeSupported, av1WebCodecs444Supported } =
-    await import("./av1-encode");
-  state.preferWasmAv1 = !(await av1WebCodecs444Supported());
-  state.av1EncodeSupported = state.preferWasmAv1
-    ? await av1WasmEncodeSupported()
-    : await av1EncodeSupported();
+  const { av1WasmEncodeSupported } = await import("./av1-encode");
+  state.preferWasmAv1 = true;
+  state.av1EncodeSupported = await av1WasmEncodeSupported();
 }
 
 /** Input video bitrate for the media-type rule, e.g. "1.42 Mbps". */
@@ -1577,10 +1574,10 @@ function updateAv1Note(show: boolean): void {
 
   if (!show) return;
   const wasmHint = state.preferWasmAv1
-    ? ` <strong>WASM encoder:</strong> this browser's AV1 encoder cannot do
-       4:4:4, so the encode uses the bundled WASM rav1e encoder instead
-       (4:4:4, on the CPU) — much slower than a native encoder, so expect a
-       long wait for a long capture.`
+    ? ` <strong>10-bit 4:4:4 WASM encoder:</strong> the rendition is encoded at
+       10-bit 4:4:4 (q${AV1_QUANTIZER}, speed 6) with the bundled rav1e WASM encoder — WebCodecs
+       cannot encode 10-bit AV1 — so the encode runs on the CPU and a long
+       capture takes a long time.`
     : "";
   const threshold = escapeHtml(formatBitrate(av1Threshold()));
   note.innerHTML = state.av1EncodeSupported
@@ -1590,9 +1587,10 @@ function updateAv1Note(show: boolean): void {
        instead.${wasmHint}`
     : `<strong>Cannot transcode here.</strong> This capture's video bitrate is
        at or above the ${threshold} lossless <code>.zmbc</code> threshold, so it
-       must ship as AV1 + Opus MKV — but this browser cannot encode AV1 and
-       there is no server-side encoder. Use the <code>zmbc-encoder</code> CLI,
-       or a browser with a WebCodecs AV1 encoder.`;
+       must ship as AV1 + Opus MKV — but this browser cannot encode AV1 with
+       the bundled WASM encoder (WebCodecs Opus audio is missing) and there is
+       no server-side encoder. Use the <code>zmbc-encoder</code> CLI, or a
+       browser with WebCodecs audio encoding.`;
 }
 
 /** Per-file rows when several AVIs are joined: each file's own name, size,
@@ -2195,7 +2193,7 @@ async function doTranscode(): Promise<void> {
         const eta = encodeEta.text(msg.progress);
         progressText.textContent = streams.text + (eta ? ` · ${eta}` : "");
         if (msg.phase === "av1" && state.preferWasmAv1) {
-          progressDetail.textContent = `${progressDetailBase} · this browser has no 4:4:4 AV1 encoder, so this runs the bundled WASM rav1e encoder on the CPU — much slower than a native encoder.`;
+          progressDetail.textContent = `${progressDetailBase} · encoding 10-bit 4:4:4 AV1 (q${state.av1Quantizer}) with the bundled WASM rav1e encoder on the CPU — a long capture takes a while.`;
         }
         // Log at milestones (every 10% plus first/last)
         if (pct >= _lastLoggedPct + 10 || pct === 0 || pct === 100) {
@@ -2471,7 +2469,11 @@ function finishAv1Encode(
   state.gopCount = gopCount;
   // Per-cluster analysis for the encoding report (see `encoding-report.ts`).
   state.av1Gops = gops;
-  state.av1Chroma = chroma420 ? "4:2:0" : "4:4:4";
+  state.av1Chroma = chroma420
+    ? "4:2:0 (8-bit)"
+    : state.preferWasmAv1
+      ? "4:4:4 (10-bit)"
+      : "4:4:4 (8-bit)";
   // One uniform integer scale across every source file, or nothing to report
   // (a joined upload whose files were captured at different scales is still
   // coded correctly — each file keeps its own base — but its resolution cell
@@ -2834,6 +2836,8 @@ async function buildZmbcReportBlob(uploaded: Blob, videoName: string): Promise<B
           keyframe_interval_secs: null,
           encoder: fromAvi ? "browser (zmbc-encoder wasm)" : null,
           chroma: null,
+          bit_depth: null,
+          speed: null,
         },
         audio: audioCodec
           ? {
@@ -2944,6 +2948,8 @@ async function buildMkvReportBlob(file: File): Promise<Blob | null> {
           keyframe_interval_secs: encodedHere ? state.av1KeyframeSecs : null,
           encoder: encodedHere ? (state.preferWasmAv1 ? "rav1e (wasm)" : "WebCodecs") : null,
           chroma: encodedHere ? state.av1Chroma : null,
+          bit_depth: encodedHere ? (state.preferWasmAv1 ? 10 : 8) : null,
+          speed: encodedHere && state.preferWasmAv1 ? 6 : null,
         },
         audio: info.audioCodec
           ? {

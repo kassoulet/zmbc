@@ -11,6 +11,7 @@
  */
 import { describe, it, expect } from "vitest";
 import {
+  PER_GOP_PIXEL_FORMAT,
   pixelFormatLabel,
   pixelFormatShortLabel,
   audioLabel,
@@ -55,6 +56,19 @@ describe("pixelFormatLabel", () => {
     // the raw value is compared. A negative number falls through to default.
     const result = pixelFormatLabel(-1);
     expect(result).toBe("0x-1");
+  });
+
+  it("labels an absent file-level format as per-GOP instead of crashing", () => {
+    // A full-file header leaves `pixel_format` empty when every GOP carries
+    // its own; reading it used to throw on undefined.toString(16).
+    expect(pixelFormatLabel(undefined)).toBe(PER_GOP_PIXEL_FORMAT);
+    expect(pixelFormatLabel(null)).toBe(PER_GOP_PIXEL_FORMAT);
+    expect(pixelFormatShortLabel(undefined)).toBe("per-gop");
+  });
+
+  it("labels absent audio/compression fields as unknown", () => {
+    expect(audioLabel(undefined)).toBe("unknown");
+    expect(compressionLabel(null)).toBe("unknown");
   });
 });
 

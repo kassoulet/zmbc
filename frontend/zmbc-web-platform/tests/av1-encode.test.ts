@@ -16,8 +16,10 @@ import { fileURLToPath } from "node:url";
 import { CLUSTER_ID, parseCluster, parseMkvHeader, scanElement, type MkvHeader, type MkvSample } from "zmbc-web-player-shared/mkv-demux";
 import { parseAv1CodecPrivate, parseAv1Obus } from "zmbc-web-player-shared/av1-codec";
 import {
+  AV1_CRF,
   AV1_QUANTIZER,
   av1CodecForSize,
+  av1CrfToQuantizer,
   av1EncodeSupported,
   av1WasmEncodeSupported,
   av1WebCodecs444Supported,
@@ -27,6 +29,7 @@ import {
   encodeAv1Mkv,
   rgbaToI420,
   rgbaToI444,
+  rgbaToI44410,
 } from "../src/av1-encode";
 
 const FIXTURE = fileURLToPath(new URL("../../../testdata/av1/av1-opus.mkv", import.meta.url));
@@ -346,6 +349,7 @@ describe("av1CodecForSize", () => {
     expect(av1CodecForSize(1920, 1080)).toBe("av01.1.09M.08");
     expect(av1CodecForSize(3840, 2160)).toBe("av01.1.13M.08");
     expect(av1CodecForSize(320, 240, 0)).toBe("av01.0.01M.08");
+    expect(av1CodecForSize(320, 240, 1, 10)).toBe("av01.1.01M.10");
   });
 });
 
@@ -432,6 +436,44 @@ describe("rgbaToI444", () => {
   it("keeps odd dimensions at full chroma resolution", () => {
     const out = rgbaToI444(new Uint8Array(5 * 3 * 4), 5, 3);
     expect(out.length).toBe(5 * 3 * 3);
+  });
+});
+
+describe("rgbaToI44410", () => {
+  it("lifts the 8-bit codes to 0–1023 and keeps neutral chroma at 512", () => {
+    const black = rgbaToI44410(new Uint8Array(4 * 4 * 4), 4, 4);
+    expect(black).toBeInstanceOf(Uint16Array);
+    expect(black.length).toBe(3 * 16);
+    expect(black[0]).toBe(0); // Y
+    expect(black[16]).toBe(512); // U
+    expect(black[32]).toBe(512); // V
+
+    const white = rgbaToI44410(new Uint8Array(4 * 4 * 4).fill(255), 4, 4);
+    expect(white[0]).toBe(1020);
+    expect(white[16]).toBe(512);
+    expect(white[32]).toBe(512);
+  });
+
+  it("keeps odd dimensions at full chroma resolution", () => {
+    const out = rgbaToI44410(new Uint8Array(5 * 3 * 4), 5, 3);
+    expect(out.length).toBe(5 * 3 * 3);
+  });
+});
+
+describe("av1CrfToQuantizer", () => {
+  it("maps CRF 25 to qindex 96", () => {
+    expect(av1CrfToQuantizer(25)).toBe(96);
+    expect(av1CrfToQuantizer(AV1_CRF)).toBe(96);
+  });
+
+  it("keeps the delivery quantizer at 25", () => {
+    expect(AV1_QUANTIZER).toBe(25);
+  });
+
+  it("clamps to the AV1 qindex range", () => {
+    expect(av1CrfToQuantizer(0)).toBe(0);
+    expect(av1CrfToQuantizer(63)).toBe(248);
+    expect(av1CrfToQuantizer(999)).toBe(255);
   });
 });
 

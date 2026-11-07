@@ -365,6 +365,8 @@ export function encodingSettingsRows(report: EncodingReport): Array<[string, str
     ["Quantizer", dash(v.quantizer)],
     ["Keyframe every", v.keyframe_interval_secs != null ? `${v.keyframe_interval_secs} s` : "—"],
     ["Chroma", dash(v.chroma)],
+    ["Bit depth", v.bit_depth != null ? `${v.bit_depth}-bit` : "—"],
+    ["Speed", dash(v.speed)],
     ["Encoder", dash(v.encoder)],
     ["Audio", a ? a.codec : "—"],
     ["Audio effort", dash(a?.compression_level)],

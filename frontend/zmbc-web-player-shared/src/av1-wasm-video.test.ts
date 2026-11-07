@@ -8,6 +8,7 @@ const flat = (y: number, u: number, v: number, w = 2, h = 1): DecodedFrame => ({
   height: h,
   stride: w + 2, // padded rows: the converter must honour the stride
   strideUv: w + 2,
+  bitDepth: 8,
   planeY: new Uint8Array(h * (w + 2)).fill(y),
   planeU: new Uint8Array(h * (w + 2)).fill(u),
   planeV: new Uint8Array(h * (w + 2)).fill(v),
@@ -31,6 +32,23 @@ describe("i444ToRgba (BT.709 full range)", () => {
       expect(Math.abs(out[i * 4 + 2] - b)).toBeLessThanOrEqual(2);
       expect(out[i * 4 + 3]).toBe(255);
     }
+  });
+
+  it("reduces 10-bit planes to the same picture", () => {
+    // The upload encoder lifts 8-bit codes by two bits, so 10-bit white is
+    // 1020 and neutral chroma is 512.
+    const wide = (y: number, u: number, v: number): DecodedFrame => ({
+      ...flat(0, 0, 0),
+      bitDepth: 10,
+      planeY: new Uint16Array(8).fill(y),
+      planeU: new Uint16Array(8).fill(u),
+      planeV: new Uint16Array(8).fill(v),
+    });
+    const out = new Uint8Array(8);
+    i444ToRgba(wide(1020, 512, 512), out);
+    expect([...out.subarray(0, 4)]).toEqual([255, 255, 255, 255]);
+    i444ToRgba(wide(0, 512, 512), out);
+    expect([...out.subarray(0, 4)]).toEqual([0, 0, 0, 255]);
   });
 });
 

@@ -1,6 +1,6 @@
 /*
- * Thin JS-facing wrapper around dav1d for the browser: AV1 8-bit 4:4:4 in,
- * raw Y/U/V plane pointers into the wasm heap out (zero-copy).
+ * Thin JS-facing wrapper around dav1d for the browser: AV1 4:4:4 in (8, 10 or
+ * 12-bit), raw Y/U/V plane pointers into the wasm heap out (zero-copy).
  *
  * Call order: init_decoder → [input_buffer, (write chunk), decode_packet,
  * get_frame (until 0), frame_info, (read planes), free_frame]* → destroy_decoder.
@@ -15,23 +15,24 @@
 
 #include "dav1d/dav1d.h"
 
-/* Layout read from JS via HEAPU32 (8 words) + HEAPF64 at byte 32. */
+/* Layout read from JS via HEAPU32 (9 words) + HEAPF64 at byte 40. */
 typedef struct {
   uint32_t width;
   uint32_t height;
-  uint32_t stride_y;
-  uint32_t stride_uv; /* U and V share it */
+  uint32_t stride_y;  /* bytes, as dav1d reports it */
+  uint32_t stride_uv; /* bytes; U and V share it */
   uint32_t ptr_y;
   uint32_t ptr_u;
   uint32_t ptr_v;
   uint32_t layout; /* Dav1dPixelLayout: 0 = I400, 1 = I420, 2 = I422, 3 = I444 */
+  uint32_t bpc;    /* bits per component: 8, 10 or 12 */
   double pts;      /* the timestamp passed to decode_packet */
 } FrameInfo;
 
 enum {
   FRAME_NONE = 0,
   FRAME_READY = 1,
-  ERR_UNSUPPORTED = -1000, /* not 8-bit 4:4:4 */
+  ERR_UNSUPPORTED = -1000, /* not 4:4:4, or an unsupported bit depth */
   ERR_BUSY = -1001,        /* a frame is still pending: drain with get_frame */
 };
 
@@ -117,7 +118,10 @@ EMSCRIPTEN_KEEPALIVE int get_frame(void) {
     if (r != 0) return r;
   }
   have_pic = 1;
-  if (pic.p.layout != DAV1D_PIXEL_LAYOUT_I444 || pic.p.bpc != 8) {
+  if (
+    pic.p.layout != DAV1D_PIXEL_LAYOUT_I444 ||
+    (pic.p.bpc != 8 && pic.p.bpc != 10 && pic.p.bpc != 12)
+  ) {
     dav1d_picture_unref(&pic);
     have_pic = 0;
     return ERR_UNSUPPORTED;
@@ -130,6 +134,7 @@ EMSCRIPTEN_KEEPALIVE int get_frame(void) {
   info.ptr_u = (uint32_t)(uintptr_t)pic.data[1];
   info.ptr_v = (uint32_t)(uintptr_t)pic.data[2];
   info.layout = (uint32_t)pic.p.layout;
+  info.bpc = (uint32_t)pic.p.bpc;
   info.pts = (double)pic.m.timestamp;
   return FRAME_READY;
 }

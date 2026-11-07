@@ -50,6 +50,28 @@ export function rgbaToI444(rgba: Uint8Array, width: number, height: number): Uin
 }
 
 /**
+ * RGBA → planar 10-bit I444 (BT.709 full range, 4:4:4), for the wasm encoder.
+ *
+ * The source is 8-bit, so each 8-bit code is lifted by two bits (×4): that is
+ * exactly reversible, keeps achromatic chroma at 512, and gives rav1e ten bits
+ * of headroom for the transform/quantiser. Samples are 0–1023.
+ */
+export function rgbaToI44410(rgba: Uint8Array, width: number, height: number): Uint16Array {
+  const planeSize = width * height;
+  const out = new Uint16Array(planeSize * 3);
+  for (let i = 0; i < planeSize; i++) {
+    const at = i * 4;
+    const r = rgba[at];
+    const g = rgba[at + 1];
+    const b = rgba[at + 2];
+    out[i] = yOf(r, g, b) << 2;
+    out[planeSize + i] = uOf(r, g, b) << 2;
+    out[planeSize * 2 + i] = vOf(r, g, b) << 2;
+  }
+  return out;
+}
+
+/**
  * RGBA → planar I420 (BT.709 full range, 4:2:0), the fallback for browsers
  * whose AV1 encoder has no 4:4:4 support. Dimensions must be even;
  * `padRgba` grows odd captures first.

@@ -10,8 +10,19 @@
  * bppFromPixelFormat maps a pixel-format byte to its bits-per-pixel value.
  */
 
-/** Human-readable pixel-format label (e.g. "pal8 (8-bit indexed)"). */
-export function pixelFormatLabel(fmt: number): string {
+/** What a file's pixel format reads as when every GOP carries its own. */
+export const PER_GOP_PIXEL_FORMAT = "per-GOP (stamped)";
+
+/**
+ * Human-readable pixel-format label (e.g. "pal8 (8-bit indexed)").
+ *
+ * A file carries no header-level pixel format when every GOP is stamped with
+ * its own (flag bit 5), and the full-file header object leaves the field empty
+ * for exactly that reason — so a missing value is a real answer here, not a
+ * bug to throw on.
+ */
+export function pixelFormatLabel(fmt: number | null | undefined): string {
+  if (typeof fmt !== "number") return PER_GOP_PIXEL_FORMAT;
   switch (fmt) {
     case 0x08: return "pal8 (8-bit indexed)";
     case 0x0F: return "RGB555 (15-bit)";
@@ -23,7 +34,8 @@ export function pixelFormatLabel(fmt: number): string {
 }
 
 /** Short pixel-format label for browse cards (lowercase, no bit-count suffix). */
-export function pixelFormatShortLabel(fmt: number): string {
+export function pixelFormatShortLabel(fmt: number | null | undefined): string {
+  if (typeof fmt !== "number") return "per-gop";
   switch (fmt) {
     case 0x08: return "pal8";
     case 0x0f: return "rgb555";
@@ -35,7 +47,8 @@ export function pixelFormatShortLabel(fmt: number): string {
 }
 
 /** Human-readable audio-codec label (e.g. "FLAC", "Opus"). */
-export function audioLabel(codec: number): string {
+export function audioLabel(codec: number | null | undefined): string {
+  if (typeof codec !== "number") return "unknown";
   switch (codec) {
     case 0x00: return "None";
     case 0x01: return "FLAC";
@@ -46,7 +59,8 @@ export function audioLabel(codec: number): string {
 }
 
 /** Human-readable compression-type label. */
-export function compressionLabel(c: number): string {
+export function compressionLabel(c: number | null | undefined): string {
+  if (typeof c !== "number") return "unknown";
   switch (c) {
     case 0x00: return "Zlib";
     case 0x01: return "Zstd";

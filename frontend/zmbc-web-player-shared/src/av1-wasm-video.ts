@@ -8,7 +8,7 @@
  * once and frames arrive through `output`, in order, exactly as WebCodecs does.
  *
  * Imported lazily (`loadAv1WasmVideo`): Chromium and every browser that can
- * decode natively never download the 400 KB wasm.
+ * decode natively never download the ~550 KB wasm.
  */
 import { Av1WasmDecoderClient, i444ToRgba, type RgbaFrame } from "./av1-wasm-decoder";
 import type { Av1VideoDecoderLike, Av1VideoFrameLike, Av1WebCodecs } from "./av1-mkv-player";

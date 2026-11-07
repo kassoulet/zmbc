@@ -339,36 +339,37 @@ domain. Routes:
   names the threshold), or when an AVI transcodes to a `.zmbc` over the served-size budget
   (`ZMBC_AV1_BUDGET_BYTES`, default 200 MiB): the wasm encoder's
   `AviFrameSource` hands out RGBA frames plus their per-frame PCM, WebCodecs
-  `AudioEncoder` encodes Opus in the encode worker while a pool of
-  `VideoEncoder` workers encodes whole AV1 GOPs in parallel (one worker per GOP,
-  sized to the machine's cores minus two — the encode worker itself and the
-  page — capped at four; chunks are muxed back in timestamp order; a browser
-  that cannot give two workers an encoder falls back to the single-threaded
-  encoder), and
+  `AudioEncoder` encodes Opus in the encode worker while a pool of workers
+  encodes whole AV1 GOPs in parallel (one worker per GOP, each running the
+  bundled wasm rav1e encoder; sized to the machine's cores minus two — the
+  encode worker itself and the page — capped at six; chunks are muxed back in
+  timestamp order; a browser that cannot give two workers an encoder falls
+  back to one thread), and
   `zmbc-web-player-shared/src/mkv-writer.ts` muxes the file (SeekHead, Info,
-  Tracks, keyframe-aligned Clusters, Cues). Video is 8-bit 4:4:4 High profile
-  at quantizer 12 (`AV1_QUANTIZER`), so single-pixel pixel-art chroma survives;
-  audio is Opus at 128 kbps. Decode coverage follows the browser: software
-  dav1d decodes profile 1, some hardware AV1 decoders do not, and the player
-  falls back to a native `<video>` when WebCodecs rejects the profile. AV1
-  The upload page probes the encoder for 4:4:4 (`av1WebCodecs444Supported`)
-  and, when the browser cannot produce it, encodes with the bundled wasm
-  rav1e encoder instead (4:4:4, same quantizer, single-threaded, one
-  `Av1GopEncoder` per GOP). A WebCodecs
-  *decoder* may have no profile 1 either (it accepts `av01.0.*`, rejects
-  `av01.1.*`), so for an 8-bit 4:4:4 stream the player decodes with dav1d
-  compiled to wasm instead (`zmbc-web-player-shared/src/av1-wasm-video.ts`: a
-  `VideoDecoder`-shaped shim over a decode worker, lazy-loaded so browsers that
-  decode natively never download it; built from `wasm-dav1d/` and committed
-  as `src/dav1d/dav1d.{js,wasm}` — rebuild with `npm run build:dav1d` in that
-  package, which needs emsdk). The wasm path is single-threaded, 8-bit 4:4:4
-  only; any other stream still goes to the native `<video>` fallback. A browser that cannot
-  decode profile 1 skips its in-browser decode check — it cannot decode what
-  it just encoded.
-  is encoded in the browser and nowhere else — there is no server-side
-  encoder — so a bitrate-selected AV1 source is transcoded only where the
-  browser can encode AV1 at all — a WebCodecs encoder, or the bundled wasm
-  rav1e encoder (`av1EncodeSupported()` / `av1WasmEncodeSupported()`); everywhere else Transcode is disabled with an
+  Tracks, keyframe-aligned Clusters, Cues). Video is **10-bit 4:4:4 High
+  profile at quantizer 25** (`AV1_QUANTIZER`, speed preset 6), so single-pixel
+  pixel-art chroma survives and the quantiser keeps ten bits of precision;
+  audio is Opus at 128 kbps. WebCodecs
+  cannot encode 10-bit AV1 in any shipping browser, so the upload page always
+  uses the wasm rav1e encoder (`av1WasmEncodeSupported()`); the 8-bit
+  WebCodecs path remains for callers that do not pass a wasm factory. Decode
+  coverage follows the browser: software dav1d decodes profile 1, some
+  hardware AV1 decoders do not, and the player falls back to a native `<video>`
+  when WebCodecs rejects the profile. A WebCodecs *decoder* may have no
+  profile 1 either (it accepts `av01.0.*`, rejects `av01.1.*`), so for a 4:4:4
+  stream the player decodes with dav1d compiled to wasm instead
+  (`zmbc-web-player-shared/src/av1-wasm-video.ts`: a `VideoDecoder`-shaped
+  shim over a decode worker, lazy-loaded so browsers that decode natively
+  never download it; built from `wasm-dav1d/` with both bit depths and
+  committed as `src/dav1d/dav1d.{js,wasm}` — rebuild with `npm run build:dav1d`
+  in that package, which needs emsdk). The wasm decoder handles 8-, 10- and
+  12-bit 4:4:4; any other stream still goes to the native `<video>` fallback.
+  A browser that cannot decode profile 1 skips its in-browser decode check —
+  it cannot decode what it just encoded.
+  The AV1 encode happens in the browser and nowhere else — there is no
+  server-side encoder — so a bitrate-selected AV1 source is transcoded only
+  where the bundled wasm rav1e encoder can run
+  (`av1WasmEncodeSupported()`); everywhere else Transcode is disabled with an
   explanation, and an over-budget `.zmbc` keeps its `.zmbc` with a warning.
   Shared decoder/renderer library in
   `frontend/zmbc-web-player-shared/`

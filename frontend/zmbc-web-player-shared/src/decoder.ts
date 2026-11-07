@@ -454,6 +454,7 @@ async function fetchRange(url: string, start: number, end?: number, kind = "vide
 // The slow-link decision lives in its own module (the AV1 engine needs the
 // same comparison without pulling this file's wasm glue into its bundle).
 import { canStreamFromSample } from "./stream-viability";
+import { readCachedFile, storeCachedFile } from "./stream-cache";
 export { MIN_SPEED_SAMPLE_MS, STREAM_SPEED_MARGIN, canStreamFromSample } from "./stream-viability";
 
 // ── Remote file: range-request streaming ────────────────────────────────────
@@ -1417,8 +1418,16 @@ export class Decoder {
     this.wasm = mod as unknown as WasmAPI;
   }
 
-  /** Load a .zmbc from a URL (full-file fetch). */
-  async load(url: string): Promise<HeaderInfo> {
+  /**
+   * Load a .zmbc from a URL (full-file fetch).
+   *
+   * @param cacheKey When set, keep the download under this key before handing
+   *   the buffer to the decoder (see `stream-cache.ts`). The copy has to
+   *   happen here: `loadFromArrayBuffer` transfers the buffer to the decode
+   *   worker, which detaches it — a `byteLength` of 0 is all that is left
+   *   afterwards.
+   */
+  async load(url: string, cacheKey?: string): Promise<HeaderInfo> {
     await this.initWasm();
     // Fresh trace session for the full-file path too, so the free()
     // summary never inherits a previous session's counters.
@@ -1428,6 +1437,7 @@ export class Decoder {
     if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
     this.buffer = await resp.arrayBuffer();
     traceFetch({ kind: "full", url, bytes: this.buffer.byteLength, status: resp.status });
+    if (cacheKey) await storeCachedFile(cacheKey, this.buffer);
     return this.loadFromArrayBuffer(this.buffer);
   }
 
@@ -2728,6 +2738,9 @@ export class Decoder {
     );
   }
 
+  /** Whether the last `loadFull()` played a stored copy instead of fetching. */
+  private _loadedFromCache = false;
+
   /**
    * Give up range streaming and load the whole file into memory.
    *
@@ -2737,14 +2750,29 @@ export class Decoder {
    * dependency. Streaming state is dropped first — the remote handle, the GOP
    * byte cache prepared from it — so nothing stale is served against the new
    * buffer, and the worker's old decoder is replaced by `loadFromArrayBuffer`.
+   *
+   * The download is kept in IndexedDB (see `stream-cache.ts`), so a reload of
+   * the same slow link plays the copy instead of paying for it again.
    */
   async loadFull(url: string): Promise<HeaderInfo> {
+    const expectedSize = this.remote?.fileSize ?? 0;
     this._streaming = false;
     this.remote = null;
     this.resetStreamingState();
     this._gopBuffer.clear();
     this._gopBufferOrder = [];
-    return this.load(url);
+    const cached = await readCachedFile(url, expectedSize);
+    if (cached) {
+      this._loadedFromCache = true;
+      return this.loadFromArrayBuffer(cached);
+    }
+    this._loadedFromCache = false;
+    return this.load(url, url);
+  }
+
+  /** True when the last `loadFull()` played a stored copy, not a download. */
+  get loadedFromCache(): boolean {
+    return this._loadedFromCache;
   }
 
   /** Record a completed fetch and update the bandwidth estimate.

@@ -9,7 +9,7 @@ import { createHash } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { CLUSTER_ID, parseCluster, parseMkvHeader, scanElement } from "./mkv-demux";
-import { Av1WasmDecoder } from "./av1-wasm-decoder";
+import { Av1WasmDecoder, type DecodedFrame } from "./av1-wasm-decoder";
 
 const dir = (name: string) => fileURLToPath(new URL(`../../../testdata/av1/${name}`, import.meta.url));
 
@@ -28,12 +28,14 @@ function videoSamples(bytes: Uint8Array) {
 }
 
 /** Rows without stride padding, Y then U then V: what ffmpeg's yuv444p frame hashes. */
-function packed(f: { width: number; height: number; stride: number; strideUv: number; planeY: Uint8Array; planeU: Uint8Array; planeV: Uint8Array }) {
+function packed(f: DecodedFrame) {
   const out = new Uint8Array(f.width * f.height * 3);
   let at = 0;
   for (const [plane, stride] of [[f.planeY, f.stride], [f.planeU, f.strideUv], [f.planeV, f.strideUv]] as const) {
     for (let y = 0; y < f.height; y++) {
-      out.set(plane.subarray(y * stride, y * stride + f.width), at);
+      const row = plane.subarray(y * stride, y * stride + f.width);
+      // The fixture is 8-bit; a wide frame would need a Uint16Array here.
+      out.set(row as Uint8Array, at);
       at += f.width;
     }
   }

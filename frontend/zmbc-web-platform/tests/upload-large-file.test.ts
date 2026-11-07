@@ -27,12 +27,14 @@ vi.mock("zmbc-encoder-wasm", () => ({
 // stub the detector (default: the Chromium case).
 vi.mock("../src/av1-encode", () => ({
   av1EncodeSupported: vi.fn(async () => true),
-  AV1_QUANTIZER: 12,
-  AV1_KEYFRAME_INTERVAL_SECS: 2,
-  // The page picks wasm only when WebCodecs cannot do 4:4:4; these tests are
-  // the Chromium case.
-  av1WebCodecs444Supported: vi.fn(async () => true),
   av1WasmEncodeSupported: vi.fn(async () => true),
+  AV1_CRF: 25,
+  AV1_QUANTIZER: 25,
+  av1CrfToQuantizer: (crf: number) => Math.round(crf * 4 - 4),
+  AV1_KEYFRAME_INTERVAL_SECS: 2,
+  // The page now always uses the wasm encoder (10-bit 4:4:4); these stubs
+  // keep the legacy WebCodecs probe available where a test imports it.
+  av1WebCodecs444Supported: vi.fn(async () => true),
 }));
 
 // `renderUpload` is a signed-in view: without a session it renders the gate and
@@ -50,7 +52,7 @@ vi.mock("../src/auth", async (importOriginal) => ({
 }));
 
 import { probe_avi_details } from "zmbc-encoder-wasm";
-import { av1EncodeSupported } from "../src/av1-encode";
+import { av1EncodeSupported, av1WasmEncodeSupported } from "../src/av1-encode";
 import { renderUpload } from "../src/upload";
 
 const HEADER_CHUNK = 44;
@@ -306,6 +308,7 @@ describe("AVI pre-transcode checks", () => {
   afterEach(() => {
     vi.mocked(probe_avi_details).mockReturnValue(null);
     vi.mocked(av1EncodeSupported).mockResolvedValue(true);
+    vi.mocked(av1WasmEncodeSupported).mockResolvedValue(true);
   });
 
   it("marks the accepted type and codecs with green checks", async () => {
@@ -380,7 +383,7 @@ describe("AVI pre-transcode checks", () => {
 
   it("disables Transcode when AV1 encoding is enabled and the browser cannot encode AV1", async () => {
     window.ZMBC_AV1_ENCODE = "1";
-    vi.mocked(av1EncodeSupported).mockResolvedValue(false);
+    vi.mocked(av1WasmEncodeSupported).mockResolvedValue(false);
     vi.mocked(probe_avi_details).mockReturnValue(meta({ video_bitrate_bps: 13_000_000 }) as never);
     await drop(container, avi());
     // The rule still labels the source AV1 …

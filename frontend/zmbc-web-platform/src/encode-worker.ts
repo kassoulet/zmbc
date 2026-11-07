@@ -83,7 +83,7 @@ interface EncodeMessage {
   flacLevel?: number;
   /** Opus target bitrate in kbps (32–256). */
   opusBitrate?: number;
-  /** AV1 video quantizer (lower is better); defaults to `AV1_QUANTIZER`. */
+  /** AV1 quantizer (0–255 qindex, lower is better); defaults to `AV1_QUANTIZER`. */
   av1Quantizer?: number;
   /** AV1 keyframe interval in seconds; defaults to `AV1_KEYFRAME_INTERVAL_SECS`. */
   av1KeyframeSecs?: number;
@@ -342,6 +342,10 @@ async function encodeAndPostAv1(
         detectedScales: scales,
         durationMs: av1.durationMs,
         chroma420: av1.chroma420,
+        // The wasm rav1e path is 10-bit 4:4:4; the WebCodecs fallback is 8-bit.
+        bitDepth: softwareAv1 ? 10 : 8,
+        crf: av1.crf,
+        quantizer: av1.quantizer,
         gops,
         budgetBytes,
         forced,

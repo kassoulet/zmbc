@@ -113,6 +113,8 @@ const report: EncodingReport = {
       keyframe_interval_secs: null,
       encoder: "browser (zmbc-encoder wasm)",
       chroma: null,
+      bit_depth: null,
+      speed: null,
     },
     audio: {
       codec: "FLAC",
@@ -315,6 +317,19 @@ describe("encoding report rendering", () => {
     expect(settings).toContainEqual(["Audio bitrate", "—"]);
     expect(settings).toContainEqual(["Sample rate", "44100 Hz"]);
     expect(settings).toContainEqual(["Encode time", "8.0 s"]);
+  });
+
+  it("shows the AV1 bit depth and rav1e speed", () => {
+    const av1: EncodingReport = {
+      ...report,
+      encoding: {
+        ...report.encoding,
+        video: { ...report.encoding.video, bit_depth: 10, speed: 6 },
+      },
+    };
+    const settings = encodingSettingsRows(av1);
+    expect(settings).toContainEqual(["Bit depth", "10-bit"]);
+    expect(settings).toContainEqual(["Speed", "6"]);
   });
 
   it("caps a long GOP table and says what it showed", () => {

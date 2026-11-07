@@ -1,8 +1,8 @@
 /**
  * Software AV1 decoder (dav1d compiled to wasm) for browsers whose WebCodecs
- * `VideoDecoder` rejects 4:4:4 (Firefox). 8-bit 4:4:4 only: that is the one
- * format the platform's AV1 renditions use. Build the module with
- * `wasm-dav1d/build-dav1d-wasm.sh`.
+ * `VideoDecoder` rejects 4:4:4 (Firefox). 4:4:4 at 8, 10 or 12 bits: the
+ * platform's AV1 renditions are 10-bit 4:4:4, older ones are 8-bit. Build the
+ * module with `wasm-dav1d/build-dav1d-wasm.sh`.
  *
  * Two layers:
  *  - `Av1WasmDecoder` runs wherever it is instantiated (normally inside the
@@ -13,15 +13,20 @@
  */
 import createDav1d, { type Dav1dModule } from "./dav1d/dav1d.js";
 
-/** One decoded 4:4:4 picture. `stride` is bytes per row; U and V share `strideUv`. */
+/**
+ * One decoded 4:4:4 picture. `stride` is samples per row (U and V share
+ * `strideUv`); a 10/12-bit frame's planes are `Uint16Array`.
+ */
 export interface DecodedFrame {
   width: number;
   height: number;
   stride: number;
   strideUv: number;
-  planeY: Uint8Array;
-  planeU: Uint8Array;
-  planeV: Uint8Array;
+  /** 8, 10 or 12. */
+  bitDepth: number;
+  planeY: Uint8Array | Uint16Array;
+  planeU: Uint8Array | Uint16Array;
+  planeV: Uint8Array | Uint16Array;
   /** The timestamp passed to `decode`. */
   timestamp: number;
 }
@@ -38,18 +43,23 @@ const clamp = (v: number) => (v < 0 ? 0 : v > 255 ? 255 : v);
 
 /**
  * I444 → RGBA, BT.709 full range: the inverse of the upload page's
- * `rgbaToI444` and the colour tag the encoder writes. 8-bit fixed point.
+ * `rgbaToI44410` and the colour tag the encoder writes. Handles 8-bit planes
+ * and 10/12-bit `Uint16Array` planes; wide samples are reduced to 8 bits first
+ * (the source was 8-bit, so the low bits are the precision the codec kept).
  */
 export function i444ToRgba(frame: DecodedFrame, out: Uint8Array): void {
-  const { width, height, stride, strideUv, planeY, planeU, planeV } = frame;
+  const { width, height, stride, strideUv, planeY, planeU, planeV, bitDepth } = frame;
+  const shift = Math.max(0, bitDepth - 8);
+  const sample = (plane: Uint8Array | Uint16Array, index: number): number =>
+    bitDepth > 8 ? (plane as Uint16Array)[index] >> shift : (plane as Uint8Array)[index];
   let o = 0;
   for (let y = 0; y < height; y++) {
     let iy = y * stride;
     let iuv = y * strideUv;
     for (let x = 0; x < width; x++, iy++, iuv++) {
-      const luma = planeY[iy];
-      const u = planeU[iuv] - 128;
-      const v = planeV[iuv] - 128;
+      const luma = sample(planeY, iy);
+      const u = sample(planeU, iuv) - 128;
+      const v = sample(planeV, iuv) - 128;
       out[o++] = clamp(luma + ((403 * v + 128) >> 8));
       out[o++] = clamp(luma - ((48 * u + 120 * v + 128) >> 8));
       out[o++] = clamp(luma + ((475 * u + 128) >> 8));
@@ -90,23 +100,33 @@ export class Av1WasmDecoder {
     if (sent !== 0) throw new Error(`dav1d decode failed (${sent})`);
     const got = mod._get_frame();
     if (got === 0) return null;
-    if (got === ERR_UNSUPPORTED) throw new Error("dav1d: stream is not 8-bit 4:4:4");
+    if (got === ERR_UNSUPPORTED) throw new Error("dav1d: stream is not 4:4:4 at 8, 10 or 12 bits");
     if (got !== FRAME_READY) throw new Error(`dav1d get_frame failed (${got})`);
 
-    // FrameInfo: 8 u32 words, then an f64 at byte 32 (see decoder_bridge.c).
+    // FrameInfo: 9 u32 words, then an f64 at byte 40 (see decoder_bridge.c).
     const at = mod._frame_info();
-    const u32 = mod.HEAPU32.subarray(at >> 2, (at >> 2) + 8);
-    const [width, height, stride, strideUv, ptrY, ptrU, ptrV] = u32;
+    const u32 = mod.HEAPU32.subarray(at >> 2, (at >> 2) + 9);
+    const [width, height, strideBytes, strideUvBytes, ptrY, ptrU, ptrV, , bpc] = u32;
     const heap = mod.HEAPU8.buffer;
+    // dav1d reports strides in bytes; `DecodedFrame` counts samples so both
+    // the 8-bit and wide cases index the same way.
+    const bytes = bpc > 8 ? 2 : 1;
+    const stride = strideBytes / bytes;
+    const strideUv = strideUvBytes / bytes;
+    const view = (ptr: number, strideSamples: number) =>
+      bpc > 8
+        ? new Uint16Array(heap, ptr, strideSamples * height)
+        : new Uint8Array(heap, ptr, strideSamples * height);
     return {
       width,
       height,
       stride,
       strideUv,
-      planeY: new Uint8Array(heap, ptrY, stride * height),
-      planeU: new Uint8Array(heap, ptrU, strideUv * height),
-      planeV: new Uint8Array(heap, ptrV, strideUv * height),
-      timestamp: mod.HEAPF64[(at + 32) >> 3],
+      bitDepth: bpc,
+      planeY: view(ptrY, stride),
+      planeU: view(ptrU, strideUv),
+      planeV: view(ptrV, strideUv),
+      timestamp: mod.HEAPF64[(at + 40) >> 3],
     };
   }
 

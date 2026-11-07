@@ -20,7 +20,10 @@ vi.mock('zmbc-encoder-wasm', () => ({
 
 vi.mock('../src/av1-encode', () => ({
   av1EncodeSupported: vi.fn(async () => true),
-  AV1_QUANTIZER: 12,
+  av1WasmEncodeSupported: vi.fn(async () => true),
+  AV1_CRF: 25,
+  AV1_QUANTIZER: 25,
+  av1CrfToQuantizer: (crf: number) => Math.round(crf * 4 - 4),
   AV1_KEYFRAME_INTERVAL_SECS: 2,
 }));
 

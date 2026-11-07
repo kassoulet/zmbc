@@ -28,7 +28,9 @@ written by an older release may need to be re-encoded.
   fetches is also the measurement: if its speed cannot cover the video's
   average bitrate, the watch page says what it measured and downloads the file
   once, then plays from the local copy rather than stalling at the next GOP.
-  The AV1 rendition takes the same decision on its head read.
+  The AV1 rendition takes the same decision on its head read. That download is
+  kept in IndexedDB, so reloading plays the stored copy instead of fetching it
+  again.
 
 ### Fixed
 
@@ -40,6 +42,10 @@ written by an older release may need to be re-encoded.
   thumbgrid as its resting image; the poster only covers the first paint while
   that sheet loads.
 
+- **The watch page's full-file path handles a per-GOP file.** A file that
+  stamps every GOP with its own pixel format has no file-level format, and the
+  details line read it as if it always did — the full-file load, now reachable
+  through the slow-link fallback, crashed instead of playing.
 - **The browse card shows the thumbnail that was picked.** A card at rest shows
   a server-rendered poster (`<stem>.thumb.avif`), and only the hover sheet
   followed `thumbnail_gop`, so choosing a different GOP in the studio left the
@@ -100,6 +106,16 @@ written by an older release may need to be re-encoded.
   grid was never redrawn.
 
 ### Changed
+
+- **The upload page's AV1 rendition is 10-bit 4:4:4 at quantizer 25.** The wasm
+  rav1e encoder codes 10-bit 4:4:4 High profile at AV1 qindex 25 and speed
+  preset 6, and the upload page always uses it: no shipping browser's WebCodecs
+  can encode 10-bit AV1, so the 8-bit WebCodecs path is only a fallback for
+  callers that do not supply the wasm encoder. The encoding report records the
+  quantizer, bit depth, chroma and speed, and the admin video page shows them.
+  The bundled dav1d wasm decoder
+  is rebuilt with both bit depths so 10-bit renditions still play in the custom
+  player where WebCodecs cannot decode 4:4:4 (Firefox).
 
 - **A deployment served from a subpath can reach its own routes.** The router
   strips the mount prefix before matching (`ZMBC_BASE=/zmbc/` at build time, or

@@ -1,15 +1,20 @@
 /**
  * AV1 fidelity measurement: encodes a synthetic DOS-style capture (hard-edged
  * 256-colour palette, dithering, a moving sprite) with `encodeAv1Mkv` at several
- * quantizers, decodes each MKV with ffmpeg and reports size, PSNR and the
- * worst per-channel error against the source RGBA, plus the colour tags
- * ffprobe sees. A matrix/range mismatch shows up as a PSNR collapse at q=0.
+ * CRFs, decodes each MKV with ffmpeg and reports size, PSNR and the
+ * worst per-channel error against the source RGBA, plus the pixel format and
+ * colour tags ffprobe sees. A matrix/range mismatch shows up as a PSNR collapse
+ * at CRF 0.
+ *
+ * By default it drives the production path — the bundled wasm rav1e encoder at
+ * 10-bit 4:4:4 — so the printed `pix_fmt` is `yuv444p10le`. Set
+ * `ZMBC_AV1_WEBCodecs=1` to measure the 8-bit WebCodecs fallback instead.
  *
  * Needs ffmpeg + ffprobe. Not a gate: it prints a table (set `ZMBC_AV1_MAX_ERR`
- * to also fail when the q=0 worst-case error exceeds that many levels).
+ * to also fail when the CRF 0 worst-case error exceeds that many levels).
  *
  * Run: `npx playwright test tests/av1-quality.spec.ts`
- * Quantizers: `ZMBC_AV1_QS=0,4,8,16` (default).
+ * CRFs: `ZMBC_AV1_QS=0,4,8,16,25` (default).
  */
 import { test, expect } from "@playwright/test";
 import { execFileSync } from "node:child_process";
@@ -30,7 +35,8 @@ if (AVI) {
   REAL = execFileSync("ffmpeg", ["-v", "error", "-ss", process.env.ZMBC_AV1_START ?? "0", "-i", `file:${AVI}`,
     "-frames:v", String(FRAMES), "-f", "rawvideo", "-pix_fmt", "rgba", "-"], { maxBuffer: 1 << 30 });
 }
-const QS = (process.env.ZMBC_AV1_QS ?? "0,4,8,16").split(",").map(Number);
+const QS = (process.env.ZMBC_AV1_QS ?? "0,4,8,16,25").split(",").map(Number);
+const WEBCodecs = process.env.ZMBC_AV1_WEBCodecs === "1";
 const OUT = process.env.ZMBC_AV1_OUT ?? "test-results/av1-quality";
 
 function sh(cmd: string, args: string[]): Buffer {
@@ -43,8 +49,23 @@ test("AV1 q sweep: size, PSNR, colour tags", async ({ page }) => {
   await page.goto("/");
 
   const result = await page.evaluate(
-    async ({ W, H, FRAMES, QS, real }) => {
+    async ({ W, H, FRAMES, QS, real, webcodecs }) => {
       const mod: any = await import("/src/av1-encode.ts");
+      let wasmAv1: any;
+      if (!webcodecs) {
+        const w: any = await import("/pkg-encoder/zmbc_encoder_wasm.js");
+        await w.default();
+        wasmAv1 = {
+          create: (width: number, height: number, fpsNum: number, fpsDen: number, quantizer: number) => {
+            const gop = new w.Av1GopEncoder(width, height, fpsNum, fpsDen, quantizer);
+            return {
+              pushI444: (y: Uint16Array, u: Uint16Array, v: Uint16Array) => gop.push_i444(y, u, v),
+              finish: () => gop.finish(),
+              free: () => gop.free(),
+            };
+          },
+        };
+      }
       let seed = 12345;
       const rnd = () => ((seed = (seed * 1664525 + 1013904223) >>> 0) / 2 ** 32);
       const palette = Array.from({ length: 256 }, () => [rnd() * 256 | 0, rnd() * 256 | 0, rnd() * 256 | 0]);
@@ -87,14 +108,20 @@ test("AV1 q sweep: size, PSNR, colour tags", async ({ page }) => {
           },
         };
         const t0 = performance.now();
-        const r = await mod.encodeAv1Mkv({ source, frameCount: FRAMES, quantizer: q, parallelism: 1 });
+        const r = await mod.encodeAv1Mkv({
+          source,
+          frameCount: FRAMES,
+          crf: q,
+          parallelism: 1,
+          wasmAv1,
+        });
         out.push({ q, ms: performance.now() - t0, mkv: toB64(r.bytes) });
       }
       const all = new Uint8Array(W * H * 4 * FRAMES);
       frames.forEach((f, i) => all.set(f, i * W * H * 4));
       return { src: toB64(all), out };
     },
-    { W, H, FRAMES, QS, real: REAL ? REAL.toString("base64") : null },
+    { W, H, FRAMES, QS, real: REAL ? REAL.toString("base64") : null, webcodecs: WEBCodecs },
   );
 
   const src = Buffer.from(result.src, "base64");

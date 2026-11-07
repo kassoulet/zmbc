@@ -200,6 +200,8 @@ describe("buildEncodingReport", () => {
         keyframe_interval_secs: null,
         encoder: "browser (zmbc-encoder wasm)",
         chroma: null,
+        bit_depth: null,
+        speed: null,
       },
       audio: {
         codec: "FLAC",

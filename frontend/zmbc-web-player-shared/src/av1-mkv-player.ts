@@ -13,9 +13,9 @@
  * spans this player chooses.
  *
  * When the browser's WebCodecs cannot decode the stream's configuration but it
- * is 8-bit 4:4:4 (Firefox has no profile 1), the engine decodes with dav1d in
- * wasm instead (`Av1PlayerEnv.wasmVideo`, `./av1-wasm-video`), through the same
- * `VideoDecoder`-shaped surface.
+ * is 4:4:4 at 8/10/12 bits (Firefox has no profile 1), the engine decodes with
+ * dav1d in wasm instead (`Av1PlayerEnv.wasmVideo`, `./av1-wasm-video`),
+ * through the same `VideoDecoder`-shaped surface.
  *
  * `<video>` is still shipped, as the last **fallback**: when neither decoder
  * can take the stream, `open()` reports `kind: "fallback"` and the caller plays
@@ -84,6 +84,7 @@ import {
 } from "./mkv-demux";
 import { av1CodecStringFor } from "./av1-codec";
 import { canStreamFromSample } from "./stream-viability";
+import { readCachedFile, storeCachedFile } from "./stream-cache";
 
 /** How much of the head to read looking for `Info`/`Tracks`. Mirrors the upload
  *  check's `MKV_SCAN_BYTES`; a muxer that puts a big attachment before `Tracks`
@@ -199,7 +200,7 @@ export interface Av1PlayerEnv {
   /** `null` when this browser has no WebCodecs video support at all. */
   video: Av1WebCodecs | null;
   /** Loads the software decoder used when `video` cannot decode the stream
-   *  (8-bit 4:4:4 only). Absent in tests that do not exercise it. */
+   *  (4:4:4 at 8/10/12 bits). Absent in tests that do not exercise it. */
   wasmVideo?: (() => Promise<Av1WebCodecs>) | null;
   /** `null` when there is no `AudioDecoder`; audio then plays silent. */
   opus: WebCodecsGlobals | null;
@@ -351,6 +352,8 @@ export class Av1MkvPlayer {
   private headReadMs = 0;
   /** True once the file was downloaded and is served from memory. */
   private localSource = false;
+  /** True when that copy came from the store instead of the network. */
+  private cachedDownload = false;
   /** The container's own keyframe index, from `Cues`, sorted by time. Empty
    *  for a file muxed without one — then seeking stays linear. */
   private cues: MkvCue[] = [];
@@ -597,13 +600,29 @@ export class Av1MkvPlayer {
     }
   }
 
-  /** Fetch the entire object with one plain request — the slow-link fallback. */
+  /**
+   * The whole object, for the slow-link fallback: the stored copy from an
+   * earlier load of this file if there is one (see `stream-cache.ts`), else
+   * one plain request whose result is kept for the next reload.
+   */
   private async downloadWholeFile(url: string): Promise<Uint8Array> {
+    const cached = await readCachedFile(url, this.source?.size ?? 0);
+    if (cached) {
+      this.cachedDownload = true;
+      return new Uint8Array(cached);
+    }
     const response = await this.env.fetch(url);
     if (!response.ok) {
       throw new Error(`HTTP ${response.status} ${response.statusText} for ${url}`);
     }
-    return new Uint8Array(await response.arrayBuffer());
+    const bytes = new Uint8Array(await response.arrayBuffer());
+    void storeCachedFile(url, bytes);
+    return bytes;
+  }
+
+  /** Whether the local copy came from the store rather than the network. */
+  get playedFromCache(): boolean {
+    return this.cachedDownload;
   }
 
   /** Bytes per second measured on the head read (0 = unknown). */
@@ -642,7 +661,8 @@ export class Av1MkvPlayer {
 
   /** The wasm decoder, when the stream is one it can decode; else `null`. */
   private async loadWasmVideo(codec: string): Promise<Av1WebCodecs | null> {
-    if (!this.env.wasmVideo || !/^av01\.1\.\d+[MH]\.08$/.test(codec)) return null;
+    // Profile 1 (High = 4:4:4), any level/tier, 8, 10 or 12-bit.
+    if (!this.env.wasmVideo || !/^av01\.1\.\d+[MH]\.(08|10|12)$/.test(codec)) return null;
     try {
       return await this.env.wasmVideo();
     } catch {

@@ -160,6 +160,35 @@ async function readAudio(dec: any): Promise<{
   }
 }
 
+/**
+ * The header as a plain object.
+ *
+ * `stateful.header` is a wasm-bindgen class whose fields are prototype
+ * getters, so structured clone (the `postMessage` below) copies *none* of
+ * them: the main thread used to receive `{}` and lose playback timing
+ * (`framerate_num`/`den` → `NaN:NaN`) along with the pixel format and
+ * compression labels. Copying field by field is what makes the header
+ * survive the thread boundary.
+ */
+function plainHeader(h: any): Record<string, unknown> {
+  return {
+    width: h.width,
+    height: h.height,
+    framerate_num: h.framerate_num,
+    framerate_den: h.framerate_den,
+    pixel_format: h.pixel_format,
+    compression: h.compression,
+    audio_codec: h.audio_codec,
+    audio_channels: h.audio_channels,
+    audio_sample_rate: h.audio_sample_rate,
+    audio_bits_per_sample: h.audio_bits_per_sample,
+    flags: h.flags,
+    frame_count: h.frame_count,
+    gop_count: h.gop_count,
+    display_aspect_ratio: h.display_aspect_ratio,
+  };
+}
+
 // ── Message handler ────────────────────────────────────────────────────
 
 /** Tail of the handler chain — see "Handlers must not interleave" above. */
@@ -204,7 +233,7 @@ async function handleMessage(e: MessageEvent): Promise<void> {
           id,
           type: "loaded",
           audioBackend: passthrough ? "webcodecs" : "unavailable",
-          header: stateful.header,
+          header: plainHeader(stateful.header),
           bpp: stateful.bpp,
           frameCount: stateful.frame_count,
           metadataJson: stateful.metadata_json,

@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Build dav1d + decoder_bridge.c to WebAssembly (SIMD128, 8-bit only).
+# Build dav1d + decoder_bridge.c to WebAssembly (SIMD128, 8/10/12-bit).
 # Output: src/dav1d/dav1d.js + dav1d.wasm (both committed, so nobody needs emsdk just to build the app).
 #
 # Needs emsdk on PATH (or EMSDK=/path/to/emsdk), plus meson and ninja.
@@ -15,6 +15,8 @@ if ! command -v emcc >/dev/null; then
   [ -n "${EMSDK:-}" ] && source "$EMSDK/emsdk_env.sh" >/dev/null 2>&1 || true
   # shellcheck disable=SC1091
   [ -f "$HOME/.cache/emsdk/emsdk_env.sh" ] && source "$HOME/.cache/emsdk/emsdk_env.sh" >/dev/null 2>&1 || true
+  # shellcheck disable=SC1091
+  [ -f "$HOME/.cache/emsdk/emsdk/emsdk_env.sh" ] && source "$HOME/.cache/emsdk/emsdk/emsdk_env.sh" >/dev/null 2>&1 || true
 fi
 command -v emcc >/dev/null || { echo "emcc not found: install emsdk and source emsdk_env.sh" >&2; exit 1; }
 
@@ -46,7 +48,7 @@ meson setup "$WORK/dav1d-build" "$WORK/dav1d" \
   --cross-file "$WORK/emscripten.cross" \
   --default-library=static --buildtype=release \
   -Denable_asm=false -Denable_tools=false -Denable_tests=false \
-  -Denable_examples=false -Dbitdepths=8
+  -Denable_examples=false -Dbitdepths=8,16
 ninja -C "$WORK/dav1d-build"
 
 EXPORTS='["_init_decoder","_input_buffer","_decode_packet","_get_frame","_frame_info","_free_frame","_flush_decoder","_destroy_decoder"]'

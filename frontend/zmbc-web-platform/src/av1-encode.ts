@@ -25,19 +25,21 @@
  * keyframe no worker references another's frames. Audio stays on the calling
  * thread, which then muxes the timestamp-ordered chunks into one stream.
  *
- * Quality is constant-quantizer, not bitrate: every frame asks for
- * `AV1_QUANTIZER` (12), and the encoder is free to spend whatever the content
- * needs. The budget only decides *when* this rendition is used. 4:4:4 High
- * profile keeps single-pixel chroma; WebCodecs exposes no 10-bit AV1 encode
- * in Chrome, so 8-bit 4:4:4 is the highest-fidelity portable mode here.
+ * Quality is constant-quantizer, not bitrate: every frame asks for qindex 25
+ * (`AV1_QUANTIZER`), and the encoder is free to spend whatever the content
+ * needs. The budget only decides *when* this rendition is used. The upload page
+ * always uses the bundled wasm rav1e encoder (speed preset 6), because the
+ * rendition is **10-bit 4:4:4** — WebCodecs cannot encode 10-bit AV1 in any
+ * shipping browser, and rav1e can. 10-bit 4:4:4 High profile keeps single-pixel
+ * chroma and the extra precision costs almost nothing at qindex 25, while
+ * removing the 8-bit quantiser's banding.
  *
- * Chroma is a capability question, not a browser one: the upload page probes
- * the encoder (`av1WebCodecs444Supported`) and, when it cannot produce 4:4:4,
- * encodes with the bundled wasm rav1e encoder instead (4:4:4, same quantizer;
- * see `wasmAv1`). The WebCodecs 4:2:0 fallback below is the last resort. An
- * encoder that ignores quantizer mode would otherwise default to a low
- * bitrate, so the config carries a 6-bits-per-pixel target: ignored when the
- * quantizer is honoured, used as a ceiling when it is not.
+ * Chroma is a capability question, not a browser one: the WebCodecs path
+ * remains as an 8-bit fallback for tests and callers that explicitly do not
+ * pass a wasm factory, and the probe (`av1WebCodecs444Supported`) still reports
+ * what it can do. An encoder that ignores quantizer mode would otherwise
+ * default to a low bitrate, so the config carries a 6-bits-per-pixel target:
+ * ignored when the quantizer is honoured, used as a ceiling when it is not.
  */
 import {
   buildAv1CodecPrivate,
@@ -63,13 +65,14 @@ import {
   AV1_COLOR_SPACE,
   rgbaToI420,
   rgbaToI444,
+  rgbaToI44410,
   type Av1PixelFormat,}
 
  from "./av1-frame";
 import { dbg }
  from "./debug";
 
-export { rgbaToI420, rgbaToI444 }
+export { rgbaToI420, rgbaToI444, rgbaToI44410 }
 ;
 
 /** Opus bitrate written into the rendition (matches the `.zmbc` default). */
@@ -80,11 +83,28 @@ export const AV1_OPUS_BITRATE_KBPS = 128;
 export const AV1_KEYFRAME_INTERVAL_SECS = 2;
 
 /**
- * Per-frame AV1 quantizer (0–255, lower is better). 12 is the delivery
- * setting: visually indistinguishable from 0 on these captures at a fraction
- * of the size.
+ * Delivery AV1 quantizer (0–255 qindex, lower is better). rav1e and WebCodecs
+ * both take this directly.
  */
-export const AV1_QUANTIZER = 12;
+export const AV1_QUANTIZER = 25;
+
+/**
+ * libaom CRF (0–63) alternative to {@link AV1_QUANTIZER}; kept for the quality
+ * sweep and callers that prefer the libaom scale.
+ */
+export const AV1_CRF = 25;
+
+/**
+ * libaom CRF → AV1 qindex (0–255), which is what rav1e and WebCodecs take.
+ *
+ * Measured against libaom on this corpus (CRF 2→7, 6→21, 8→29, 16→59, 25→96,
+ * 32→124); `4·crf − 4` is the linear fit through those points. rav1e's qindex
+ * scale is the same 0–255.
+ */
+export function av1CrfToQuantizer(crf: number): number {
+  if (!Number.isFinite(crf)) return 0;
+  return Math.max(0, Math.min(255, Math.round(crf * 4 - 4)));
+}
 
 /**
  * Frames per AV1 keyframe for a framerate — the `keyframeEvery` the encode
@@ -269,7 +289,8 @@ export interface WasmAv1Packet {
 
 /** One wasm-encoded GOP. The first pushed frame is its keyframe. */
 export interface WasmAv1Gop {
-  pushI444(y: Uint8Array, u: Uint8Array, v: Uint8Array): WasmAv1Packet[];
+  /** Three full-size 10-bit planes (0–1023). */
+  pushI444(y: Uint16Array, u: Uint16Array, v: Uint16Array): WasmAv1Packet[];
   finish(): WasmAv1Packet[];
   free?(): void;}
 
@@ -286,8 +307,10 @@ export interface Av1MkvResult {
   width: number;
   height: number;
   durationMs: number;
-  /** The per-frame AV1 quantizer requested from the encoder. */
+  /** The per-frame AV1 quantizer requested from the encoder (0–255 qindex). */
   quantizer: number;
+  /** The delivery CRF the quantizer was derived from (0–63). */
+  crf: number;
   /** `true` when the audio track was written. */
   hasAudio: boolean;
   /** 4:2:0 fallback (no 4:4:4 encoder and no wasm AV1): single-pixel chroma
@@ -470,16 +493,22 @@ export async function av1EncodeSupported(env?: Partial<Av1CodecEnv>): Promise<bo
  * so this value only has to be permissive enough to encode.
  *
  * Profile 1 (High) is 4:4:4 and keeps single-pixel chroma; profile 0 (Main)
- * is 4:2:0, the fallback for an encoder with no 4:4:4 support.
+ * is 4:2:0, the fallback for an encoder with no 4:4:4 support. The wasm path
+ * passes 10 (High profile still; 10-bit is a bit-depth flag, not a profile).
  */
-export function av1CodecForSize(width: number, height: number, profile: 0 | 1 = 1): string {
+export function av1CodecForSize(
+  width: number,
+  height: number,
+  profile: 0 | 1 = 1,
+  bitDepth: 8 | 10 = 8,
+): string {
   const pixels = width * height;
   let level = 13; // 5.1 — larger than any capture the platform serves
   if (pixels <= 320 * 240) level = 1; // 2.1
   else if (pixels <= 640 * 480) level = 5; // 3.1
   else if (pixels <= 1280 * 720) level = 8; // 4.0
   else if (pixels <= 1920 * 1080) level = 9; // 4.1
-  return `av01.${profile}.${String(level).padStart(2, "0")}M.08`;}
+  return `av01.${profile}.${String(level).padStart(2, "0")}M.${String(bitDepth).padStart(2, "0")}`;}
 
 
 
@@ -523,9 +552,10 @@ async function pickAv1VideoConfig(
   for (const candidate of candidates) {
     // An encoder that ignores `bitrateMode: "quantizer"` falls back to a low
     // default bitrate, but honors `bitrate` even in that mode. Chrome ignores
-    // `bitrate` in quantizer mode. 6 bits per pixel per frame matches the q8
-    // output on real captures (~29 Mbps at 320×200/70 fps, measured), clamped
-    // so tiny test sources still get a usable target and huge ones cannot balloon.
+    // `bitrate` in quantizer mode. 6 bits per pixel per frame matches the
+    // delivery output on real captures (~29 Mbps at 320×200/70 fps, measured),
+    // clamped so tiny test sources still get a usable target and huge ones
+    // cannot balloon.
     const bitrate = Math.round(
       Math.max(4_000_000, Math.min(100_000_000, candidate.width * candidate.height * framerate * 6)),
     );
@@ -582,8 +612,10 @@ export interface EncodeAv1Options {
    * the calling thread.
    */
   parallelism?: number;
-  /** Per-frame quantizer (0–255); defaults to `AV1_QUANTIZER`. */
+  /** Per-frame AV1 quantizer (0–255, AV1 qindex); defaults to {@link AV1_QUANTIZER}. */
   quantizer?: number;
+  /** Delivery CRF (0–63, libaom scale); overrides {@link AV1_QUANTIZER} when set. */
+  crf?: number;
   /**
    * Encode video with the bundled wasm rav1e encoder instead of WebCodecs.
    * Used when the browser's WebCodecs AV1 encoder cannot do 4:4:4 (so its
@@ -947,10 +979,10 @@ export async function encodeAv1Mkv(options: EncodeAv1Options): Promise<Av1MkvRes
   let wasmGopFrames: Array<{ timestampUs: number; durationUs: number }
 > = [];
 
-  // 4:4:4 High profile, like Chrome's WebCodecs path: no even-size padding.
+  // 10-bit 4:4:4 High profile: the wasm rav1e path's delivery format.
   const wasmMode = (w: number, h: number): Av1VideoConfig => ({
     config: {
-      codec: av1CodecForSize(w, h, 1),
+      codec: av1CodecForSize(w, h, 1, 10),
       width: w,
       height: h,
       framerate: fpsNum / fpsDen,
@@ -1007,10 +1039,12 @@ export async function encodeAv1Mkv(options: EncodeAv1Options): Promise<Av1MkvRes
   }
 ;
   let currentMode = `${source.width}x${source.height}`;
-  const quantizer = Math.max(
-    0,
-    Math.min(255, Math.round(options.quantizer ?? AV1_QUANTIZER)),
-  );
+  const crf = Math.max(0, Math.min(63, Math.round(options.crf ?? AV1_CRF)));
+  const quantizer = options.quantizer !== undefined
+    ? Math.max(0, Math.min(255, Math.round(options.quantizer)))
+    : options.crf !== undefined
+      ? av1CrfToQuantizer(crf)
+      : AV1_QUANTIZER;
   // Largest mode actually coded. A source that put its frames on an integer
   // scale makes the track *that* size, not the capture size: a 2× capture of
   // a 320×200 game is a 320×200 rendition, not a 320×200 picture in a
@@ -1202,7 +1236,7 @@ export async function encodeAv1Mkv(options: EncodeAv1Options): Promise<Av1MkvRes
           finishWasmGop();
           wasmGop = wasmAv1.create(codedW, codedH, fpsNum, fpsDen, quantizer);
         }
-        const i444 = rgbaToI444(rgba, codedW, codedH);
+        const i444 = rgbaToI44410(rgba, codedW, codedH);
         const plane = codedW * codedH;
         wasmGopFrames.push({
           timestampUs: Math.round(frame.ptsUs),
@@ -1364,6 +1398,7 @@ export async function encodeAv1Mkv(options: EncodeAv1Options): Promise<Av1MkvRes
     height: trackHeight || height,
     durationMs: Math.max(durationUs, 0) / 1000,
     quantizer,
+    crf,
     hasAudio: hasAudio && audioSamples > 0,chroma420: pixelFormat === "I420",
   }
 ;}

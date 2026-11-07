@@ -10,10 +10,10 @@ use js_sys::{Array, Object, Reflect, Uint8Array};
 use rav1e::prelude::*;
 use wasm_bindgen::prelude::*;
 
-/// Encodes one GOP of 8-bit 4:4:4 AV1 frames with rav1e.
+/// Encodes one GOP of 10-bit 4:4:4 AV1 frames with rav1e.
 #[wasm_bindgen]
 pub struct Av1GopEncoder {
-    ctx: Context<u8>,
+    ctx: Context<u16>,
     width: usize,
     height: usize,
     finished: bool,
@@ -33,7 +33,7 @@ impl Av1GopEncoder {
         console_error_panic_hook::set_once();
         let width = width as usize;
         let height = height as usize;
-        let mut speed_settings = SpeedSettings::from_preset(10);
+        let mut speed_settings = SpeedSettings::from_preset(6);
         // One keyframe per `Av1GopEncoder`: the caller forces the GOP boundary and
         // the thumbgrid's `gopCount` assumes exactly one. Scene-cut keyframes would
         // desynchronise that mapping.
@@ -43,7 +43,7 @@ impl Av1GopEncoder {
             height,
             sample_aspect_ratio: Rational::new(1, 1),
             time_base: Rational::new(fps_den as u64, fps_num as u64),
-            bit_depth: 8,
+            bit_depth: 10,
             chroma_sampling: ChromaSampling::Cs444,
             chroma_sample_position: ChromaSamplePosition::Unknown,
             pixel_range: PixelRange::Full,
@@ -74,7 +74,7 @@ impl Av1GopEncoder {
             speed_settings,
         });
         let ctx = cfg
-            .new_context()
+            .new_context::<u16>()
             .map_err(|e| JsValue::from_str(&e.to_string()))?;
         Ok(Self {
             ctx,
@@ -84,9 +84,9 @@ impl Av1GopEncoder {
         })
     }
 
-    /// Push one I444 frame (three full-size planes); returns any packets the
-    /// encoder finished.
-    pub fn push_i444(&mut self, y: &[u8], u: &[u8], v: &[u8]) -> Result<Array, JsValue> {
+    /// Push one 10-bit I444 frame (three full-size planes, samples 0–1023);
+    /// returns any packets the encoder finished.
+    pub fn push_i444(&mut self, y: &[u16], u: &[u16], v: &[u16]) -> Result<Array, JsValue> {
         if self.finished {
             return Err(JsValue::from_str("encoder already finished"));
         }
@@ -95,8 +95,13 @@ impl Av1GopEncoder {
             return Err(JsValue::from_str("I444 plane is smaller than the frame"));
         }
         let mut frame = self.ctx.new_frame();
-        for (plane, src) in frame.planes.iter_mut().zip([y, u, v]) {
-            plane.copy_from_raw_u8(src, self.width, 1);
+        // rav1e takes wider samples as little-endian byte slices; wasm is LE,
+        // so a `u16` slice can be viewed as bytes directly.
+        let bytes = |plane: &[u16]| unsafe {
+            std::slice::from_raw_parts(plane.as_ptr().cast::<u8>(), plane.len() * 2)
+        };
+        for (plane, src) in frame.planes.iter_mut().zip([bytes(y), bytes(u), bytes(v)]) {
+            plane.copy_from_raw_u8(src, self.width * 2, 2);
             plane.pad(self.width, self.height);
         }
         self.ctx

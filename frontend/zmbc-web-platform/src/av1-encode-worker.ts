@@ -8,9 +8,9 @@
  *
  * Protocol (postMessage):
  *   Parent → Worker: { type: "start", config, pixelFormat, quantizer, wasm? }
- *                    `wasm` encodes with the bundled rav1e module (no 4:4:4
- *                    4:4:4) instead of WebCodecs; only config.width/height
- *                    are read then.
+ *                    `wasm` encodes 10-bit 4:4:4 with the bundled rav1e module
+ *                    instead of WebCodecs; only config.width/height are read
+ *                    then.
  *   Parent → Worker: { type: "frame", rgba, timestampUs, durationUs, keyFrame,
  *                    gopIndex }                        — rgba's buffer is transferred.
  *   Parent → Worker: { type: "flush" }
@@ -23,7 +23,7 @@
  *   Worker → Parent: { type: "done" }    — flush finished
  *   Worker → Parent: { type: "error", message }
  */
-import { AV1_COLOR_SPACE, rgbaToI420, rgbaToI444, type Av1PixelFormat } from "./av1-frame";
+import { AV1_COLOR_SPACE, rgbaToI420, rgbaToI444, rgbaToI44410, type Av1PixelFormat } from "./av1-frame";
 
 const VideoEncoderCtor = (globalThis as any).VideoEncoder;
 const VideoFrameCtor = (globalThis as any).VideoFrame;
@@ -31,7 +31,7 @@ const VideoFrameCtor = (globalThis as any).VideoFrame;
 let encoder: any = null;
 let width = 0;
 let height = 0;
-let quantizer = 8;
+let quantizer = 25; // delivery qindex; the start message always sets it.
 let pixelFormat: Av1PixelFormat = "I444";
 let failed = false;
 /** Serializes frames so a GOP reaches the encoder in order. */
@@ -115,7 +115,7 @@ function encodeWasmFrame(msg: any): void {
     gopSeq = 0;
     gop = new wasmMod.Av1GopEncoder(width, height, fpsNum, fpsDen, quantizer);
   }
-  const i444 = rgbaToI444(msg.rgba as Uint8Array, width, height);
+  const i444 = rgbaToI44410(msg.rgba as Uint8Array, width, height);
   const plane = width * height;
   gopMeta.push(msg.timestampUs);
   emitPackets(

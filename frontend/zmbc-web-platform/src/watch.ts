@@ -904,6 +904,10 @@ class WatchApp {
    * number is auditable — then fetch the file once and play from the local
    * copy. There is no second mode switch after this: the rest of `init()`
    * runs against the full-file decoder.
+   *
+   * The wording stays neutral between fetching and reusing a stored copy: the
+   * decoder decides that inside `loadFull()`, and the toast afterwards says
+   * which one happened.
    */
   private async _downloadLocally(): Promise<void> {
     const popup = document.getElementById("error-popup");
@@ -912,7 +916,7 @@ class WatchApp {
       popup.textContent =
         `Your connection (${formatRate(this.decoder.initialDownloadBps)}) is too slow to stream this video ` +
         `(it needs about ${formatRate(this.decoder.streamRequiredBps)}). ` +
-        `Downloading it for uninterrupted playback…`;
+        `Preparing it for uninterrupted playback…`;
       popup.hidden = false;
     }
     setWatchState("downloading");
@@ -923,6 +927,9 @@ class WatchApp {
         popup.hidden = true;
         popup.classList.remove("info");
       }
+    }
+    if (this.decoder.loadedFromCache) {
+      this.showToast("▶ Playing the copy downloaded earlier");
     }
   }
 

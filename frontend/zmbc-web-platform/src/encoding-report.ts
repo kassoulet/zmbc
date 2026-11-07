@@ -72,6 +72,10 @@ export interface ReportVideoEncoding {
   encoder: string | null;
   /** AV1: 4:2:0 or 4:4:4 chroma. */
   chroma: string | null;
+  /** AV1: samples per channel (8 or 10). */
+  bit_depth: number | null;
+  /** rav1e speed preset (0–10, lower = slower/better); null for other encoders. */
+  speed: number | null;
 }
 
 export interface ReportAudioEncoding {
