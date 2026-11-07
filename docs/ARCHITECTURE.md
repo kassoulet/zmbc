@@ -347,7 +347,10 @@ domain. Routes:
   back to one thread), and
   `zmbc-web-player-shared/src/mkv-writer.ts` muxes the file (SeekHead, Info,
   Tracks, keyframe-aligned Clusters, Cues). Video is **10-bit 4:4:4 High
-  profile at quantizer 25** (`AV1_QUANTIZER`, speed preset 6), so single-pixel
+  profile** (`AV1_QUANTIZER` is the q95 quality floor) with rav1e rate control
+  targeting **2 Mbps mean and under 4 Mbps peaks** over a one-second reservoir
+  (`AV1_BITRATE_KBPS`, `AV1_MAX_BITRATE_KBPS`, `AV1_RATE_CONTROL_WINDOW_SECS`,
+  speed preset 6), so single-pixel
   pixel-art chroma survives and the quantiser keeps ten bits of precision;
   audio is Opus at 128 kbps. WebCodecs
   cannot encode 10-bit AV1 in any shipping browser, so the upload page always

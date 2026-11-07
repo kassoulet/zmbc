@@ -65,9 +65,14 @@ export interface ReportVideoEncoding {
   compression_level: number | null;
   /** Frames per GOP (`.zmbc`). */
   gop_size: number | null;
-  /** AV1: the per-frame quantizer (0–255) and keyframe interval. */
+  /** AV1: the per-frame quantizer (0–255) and keyframe interval. For a
+   *  rate-controlled encode this is the worst quality the encoder may use. */
   quantizer: number | null;
   keyframe_interval_secs: number | null;
+  /** AV1 rate control: mean target bitrate, kbps; null for constant-quantizer. */
+  bitrate_kbps: number | null;
+  /** AV1 rate control: peak over the reservoir window, kbps. */
+  max_bitrate_kbps: number | null;
   /** AV1: which encoder produced the stream (`WebCodecs` / `rav1e (wasm)`). */
   encoder: string | null;
   /** AV1: 4:2:0 or 4:4:4 chroma. */

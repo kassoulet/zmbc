@@ -198,6 +198,8 @@ describe("buildEncodingReport", () => {
         gop_size: 255,
         quantizer: null,
         keyframe_interval_secs: null,
+        bitrate_kbps: null,
+        max_bitrate_kbps: null,
         encoder: "browser (zmbc-encoder wasm)",
         chroma: null,
         bit_depth: null,

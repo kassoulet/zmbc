@@ -107,12 +107,15 @@ written by an older release may need to be re-encoded.
 
 ### Changed
 
-- **The upload page's AV1 rendition is 10-bit 4:4:4 at quantizer 25.** The wasm
-  rav1e encoder codes 10-bit 4:4:4 High profile at AV1 qindex 25 and speed
-  preset 6, and the upload page always uses it: no shipping browser's WebCodecs
-  can encode 10-bit AV1, so the 8-bit WebCodecs path is only a fallback for
-  callers that do not supply the wasm encoder. The encoding report records the
-  quantizer, bit depth, chroma and speed, and the admin video page shows them.
+- **The upload page's AV1 rendition is 10-bit 4:4:4, rate-controlled to 2 Mbps
+  mean / 4 Mbps peak.** The wasm rav1e encoder codes 10-bit 4:4:4 High profile
+  at speed preset 6 with a 2 Mbps mean target and a one-second rate-control
+  reservoir, so any one-second span stays near 4 Mbps; qindex 95 is the worst
+  quality it may fall back to. The upload page always uses it: no shipping
+  browser's WebCodecs can encode 10-bit AV1, so the 8-bit WebCodecs path is
+  only a fallback for callers that do not supply the wasm encoder. The encoding
+  report records the target and peak bitrate, quantizer, bit depth, chroma and
+  speed, and the admin video page shows them.
   The bundled dav1d wasm decoder
   is rebuilt with both bit depths so 10-bit renditions still play in the custom
   player where WebCodecs cannot decode 4:4:4 (Firefox).

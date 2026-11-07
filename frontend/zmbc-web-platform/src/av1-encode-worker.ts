@@ -31,7 +31,9 @@ const VideoFrameCtor = (globalThis as any).VideoFrame;
 let encoder: any = null;
 let width = 0;
 let height = 0;
-let quantizer = 25; // delivery qindex; the start message always sets it.
+let quantizer = 95; // worst-quality ceiling; the start message always sets it.
+let bitrateBps = 0; // mean rate target; 0 = constant quantizer.
+let reservoirFrames = 0; // rate-control window, frames.
 let pixelFormat: Av1PixelFormat = "I444";
 let failed = false;
 /** Serializes frames so a GOP reaches the encoder in order. */
@@ -89,6 +91,8 @@ async function startWasm(msg: any): Promise<void> {
   width = msg.config.width;
   height = msg.config.height;
   quantizer = msg.quantizer;
+  bitrateBps = msg.bitrateBps ?? 0;
+  reservoirFrames = msg.reservoirFrames ?? 0;
   const mod = await import("zmbc-encoder-wasm");
   await mod.default();
   if (typeof mod.Av1GopEncoder !== "function") {
@@ -113,7 +117,7 @@ function encodeWasmFrame(msg: any): void {
     gopId = msg.gopIndex;
     gopMeta = [];
     gopSeq = 0;
-    gop = new wasmMod.Av1GopEncoder(width, height, fpsNum, fpsDen, quantizer);
+    gop = new wasmMod.Av1GopEncoder(width, height, fpsNum, fpsDen, quantizer, bitrateBps, reservoirFrames);
   }
   const i444 = rgbaToI44410(msg.rgba as Uint8Array, width, height);
   const plane = width * height;

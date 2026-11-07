@@ -29,7 +29,10 @@ vi.mock("../src/av1-encode", () => ({
   av1EncodeSupported: vi.fn(async () => true),
   av1WasmEncodeSupported: vi.fn(async () => true),
   AV1_CRF: 25,
-  AV1_QUANTIZER: 25,
+  AV1_QUANTIZER: 95,
+  AV1_BITRATE_KBPS: 2000,
+  AV1_MAX_BITRATE_KBPS: 4000,
+  AV1_RATE_CONTROL_WINDOW_SECS: 1,
   av1CrfToQuantizer: (crf: number) => Math.round(crf * 4 - 4),
   AV1_KEYFRAME_INTERVAL_SECS: 2,
   // The page now always uses the wasm encoder (10-bit 4:4:4); these stubs

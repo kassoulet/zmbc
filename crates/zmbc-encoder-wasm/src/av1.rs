@@ -22,6 +22,12 @@ pub struct Av1GopEncoder {
 #[wasm_bindgen]
 impl Av1GopEncoder {
     /// Create a GOP encoder. The first frame pushed becomes the keyframe.
+    ///
+    /// `quantizer` is the worst quality the rate controller may use; it is the
+    /// constant quantizer when `bitrate_bps` is 0. `reservoir_frames` is the
+    /// window (in frames) over which the target bitrate is enforced: rav1e
+    /// allows that much extra data to be spent early, so it also bounds the
+    /// peak rate.
     #[wasm_bindgen(constructor)]
     pub fn new(
         width: u32,
@@ -29,6 +35,8 @@ impl Av1GopEncoder {
         fps_num: u32,
         fps_den: u32,
         quantizer: u8,
+        bitrate_bps: u32,
+        reservoir_frames: u32,
     ) -> Result<Av1GopEncoder, JsValue> {
         console_error_panic_hook::set_once();
         let width = width as usize;
@@ -61,11 +69,16 @@ impl Av1GopEncoder {
             switch_frame_interval: 0,
             min_key_frame_interval: 0,
             max_key_frame_interval: 0,
-            reservoir_frame_delay: None,
+            // rav1e requires 12..=131072; a caller's one-second window is
+            // clamped rather than failing the whole encode.
+            reservoir_frame_delay: Some(reservoir_frames.clamp(12, 131_072) as i32),
             low_latency: true,
+            // In bitrate mode this is the maximum (worst) quantizer, so q95
+            // stays the quality floor and the reservoir keeps the mean at the
+            // target. With no bitrate it is the constant quantizer.
             quantizer: quantizer as usize,
-            min_quantizer: quantizer,
-            bitrate: 0,
+            min_quantizer: 0,
+            bitrate: bitrate_bps as i32,
             tune: Tune::Psychovisual,
             film_grain_params: None,
             tile_cols: 0,

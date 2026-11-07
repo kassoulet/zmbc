@@ -48,7 +48,12 @@ import {
   streamProgressFor,
   type EncodeProgressMessage,
 } from "./transcode-progress";
-import { AV1_QUANTIZER, AV1_KEYFRAME_INTERVAL_SECS } from "./av1-encode";
+import {
+  AV1_QUANTIZER,
+  AV1_KEYFRAME_INTERVAL_SECS,
+  AV1_BITRATE_KBPS,
+  AV1_MAX_BITRATE_KBPS,
+} from "./av1-encode";
 import {
   analyseZmbcGops,
   buildEncodingReport,
@@ -227,7 +232,8 @@ interface UploadState {
   audioCodec: TranscodeSettings["audioCodec"];
   flacLevel: number;
   opusBitrate: number;
-  /** AV1 quantizer (0–255 qindex, lower is better); see `AV1_QUANTIZER`. */
+  /** AV1 worst-quality quantizer (0–255 qindex, lower is better); the rate
+   *  controller may use better frames but never worse. See `AV1_QUANTIZER`. */
   av1Quantizer: number;
   /** AV1 keyframe interval in seconds (also the GOP size). */
   av1KeyframeSecs: number;
@@ -776,7 +782,7 @@ const TEMPLATE = `
         <div id="upload-av1-settings">
           <h4 class="upload-settings-subtitle">AV1 + Opus</h4>
           <div class="setting-row">
-            <label class="setting-label" for="upload-av1-quantizer">AV1 quality (quantizer)</label>
+            <label class="setting-label" for="upload-av1-quantizer">AV1 quality floor (quantizer)</label>
             <div class="range-group">
               <input type="range" id="upload-av1-quantizer" class="setting-range" min="0" max="255" value="${AV1_QUANTIZER}" />
               <span class="range-value" id="upload-av1-quantizer-val">q${AV1_QUANTIZER}</span>
@@ -797,7 +803,7 @@ const TEMPLATE = `
             </div>
           </div>
           <p class="setting-note">
-            Constant quantizer: lower is better, q${AV1_QUANTIZER} is the delivery setting. Video is 10-bit 4:4:4 AV1 at speed preset 6. Audio is always Opus at the bitrate above.
+            Rate-controlled: mean ${AV1_BITRATE_KBPS / 1000} Mbps, peaks up to ${AV1_MAX_BITRATE_KBPS / 1000} Mbps over a second, with q${AV1_QUANTIZER} as the quality floor. Video is 10-bit 4:4:4 AV1 at speed preset 6. Audio is always Opus at the bitrate above.
           </p>
         </div>
       </div>
@@ -1575,7 +1581,7 @@ function updateAv1Note(show: boolean): void {
   if (!show) return;
   const wasmHint = state.preferWasmAv1
     ? ` <strong>10-bit 4:4:4 WASM encoder:</strong> the rendition is encoded at
-       10-bit 4:4:4 (q${AV1_QUANTIZER}, speed 6) with the bundled rav1e WASM encoder — WebCodecs
+       10-bit 4:4:4 (${AV1_BITRATE_KBPS / 1000} Mbps mean, ${AV1_MAX_BITRATE_KBPS / 1000} Mbps peak, speed 6) with the bundled rav1e WASM encoder — WebCodecs
        cannot encode 10-bit AV1 — so the encode runs on the CPU and a long
        capture takes a long time.`
     : "";
@@ -2193,7 +2199,7 @@ async function doTranscode(): Promise<void> {
         const eta = encodeEta.text(msg.progress);
         progressText.textContent = streams.text + (eta ? ` · ${eta}` : "");
         if (msg.phase === "av1" && state.preferWasmAv1) {
-          progressDetail.textContent = `${progressDetailBase} · encoding 10-bit 4:4:4 AV1 (q${state.av1Quantizer}) with the bundled WASM rav1e encoder on the CPU — a long capture takes a while.`;
+          progressDetail.textContent = `${progressDetailBase} · encoding 10-bit 4:4:4 AV1 at ${AV1_BITRATE_KBPS / 1000} Mbps mean / ${AV1_MAX_BITRATE_KBPS / 1000} Mbps peak with the bundled WASM rav1e encoder on the CPU — a long capture takes a while.`;
         }
         // Log at milestones (every 10% plus first/last)
         if (pct >= _lastLoggedPct + 10 || pct === 0 || pct === 100) {
@@ -2834,6 +2840,8 @@ async function buildZmbcReportBlob(uploaded: Blob, videoName: string): Promise<B
           gop_size: fromAvi ? state.gopSize : null,
           quantizer: null,
           keyframe_interval_secs: null,
+          bitrate_kbps: null,
+          max_bitrate_kbps: null,
           encoder: fromAvi ? "browser (zmbc-encoder wasm)" : null,
           chroma: null,
           bit_depth: null,
@@ -2946,6 +2954,8 @@ async function buildMkvReportBlob(file: File): Promise<Blob | null> {
           gop_size: null,
           quantizer: encodedHere ? state.av1Quantizer : null,
           keyframe_interval_secs: encodedHere ? state.av1KeyframeSecs : null,
+          bitrate_kbps: encodedHere && state.preferWasmAv1 ? AV1_BITRATE_KBPS : null,
+          max_bitrate_kbps: encodedHere && state.preferWasmAv1 ? AV1_MAX_BITRATE_KBPS : null,
           encoder: encodedHere ? (state.preferWasmAv1 ? "rav1e (wasm)" : "WebCodecs") : null,
           chroma: encodedHere ? state.av1Chroma : null,
           bit_depth: encodedHere ? (state.preferWasmAv1 ? 10 : 8) : null,

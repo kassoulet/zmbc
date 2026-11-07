@@ -16,8 +16,11 @@ import { fileURLToPath } from "node:url";
 import { CLUSTER_ID, parseCluster, parseMkvHeader, scanElement, type MkvHeader, type MkvSample } from "zmbc-web-player-shared/mkv-demux";
 import { parseAv1CodecPrivate, parseAv1Obus } from "zmbc-web-player-shared/av1-codec";
 import {
+  AV1_BITRATE_KBPS,
   AV1_CRF,
+  AV1_MAX_BITRATE_KBPS,
   AV1_QUANTIZER,
+  AV1_RATE_CONTROL_WINDOW_SECS,
   av1CodecForSize,
   av1CrfToQuantizer,
   av1EncodeSupported,
@@ -466,8 +469,12 @@ describe("av1CrfToQuantizer", () => {
     expect(av1CrfToQuantizer(AV1_CRF)).toBe(96);
   });
 
-  it("keeps the delivery quantizer at 25", () => {
-    expect(AV1_QUANTIZER).toBe(25);
+  it("keeps the delivery quantizer and rate-control budget", () => {
+    expect(AV1_QUANTIZER).toBe(95);
+    expect(AV1_BITRATE_KBPS).toBe(2000);
+    expect(AV1_MAX_BITRATE_KBPS).toBe(4000);
+    // One-second reservoir at 2 Mbps lets a one-second span reach 2 + 2 Mbps.
+    expect(AV1_RATE_CONTROL_WINDOW_SECS).toBe(1);
   });
 
   it("clamps to the AV1 qindex range", () => {
@@ -687,8 +694,16 @@ describe("encodeAv1Mkv", () => {
     FakeVideoEncoder.encodes = [];
     const gops: any[] = [];
     const wasmAv1 = {
-      create: (width: number, height: number, fpsNum: number, fpsDen: number, quantizer: number) => {
-        const gop = { width, height, fpsNum, fpsDen, quantizer, frames: 0 };
+      create: (
+        width: number,
+        height: number,
+        fpsNum: number,
+        fpsDen: number,
+        quantizer: number,
+        bitrateBps: number,
+        reservoirFrames: number,
+      ) => {
+        const gop = { width, height, fpsNum, fpsDen, quantizer, bitrateBps, reservoirFrames, frames: 0 };
         gops.push(gop);
         return {
           pushI444: () => {
@@ -719,7 +734,15 @@ describe("encodeAv1Mkv", () => {
     expect(FakeVideoEncoder.encodes).toEqual([]);
     // 60 frames at 10 fps with the default 2 s interval: three GOPs.
     expect(gops.length).toBe(3);
-    expect(gops[0]).toMatchObject({ width: 320, height: 240, fpsNum: 10, fpsDen: 1, quantizer: AV1_QUANTIZER });
+    expect(gops[0]).toMatchObject({
+      width: 320,
+      height: 240,
+      fpsNum: 10,
+      fpsDen: 1,
+      quantizer: AV1_QUANTIZER,
+      bitrateBps: AV1_BITRATE_KBPS * 1000,
+      reservoirFrames: 12,
+    });
     expect(result.chroma420).toBe(false);
 
     const header = parseMkvHeader(result.bytes, result.bytes.length);
@@ -787,7 +810,14 @@ describe("encodeAv1Mkv", () => {
       });
       expect(created).toEqual([]);
       expect(starts.length).toBe(2);
-      expect(starts.every((m) => m.wasm === true && m.fpsNum === 10 && m.fpsDen === 1)).toBe(true);
+      expect(starts.every(
+        (m) =>
+          m.wasm === true &&
+          m.fpsNum === 10 &&
+          m.fpsDen === 1 &&
+          m.bitrateBps === AV1_BITRATE_KBPS * 1000 &&
+          m.reservoirFrames === 12,
+      )).toBe(true);
       const header = parseMkvHeader(result.bytes, result.bytes.length);
       const video = demuxAll(result.bytes, header).filter((s) => s.trackNumber === 1);
       expect(video.length).toBe(60);

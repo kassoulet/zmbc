@@ -264,8 +264,8 @@ async function encodeAndPostAv1(
       wasmAv1:
         softwareAv1
           ? {
-              create: (width, height, fpsNum, fpsDen, quantizer) => {
-                const gop = new mod.Av1GopEncoder(width, height, fpsNum, fpsDen, quantizer);
+              create: (width, height, fpsNum, fpsDen, quantizer, bitrateBps, reservoirFrames) => {
+                const gop = new mod.Av1GopEncoder(width, height, fpsNum, fpsDen, quantizer, bitrateBps, reservoirFrames);
                 return {
                   pushI444: (y, u, v) => gop.push_i444(y, u, v),
                   finish: () => gop.finish(),

@@ -364,6 +364,8 @@ export function encodingSettingsRows(report: EncodingReport): Array<[string, str
     ["GOP size", dash(v.gop_size)],
     ["Quantizer", dash(v.quantizer)],
     ["Keyframe every", v.keyframe_interval_secs != null ? `${v.keyframe_interval_secs} s` : "—"],
+    ["Target bitrate", v.bitrate_kbps != null ? `${v.bitrate_kbps.toLocaleString()} kbps` : "—"],
+    ["Max bitrate", v.max_bitrate_kbps != null ? `${v.max_bitrate_kbps.toLocaleString()} kbps` : "—"],
     ["Chroma", dash(v.chroma)],
     ["Bit depth", v.bit_depth != null ? `${v.bit_depth}-bit` : "—"],
     ["Speed", dash(v.speed)],

@@ -111,6 +111,8 @@ const report: EncodingReport = {
       gop_size: 255,
       quantizer: null,
       keyframe_interval_secs: null,
+      bitrate_kbps: null,
+      max_bitrate_kbps: null,
       encoder: "browser (zmbc-encoder wasm)",
       chroma: null,
       bit_depth: null,
@@ -319,17 +321,25 @@ describe("encoding report rendering", () => {
     expect(settings).toContainEqual(["Encode time", "8.0 s"]);
   });
 
-  it("shows the AV1 bit depth and rav1e speed", () => {
+  it("shows the AV1 bit depth, rav1e speed and rate-control targets", () => {
     const av1: EncodingReport = {
       ...report,
       encoding: {
         ...report.encoding,
-        video: { ...report.encoding.video, bit_depth: 10, speed: 6 },
+        video: {
+          ...report.encoding.video,
+          bit_depth: 10,
+          speed: 6,
+          bitrate_kbps: 2000,
+          max_bitrate_kbps: 4000,
+        },
       },
     };
     const settings = encodingSettingsRows(av1);
     expect(settings).toContainEqual(["Bit depth", "10-bit"]);
     expect(settings).toContainEqual(["Speed", "6"]);
+    expect(settings).toContainEqual(["Target bitrate", "2,000 kbps"]);
+    expect(settings).toContainEqual(["Max bitrate", "4,000 kbps"]);
   });
 
   it("caps a long GOP table and says what it showed", () => {

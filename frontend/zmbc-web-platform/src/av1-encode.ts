@@ -25,14 +25,16 @@
  * keyframe no worker references another's frames. Audio stays on the calling
  * thread, which then muxes the timestamp-ordered chunks into one stream.
  *
- * Quality is constant-quantizer, not bitrate: every frame asks for qindex 25
- * (`AV1_QUANTIZER`), and the encoder is free to spend whatever the content
- * needs. The budget only decides *when* this rendition is used. The upload page
+ * Quality is rate-controlled: rav1e targets `AV1_BITRATE_KBPS` (2 Mbps) mean
+ * and may bank a one-second reservoir, so any one-second span stays near
+ * `AV1_MAX_BITRATE_KBPS` (4 Mbps). `AV1_QUANTIZER` (q95) is the worst quality
+ * it may fall back to; the WebCodecs fallback still uses it as a constant
+ * quantizer. The upload page
  * always uses the bundled wasm rav1e encoder (speed preset 6), because the
  * rendition is **10-bit 4:4:4** — WebCodecs cannot encode 10-bit AV1 in any
  * shipping browser, and rav1e can. 10-bit 4:4:4 High profile keeps single-pixel
- * chroma and the extra precision costs almost nothing at qindex 25, while
- * removing the 8-bit quantiser's banding.
+ * chroma and the extra precision costs almost nothing, while removing the
+ * 8-bit quantiser's banding.
  *
  * Chroma is a capability question, not a browser one: the WebCodecs path
  * remains as an 8-bit fallback for tests and callers that explicitly do not
@@ -83,10 +85,32 @@ export const AV1_OPUS_BITRATE_KBPS = 128;
 export const AV1_KEYFRAME_INTERVAL_SECS = 2;
 
 /**
- * Delivery AV1 quantizer (0–255 qindex, lower is better). rav1e and WebCodecs
- * both take this directly.
+ * Worst-quality AV1 quantizer (0–255 qindex, lower is better) the rav1e rate
+ * controller may fall back to; a constant quantizer on the WebCodecs path.
+ * Equals the qindex libaom spends on average for CRF 25; libaom's canonical
+ * CRF 25 ceiling is qindex 100, but its CQ mode varies q per frame and sits a
+ * little below it.
  */
-export const AV1_QUANTIZER = 25;
+export const AV1_QUANTIZER = 95;
+
+/**
+ * Mean AV1 video bitrate the rate controller targets, kbps.
+ *
+ * With a target set, rav1e treats {@link AV1_QUANTIZER} as the worst quality
+ * it may fall back to and spends the budget on better frames when the content
+ * is easy.
+ */
+export const AV1_BITRATE_KBPS = 2000;
+
+/** Peak AV1 video bitrate over the rate-control window, kbps. */
+export const AV1_MAX_BITRATE_KBPS = 4000;
+
+/**
+ * Rate-control reservoir window, seconds. rav1e may bank `target × window`
+ * bits, so a one-second window lets any one-second span reach the target plus
+ * that bank — here 2 Mbps + 2 Mbit = 4 Mbps.
+ */
+export const AV1_RATE_CONTROL_WINDOW_SECS = 1;
 
 /**
  * libaom CRF (0–63) alternative to {@link AV1_QUANTIZER}; kept for the quality
@@ -298,7 +322,15 @@ export interface WasmAv1Gop {
 
 /** Creates a wasm AV1 GOP encoder (the `Av1GopEncoder` wasm export). */
 export interface WasmAv1Factory {
-  create(width: number, height: number, fpsNum: number, fpsDen: number, quantizer: number): WasmAv1Gop;}
+  create(
+    width: number,
+    height: number,
+    fpsNum: number,
+    fpsDen: number,
+    quantizer: number,
+    bitrateBps: number,
+    reservoirFrames: number,
+  ): WasmAv1Gop;}
 
 
 
@@ -682,7 +714,7 @@ class Av1WorkerPool {
     quantizer: number,
     private readonly frameCount: number,
     private readonly onProgress?: (progress: Av1EncodeProgress) => void,
-    wasm?: { fpsNum: number; fpsDen: number },
+    wasm?: { fpsNum: number; fpsDen: number; bitrateBps: number; reservoirFrames: number },
   ) {
     for (let index = 0; index < count; index++) {
       const worker = new Worker(new URL("./av1-encode-worker.ts", import.meta.url), {
@@ -717,7 +749,7 @@ class Av1WorkerPool {
     frameCount: number,
     onProgress?: (progress: Av1EncodeProgress) => void,
     /** Encode with the wasm rav1e module in each worker instead of WebCodecs. */
-    wasm?: { fpsNum: number; fpsDen: number },
+    wasm?: { fpsNum: number; fpsDen: number; bitrateBps: number; reservoirFrames: number },
   ): Promise<Av1WorkerPool | null> {
     if (count < 2) return null;
     let pool: Av1WorkerPool;
@@ -1045,6 +1077,14 @@ export async function encodeAv1Mkv(options: EncodeAv1Options): Promise<Av1MkvRes
     : options.crf !== undefined
       ? av1CrfToQuantizer(crf)
       : AV1_QUANTIZER;
+  // rav1e's rate control: target the mean, bank a one-second reservoir so the
+  // peak over any one-second span stays near AV1_MAX_BITRATE_KBPS.
+  const bitrateBps = AV1_BITRATE_KBPS * 1000;
+  // rav1e requires a reservoir of at least 12 frames.
+  const reservoirFrames = Math.min(
+    131_072,
+    Math.max(12, Math.round((fpsNum / fpsDen) * AV1_RATE_CONTROL_WINDOW_SECS)),
+  );
   // Largest mode actually coded. A source that put its frames on an integer
   // scale makes the track *that* size, not the capture size: a 2× capture of
   // a 320×200 game is a 320×200 rendition, not a 320×200 picture in a
@@ -1097,7 +1137,7 @@ export async function encodeAv1Mkv(options: EncodeAv1Options): Promise<Av1MkvRes
       quantizer,
       options.frameCount,
       options.onProgress,
-      wasmAv1 ? { fpsNum, fpsDen } : undefined,
+      wasmAv1 ? { fpsNum, fpsDen, bitrateBps, reservoirFrames } : undefined,
     );
     if (pool) pool.gopFrames = keyframeEvery;
   }
@@ -1234,7 +1274,7 @@ export async function encodeAv1Mkv(options: EncodeAv1Options): Promise<Av1MkvRes
       } else if (wasmAv1) {
         if (isKeyframe) {
           finishWasmGop();
-          wasmGop = wasmAv1.create(codedW, codedH, fpsNum, fpsDen, quantizer);
+          wasmGop = wasmAv1.create(codedW, codedH, fpsNum, fpsDen, quantizer, bitrateBps, reservoirFrames);
         }
         const i444 = rgbaToI44410(rgba, codedW, codedH);
         const plane = codedW * codedH;
