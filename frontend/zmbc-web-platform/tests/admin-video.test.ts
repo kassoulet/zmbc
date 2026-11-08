@@ -42,6 +42,8 @@ const video = {
 
 /** What the page's GETs see. */
 const seen: string[] = [];
+/** Keys the page asked the API to delete. */
+const deleted: string[] = [];
 /** The media bucket's answer for the report: 404 by default is overridden
  *  per test, like an older upload that predates the report. */
 let reportStatus = 200;
@@ -49,10 +51,14 @@ let reportBody: unknown = null;
 function stubApi(entries: unknown[] = []) {
   vi.stubGlobal(
     "fetch",
-    vi.fn(async (url: string) => {
+    vi.fn(async (url: string, init?: RequestInit) => {
       seen.push(String(url));
       const parsed = new URL(String(url));
       const path = parsed.pathname;
+      if (init?.method === "DELETE" && path.startsWith("/api/admin/videos/")) {
+        deleted.push(decodeURIComponent(path.slice("/api/admin/videos/".length)));
+        return { ok: true, status: 200, json: async () => ({ ok: true }) };
+      }
       // The encoding report is served from the media bucket, not the API.
       if (parsed.host === "media.example") {
         if (reportStatus !== 200) return { ok: false, status: reportStatus, json: async () => ({}) };
@@ -163,6 +169,8 @@ const report: EncodingReport = {
 afterEach(() => {
   vi.unstubAllGlobals();
   seen.length = 0;
+  deleted.length = 0;
+  navigate.mockClear();
 });
 
 async function render(
@@ -269,6 +277,15 @@ describe("admin video page", () => {
   it("says when no key was given at all", async () => {
     const root = await render([], "");
     expect(root.textContent).toContain("No video key given.");
+  });
+
+  it("deletes the video and goes back to the panel", async () => {
+    vi.stubGlobal("confirm", () => true);
+    const root = await render();
+    (root.querySelector("#admin-video-delete") as HTMLButtonElement).click();
+
+    await vi.waitFor(() => expect(navigate).toHaveBeenCalledWith("/admin"));
+    expect(deleted).toEqual([KEY]);
   });
 
   it("renders the encoding report inline: codecs, settings and the GOP table", async () => {

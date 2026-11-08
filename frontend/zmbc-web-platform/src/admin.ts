@@ -165,7 +165,8 @@ export function renderAdmin(container: HTMLElement): void {
  * and its own slice of the trail. Route: `/admin-video?key=<object key>` — one
  * segment, because a nested path cannot load the app's relative assets.
  *
- * Read-only — moderation stays in the Videos tab, where the row is in context.
+ * Deleting mirrors the Videos tab; the rest is read-only, because visibility
+ * and row context stay in the list.
  */
 export function renderAdminVideo(container: HTMLElement, key: string): void {
   (container as any).__adminVideoCleanup = () => {};
@@ -305,9 +306,23 @@ async function loadAdminVideo(container: HTMLElement, key: string): Promise<void
             <li><a class="admin-link" href="${routeHref(`/watch?url=${encodeURIComponent(resolveLinkUrl(`/${video.object_key}`))}`)}">watch page</a></li>
             <li><a class="admin-link" href="${routeHref(`/studio?url=${encodeURIComponent(resolveLinkUrl(`/${video.object_key}`))}`)}">studio</a></li>
           </ul>
+          <button class="admin-btn admin-btn-sm admin-btn-delete-video" id="admin-video-delete" type="button">🗑 Delete video</button>
         </div>
       </div>
     `;
+
+    body.querySelector("#admin-video-delete")?.addEventListener("click", async (event) => {
+      const btn = event.currentTarget as HTMLButtonElement;
+      if (!confirm("Move this video to the trash? It will disappear from the catalog.")) return;
+      btn.disabled = true;
+      try {
+        await deleteVideo(video.object_key);
+        navigate("/admin");
+      } catch (err: any) {
+        btn.disabled = false;
+        alert(`Delete failed: ${err.message}`);
+      }
+    });
 
     // The report lives in the media bucket, not the API: fetched on its own
     // so the facts above paint while it is on the wire.
