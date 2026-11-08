@@ -470,10 +470,10 @@ describe("av1CrfToQuantizer", () => {
   });
 
   it("keeps the delivery quantizer and rate-control budget", () => {
-    expect(AV1_QUANTIZER).toBe(95);
-    expect(AV1_BITRATE_KBPS).toBe(2000);
-    expect(AV1_MAX_BITRATE_KBPS).toBe(4000);
-    // One-second reservoir at 2 Mbps lets a one-second span reach 2 + 2 Mbps.
+    expect(AV1_QUANTIZER).toBe(96);
+    expect(AV1_BITRATE_KBPS).toBe(3800);
+    expect(AV1_MAX_BITRATE_KBPS).toBe(7600);
+    // One-second reservoir at 3.8 Mbps lets a one-second span reach 3.8 + 3.8 Mbps.
     expect(AV1_RATE_CONTROL_WINDOW_SECS).toBe(1);
   });
 

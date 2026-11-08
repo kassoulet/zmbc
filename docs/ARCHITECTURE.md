@@ -347,8 +347,8 @@ domain. Routes:
   back to one thread), and
   `zmbc-web-player-shared/src/mkv-writer.ts` muxes the file (SeekHead, Info,
   Tracks, keyframe-aligned Clusters, Cues). Video is **10-bit 4:4:4 High
-  profile** (`AV1_QUANTIZER` is the q95 quality floor) with rav1e rate control
-  targeting **2 Mbps mean and under 4 Mbps peaks** over a one-second reservoir
+  profile** (`AV1_QUANTIZER` is the q96 quality floor) with rav1e rate control
+  targeting **3.8 Mbps mean and under 7.6 Mbps peaks** over a one-second reservoir
   (`AV1_BITRATE_KBPS`, `AV1_MAX_BITRATE_KBPS`, `AV1_RATE_CONTROL_WINDOW_SECS`,
   speed preset 6), so single-pixel
   pixel-art chroma survives and the quantiser keeps ten bits of precision;

@@ -25,9 +25,9 @@
  * keyframe no worker references another's frames. Audio stays on the calling
  * thread, which then muxes the timestamp-ordered chunks into one stream.
  *
- * Quality is rate-controlled: rav1e targets `AV1_BITRATE_KBPS` (2 Mbps) mean
+ * Quality is rate-controlled: rav1e targets `AV1_BITRATE_KBPS` (3.8 Mbps) mean
  * and may bank a one-second reservoir, so any one-second span stays near
- * `AV1_MAX_BITRATE_KBPS` (4 Mbps). `AV1_QUANTIZER` (q95) is the worst quality
+ * `AV1_MAX_BITRATE_KBPS` (7.6 Mbps). `AV1_QUANTIZER` (q96) is the worst quality
  * it may fall back to; the WebCodecs fallback still uses it as a constant
  * quantizer. The upload page
  * always uses the bundled wasm rav1e encoder (speed preset 6), because the
@@ -91,7 +91,7 @@ export const AV1_KEYFRAME_INTERVAL_SECS = 2;
  * CRF 25 ceiling is qindex 100, but its CQ mode varies q per frame and sits a
  * little below it.
  */
-export const AV1_QUANTIZER = 95;
+export const AV1_QUANTIZER = 96;
 
 /**
  * Mean AV1 video bitrate the rate controller targets, kbps.
@@ -100,15 +100,15 @@ export const AV1_QUANTIZER = 95;
  * it may fall back to and spends the budget on better frames when the content
  * is easy.
  */
-export const AV1_BITRATE_KBPS = 2000;
+export const AV1_BITRATE_KBPS = 3800;
 
 /** Peak AV1 video bitrate over the rate-control window, kbps. */
-export const AV1_MAX_BITRATE_KBPS = 4000;
+export const AV1_MAX_BITRATE_KBPS = 7600;
 
 /**
  * Rate-control reservoir window, seconds. rav1e may bank `target × window`
  * bits, so a one-second window lets any one-second span reach the target plus
- * that bank — here 2 Mbps + 2 Mbit = 4 Mbps.
+ * that bank — here 3.8 Mbps + 3.8 Mbit = 7.6 Mbps.
  */
 export const AV1_RATE_CONTROL_WINDOW_SECS = 1;
 
