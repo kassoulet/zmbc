@@ -43,6 +43,7 @@ vi.mock("../src/auth", async (importOriginal) => ({
 }));
 
 import { renderUpload } from "../src/upload";
+import { AV1_QUANTIZER } from "../src/av1-encode";
 
 // ── Helpers ────────────────────────────────────────────────────────────
 
@@ -130,8 +131,12 @@ describe("renderUpload — forced transcode settings wiring", () => {
   it("shows the AV1 quality defaults when the rendition is possible", async () => {
     const container = await renderUploadIntoDocument();
 
-    expect((container.querySelector("#upload-av1-quantizer") as HTMLInputElement).value).toBe("95");
-    expect(container.querySelector("#upload-av1-quantizer-val")?.textContent).toBe("q95");
+    expect((container.querySelector("#upload-av1-quantizer") as HTMLInputElement).value).toBe(
+      String(AV1_QUANTIZER),
+    );
+    expect(container.querySelector("#upload-av1-quantizer-val")?.textContent).toBe(
+      `q${AV1_QUANTIZER}`,
+    );
     expect((container.querySelector("#upload-av1-keyframe") as HTMLInputElement).value).toBe("2");
     expect(container.querySelector("#upload-av1-keyframe-val")?.textContent).toBe("2 s");
     // 0 = auto: the encoder derives the worker count from the core count.
