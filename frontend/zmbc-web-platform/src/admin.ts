@@ -38,6 +38,11 @@ interface AdminVideo {
   width: number | null;
   height: number | null;
   duration_ms: number | null;
+  source_name: string | null;
+  source_video_codec: string | null;
+  source_audio_codec: string | null;
+  source_size: number | null;
+  source_bitrate_kbps: number | null;
   owner_id: string | null;
   created_at: number;
   moderated: boolean;
@@ -279,6 +284,14 @@ async function loadAdminVideo(container: HTMLElement, key: string): Promise<void
       ["Duration", formatDuration(video.duration_ms)],
       ["Frames", video.frame_count != null ? String(video.frame_count) : "—"],
       ["GOPs", video.gop_count != null ? String(video.gop_count) : "—"],
+      ["Source", video.source_name
+        ? escapeHtml(video.source_name) +
+          (video.source_video_codec
+            ? ` (${escapeHtml(video.source_video_codec)}${video.source_audio_codec ? ` + ${escapeHtml(video.source_audio_codec)}` : ""})`
+            : "")
+        : "—"],
+      ["Source size", video.source_size != null ? formatBytes(video.source_size) : "—"],
+      ["Source bitrate", video.source_bitrate_kbps != null ? `${video.source_bitrate_kbps} kbps` : "—"],
       ["Owner", `<code>${escapeHtml(video.owner_id || "—")}</code>`],
       ["Visibility", escapeHtml(video.visibility)],
       ["Moderated", video.moderated ? "yes" : "no"],

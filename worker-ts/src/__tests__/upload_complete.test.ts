@@ -787,8 +787,37 @@ describe('upload-complete object handling', () => {
     expect(insert.sql).toContain('media_type');
     expect(insert.sql).toContain("'zmbc'");
     // A literal, not a bind: the client cannot choose it.
-    expect(insert.params).toHaveLength(12);
+    expect(insert.params).toHaveLength(17);
     expect(insert.params.slice(-3)).toEqual([320, 200, 6000]);
+  });
+
+  it('binds the client-reported source provenance', async () => {
+    const { env, d1 } = setup({ routes: happyRoutes(), objects: objectsFor(key) });
+    await complete(env, {
+      key,
+      title: 'sourced',
+      source: {
+        name: '  capture.avi ',
+        video_codec: 'zmbv',
+        audio_codec: 'pcm_s16le',
+        size_bytes: 1234,
+        bitrate_kbps: 42,
+      },
+    });
+    const insert = d1.batches[0].find((s) => SQL.catalogInsert.test(s.sql)) as ExecutedStatement;
+    // ?10..?14 are the source columns, ahead of the geometry.
+    expect(insert.params.slice(9, 14)).toEqual(['capture.avi', 'zmbv', 'pcm_s16le', 1234, 42]);
+  });
+
+  it('ignores a source block that does not name a video codec', async () => {
+    const { env, d1 } = setup({ routes: happyRoutes(), objects: objectsFor(key) });
+    await complete(env, {
+      key,
+      title: 'no-source',
+      source: { name: 'capture.avi', size_bytes: 1234 },
+    });
+    const insert = d1.batches[0].find((s) => SQL.catalogInsert.test(s.sql)) as ExecutedStatement;
+    expect(insert.params.slice(9, 14)).toEqual([null, null, null, null, null]);
   });
 
   it('derives the thumbnail key from the granted key, not the request', async () => {

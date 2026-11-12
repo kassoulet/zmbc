@@ -61,6 +61,41 @@ interface UploadCompleteRequest {
    *  recompression may change the container (and therefore the object key)
    *  without changing the watch URL the video is published at. */
   replace_id?: string;
+  /** The original capture this rendition was made from: file name, codecs,
+   *  source size and bitrate. Client-reported provenance, sanitised here and
+   *  never used as a catalog/identity field. */
+  source?: unknown;
+}
+
+interface SourceInfo {
+  name: string;
+  video_codec: string;
+  audio_codec: string | null;
+  size_bytes: number;
+  bitrate_kbps: number | null;
+}
+
+/** Sanitise the optional `source` block. A missing/invalid name or video
+ *  codec means "no source info"; the columns stay NULL rather than storing
+ *  a half-description. */
+function parseSourceInfo(value: unknown): SourceInfo | null {
+  if (!value || typeof value !== 'object') return null;
+  const raw = value as Record<string, unknown>;
+  const str = (v: unknown, max: number): string =>
+    typeof v === 'string' ? v.trim().slice(0, max) : '';
+  const name = str(raw.name, 255);
+  const videoCodec = str(raw.video_codec, 32);
+  if (!name || !videoCodec) return null;
+  const audioCodec = str(raw.audio_codec, 32) || null;
+  const size = Math.max(0, Math.min(Number.MAX_SAFE_INTEGER, Math.floor(Number(raw.size_bytes) || 0)));
+  const bitrate = Number(raw.bitrate_kbps);
+  return {
+    name,
+    video_codec: videoCodec,
+    audio_codec: audioCodec,
+    size_bytes: size,
+    bitrate_kbps: Number.isFinite(bitrate) && bitrate >= 0 ? Math.min(1_000_000, Math.floor(bitrate)) : null,
+  };
 }
 
 interface UploadCompleteResponse {
@@ -347,7 +382,7 @@ function catalogBatch(
   replacement: Replacement | null,
   newKey: string,
   catalogSql: string,
-  catalogBind: (string | number)[],
+  catalogBind: (string | number | null)[],
 ): D1PreparedStatement[] {
   const retire = replacement && replacement.oldKey !== newKey
     ? [
@@ -661,17 +696,25 @@ async function completeAv1Upload(
   );
   const shortId = replacement?.shortId ?? (await generateShortId(env));
   const now = nowSecs();
+  const source = parseSourceInfo(body.source);
 
   const catalogSql = `
     INSERT INTO catalog
         (object_key, status, size, etag, last_modified, first_seen,
          frame_count, gop_count, moderated, created_at, updated_at, catalog_version, owner_id, short_id, media_type,
+         source_name, source_video_codec, source_audio_codec, source_size, source_bitrate_kbps,
          width, height, duration_ms)
-     VALUES (?1, 'done', ?2, ?3, ?4, ?4, ?5, ?6, 0, ?7, ?7, 1, ?8, ?9, 'av1_mkv', ?10, ?11, ?12)
+     VALUES (?1, 'done', ?2, ?3, ?4, ?4, ?5, ?6, 0, ?7, ?7, 1, ?8, ?9, 'av1_mkv',
+             ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17)
      ON CONFLICT(object_key) DO UPDATE SET
          status = 'done', size = excluded.size, etag = excluded.etag,
          last_modified = excluded.last_modified,
          frame_count = excluded.frame_count, gop_count = excluded.gop_count,
+         source_name = COALESCE(excluded.source_name, source_name),
+         source_video_codec = COALESCE(excluded.source_video_codec, source_video_codec),
+         source_audio_codec = COALESCE(excluded.source_audio_codec, source_audio_codec),
+         source_size = COALESCE(excluded.source_size, source_size),
+         source_bitrate_kbps = COALESCE(excluded.source_bitrate_kbps, source_bitrate_kbps),
          width = excluded.width, height = excluded.height, duration_ms = excluded.duration_ms,
          moderated = 0, updated_at = excluded.updated_at,
          catalog_version = catalog_version + 1`;
@@ -685,6 +728,11 @@ async function completeAv1Upload(
     now,
     replacement?.ownerId ?? userId,
     shortId,
+    source?.name ?? null,
+    source?.video_codec ?? null,
+    source?.audio_codec ?? null,
+    source?.size_bytes ?? null,
+    source?.bitrate_kbps ?? null,
     checked.width,
     checked.height,
     checked.durationMs,
@@ -916,19 +964,25 @@ export async function uploadComplete(
 
   // Generate short ID for shareable URLs
   const shortId = replacement?.shortId ?? (await generateShortId(env));
+  const source = parseSourceInfo(body.source);
 
-  // Catalog row: moderated = 0 until an admin (or the sheet pipeline)
-  // approves; owner_id is set only on fresh INSERT, never on UPDATE.
   const catalogSql = `
     INSERT INTO catalog
         (object_key, status, size, etag, last_modified, first_seen,
          frame_count, gop_count, moderated, created_at, updated_at, catalog_version, owner_id, short_id, media_type,
+         source_name, source_video_codec, source_audio_codec, source_size, source_bitrate_kbps,
          width, height, duration_ms)
-     VALUES (?1, 'done', ?2, ?3, ?4, ?4, ?5, ?6, 0, ?7, ?7, 1, ?8, ?9, 'zmbc', ?10, ?11, ?12)
+     VALUES (?1, 'done', ?2, ?3, ?4, ?4, ?5, ?6, 0, ?7, ?7, 1, ?8, ?9, 'zmbc',
+             ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17)
      ON CONFLICT(object_key) DO UPDATE SET
          status = 'done', size = excluded.size, etag = excluded.etag,
          last_modified = excluded.last_modified,
          frame_count = excluded.frame_count, gop_count = excluded.gop_count,
+         source_name = COALESCE(excluded.source_name, source_name),
+         source_video_codec = COALESCE(excluded.source_video_codec, source_video_codec),
+         source_audio_codec = COALESCE(excluded.source_audio_codec, source_audio_codec),
+         source_size = COALESCE(excluded.source_size, source_size),
+         source_bitrate_kbps = COALESCE(excluded.source_bitrate_kbps, source_bitrate_kbps),
          width = excluded.width, height = excluded.height, duration_ms = excluded.duration_ms,
          moderated = 0, updated_at = excluded.updated_at,
          catalog_version = catalog_version + 1`;
@@ -942,6 +996,11 @@ export async function uploadComplete(
     now,
     replacement?.ownerId ?? userId,
     shortId,
+    source?.name ?? null,
+    source?.video_codec ?? null,
+    source?.audio_codec ?? null,
+    source?.size_bytes ?? null,
+    source?.bitrate_kbps ?? null,
     parsed.width,
     parsed.height,
     duration,

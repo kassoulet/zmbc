@@ -141,6 +141,8 @@ export async function listVideos(req: Request, env: Env): Promise<Response> {
     .prepare(
       `SELECT c.object_key, c.status, c.size, c.frame_count, c.gop_count, c.owner_id,
               c.width, c.height, c.duration_ms,
+              c.source_name, c.source_video_codec, c.source_audio_codec,
+              c.source_size, c.source_bitrate_kbps,
               c.moderated, c.created_at, m.title, m.visibility
        FROM catalog c
        LEFT JOIN catalog_meta m ON m.object_key = c.object_key
@@ -158,6 +160,11 @@ export async function listVideos(req: Request, env: Env): Promise<Response> {
     width: row.width != null ? Number(row.width) : undefined,
     height: row.height != null ? Number(row.height) : undefined,
     duration_ms: row.duration_ms != null ? Number(row.duration_ms) : undefined,
+    source_name: row.source_name != null ? String(row.source_name) : null,
+    source_video_codec: row.source_video_codec != null ? String(row.source_video_codec) : null,
+    source_audio_codec: row.source_audio_codec != null ? String(row.source_audio_codec) : null,
+    source_size: row.source_size != null ? Number(row.source_size) : null,
+    source_bitrate_kbps: row.source_bitrate_kbps != null ? Number(row.source_bitrate_kbps) : null,
     owner_id: String(row.owner_id || ''),
     moderated: Number(row.moderated) === 1,
     created_at: Number(row.created_at || 0),

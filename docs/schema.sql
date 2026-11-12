@@ -51,7 +51,12 @@ CREATE TABLE IF NOT EXISTS catalog (
     width            INTEGER,  -- video pixel width (migration 0011); NULL when unknown
     height           INTEGER,  -- video pixel height (migration 0011); NULL when unknown
     duration_ms      INTEGER,  -- video duration in milliseconds (migration 0011); NULL when unknown
-    reencoding       TEXT      -- operator re-encode state (migration 0014); NULL when none; not in catalog_public
+    reencoding       TEXT,     -- operator re-encode state (migration 0014); NULL when none; not in catalog_public
+    source_name       TEXT,  -- original upload file name (migration 0018); NULL when unknown
+    source_video_codec TEXT,  -- source video codec (migration 0018); NULL when unknown
+    source_audio_codec TEXT,  -- source audio codec (migration 0018); NULL when unknown
+    source_size       INTEGER,  -- source file size in bytes (migration 0018); NULL when unknown
+    source_bitrate_kbps INTEGER  -- source video bitrate in kbps (migration 0018); NULL when unknown
 );
 
 -- No index on media_type: it is a low-cardinality filter the public view

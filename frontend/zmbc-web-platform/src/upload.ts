@@ -2745,6 +2745,25 @@ const reportKbps = (bytes: number, durationMs: number | null): number | null =>
  *  but the report must still name the compression the file was given. */
 const WEB_ZLIB_LEVEL = 6;
 
+/** Provenance sent to `upload-complete`. The Worker sanitises it and stores
+ *  it beside the catalog row; it never becomes an identity/catalog field. */
+interface UploadSourceInfo {
+  name: string;
+  video_codec: string;
+  audio_codec: string | null;
+  size_bytes: number;
+  bitrate_kbps: number | null;
+}
+
+/** The report's `source` in the shape `upload-complete` accepts. */
+const uploadSourceInfo = (source: ReportSource): UploadSourceInfo => ({
+  name: source.files.map((f) => f.name).join(", "),
+  video_codec: source.video_codec,
+  audio_codec: source.audio_codec,
+  size_bytes: source.size_bytes,
+  bitrate_kbps: source.bitrate_kbps,
+});
+
 /**
  * The report for a `.zmbc` upload: what it was made from, how it was
  * compressed, and one entry per GOP from the at-start index.
@@ -2753,7 +2772,10 @@ const WEB_ZLIB_LEVEL = 6;
  * stamped in), so `output.size_bytes` and the per-GOP shares describe the
  * file a reader will download. Best-effort: a failure just means no sidecar.
  */
-async function buildZmbcReportBlob(uploaded: Blob, videoName: string): Promise<Blob | null> {
+async function buildZmbcReportBlob(
+  uploaded: Blob,
+  videoName: string,
+): Promise<{ blob: Blob | null; source: UploadSourceInfo } | null> {
   try {
     const head = new Uint8Array(await uploaded.slice(0, ZMBC_HEAD_BYTES).arrayBuffer());
     const { header, gops } = analyseZmbcGops(head, uploaded.size);
@@ -2869,7 +2891,7 @@ async function buildZmbcReportBlob(uploaded: Blob, videoName: string): Promise<B
       },
       gops,
     });
-    return encodingReportBlob(report);
+    return { blob: encodingReportBlob(report), source: uploadSourceInfo(source) };
   } catch (e: any) {
     console.warn("[upload] Encoding report skipped:", e?.message ?? e);
     return null;
@@ -2884,7 +2906,9 @@ async function buildZmbcReportBlob(uploaded: Blob, videoName: string): Promise<B
  * encoded with; a `.mkv` dropped in from elsewhere gets the container header
  * only — its clusters are never read into memory.
  */
-async function buildMkvReportBlob(file: File): Promise<Blob | null> {
+async function buildMkvReportBlob(
+  file: File,
+): Promise<{ blob: Blob | null; source: UploadSourceInfo } | null> {
   try {
     const head = new Uint8Array(await file.slice(0, MKV_HEAD_BYTES).arrayBuffer());
     const info = describeMkvHeader(parseMkvHeader(head, file.size));
@@ -2983,7 +3007,7 @@ async function buildMkvReportBlob(file: File): Promise<Blob | null> {
       },
       gops,
     });
-    return encodingReportBlob(report);
+    return { blob: encodingReportBlob(report), source: uploadSourceInfo(source) };
   } catch (e: any) {
     console.warn("[upload] Encoding report skipped:", e?.message ?? e);
     return null;
@@ -3148,7 +3172,8 @@ async function uploadMkvViaWorker(api: string): Promise<void> {
 
   // The encoding report: what was encoded, how, and how it came out.
   updateProgress(0.92, "Uploading the encoding report…");
-  await putEncodingReport(api, grant.key, await buildMkvReportBlob(file));
+  const report = await buildMkvReportBlob(file);
+  await putEncodingReport(api, grant.key, report?.blob ?? null);
 
   updateProgress(0.95, "Validating…");
   const result = await workerPost<Av1RenditionInfo & { key: string }>(
@@ -3165,6 +3190,7 @@ async function uploadMkvViaWorker(api: string): Promise<void> {
       pouet_id: meta.pouet_id,
       visibility: meta.visibility,
       gop_count: state.gopCount,
+      source: report?.source ?? null,
     },
     TIMEOUT_UPLOAD_COMPLETE,
   );
@@ -3259,7 +3285,8 @@ async function uploadViaWorker(api: string): Promise<void> {
 
   // The encoding report: what was encoded, how, and how it came out.
   updateProgress(0.92, "Uploading the encoding report…");
-  await putEncodingReport(api, grant.key, await report);
+  const reportResult = await report;
+  await putEncodingReport(api, grant.key, reportResult?.blob ?? null);
 
   updateProgress(0.95, "Validating…");
   await workerPost(`${api}/api/upload-complete`, {
@@ -3273,6 +3300,7 @@ async function uploadViaWorker(api: string): Promise<void> {
     compo: meta.compo,
     pouet_id: meta.pouet_id,
     visibility: meta.visibility,
+    source: reportResult?.source ?? null,
   }, TIMEOUT_UPLOAD_COMPLETE);
 
   state.mediaUrl = resolveLinkUrl(`/${grant.key}`);
