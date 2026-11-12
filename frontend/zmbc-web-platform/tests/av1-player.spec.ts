@@ -386,5 +386,46 @@ test.describe("AV1 rendition in /watch", () => {
     // The `.zmbc` player template (URL input, GOP scrubber preview) must not mount.
     await expect(page.locator("#url-input")).toHaveCount(0);
     await expect(page.locator("#watch-thumb-grid")).toHaveCount(0);
+    // Same header as the `.zmbc` watch page: a way back, and a title.
+    await expect(page.locator("#back")).toBeVisible();
+    await expect(page.locator("#watch-title")).toHaveText("av1-watch.mkv");
+  });
+
+  test("titles the AV1 view from the catalog row and goes back home", async ({ page }) => {
+    await page.addInitScript(() => {
+      (window as unknown as Record<string, unknown>).ZMBC_API_BASE_URL = location.origin;
+    });
+    const rendition = "/lowres-stream/av1-watch.mkv";
+    await serveRendition(page, rendition, { ranges: [] });
+    await page.route("**/api/resolve?*", (route) =>
+      route.fulfill({ json: { url: rendition } }),
+    );
+    await page.route(
+      (u) => u.pathname === "/api/catalog",
+      (route) =>
+        route.fulfill({
+          json: {
+            entries: [
+              {
+                object_key: "lowres-stream/av1-watch.mkv",
+                id: "av1-watch",
+                title: "Ocean Machine",
+                visibility: "public",
+              },
+            ],
+            total: 1,
+            limit: 200,
+            offset: 0,
+            catalog_version: 1,
+          },
+        }),
+    );
+
+    await page.goto("/watch?v=test-av1");
+
+    // The file name is the placeholder; the catalog's production title wins.
+    await expect(page.locator("#watch-title")).toHaveText("Ocean Machine");
+    await page.locator("#back").click();
+    await expect.poll(() => new URL(page.url()).pathname).toBe("/");
   });
 });

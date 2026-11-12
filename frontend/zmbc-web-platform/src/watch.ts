@@ -30,7 +30,7 @@ import { escapeHtml } from "zmbc-web-player-shared/dom";
 import { PerfConsole, perfConsoleEnabled, type PerfSnapshot } from "zmbc-web-player-shared/perf-console";
 import { pixelFormatLabel, audioLabel, compressionLabel } from "zmbc-web-player-shared/format-helpers";
 import { navigate, routeHref } from "./router";
-import { loadEntryById, loadManifest } from "./manifest";
+import { loadEntryById, loadManifest, type ManifestEntry } from "./manifest";
 import { getGridCell, loadServerThumbgrid, type ThumbnailGrid } from "zmbc-web-player-shared/thumbnail-grid";
 import { markWatched } from "zmbc-web-player-shared/user-preferences";
 import { TIMEOUT_META_SIDECAR } from "zmbc-web-player-shared/timeouts";
@@ -115,6 +115,22 @@ function isAv1Rendition(url: string, mediaType: MediaType): boolean {
   return MKV_URL.test(url);
 }
 
+/** The catalog row for `url`, matched on the URL as the browser resolves it;
+ *  a legacy relative entry compares as written. Null when nothing matches. */
+async function catalogEntryFor(url: string): Promise<ManifestEntry | null> {
+  const manifest = await loadManifest();
+  const current = new URL(url, window.location.href).href;
+  return (
+    manifest.entries.find((candidate) => {
+      try {
+        return new URL(candidate.url, window.location.href).href === current;
+      } catch {
+        return candidate.url === url;
+      }
+    }) ?? null
+  );
+}
+
 /** Mount the AV1 view in place of the `.zmbc` watch UI. */
 async function renderAv1InWatch(
   container: HTMLElement,
@@ -123,7 +139,26 @@ async function renderAv1InWatch(
 ): Promise<void> {
   const { renderAv1Player } = await import("./av1-player");
   if (!isCurrent()) return;
-  renderAv1Player(container, url);
+  const rawName = url.split("/").pop() || url;
+  let name: string;
+  try {
+    name = decodeURIComponent(rawName);
+  } catch {
+    name = rawName;
+  }
+  renderAv1Player(container, url, { title: name, onBack: () => navigate("/") });
+  // The catalog row carries the production title; the file name above is only
+  // the placeholder until it answers. Best-effort, like the `.zmbc` header.
+  try {
+    const entry = await catalogEntryFor(url);
+    const titleEl = document.getElementById("watch-title");
+    if (isCurrent() && entry?.title && titleEl) {
+      titleEl.textContent = entry.title;
+      titleEl.title = `title: ${entry.title}`;
+    }
+  } catch {
+    // No catalog: the file name stays.
+  }
 }
 
 /** Resolve a short ID via the Worker API and render the watch page. */
@@ -960,15 +995,7 @@ class WatchApp {
         // Continue with the catalog merge below.
       }
       try {
-        const manifest = await loadManifest();
-        const currentUrl = new URL(this.url, window.location.href).href;
-        const entry = manifest.entries.find((candidate) => {
-          try {
-            return new URL(candidate.url, window.location.href).href === currentUrl;
-          } catch {
-            return candidate.url === this.url;
-          }
-        });
+        const entry = await catalogEntryFor(this.url);
         if (entry) meta = { ...entry, ...meta };
       } catch {
         // Catalog fallback is best-effort; the player does not depend on it.

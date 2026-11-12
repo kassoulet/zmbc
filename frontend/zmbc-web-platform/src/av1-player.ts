@@ -91,6 +91,28 @@ interface Av1View {
   cleanup(): void;
 }
 
+/** Watch-page chrome. The `/player` route passes none: that view is the whole
+ *  page and has nowhere to go back to. */
+interface Av1ViewOptions {
+  /** Production title, shown in a header above the picture. */
+  title?: string;
+  /** Where the header's back button goes. */
+  onBack?: () => void;
+}
+
+/** The `.zmbc` watch header, minus the parts this view has no source for
+ *  (metadata tags, Pouët link, studio and auth buttons). */
+function headerHtml(title: string): string {
+  return `
+  <header class="watch-header">
+    <button id="back" class="back-btn" aria-label="Back">←</button>
+    <div class="watch-headline">
+      <span class="watch-title" id="watch-title" title="title: ${escapeHtml(title)}">${escapeHtml(title)}</span>
+    </div>
+    <span class="watch-header-spacer" aria-hidden="true"></span>
+  </header>`;
+}
+
 function formatTime(seconds: number): string {
   if (!Number.isFinite(seconds) || seconds < 0) return "0:00";
   const whole = Math.floor(seconds);
@@ -138,9 +160,16 @@ const DETAILS_TABS: [DetailsTab, string][] = [
  * continuation checks `destroyed` before touching the DOM — the same
  * discipline the lazy-route loader uses.
  */
-export function renderAv1Player(container: HTMLElement, url: string): Av1View {
-  container.innerHTML = AV1_PLAYER_HTML;
+export function renderAv1Player(
+  container: HTMLElement,
+  url: string,
+  options: Av1ViewOptions = {},
+): Av1View {
+  container.innerHTML = (options.title ? headerHtml(options.title) : "") + AV1_PLAYER_HTML;
   container.className = "simple-player";
+  if (options.title) {
+    document.getElementById("back")?.addEventListener("click", () => options.onBack?.());
+  }
 
   const canvas = document.getElementById("canvas") as HTMLCanvasElement;
   const video = document.getElementById("av1-fallback") as HTMLVideoElement;
