@@ -102,9 +102,13 @@ const MAX_CUES_BYTES = 2 * 1024 * 1024;
 
 /** Decoded-but-not-shown video frames held before the reader pauses. */
 const MAX_AHEAD_FRAMES = 90;
-/** …and the same read-ahead in bytes, so large frames do not hold hundreds of
- *  MiB: a 1080p RGBA frame is 8 MiB, a wasm 4:4:4 frame 6 MiB, and 90 of them
- *  is most of a gigabyte. */
+/** …and the read lead the reader aims for in media seconds. Audio is only
+ *  scheduled when a cluster is read, so this lead is also the margin the
+ *  timeline has against a slow read: 90 frames is 1.3 s at 70 fps, and a single
+ *  range request overrunning that leaves the audio dry at the boundary. */
+const AHEAD_SECS = 3;
+/** Ceiling on the same read-ahead in bytes, so large frames do not hold
+ *  hundreds of MiB: a 1080p RGBA frame is 8 MiB, a wasm 4:4:4 frame 6 MiB. */
 const MAX_AHEAD_BYTES = 192 * 1024 * 1024;
 const MIN_AHEAD_FRAMES = 8;
 
@@ -903,13 +907,23 @@ export class Av1MkvPlayer {
     };
   }
 
-  /** The read-ahead budget in frames: {@link MAX_AHEAD_FRAMES}, lowered for
-   *  big pictures so the decoded queue stays under {@link MAX_AHEAD_BYTES}. */
+  /** The read-ahead budget in frames: {@link MAX_AHEAD_FRAMES} or
+   *  {@link AHEAD_SECS} of video, whichever is longer, lowered for big pictures
+   *  so the decoded queue stays under {@link MAX_AHEAD_BYTES}. */
   private maxAheadFrames(): number {
     const size = this.lastFrameSize ?? this.header?.video;
     const bytes = size ? size.width * size.height * 4 : 0;
-    if (bytes <= 0) return MAX_AHEAD_FRAMES;
-    return Math.max(MIN_AHEAD_FRAMES, Math.min(MAX_AHEAD_FRAMES, Math.floor(MAX_AHEAD_BYTES / bytes)));
+    const frameNs = this.header?.video?.defaultDurationNs ?? 0;
+    const byTime = frameNs > 0 ? Math.round((AHEAD_SECS * 1e9) / frameNs) : 0;
+    const wanted = Math.max(MAX_AHEAD_FRAMES, byTime);
+    if (bytes <= 0) return wanted;
+    // shortcut: a picture big enough to hit the byte ceiling (1080p → 24
+    // frames) keeps the old sub-second lead; raise MAX_AHEAD_BYTES if such a
+    // rendition is heard to choke.
+    return Math.max(
+      MIN_AHEAD_FRAMES,
+      Math.min(wanted, Math.floor(MAX_AHEAD_BYTES / bytes)),
+    );
   }
 
   /**

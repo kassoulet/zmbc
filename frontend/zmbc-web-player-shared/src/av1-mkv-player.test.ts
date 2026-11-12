@@ -158,6 +158,24 @@ function fakeVideo(log: VideoLog, opts: { supported?: boolean } = {}): Av1WebCod
 }
 
 /**
+ * The same fixture with its `DefaultDuration` rewritten from 100 ms to
+ * 14 285 714 ns — a 70 fps capture, where the fixed 90-frame read-ahead was
+ * only 1.29 s and a single slow range request ran the audio dry.
+ */
+function at70fps(): Uint8Array {
+  const bytes = fixture("av1-opus.mkv").slice();
+  const tenFpsNs = [0x05, 0xf5, 0xe1, 0x00];
+  const seventyFpsNs = [0x00, 0xd9, 0xfb, 0x92];
+  for (let at = 0; at < bytes.length - 4; at++) {
+    if (tenFpsNs.every((byte, k) => bytes[at + k] === byte)) {
+      bytes.set(seventyFpsNs, at);
+      return bytes;
+    }
+  }
+  throw new Error("fixture declares no 100 ms DefaultDuration");
+}
+
+/**
  * The indexed fixture with its `SeekHead` no longer naming `Cues` — the shape
  * of a rendition muxed without a seek index. The rewrite stays inside the
  * `SeekHead` (the first few hundred bytes) so the Cues element itself is still
@@ -705,6 +723,16 @@ describe("playback", () => {
     // The read-ahead budget is what the buffer fills towards; it is at least
     // one frame so the pump cannot deadlock on a huge picture.
     expect(harness.player.readAheadBudgetFrames).toBeGreaterThan(0);
+    harness.player.destroy();
+  });
+
+  it("reads ahead by media time, so a 70 fps stream keeps seconds of audio lead", async () => {
+    const harness = makeHarness(at70fps, "av1-opus.mkv", { audio: true });
+    await harness.player.open("https://example.test/a.mkv");
+    // 3 s of 70 fps video is 210 frames. The fixed 90-frame ceiling was 1.29 s,
+    // less than one cluster read can take on a slow link — the audio for the
+    // next cluster then arrives after the timeline has run dry.
+    expect(harness.player.readAheadBudgetFrames).toBe(210);
     harness.player.destroy();
   });
 
