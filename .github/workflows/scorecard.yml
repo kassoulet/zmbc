@@ -52,14 +52,15 @@ jobs:
           persist-credentials: false
 
       - name: Run analysis
-        uses: ossf/scorecard-action@23f22cd43608bae7a1f1fa2603d7314dee9538a5 # v2.6.0
+        # v2.5.0, not v2.6.0: on 2026-11-24 GHCR's scheduled cleanup deleted
+        # the manifests that v2.6.0's image index points at, so every pull
+        # 404s (ossf/scorecard-action#1752). Bump once v2.6.x is republished
+        # and pullable — that release also adds `fail_on_publish_error`.
+        uses: ossf/scorecard-action@fa7117db83c52d787ae5a89f350999701505d78e # v2.5.0
         with:
           results_file: results.sarif
           results_format: sarif
           publish_results: true
-          # Fail loudly if the Scorecard API rejects the results, instead of
-          # silently keeping a stale public score.
-          fail_on_publish_error: true
 
       - name: Upload artifact
         if: ${{ always() }}
