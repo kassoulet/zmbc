@@ -42,6 +42,9 @@ jobs:
     # Scorecard only supports the default branch.
     if: ${{ github.event.repository.default_branch == github.ref_name }}
     permissions:
+      # Without this the token cannot clone the repo and checkout 404s:
+      # declaring any job permission zeroes the rest.
+      contents: read
       security-events: write # Upload SARIF to code scanning.
       id-token: write # Sign results published to api.scorecard.dev.
 
