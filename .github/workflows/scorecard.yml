@@ -71,6 +71,29 @@ jobs:
           results_format: sarif
           publish_results: false
 
+      - name: Add the scores to the job summary
+        # SARIF is the machine format; this is the human one. Checks with no
+        # findings are absent from the SARIF, which is why they are not rows.
+        if: ${{ always() }}
+        run: |
+          python3 - <<'EOF'
+          import json, os, pathlib
+
+          p = pathlib.Path("results.sarif")
+          if not p.exists():
+              print("no results.sarif — analysis did not finish")
+              raise SystemExit(0)
+          findings = [r for run in json.loads(p.read_text())["runs"]
+                      for r in run.get("results", [])]
+          with open(os.environ["GITHUB_STEP_SUMMARY"], "a") as out:
+              out.write(f"### Scorecard: {len(findings)} finding(s)\n\n")
+              out.write("| Check | Result |\n| --- | --- |\n")
+              for r in findings:
+                  msg = r["message"]["text"].splitlines()[0].replace("|", "\\|")
+                  out.write(f'| {r["ruleId"]} | {msg} |\n')
+          print(f"{len(findings)} scorecard findings")
+          EOF
+
       - name: Upload SARIF as a build artifact
         # The only place results can go on a private, non-GHAS repo.
         if: ${{ always() }}
