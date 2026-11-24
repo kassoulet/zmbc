@@ -1,0 +1,76 @@
+# OpenSSF Scorecard supply-chain analysis.
+#
+# Deliberately a separate workflow from ci.yml: Scorecard needs
+# `security-events: write` + `id-token: write` and runs on a schedule, while
+# ci.yml is pull-request code and stays at `contents: read`. Running it there
+# would hand write permissions to PR-triggered runs.
+#
+# Results land in the repo's Code scanning tab (SARIF) and, because
+# `publish_results` is on, on the public scorecard.dev viewer for this repo.
+# The checks it reports (branch protection, pinned dependencies, token
+# permissions, SAST) only move when the corresponding repo setting moves, so
+# a red score is a signal to fix the setting, not this file.
+#
+# Pins: actions are SHA-pinned per the upstream example (see
+# https://github.com/ossf/scorecard-action#workflow-example); bump them with
+# the comment tag it ships.
+
+name: Scorecard supply-chain security
+
+on:
+  # Branch-Protection check. Only the default branch is supported.
+  branch_protection_rule:
+  # Keeps the Maintained check current.
+  schedule:
+    - cron: '15 14 * * 0'
+  push:
+    branches: [main]
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions: {}
+# No cache reads/writes: the analysis needs no build cache, so don't leave
+# a cache-poisoning path open.
+cache-mode: none
+
+jobs:
+  analysis:
+    name: Scorecard analysis
+    runs-on: ubuntu-latest
+    # Scorecard only supports the default branch.
+    if: ${{ github.event.repository.default_branch == github.ref_name }}
+    permissions:
+      security-events: write # Upload SARIF to code scanning.
+      id-token: write # Sign results published to api.scorecard.dev.
+
+    steps:
+      - name: Check out the repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Run analysis
+        uses: ossf/scorecard-action@23f22cd43608bae7a1f1fa2603d7314dee9538a5 # v2.6.0
+        with:
+          results_file: results.sarif
+          results_format: sarif
+          publish_results: true
+          # Fail loudly if the Scorecard API rejects the results, instead of
+          # silently keeping a stale public score.
+          fail_on_publish_error: true
+
+      - name: Upload artifact
+        if: ${{ always() }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: SARIF file
+          path: results.sarif
+          retention-days: 5
+
+      - name: Upload to code scanning
+        if: ${{ always() }}
+        uses: github/codeql-action/upload-sarif@33d7b85da1a04171e211befe2c739303b9a4c066 # v4.39.3
+        with:
+          sarif_file: results.sarif
