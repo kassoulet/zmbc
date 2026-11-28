@@ -334,7 +334,7 @@ impl PlayerApp {
     /// Independent of the F1 Debug Dashboard — designed to coexist
     /// with playback so you can see live state without a modal.
     pub(crate) fn render_osd(&self, ctx: &egui::Context) {
-        egui::Area::new(egui::Id::new("osd_overlay"))
+        egui::Area::new(egui::Id::unique("osd_overlay"))
             .anchor(egui::Align2::RIGHT_TOP, [-8.0, 8.0])
             .order(egui::Order::Foreground)
             .interactable(false)
@@ -412,7 +412,7 @@ impl PlayerApp {
     /// bottom-right, semi-transparent, non-interactive. Toggled via
     /// `Ctrl+D`.
     pub(crate) fn render_stats_for_nerds(&self, ctx: &egui::Context) {
-        egui::Area::new(egui::Id::new("stats_for_nerds"))
+        egui::Area::new(egui::Id::unique("stats_for_nerds"))
             .anchor(egui::Align2::RIGHT_BOTTOM, [-8.0, -8.0])
             .order(egui::Order::Foreground)
             .interactable(false)
@@ -523,7 +523,7 @@ impl PlayerApp {
         let mut from_preset = false;
 
         egui::Window::new("CRT Effect Settings")
-            .id(egui::Id::new("crt_settings"))
+            .id(egui::Id::unique("crt_settings"))
             .open(&mut open)
             .resizable(false)
             .collapsible(false)
