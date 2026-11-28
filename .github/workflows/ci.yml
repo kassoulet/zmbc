@@ -253,6 +253,13 @@ jobs:
           python3 -m pip install --quiet -r requirements.txt
           python3 test_pouet.py
 
+      - name: Run pip-audit (Python dependency vulnerability scan)
+        run: |
+          python3 -m pip install --quiet pip-audit
+          for d in backend/zmbc-encode-farm backend/zmbc-s3-presign; do
+            pip-audit -r "$d/requirements.txt"
+          done
+
   web:
     name: zmbc-web-platform (tsc + build + wasm-encoder test)
     runs-on: ubuntu-latest
@@ -390,6 +397,13 @@ jobs:
 
       - name: Install dependencies
         run: npm ci
+
+      - name: npm audit (worker + web lockfiles)
+        # Lockfile-only advisory lookup; fails on any known vulnerability.
+        run: |
+          npm audit
+          npm audit --prefix ../frontend/zmbc-web-platform
+          npm audit --prefix ../frontend/zmbc-web-player-shared
 
       - name: TypeScript type check
         run: npm run typecheck

@@ -24,6 +24,8 @@
 #   prek validate-config
 #   prek run --all-files --hook-stage pre-commit
 
+default_install_hook_types: [pre-commit, pre-push, commit-msg]
+
 repos:
   - repo: local
     hooks:
@@ -68,6 +70,30 @@ repos:
         files: ^Cargo\.lock$
         pass_filenames: false
         stages: [pre-push]
+
+      # Project policy: no attribution trailers in commit messages.
+      - id: no-co-authored-by
+        name: reject Co-Authored-By trailers
+        entry: bash -c '! grep -qi "^co-authored-by:" "$1"' --
+        language: system
+        always_run: true
+        stages: [commit-msg]
+
+      # Dependency advisory scans on commit, only when a lockfile or
+      # requirements file is touched. Mirror the CI npm audit / pip-audit steps.
+      - id: npm-audit
+        name: npm audit (worker-ts + frontend lockfiles)
+        entry: bash -c 'for d in worker-ts frontend/zmbc-web-platform frontend/zmbc-web-player-shared; do npm audit --prefix $d || exit 1; done'
+        language: system
+        files: ^(worker-ts|frontend/[^/]+)/package-lock\.json$
+        pass_filenames: false
+
+      - id: pip-audit
+        name: pip-audit (backend requirements)
+        entry: bash -c 'for f in backend/*/requirements.txt; do uvx pip-audit -r $f || exit 1; done'
+        language: system
+        files: ^backend/.*requirements\.txt$
+        pass_filenames: false
 
       # Type-check the web players at pre-push for the same reason as
       # clippy: they are workspace-wide checks and can be tripped up by

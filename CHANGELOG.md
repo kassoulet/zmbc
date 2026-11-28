@@ -11,6 +11,9 @@ written by an older release may need to be re-encoded.
 
 ## [Unreleased]
 
+### Security
+- Updated Rust and npm dependencies (hono) to clear known advisories; added `npm audit` and `pip-audit` to CI and pre-commit.
+
 ### Added
 
 - **Watch stats.** The web player records a watch when playback starts — the
