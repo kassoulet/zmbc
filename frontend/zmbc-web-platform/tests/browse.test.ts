@@ -894,10 +894,29 @@ describe("card metadata from the manifest entry", () => {
     expect(c.querySelector(".card-badge.year")?.textContent).toBe("1997");
   });
 
-  it("leaves the card without badges when the manifest carries none", async () => {
+  it("leaves the card without platform/type/year badges when the manifest carries none", async () => {
     const c = await renderCard();
-    expect(c.querySelector(".card-badges")).toBeNull();
+    expect(c.querySelector(".card-badge.platform")).toBeNull();
+    expect(c.querySelector(".card-badge.type")).toBeNull();
+    expect(c.querySelector(".card-badge.year")).toBeNull();
     expect(c.querySelector(".card-group")).toBeNull();
+  });
+
+  it("labels the container kind ZMBC by default", async () => {
+    const c = await renderCard();
+    expect(c.querySelector(".card-badge.media")?.textContent).toBe("ZMBC");
+  });
+
+  it("labels an av1_mkv rendition AV1", async () => {
+    const c = await renderCard({ mediaType: "av1_mkv", url: "https://x.com/m.mkv" });
+    const badge = c.querySelector(".card-badge.media");
+    expect(badge?.textContent).toBe("AV1");
+    expect(badge?.classList.contains("av1")).toBe(true);
+  });
+
+  it("infers an AV1 rendition from an .mkv url when mediaType is absent", async () => {
+    const c = await renderCard({ url: "https://x.com/m.mkv" });
+    expect(c.querySelector(".card-badge.media")?.textContent).toBe("AV1");
   });
 });
 

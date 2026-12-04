@@ -1961,6 +1961,20 @@ html.colour-rainbow {
   border: 1px solid rgba(155, 211, 107, 0.2);
 }
 
+/* Container kind: the lossless .zmbc container vs an AV1 rendition. */
+
+.card-badge.media {
+  color: #A9B4C2;
+  background: rgba(169, 180, 194, 0.1);
+  border: 1px solid rgba(169, 180, 194, 0.2);
+}
+
+.card-badge.media.av1 {
+  color: #C79BF0;
+  background: rgba(199, 155, 240, 0.12);
+  border: 1px solid rgba(199, 155, 240, 0.25);
+}
+
 .card-group {
   display: block;
   font-size: 11px;

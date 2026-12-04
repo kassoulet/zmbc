@@ -16,6 +16,10 @@ written by an older release may need to be re-encoded.
 
 ### Added
 
+- **Browse cards label their container.** A small badge on every card (and on
+  the featured slides) reads `ZMBC` for the lossless container or `AV1` for an
+  AV1 + Opus Matroska rendition, so the two are told apart at a glance.
+
 - **Watch stats.** The web player records a watch when playback starts — the
   account when one is signed in, the client address otherwise — so the server
   can answer how often a video is watched and by whom. The admin Stats tab

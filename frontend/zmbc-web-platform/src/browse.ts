@@ -763,6 +763,7 @@ function renderFeaturedSection(
   // to the overlay gradient.
   const slidesHtml = entries.map((entry, idx) => {
     const badges: string[] = [];
+    badges.push(entryMediaKind(entry) === "av1" ? "AV1" : "ZMBC");
     badges.push(...new Set(entryPlatforms(entry)));
     badges.push(...new Set(entryGroups(entry)));
     if (entry.type) badges.push(entry.type);
@@ -1460,14 +1461,30 @@ function makeManifestCard(entry: ManifestEntry): HTMLElement {
   return card;
 }
 
-/** Badge-row HTML: platform badge(s) (blue), type (gold), release year
- *  (green). Empty string when nothing applies. */
+/** Container kind the browse card labels: `"av1"` for an AV1/Matroska
+ *  rendition, `"zmbc"` for the lossless ZMBV container. The catalog's
+ *  `media_type` decides; an entry that predates it falls back to the URL
+ *  suffix (only an AV1 rendition keeps the `.mkv` key) and otherwise to
+ *  `"zmbc"`, which is what an absent `media_type` means. */
+function entryMediaKind(entry: ManifestEntry): "zmbc" | "av1" {
+  if (entry.mediaType === "av1_mkv") return "av1";
+  if (entry.mediaType === "zmbc") return "zmbc";
+  return /\.mkv$/i.test(entry.url) ? "av1" : "zmbc";
+}
+
+/** Badge-row HTML: container kind (ZMBC / AV1), platform badge(s) (blue),
+ *  type (gold), release year (green). Empty string when nothing applies. */
 function cardBadgesHtml(
+  media: "zmbc" | "av1",
   platforms: string[],
   type: string | undefined,
   year: string | null,
 ): string {
-  const badges: string[] = [];
+  const badges: string[] = [
+    media === "av1"
+      ? `<span class="card-badge media av1" title="AV1 + Opus Matroska rendition">AV1</span>`
+      : `<span class="card-badge media zmbc" title="Lossless ZMBV container">ZMBC</span>`,
+  ];
   for (const p of platforms) {
     badges.push(`<span class="card-badge platform">${escapeHtml(p)}</span>`);
   }
@@ -1493,8 +1510,10 @@ function cardInnerHtml(
         .join("")}</div>`
     : "";
 
-  // Metadata badges: platform(s) (blue), type (gold), release year (green).
+  // Metadata badges: container kind, platform(s) (blue), type (gold),
+  // release year (green).
   const badgesHtml = cardBadgesHtml(
+    entryMediaKind(me),
     Array.from(new Set(entryPlatforms(me))),
     me.type,
     entryYear(me),
