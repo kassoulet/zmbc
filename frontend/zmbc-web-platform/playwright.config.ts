@@ -105,8 +105,11 @@ export default defineConfig({
       name: "firefox",
       use: {
         ...devices["Desktop Firefox"],
-        // CI runners have no GPU, and Firefox blocklists the software
-        // (llvmpipe) GL driver, so WebGL2 would be null and nothing renders.
+        // CI runners have no GPU, and headless Firefox has no WebGL2 there,
+        // so nothing renders. CI sets PW_FIREFOX_HEADED and runs under Xvfb,
+        // where headed Firefox gets Mesa's software GL; the pref stops
+        // Firefox blocklisting that driver.
+        headless: !process.env.PW_FIREFOX_HEADED,
         launchOptions: { firefoxUserPrefs: { "webgl.force-enabled": true } },
       },
       grep: /@matrix/,

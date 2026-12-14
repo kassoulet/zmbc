@@ -361,9 +361,14 @@ jobs:
         #
         # PW_WEBKIT enables the webkit project (opt-in so a dev box that has
         # not run `install --with-deps webkit` is not broken by default).
+        #
+        # PW_FIREFOX_HEADED runs Firefox headed under Xvfb: headless Firefox
+        # has no WebGL2 on a GPU-less runner, headed Firefox gets Mesa's
+        # software GL. (`install --with-deps` above installs xvfb.)
         env:
           PW_WEBKIT: "1"
-        run: npx playwright test
+          PW_FIREFOX_HEADED: "1"
+        run: xvfb-run -a npx playwright test
 
       - name: Native-verify the web-encoded Opus capture
         # The opus-transcode e2e (chromium project) saves its browser-encoded
