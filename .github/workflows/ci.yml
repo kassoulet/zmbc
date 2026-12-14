@@ -97,7 +97,7 @@ jobs:
         # dtolnay/rust-toolchain requires the `toolchain` input — it does
         # not read rust-toolchain.toml. Keep it in sync with
         # rust-toolchain.toml.
-        uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
         with:
           toolchain: 1.97.0
 
@@ -288,7 +288,7 @@ jobs:
         # dtolnay/rust-toolchain requires the `toolchain` input — it does
         # NOT read rust-toolchain.toml. Keep in sync with that file. The
         # wasm32 target is needed by the wasm-pack builds below.
-        uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
         with:
           toolchain: 1.97.0
           targets: wasm32-unknown-unknown
@@ -448,7 +448,7 @@ jobs:
         uses: actions/checkout@v7
 
       - name: Install the pinned nightly toolchain
-        uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
         with:
           toolchain: nightly-2026-08-19
 
