@@ -162,18 +162,6 @@ repos:
         language: script
         pass_filenames: false
 
-      # The staging Pages project's bindings and vars live in
-      # frontend/zmbc-web-platform/wrangler.toml (a Pages deploy never reads
-      # worker-ts/wrangler.toml), which duplicates settings the Worker owns.
-      # This keeps the shared ones identical and catches a credential that
-      # was pasted into the file instead of set with `pages secret put`.
-      - id: check-pages-config
-        name: check-pages-config (staging Pages config vs worker-ts)
-        entry: scripts/check-pages-config.sh
-        language: script
-        files: ^(worker-ts/wrangler\.toml|frontend/zmbc-web-platform/wrangler\.toml)$
-        pass_filenames: false
-
       # Static guard that every getElementById("...") call in the frontend
       # has a matching id="..." attribute in the file's template. Catches
       # the orphaned-lookup class of bug (removed from the template but not
@@ -184,11 +172,11 @@ repos:
         language: script
         pass_filenames: false
 
-      # The staging Pages API carries copies of the Worker's modules (Pages
+      # The Pages Functions API carries copies of the Worker's modules (Pages
       # only bundles ./functions). Those copies drifted once already; this
       # keeps them byte-identical so the tested behaviour is the deployed one.
       - id: check-fork-sync
-        name: check-fork-sync (staging Pages fork matches worker-ts)
+        name: check-fork-sync (Pages Functions copy matches worker-ts)
         entry: scripts/check-fork-sync.sh
         language: script
         files: ^(worker-ts/src/|frontend/zmbc-web-platform/functions/lib/)

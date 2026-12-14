@@ -1,9 +1,15 @@
 NOTICE
 ======
 
-The video fixtures under `crates/zmbc-encoder/test-fixtures/` are encodes made
-for this project's test suites. They are **not** covered by the MIT/Apache-2.0
-terms in `LICENSE-MIT` / `LICENSE-APACHE`.
+Test fixtures
+-------------
+
+The video fixtures under `crates/zmbc-encoder/test-fixtures/` are captures
+recorded by the ZMBC author for this project's test suites. They are **not**
+covered by the MIT/Apache-2.0 terms in `LICENSE-MIT` / `LICENSE-APACHE`: the
+demos they show remain the works of their respective authors, and the captures
+are included only to test this software. Synthetic fixtures (`testsrc*`,
+`mandelbrot*`, generated with ffmpeg) carry no such restriction.
 
 dav1d
 -----

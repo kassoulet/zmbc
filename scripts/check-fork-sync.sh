@@ -3,8 +3,8 @@
 # copy of the Worker's modules.
 #
 # Why a copy exists at all: Cloudflare Pages only bundles `functions/` from the
-# site's own working directory, so the staging API (deployed by
-# .github/workflows/deploy-web-platform-staging.yml) cannot import
+# site's own working directory, so a Pages Functions API (e.g. a staging
+# deployment) cannot import
 # `worker-ts/src/*`. It carries copies instead.
 #
 # Why this check: the copies drifted silently. Staging ran an older presign

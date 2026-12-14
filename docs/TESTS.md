@@ -278,9 +278,9 @@ add the reproducer as a regular unit test in the crate that owns the bug.
   uploaded as the `fuzz-artifacts` artifact.
 
 The other `#[ignore]`d e2e tests do not run in CI (they need the generated
-fixture matrix). The deploy workflows (`deploy-web-platform.yml`,
-`deploy-worker.yml`) re-run their own type checks and tests before publishing;
-see [`DOWNSTREAM.md`](DOWNSTREAM.md).
+fixture matrix). Deployments run from their own repositories and should
+re-run the type checks and tests before publishing; see
+[`DOWNSTREAM.md`](DOWNSTREAM.md) §5.
 
 ## Pre-commit hooks
 

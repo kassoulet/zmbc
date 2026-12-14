@@ -1,4 +1,4 @@
--- S11 residual (2026-10-07).
+-- Moderation ceiling (2026-10-07).
 --
 -- `catalog.hidden` becomes the admin's visibility CEILING instead of a
 -- private-only flag (an admin "unlisted" used to reset it to 0, letting the
@@ -47,7 +47,7 @@ SELECT
     m.rank_status,
     m.popularity,
     m.featured,
-    -- S11: hidden = 1 caps the effective visibility at unlisted.
+    -- hidden = 1 caps the effective visibility at unlisted.
     CASE WHEN c.hidden = 1 AND (m.visibility IS NULL OR m.visibility = 'public')
          THEN 'unlisted' ELSE m.visibility END AS visibility,
     m.uploader,

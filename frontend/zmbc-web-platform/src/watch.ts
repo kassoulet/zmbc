@@ -1742,7 +1742,7 @@ class WatchApp {
    *  geometry — no layout.json) for instant scrubber previews.
    *
    *  The grid is generated server-side (encoder / `zmbc-inspect thumbgrid`,
-   *  mirrored by catalog-sync) and served next to the `.zmbc` as
+   *  mirrored by the catalog writer) and served next to the `.zmbc` as
    *  `<stem>-thumbgrid.avif`: one 160×120 cell per GOP, 8 columns, every
    *  GOP rendered. An AV1 `.mkv` rendition carries the same sheet beside it.
    *  The scrubber clips cells from this sheet with pure CSS — it never

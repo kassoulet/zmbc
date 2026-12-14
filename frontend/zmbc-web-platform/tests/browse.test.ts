@@ -854,7 +854,7 @@ describe("thumbgrid card display (selected cell at rest)", () => {
 
 // ═══════════════════════════════════════════════════════════════════
 describe("card metadata from the manifest entry", () => {
-  // Cards render metadata straight from the manifest entry — catalog-sync
+  // Cards render metadata straight from the manifest entry — the catalog writer
   // merges the `.meta.json` sidecar into manifest.json, so the browse page
   // never fetches per-video sidecars.
   async function renderCard(entry: Record<string, unknown> = {}) {

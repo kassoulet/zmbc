@@ -208,8 +208,8 @@ export async function presignUpload(req: Request, env: Env): Promise<Response> {
 
   // ── 5. Build the object key: per-user namespace ────────────────────
   const prefix = env.R2_PREFIX || 'lowres-stream/';
-  // The binding does not expose the bucket name; keep it configurable and
-  // default to the deployment's real bucket.
+  // The binding does not expose the bucket name, so the deployment sets it
+  // (wrangler.toml R2_BUCKET_NAME); the default matches the template.
   const bucket = env.R2_BUCKET_NAME || 'zmbc-media';
 
   if (isSidecar) {

@@ -173,7 +173,7 @@ zmbc-encoder encode --from-video capture.avi -o out.zmbc --thumbgrid
 # resampler, so both paths frame a keyframe in its cell identically (the
 # pixels differ only in what the codec did to them, AV1 being lossy).
 # zmbc-inspect thumbgrid rendition.mkv -o rendition-thumbgrid.avif --poster rendition.thumb.avif
-# in the grid's pass — catalog-sync's poster backfill.
+# in the grid's pass — e.g. a catalog poller's poster backfill.
 #
 # In no-concat mode, bare --thumbgrid writes one grid + card per input.
 zmbc-encoder encode --from-video a.avi b.avi -o outdir/ --no-concat --thumbgrid

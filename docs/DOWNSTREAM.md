@@ -9,15 +9,17 @@ The supported deployment is **Cloudflare**, the same stack the upstream
 | Piece | Cloudflare product | Deployed by |
 |---|---|---|
 | Media (`.zmbc`, thumbgrids, manifest) | **R2** bucket with a public custom domain | you upload; the Worker writes user uploads |
-| API (catalog, auth, upload presign/validation, admin) | **Worker** (`worker-ts/`) + **D1** | `.github/workflows/deploy-worker.yml` |
-| Web player (static SPA) | **Pages** | `.github/workflows/deploy-web-platform.yml` |
+| API (catalog, auth, upload presign/validation, admin) | **Worker** (`worker-ts/`) + **D1** | `wrangler deploy` (§5.2) |
+| Web player (static SPA) | **Pages** | `wrangler pages deploy` (§5.3) |
 
 Nothing in the player is Cloudflare-specific: any S3-compatible store and any
 static host work for media and the SPA. A self-hosted nginx + containers setup
 is provided as a **community example** in
 [`examples/self-host/`](../examples/self-host/README.md) (not built or tested
 by CI). The upstream site's operator tooling (catalog maintenance, digests,
-backups) is not part of this repo.
+backups) is not part of this repo, and neither is any deployment: the repo
+ships templates, and you keep your filled-in configuration, secrets and deploy
+pipeline in a repository of your own (§5).
 
 ---
 
@@ -84,10 +86,10 @@ accepted.
 Objects live in the bucket in both cases. Production signs the browser's PUT
 against Cloudflare R2 through the bound bucket; local development points the
 same code at an S3-compatible server (`worker-ts/src/s3.ts`) — the dev stack's
-RustFS — so `presign-upload`, `upload-complete`, admin deletes and the staging
-sweep all read and write the bucket catalog-sync mirrors. Give `wrangler dev`
+RustFS — so `presign-upload`, `upload-complete`, admin deletes and the report
+sweep all read and write that bucket. Give `wrangler dev`
 `ENVIRONMENT=development` plus `R2_ENDPOINT`, `R2_BUCKET_NAME`,
-`R2_ACCESS_KEY_ID` and `R2_SECRET_ACCESS_KEY` (see `lowres-platform/up.sh`);
+`R2_ACCESS_KEY_ID` and `R2_SECRET_ACCESS_KEY`;
 without them uploads answer `503`, since there is no local store to fall back
 on. The dev server proxies `/lowres-stream/*` to that bucket for playback.
 
@@ -95,19 +97,20 @@ on. The dev server proxies `/lowres-stream/*` to that bucket for playback.
 
 ## 2. Configuration
 
-### 2.1 What a fork must change in the repo
+### 2.1 What a deployment must configure
 
-The repo carries the upstream deployment's identifiers. Before your first
-deploy, replace them:
+The Wrangler files are **templates**: every value marked `EXAMPLE` names a
+resource of your own account. Keep your filled-in copies in your deployment
+repository (they name your resources) and lay them over the checkout at deploy
+time (§5):
 
 | File | What to change |
 |---|---|
-| `worker-ts/wrangler.toml` | Worker `name`; `[[r2_buckets]] bucket_name`; `[[d1_databases]] database_name` + `database_id`; `[vars]` `R2_ENDPOINT` (your account's `https://<account>.r2.cloudflarestorage.com`), `R2_BUCKET_NAME`; the custom-domain comment |
-| `worker-ts/src/auth.ts` | `getAllowedOrigins()` — your site's origin(s). Cookie auth and CORS are refused for any other origin |
+| `worker-ts/wrangler.toml` | Worker `name`; `[[r2_buckets]] bucket_name`; `[[d1_databases]] database_name` + `database_id`; `[vars]` `R2_ENDPOINT` (your account's `https://<account>.r2.cloudflarestorage.com`), `R2_BUCKET_NAME`, `R2_PUBLIC_URL`, and `ALLOWED_ORIGINS` — your site's origin(s), comma-separated. Cookie auth and CORS are refused for any other origin; unset refuses them all |
 | `worker-ts/src/report.ts` | Digest sender name/domain (or set `DIGEST_FROM`) |
-| `.github/workflows/deploy-worker.yml` | The D1 database name in the `d1 migrations list/apply` steps |
-| `.github/workflows/deploy-web-platform.yml` | The R2 S3 endpoint appended to `ZMBC_CSP_EXTRA_SOURCES` (browser upload PUTs go there) |
-| `frontend/zmbc-web-platform/wrangler.toml` | The **staging** Pages project's config (source of truth for its Functions): project `name`, `[[d1_databases]]` + `[[r2_buckets]]`, `[vars]` `R2_ENDPOINT`/`R2_BUCKET_NAME`/`R2_PUBLIC_URL`, `compatibility_date`. Delete the file — and the staging workflow that deploys it — if your fork runs no staging API. Its R2 secrets are set with `wrangler pages secret put`, never here |
+| `worker-ts/backfill/wrangler.toml` | The same D1 and R2 values, if you run the backfill Worker |
+| Your build environment | The R2 S3 endpoint in `ZMBC_CSP_EXTRA_SOURCES` (browser upload PUTs go there) |
+| `frontend/zmbc-web-platform/wrangler.toml` | Only if you run the Pages Functions copy of the API (`functions/`, e.g. for staging): same shape as the Worker's — project `name`, `[[d1_databases]]` + `[[r2_buckets]]`, `[vars]` incl. `ALLOWED_ORIGINS`, `compatibility_date`. Gitignored here; its R2 secrets are set with `wrangler pages secret put` |
 
 The object-key prefix `lowres-stream/` is shared by the SPA
 (`MANIFEST_PATH` in `src/media-base.ts`) and the Worker (`R2_PREFIX`); leave
@@ -139,7 +142,7 @@ These reach the browser two ways, resolved by the accessors in
 `src/transcode-config.ts` (transcode settings) and `src/features.ts`
 (feature flags):
 
-**1. Build time (what the deploy workflow does)** — set the env var before
+**1. Build time (what a deploy pipeline does)** — set the env var before
 `npm run build` and Vite bakes it into the bundle:
 
 ```bash
@@ -202,8 +205,8 @@ The optional Python encode farm (`backend/zmbc-encode-farm/`, batch AVI →
 
 ## 3. Rebranding
 
-Set `VITE_SITE_TITLE` at build time (a repository variable for the deploy
-workflow). It drives the browser tab title and the About page credit line;
+Set `VITE_SITE_TITLE` at build time (an environment variable of your
+build). It drives the browser tab title and the About page credit line;
 the default is `lowres.stream`.
 
 ```bash
@@ -355,12 +358,25 @@ credentialed and is **not** the URL to give the browser.
 The SPA must be told where media lives: build it with **`ZMBC_MEDIA_BASE_URL`
 set to the public base URL of your media bucket** — the R2 custom domain
 from §4.3, e.g. `https://media.my-site.example`, *not* the S3 API endpoint
-(§4.5). On a static host there is no proxy to fall back on, so the deploy
-workflow fails when it is unset.
+(§4.5). On a static host there is no proxy to fall back on, so a deploy must
+refuse to publish when it is unset: the bundled placeholder
+`public/manifest.json` would otherwise shadow the real catalog.
 
-Both workflows run only from the **`Cloudflare Prod`** GitHub environment
-(Settings → Environments); without its variables and secrets they fail at
-their guard step, so forks never deploy by accident.
+This repository ships **no deploy workflows**. A deployment names your
+account's resources and holds your secrets, so it lives in a (private)
+repository of your own, which:
+
+1. checks this repository out at the workspace root,
+2. copies its filled-in `wrangler.toml` files over the templates (§2.1),
+3. runs the steps in §5.2 and §5.3 with its own Cloudflare token.
+
+To deploy on every push here, set the secrets `DOWNSTREAM_REPO`
+(`owner/name`) and `DOWNSTREAM_DISPATCH_TOKEN` (a fine-grained token with
+Contents: read & write on that repository) on your fork:
+`.github/workflows/notify-downstream.yml` then sends a `zmbc-push`
+`repository_dispatch` carrying `{ref, sha, before}`, so your workflow can
+deploy only what `git diff before..sha` touched. Without the secrets it does
+nothing.
 
 ### 5.1 Media bucket (R2)
 
@@ -369,7 +385,7 @@ npx wrangler r2 bucket create my-site-media
 ```
 
 Then attach a custom domain (§4.3), set CORS for your site's origin (§4.2),
-and put the domain's URL in the `ZMBC_MEDIA_BASE_URL` repository variable.
+and put the domain's URL in your build's `ZMBC_MEDIA_BASE_URL`.
 Upload content per §6.
 
 ### 5.2 API Worker (`worker-ts/`)
@@ -384,19 +400,26 @@ npx wrangler secret put TURNSTILE_SECRET     # optional: register captcha
 npx wrangler secret put DIGEST_TO            # optional: daily report recipient
 ```
 
-Edit `wrangler.toml` and `src/auth.ts` per §2.1, and add a custom domain for
+Fill in your copy of `wrangler.toml` per §2.1, and add a custom domain for
 the Worker (e.g. `api.my-site.example`). `workers_dev = false` keeps the
 custom domain the only ingress.
 
-`deploy-worker.yml` runs on every push to `main` that touches `worker-ts/` or
-`docs/schema.sql` (or manually). It type-checks, runs the vitest suite,
-rehearses `wrangler deploy --dry-run` and asserts the `RATE_LIMITER` binding
-survived (wrangler < 4.36.0 drops `[[ratelimits]]` silently), applies pending
-D1 migrations (`worker-ts/migrations/`, starting from `0000_baseline.sql`, so
-a fresh database is built by migrations alone), then publishes.
+A deploy runs, in this order:
 
-Environment `Cloudflare Prod` secrets: `CLOUDFLARE_API_TOKEN` (Workers
-Scripts:Edit, D1:Edit, R2 read) and `CLOUDFLARE_ACCOUNT_ID`.
+```bash
+cd worker-ts
+npm ci && npm run typecheck && npx vitest run
+# Must list RATE_LIMITER: wrangler < 4.36.0 drops [[ratelimits]] silently.
+npx wrangler deploy --dry-run --outdir dist
+# Before the code: new code reads new columns.
+npx wrangler d1 migrations apply my-site-metadata --remote
+npx wrangler deploy
+```
+
+Migrations (`worker-ts/migrations/`) start from `0000_baseline.sql`, so a
+fresh database is built by migrations alone.
+
+The deploy token needs Workers Scripts:Edit, D1:Edit and R2 read.
 
 Run **one** API Worker per D1 database. Two Workers with different auth or
 delete rules on the same data is a security bug.
@@ -412,27 +435,19 @@ The admin role is read from D1 on every request, never from the JWT.
 
 ### 5.3 Web Player on Cloudflare Pages
 
-`deploy-web-platform.yml` builds the WASM decoder and encoder, builds the
-bundle with the variables below, removes test fixtures from `dist/`, and
-publishes it to Pages. It runs on pushes to `main` that touch `frontend/` or
-the WASM crates, or manually.
+A deploy builds the WASM decoder and encoder, builds the bundle with the
+variables below, removes test fixtures from `dist/`, and publishes it to a
+Pages project (`npx wrangler pages project create my-site`):
 
-Create a Pages project (`npx wrangler pages project create my-site`), then set
-in the `Cloudflare Prod` environment:
+| Build variable | |
+|---|---|
+| `ZMBC_MEDIA_BASE_URL` | Public media URL (§5, §5.1). **Required** |
+| `ZMBC_API_BASE_URL` | Worker URL (§5.2). Unset = read-only site |
+| `VITE_SITE_TITLE`, `ZMBC_CDN_BASE_URL`, `ZMBC_TURNSTILE_SITE_KEY`, `ZMBC_CSP_EXTRA_SOURCES` | Optional (§2.2) |
 
-| Kind | Name | |
-|---|---|---|
-| Variable | `PAGES_PROJECT` | Pages project name. **Required** — the opt-in switch |
-| Variable | `ZMBC_MEDIA_BASE_URL` | Public media URL (§5, §5.1). **Required** |
-| Variable | `ZMBC_API_BASE_URL` | Worker URL (§5.2). Unset = read-only site |
-| Variable | `VITE_SITE_TITLE`, `ZMBC_CDN_BASE_URL`, `ZMBC_TURNSTILE_SITE_KEY`, `ZMBC_CSP_EXTRA_SOURCES` | Optional (§2.2) |
-| Secret | `CLOUDFLARE_API_TOKEN` | "Cloudflare Pages: Edit" |
-| Secret | `CLOUDFLARE_ACCOUNT_ID` | |
+The deploy token needs "Cloudflare Pages: Edit".
 
-The workflow fails loudly if `ZMBC_MEDIA_BASE_URL` or `PAGES_PROJECT` is
-missing.
-
-Manual equivalent:
+Refuse to publish without `ZMBC_MEDIA_BASE_URL` (§5). The steps:
 
 ```bash
 cd frontend/zmbc-web-platform
@@ -450,7 +465,7 @@ there are no rewrite rules. Security headers come from
 the CSP is generated at build time (`scripts/csp.mjs`).
 
 **Other static hosts.** `dist/` is a plain static bundle; only the final
-publish step of the workflow is Cloudflare-specific. Vercel, Netlify or S3
+publish step is Cloudflare-specific. Vercel, Netlify or S3
 website hosting work the same way, with CORS (§4.2) and public read (§4.3) on
 the bucket.
 
@@ -501,14 +516,15 @@ row is.
 
 ## 8. Security Checklist
 
-- [ ] `getAllowedOrigins()` lists only your origins (§2.1).
+- [ ] `ALLOWED_ORIGINS` lists only your origins (§2.1).
 - [ ] `JWT_SECRET` set (≥ 32 chars); `workers_dev = false`; one Worker per D1.
-- [ ] The dry-run in `deploy-worker.yml` shows all `[[ratelimits]]` bindings.
+- [ ] Your deploy's `wrangler deploy --dry-run` shows all `[[ratelimits]]` bindings.
 - [ ] `TURNSTILE_SECRET` + `ZMBC_TURNSTILE_SITE_KEY` if registration is open.
 - [ ] Bucket CORS restricted to your origin, not `*` (§4.2).
 - [ ] Media host hardened (`cf-media-hardening.sh`, §4.3).
 - [ ] No credentials in the repo: `.env` is gitignored; Worker secrets via
-      `wrangler secret put`; deploy tokens as GitHub environment secrets.
+      `wrangler secret put`; deploy tokens and your filled-in Wrangler files
+      in your deployment repository, not in a fork of this one.
 - [ ] Read-only site? Build with `ZMBC_DISABLE_UPLOAD=1 ZMBC_DISABLE_STUDIO=1`.
 
 ---
@@ -520,10 +536,10 @@ row is.
 | Plays from the start but seeking does nothing, no console error | Bucket CORS lacks `ExposeHeaders` | Add all three headers from §4.2 |
 | "Range-request streaming is not available" | Server ignores `Range` or hides its headers | §4.2; check any proxy/CDN forwards `Range` |
 | Browse grid empty | No `catalog` rows in D1, or `ZMBC_MEDIA_BASE_URL` wrong so thumbnails/videos 404 | §4, §5 |
-| "Catalog offline" | API unreachable, or refused by CORS/CSP (origin not in `getAllowedOrigins()` / `ZMBC_CSP_EXTRA_SOURCES`) | §2.1; the SPA reads the catalog from `ZMBC_API_BASE_URL` (same-origin `/api` when unset) |
+| "Catalog offline" | API unreachable, or refused by CORS/CSP (origin not in `ALLOWED_ORIGINS` / `ZMBC_CSP_EXTRA_SOURCES`) | §2.1; the SPA reads the catalog from `ZMBC_API_BASE_URL` (same-origin `/api` when unset) |
 | `window.ZMBC_*` in a `<script>` has no effect | Code read the global directly instead of through the accessors | §2.2 |
 | Login works but writes return 403 | Request origin not allowlisted | §2.1 |
-| Deploy workflow fails at "Require …" | Environment variables/secrets missing | §5.2, §5.3 |
+| Every cross-origin request refused after upgrading | `ALLOWED_ORIGINS` unset (the allowlist moved from `auth.ts` to config) | §2.1 |
 | Upload PUT blocked by CSP | R2 S3 endpoint not in `ZMBC_CSP_EXTRA_SOURCES` | §2.1 |
 | Upload transcode stalls with nothing in the console | The served bundle has no debug trace (built without `ZMBC_DEBUG`, and the worker cannot read `localStorage`) | Rebuild with `ZMBC_DEBUG=1` (§2.2) |
 

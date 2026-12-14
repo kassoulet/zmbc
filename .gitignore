@@ -95,3 +95,7 @@ scripts/dev/.env
 
 # dav1d wasm build tree (the built dav1d.js/.wasm are committed; see wasm-dav1d/)
 **/wasm-dav1d/build/
+
+# A deployment's Pages config is laid over the checkout at deploy time;
+# it names private resources and must never be committed here.
+frontend/zmbc-web-platform/wrangler.toml

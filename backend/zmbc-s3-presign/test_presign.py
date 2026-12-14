@@ -243,7 +243,7 @@ class TestObjectPolicy(unittest.TestCase):
 # An MKV carrying AV1 video + Opus audio is accepted, checked with
 # `zmbc-inspect container`, stored, and given the same sidecar grant as a
 # `.zmbc` so the uploader can stage its in-pass grid and poster. When it has
-# no staged grid the relay renders one, which is what makes catalog-sync list
+# no staged grid the relay renders one, which is what makes a catalog poller list
 # the rendition. The validator/thumbnailer are stubbed here; the real checks
 # run in `zmbc-inspect`'s own suite and in the end-to-end upload test.
 

@@ -42,7 +42,7 @@ An `.mkv` is validated on the way in (`zmbc-inspect container`: a
 Matroska file with AV1 video + Opus audio, real geometry and duration)
 and stored, but deliberately NOT catalogued: no META stamp, no thumbgrid,
 no manifest entry. It stays invisible until the playback work lands — a
-card that cannot play is worse than no card. The poller in `catalog-sync`
+card that cannot play is worse than no card. A catalog poller
 only ever looks at `.zmbc` keys, so such an object cannot leak into the
 catalogue either.
 
@@ -1353,7 +1353,7 @@ async def upload_file(
         #
         # Both formats: a browser-produced `.mkv` normally stages its in-pass
         # grid, but a direct upload has none. The grid is the signal that
-        # catalog-sync lists the rendition, so render it when it is missing.
+        # A catalog poller lists the rendition, so render it when it is missing.
         if is_video and GENERATE_THUMBGRID and VALIDATE_UPLOADS:
             # Only video payloads are spooled; a sidecar (grid/poster/meta) has
             # no temp file and must not reach the server-side grid renderer.
@@ -1378,7 +1378,7 @@ async def upload_file(
 
         # ── Update manifest.json so the web player sees the new video ──
         # `.zmbc` only: an AV1 `.mkv` has no ZMBC header to read the counts
-        # from; catalog-sync adds it to the manifest on its next poll.
+        # from; a catalog poller adds it to the manifest on its next poll.
         if UPLOAD_MANIFEST and is_zmbc:
             # Read just the header off the spooled file. `body` is empty for a
             # `.zmbc` now that the payload is streamed to disk instead of held

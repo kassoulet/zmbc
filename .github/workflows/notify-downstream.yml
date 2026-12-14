@@ -1,0 +1,44 @@
+# Tell a downstream deployment repository that this one moved.
+#
+# This repository ships no deploy workflows: a deployment (its Cloudflare
+# account, bucket, database and secrets) belongs to whoever runs it, in a
+# repository of their own. That repository can react to pushes here with a
+# `repository_dispatch` of type `zmbc-push`, carrying
+#   client_payload: { ref: <branch>, sha: <commit>, before: <previous commit> }
+# so it can deploy only what changed (git diff before..sha).
+#
+# Opt-in, and a no-op on forks: set the secrets DOWNSTREAM_REPO (owner/name)
+# and DOWNSTREAM_DISPATCH_TOKEN (a fine-grained token with Contents: read &
+# write on that repository only). Both are secrets so a public run log masks
+# them. Without them the step does nothing.
+
+name: Notify downstream
+
+on:
+  push:
+    branches: [main, develop]
+
+permissions:
+  contents: read
+
+jobs:
+  dispatch:
+    name: Send repository_dispatch
+    runs-on: ubuntu-latest
+    steps:
+      - name: Dispatch zmbc-push
+        env:
+          GH_TOKEN: ${{ secrets.DOWNSTREAM_DISPATCH_TOKEN }}
+          REPO: ${{ secrets.DOWNSTREAM_REPO }}
+          REF: ${{ github.ref_name }}
+          SHA: ${{ github.sha }}
+          BEFORE: ${{ github.event.before }}
+        run: |
+          if [ -z "$REPO" ] || [ -z "$GH_TOKEN" ]; then
+            echo "No downstream configured (DOWNSTREAM_REPO / DOWNSTREAM_DISPATCH_TOKEN); nothing sent."
+            exit 0
+          fi
+          jq -n --arg ref "$REF" --arg sha "$SHA" --arg before "$BEFORE" \
+            '{event_type: "zmbc-push", client_payload: {ref: $ref, sha: $sha, before: $before}}' \
+            | gh api "repos/${REPO}/dispatches" --input - --silent
+          echo "dispatched zmbc-push ($REF @ ${SHA:0:8})"

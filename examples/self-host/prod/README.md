@@ -1,9 +1,9 @@
 # Self-hosted production example (nginx + object store)
 
 **Community example, not built or tested by CI.** The supported deployment is
-Cloudflare — the `worker-ts/` API plus the static SPA on Pages, deployed by
-`.github/workflows/deploy-worker.yml` and `deploy-web-platform.yml`; see
-[`docs/DOWNSTREAM.md`](../../../docs/DOWNSTREAM.md) §5.3. This directory is for
+Cloudflare — the `worker-ts/` API plus the static SPA on Pages, deployed from
+your own repository; see
+[`docs/DOWNSTREAM.md`](../../../docs/DOWNSTREAM.md) §5. This directory is for
 people who would rather serve the read-only SPA from their own nginx.
 
 ## Architecture

@@ -118,7 +118,7 @@ test("uploads through the Worker presign + upload-complete API", async ({ page }
     "PUT:/zmbc",
     "presign:image/avif",
     "PUT:/grid",
-    // the 320×240 card poster rides the same grant.
+    // The 320×240 card poster rides the same grant.
     "presign:image/avif:poster",
     "PUT:/poster",
     // The encoding report rides it too (kind: 'report', application/json).

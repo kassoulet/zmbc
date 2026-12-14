@@ -2,7 +2,7 @@
 --
 -- One row per modification the API performs: an upload, a metadata edit, a
 -- visibility change, a delete, an admin action, an account creation, or an
--- operation catalog-sync pushed through D1 in prod. `detail` is JSON —
+-- operation an external catalog poller pushes through D1. `detail` is JSON —
 -- per-field old → new for a metadata edit, the trashed keys for a delete,
 -- the new role for a role change — so the table stays one shape for every
 -- action without a column per kind of change.

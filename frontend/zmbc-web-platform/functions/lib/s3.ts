@@ -4,9 +4,9 @@
 // talks to R2 for us. A local `wrangler dev` has no such route — its R2
 // binding is a private simulation nothing else in the dev stack can see — so
 // local development stores objects in the S3-compatible server the stack
-// already runs (RustFS, `lowres-platform/up.sh`) and speaks S3 to it here.
+// already runs (e.g. RustFS) and speaks S3 to it here.
 // Uploads, validation reads, the copies a delete makes, and the sweep then
-// all hit the bucket catalog-sync mirrors, so a video uploaded from the page
+// all hit that bucket, so a video uploaded from the page
 // is in the bucket like in production.
 //
 // Requests are SigV4 header-signed with `UNSIGNED-PAYLOAD`: a 1 GiB video is

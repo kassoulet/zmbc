@@ -1,16 +1,17 @@
-name = "lowres-stream-backfill"
+# TEMPLATE: replace the EXAMPLE values with your own resources (private copy).
+name = "zmbc-backfill"  # EXAMPLE
 main = "index.ts"
 compatibility_date = "2024-11-01"
 workers_dev = false
 
 [[d1_databases]]
 binding = "ZMBC_D1"
-database_name = "lowres-stream-metadata"
-database_id = "00000000-0000-0000-0000-000000000000"
+database_name = "zmbc-metadata"  # EXAMPLE
+database_id = "00000000-0000-0000-0000-000000000000"  # EXAMPLE
 
 [vars]
 R2_PREFIX = "lowres-stream/"
 R2_REGION = "auto"
-R2_ENDPOINT = "https://ACCOUNT_ID.r2.cloudflarestorage.com"
-R2_BUCKET_NAME = "zmbc-media"
+R2_ENDPOINT = "https://ACCOUNT_ID.r2.cloudflarestorage.com"  # EXAMPLE
+R2_BUCKET_NAME = "zmbc-media"  # EXAMPLE
 DEV_ORIGIN = "http://localhost:5173"

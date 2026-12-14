@@ -35,7 +35,7 @@ export interface AuditEntry {
   action: AuditAction;
   /** The account that performed it; null for a service or the scheduler. */
   actorId?: string | null;
-  /** Display name, or the service name (`catalog-sync`). */
+  /** Display name, or a service name (e.g. `catalog-poller`). */
   actorName?: string | null;
   /** The video involved, when the change is about one. */
   objectKey?: string | null;

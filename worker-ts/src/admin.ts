@@ -327,9 +327,9 @@ export async function adminStats(req: Request, env: Env): Promise<Response> {
 }
 
 /// Regenerate thumbgrid for a video (its owner, or an admin)
-/// The catalog-sync service generates thumbgrids during its periodic poll.
+/// An external catalog poller generates thumbgrids during its periodic poll.
 /// This endpoint marks the video for regeneration by clearing its thumbgrid
-/// path in the catalog; the next catalog-sync run will regenerate it.
+/// path in the catalog; its next run regenerates it.
 ///
 /// The button lives in the owner-facing studio, so the owner is the caller this
 /// exists for — an admin-only gate answered "admin required" to the uploader

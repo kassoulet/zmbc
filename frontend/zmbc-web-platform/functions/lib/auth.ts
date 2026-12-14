@@ -106,17 +106,16 @@ function base64urlDecode(str: string): Uint8Array {
 }
 
 /// Expected origins for origin validation — exact match only.
-/// Localhost dev origins are included ONLY when ENVIRONMENT=development is
-/// explicitly configured (they must never be valid in production).
+/// The deployment lists its site origins in `ALLOWED_ORIGINS` (comma-
+/// separated, wrangler.toml [vars]); unset = no cross-origin browser request
+/// is accepted. Localhost dev origins are included ONLY when
+/// ENVIRONMENT=development is explicitly configured (they must never be valid
+/// in production).
 function getAllowedOrigins(env: Env): string[] {
-  const origins = [
-    'https://lowres.stream',
-    'https://www.lowres.stream',
-    'https://lowres-web.pages.dev',
-    'https://lowres-web-staging.pages.dev',
-    'https://lowres-stream-staging.pages.dev',
-    'https://staging.lowres.stream',
-  ];
+  const origins = (env.ALLOWED_ORIGINS || '')
+    .split(',')
+    .map(o => o.trim().replace(/\/+$/, ''))
+    .filter(o => o.length > 0);
 
   if (env.ENVIRONMENT === 'development') {
     if (env.DEV_ORIGIN) origins.push(env.DEV_ORIGIN);

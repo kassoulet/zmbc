@@ -114,6 +114,16 @@ written by an older release may need to be re-encoded.
 
 ### Changed
 
+- **The API's origin allowlist is configuration, not code.** List your site's
+  origins, comma-separated, in the Worker's `ALLOWED_ORIGINS` variable
+  (`wrangler.toml` `[vars]`). **Set it before upgrading**: when it is unset,
+  the API refuses every cross-origin browser request.
+- **The repository ships no deploy workflows.** `worker-ts/wrangler.toml` is now
+  a template with `EXAMPLE` values. Keep your filled-in configuration and your
+  deploy pipeline in a repository of your own. The new opt-in
+  `notify-downstream` workflow can trigger that pipeline on every push (see
+  `docs/DOWNSTREAM.md` §5).
+
 - **The upload page's AV1 rendition is 10-bit 4:4:4, rate-controlled to 2 Mbps
   mean / 4 Mbps peak.** The wasm rav1e encoder codes 10-bit 4:4:4 High profile
   at speed preset 6 with a 2 Mbps mean target and a one-second rate-control
@@ -250,7 +260,7 @@ written by an older release may need to be re-encoded.
   (offset, size, frames, duration, bitrate, share) with its summary.
   Recording is best-effort: a failed row never fails the operation it records,
   and rows older than 180 days are pruned by the daily job. Operators sharing
-  the D1 catalog (catalog-sync in prod) append their own entries with the same
+  the D1 catalog (e.g. a catalog poller) append their own entries with the same
   shape. **Apply the migration** with
   `npx wrangler d1 migrations apply <database> --remote`.
 
@@ -412,8 +422,8 @@ written by an older release may need to be re-encoded.
   the browser's PUT against RustFS, `upload-complete` validates the object
   where the browser put it, and the dev server serves media from there. A
   Worker-local storage simulation (and the `PUT /api/dev-upload` route that
-  fed it) is gone, so what the page uploads is what catalog-sync and the
-  bucket show. `POST /api/presign-upload` answers `503` when no bucket is
+  fed it) is gone, so what the page uploads is what the
+  bucket shows. `POST /api/presign-upload` answers `503` when no bucket is
   configured instead of failing mid-upload.
 
 ### Fixed

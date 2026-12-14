@@ -215,3 +215,6 @@ See [`scripts/README.md`](scripts/README.md) for the rest, including benchmarks 
 ## License
 
 Dual-licensed under [MIT](LICENSE-MIT) or [Apache 2.0](LICENSE-APACHE), at your option.
+
+Third-party components and the test-capture fixtures have their own terms; see
+[`NOTICE`](NOTICE).

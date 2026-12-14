@@ -1,12 +1,12 @@
--- S11 / S14 / S12 (2026-10-06).
+-- Moderation switch, session revocation and catalog-version index (2026-10-06).
 --
--- S11: `catalog.hidden` is the ADMIN moderation switch. The public view
+-- 1. `catalog.hidden` is the ADMIN moderation switch. The public view
 --      honours it and owners cannot touch it, so an owner flipping their
 --      own `visibility` back can no longer undo a moderation decision.
--- S14: `users.token_version` is stamped into every JWT (`tv`) and checked
+-- 2. `users.token_version` is stamped into every JWT (`tv`) and checked
 --      on each authenticated request; logout bumps it, revoking every
 --      session of that user.
--- S12: index for the per-request MAX(catalog_version).
+-- 3. Index for the per-request MAX(catalog_version).
 --
 -- Apply: npx wrangler d1 migrations apply lowres-stream-metadata --remote
 -- NOT re-runnable (SQLite has no ADD COLUMN IF NOT EXISTS): a database that

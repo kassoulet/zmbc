@@ -34,9 +34,15 @@ export function fixHeaderCrc(buf: Buffer): Buffer {
   return buf;
 }
 
-/** Absolute path of a fixture in the catalog media dir (gitignored). */
+/** Absolute path of a real-capture fixture. These are not in the repo: point
+ *  `ZMBC_E2E_MEDIA_DIR` at a directory holding them (measurement specs only;
+ *  CI skips those). */
 function mediaFixturePath(name: string): string {
-  return resolve(__dirname, "../../../../lowres-platform/catalog-sync/data/media", name);
+  const dir = process.env.ZMBC_E2E_MEDIA_DIR;
+  if (!dir) {
+    throw new Error(`fixture ${name}: set ZMBC_E2E_MEDIA_DIR to the directory holding it`);
+  }
+  return resolve(dir, name);
 }
 
 /**

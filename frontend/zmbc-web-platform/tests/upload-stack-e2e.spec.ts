@@ -9,7 +9,7 @@
  * Opt-in, because it needs the stack: `./up.sh` (which publishes the SPA on
  * :5173 with `/api` and `/lowres-stream/*` proxied) and its seeded dev admin.
  *
- *   ./up.sh                              # in lowres-platform/
+ *   <start your local stack>             # see docs/DOWNSTREAM.md §1.1
  *   ZMBC_E2E_STACK=1 npx playwright test tests/upload-stack-e2e.spec.ts
  *
  * A run against a stack on another port needs `ZMBC_E2E_PORT`, but that also
@@ -47,7 +47,7 @@ interface CatalogEntry {
 
 test.skip(
   process.env.ZMBC_E2E_STACK !== "1",
-  "needs the local stack: run ./up.sh in lowres-platform, then ZMBC_E2E_STACK=1 npx playwright test tests/upload-stack-e2e.spec.ts",
+  "needs the local stack: start the local stack, then ZMBC_E2E_STACK=1 npx playwright test tests/upload-stack-e2e.spec.ts",
 );
 
 /** The catalog row for `name`, or undefined while it is not there yet. */
@@ -73,7 +73,7 @@ test("a signed-in upload through the Worker is catalogued and fetchable", async 
   expect(
     probe.ok(),
     `no Worker answering at ${base}/api/catalog (HTTP ${probe.status()}). ` +
-      `Start the stack with ./up.sh in lowres-platform, and run this spec ` +
+      `Start the local stack, and run this spec ` +
       `without ZMBC_E2E_PORT so Playwright reuses the stack's SPA instead of ` +
       `starting its own dev server.`,
   ).toBe(true);

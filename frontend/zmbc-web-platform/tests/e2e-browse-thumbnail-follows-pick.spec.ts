@@ -114,7 +114,7 @@ async function setup(page: Page): Promise<{ patches: Record<string, unknown>[]; 
     route.fulfill({ status: 200, contentType: "image/avif", body: GRID_PNG }),
   );
   // No at-rest poster: the card then paints the sheet's default cell, which is
-  // the app's own mapping (the poster is rendered server-side by catalog-sync).
+  // the app's own mapping (the poster is rendered server-side by the catalog poller).
   await page.route((u) => u.pathname.endsWith(".thumb.avif"), (route: Route) =>
     route.fulfill({ status: 404, body: "" }),
   );

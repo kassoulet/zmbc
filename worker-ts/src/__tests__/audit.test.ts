@@ -50,12 +50,12 @@ describe('audit()', () => {
 
     await audit(env, {
       action: 'video.recompress',
-      actorName: 'catalog-sync',
+      actorName: 'catalog-poller',
       objectKey: 'lowres-stream/x/z.zmbc',
     });
 
     const row = insertOf(d1);
-    expect(row.params[3]).toBe('catalog-sync');
+    expect(row.params[3]).toBe('catalog-poller');
     expect(row.params[6]).toBeNull(); // no detail
     expect(d1.executed.some((s) => ACTOR.test(s.sql))).toBe(false);
   });

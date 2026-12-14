@@ -157,7 +157,7 @@ async function loadThumbnail(url: string, imgEl: HTMLImageElement): Promise<Zmbc
 // card, we display a SINGLE cell — the configured `thumbnailGop` (a GOP,
 // mapped to its sampled cell via `gopStride`, preferred) or legacy
 // `thumbnailKeyframe` (a frame, resolved to its containing cell) from the
-// manifest entry (catalog-sync merges the sidecar), or the first cell — as
+// manifest entry (the catalog writer merges the sidecar), or the first cell — as
 // the card's RESTING image, and scrub through cells with the horizontal
 // mouse position (mirroring the watch scrubber). The card never depends on
 // the server-rendered `<stem>.thumb.avif` poster for the selection: that
@@ -428,7 +428,7 @@ async function setupThumbgridCard(
   card.addEventListener("mouseleave", onLeave);
 }
 
-/** Thumbgrid cell selection from the manifest entry (catalog-sync merges
+/** Thumbgrid cell selection from the manifest entry (the catalog writer merges
  *  the `.meta.json` sidecar's `thumbnail_gop` / `thumbnail_keyframe` into
  *  the manifest as `thumbnailGop` / `thumbnailKeyframe`). Returns null when
  *  the entry carries neither. */

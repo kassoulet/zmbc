@@ -593,6 +593,7 @@ export function makeEnv(opts: TestEnvOptions): Env {
     UPLOAD_LIMITER: { limit: async () => ({ success: true }) },
     REGISTER_LIMITER: { limit: async () => ({ success: true }) },
     DEV_ORIGIN: 'http://localhost:5173',
+    ALLOWED_ORIGINS: TEST_ORIGIN,
     ENVIRONMENT: opts.environment,
   } as unknown as Env;
 }

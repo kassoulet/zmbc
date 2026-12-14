@@ -96,7 +96,7 @@ into memory and no `ffprobe`/ffmpeg is needed in the relay image.
 The upload gets the same sidecar `grant` as a `.zmbc`, so a browser-produced
 rendition can stage its in-pass `<name>-thumbgrid.avif` and
 `<name>.thumb.avif`. When no grid is staged the relay renders one
-(`zmbc-inspect thumbgrid`, which handles both containers); `catalog-sync`
+(`zmbc-inspect thumbgrid`, which handles both containers); a catalog poller
 then lists the `.mkv` as `av1_mkv` and the watch page plays it. A `.mkv`
 therefore enters the catalogue the same way a `.zmbc` does.
 

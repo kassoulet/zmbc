@@ -379,7 +379,7 @@ jobs:
     # security-relevant server side — auth, presign, upload-complete, admin —
     # and until this job existed it had NO CI coverage at all, which is how
     # a drift between two API implementations once went unnoticed. Keep
-    # typecheck + tests here; deployment is the deploy-worker workflow.
+    # typecheck + tests here; deployment happens downstream (docs/DOWNSTREAM.md §5).
     runs-on: ubuntu-latest
     defaults:
       run:

@@ -11,7 +11,7 @@
 -- validated AV1 + Opus Matroska rendition. Today only `zmbc` is ever written as
 -- a catalog row; `av1_mkv` is reserved for when playback ships.
 --
--- Apply BEFORE the matching Worker deploy and before a catalog-sync/admin run
+-- Apply BEFORE the matching Worker deploy and before a catalog poller/admin run
 -- against prod: both sides read `catalog.media_type` (the Worker writes it on
 -- upload-complete, the operator tooling selects it), so a lagging database
 -- breaks their SQL rather than quietly doing the wrong thing.

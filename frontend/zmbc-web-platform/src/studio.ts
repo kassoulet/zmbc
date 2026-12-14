@@ -1457,7 +1457,7 @@ function buildMetaPayload(): VideoMeta {
   return payload;
 }
 
-/** Ask catalog-sync to redraw this video's grid and poster at the saved
+/** Ask the catalog poller to redraw this video's grid and poster at the saved
  *  selection. Best-effort: the metadata is already stored, so a refusal or a
  *  network slip only leaves the browse poster until the next pass.
  */

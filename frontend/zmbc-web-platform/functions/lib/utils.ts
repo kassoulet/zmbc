@@ -37,6 +37,9 @@ export interface Env {
   UPLOAD_LIMITER?: EdgeLimiter;
   REGISTER_LIMITER?: EdgeLimiter;
   DEV_ORIGIN: string;
+  /** Comma-separated exact-match origin allowlist (CORS + CSRF), e.g.
+   *  `https://example.org,https://www.example.org`. Unset = none. */
+  ALLOWED_ORIGINS?: string;
   /** Set to "development" to allow localhost origins. */
   ENVIRONMENT?: string;
   /** Daily operator digest mail (report.ts): send_email binding + its

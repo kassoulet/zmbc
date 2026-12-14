@@ -162,7 +162,7 @@ CREATE TABLE IF NOT EXISTS operator_reports (
 
 -- Modification trail (migration 0013, worker-ts/src/audit.ts): one row per
 -- upload, metadata edit, visibility change, delete, admin action, account
--- creation and catalog-sync operation. `detail` is JSON — per-field old → new
+-- creation and catalog-poller operation. `detail` is JSON — per-field old → new
 -- for an edit, the trashed keys for a delete, and so on. Pruned after 180
 -- days (report.ts: pruneD1).
 CREATE TABLE IF NOT EXISTS audit_log (

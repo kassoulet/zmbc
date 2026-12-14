@@ -33,7 +33,7 @@ export interface ManifestEntry {
   thumbnail?: string;
   /** Thumbgrid cell selection: the GOP whose keyframe the browse card shows
    *  by default. Merged into the manifest from the `.meta.json` sidecar's
-   *  `thumbnail_gop` by catalog-sync. */
+   *  `thumbnail_gop` by the catalog writer. */
   thumbnailGop?: number;
   /** Legacy frame selection (resolved to its containing thumbgrid cell).
    *  Merged from the sidecar's `thumbnail_keyframe`. */
@@ -95,7 +95,7 @@ export interface ManifestEntry {
    *  by the upload page when signed in; shown on the watch page. */
   uploader?: string;
   /** When the `.zmbc` was uploaded to the bucket (S3 LastModified, ISO
-   *  timestamp). Written by catalog-sync from the object's last-modified
+   *  timestamp). Written by the catalog writer from the object's last-modified
    *  time; the watch page shows it as the upload date. */
   uploadedAt?: string;
   /** Container/media kind of the object: `"zmbc"` (the lossless ZMBV
@@ -146,7 +146,7 @@ export function entryGroups(entry: ManifestEntry): string[] {
 /**
  * Deterministic URL slug for a video title: lowercase, runs of non
  * alphanumerics collapsed to `-`, trimmed, capped at 48 chars. The Python
- * catalog writers (zmbc-s3-presign, zmbc-encode-farm, catalog-sync) share
+ * catalog writers (zmbc-s3-presign, zmbc-encode-farm, an external catalog poller) share
  * this exact algorithm so the browser fallback produces the same id the
  * backends assign.
  */

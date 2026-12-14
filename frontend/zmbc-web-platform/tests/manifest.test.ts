@@ -164,7 +164,7 @@ describe("entryId", () => {
 
   it("matches the backend make_media_id for the same title+url", () => {
     // Reference value computed with the Python FNV-1a algorithm shared by
-    // zmbc-s3-presign, zmbc-encode-farm and catalog-sync.
+    // zmbc-s3-presign, zmbc-encode-farm and an external catalog poller.
     expect(entryId({ url: "lowres-stream/astral_001.zmbc", title: "Astral Blur" })).toBe(
       "astral-blur-d6fe",
     );
