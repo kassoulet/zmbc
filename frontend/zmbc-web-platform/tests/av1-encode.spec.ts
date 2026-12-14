@@ -170,7 +170,8 @@ async function runOverBudgetUpload(page: Page, wasmAv1: boolean) {
   // AV1 can still take over here (the .zmbc budget decides), so both groups
   // are offered and the AV1 quality defaults are visible.
   await expect(page.locator("#upload-av1-settings")).toBeVisible();
-  await expect(page.locator("#upload-av1-quantizer")).toHaveValue("12");
+  // AV1_QUANTIZER in src/av1-encode.ts (the quality floor under rate control).
+  await expect(page.locator("#upload-av1-quantizer")).toHaveValue("96");
   await expect(page.locator("#upload-av1-keyframe")).toHaveValue("2");
   await page.locator("#upload-transcode-btn").click();
   await expect(page.locator("#upload-status")).toContainText(/AV1 \+ Opus MKV/i, {
@@ -223,7 +224,7 @@ async function runOverBudgetUpload(page: Page, wasmAv1: boolean) {
   const av1 = parseAv1CodecPrivate(header.video!.codecPrivate);
   expect(av1).not.toBeNull();
   expect(av1!.profile).toBe(1);
-  expect(av1!.bitDepth).toBe(8);
+  expect(av1!.bitDepth).toBe(10); // 10-bit 4:4:4 High profile
   expect(header.video!.codecPrivate[2] & 0x18).toBe(0); // chroma_subsampling_x/y
   const opus = parseOpusHead(header.audio!.codecPrivate);
   expect(opus?.channels).toBe(2);
@@ -345,7 +346,8 @@ test("a 2×-scaled capture is coded at its base size and reported as such", asyn
   // quality settings are the ones on display.
   await expect(page.locator("#upload-lossless-settings")).toBeHidden();
   await expect(page.locator("#upload-av1-settings")).toBeVisible();
-  await expect(page.locator("#upload-av1-quantizer")).toHaveValue("12");
+  // AV1_QUANTIZER in src/av1-encode.ts (the quality floor under rate control).
+  await expect(page.locator("#upload-av1-quantizer")).toHaveValue("96");
   await page.locator("#upload-transcode-btn").click();
 
   // The keyframe scan finds the 2× zoom, so the rendition is coded at the

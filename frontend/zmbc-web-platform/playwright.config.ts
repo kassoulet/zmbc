@@ -25,11 +25,11 @@ export default defineConfig({
   globalTeardown: "./tests/mux-audio.ts",
   testMatch: "**/*.spec.ts",
   // The three measurement specs (audio-boundary-glitch,
-  // backward-scrub-latency, decoded-residency) load real captures from the
-  // gitignored catalog media dir of the operator tooling (see e2e-helpers.ts
+  // backward-scrub-latency, decoded-residency, player-transport-keys) load
+  // real captures from ZMBC_E2E_MEDIA_DIR (see e2e-helpers.ts
   // `mediaFixturePath`) — not part of this repo, so NOT present on a
-  // fresh zmbc checkout. They still run locally where that dir
-  // exists; CI skips them and runs the 9 self-contained specs instead.
+  // fresh zmbc checkout. They still run locally where that dir is set;
+  // CI skips them and runs the self-contained specs instead.
   // ZMBC_E2E_SKIP_MEASUREMENT does the same for the pre-push hook: on a dev
   // box that dir *does* exist, so the hook would otherwise spend ~14 min on
   // the load-sensitive measurement specs instead of the self-contained gate.
@@ -39,6 +39,7 @@ export default defineConfig({
         "**/audio-boundary-glitch.spec.ts",
         "**/backward-scrub-latency.spec.ts",
         "**/decoded-residency.spec.ts",
+        "**/player-transport-keys.spec.ts",
       ]
     : [],
   // The measurement specs (decoded-residency, backward-scrub-latency,

@@ -188,6 +188,9 @@ test("several AVIs become one AV1 MKV with each file's own size", async ({ page 
     { name: "a-big.avi", mimeType: "video/x-msvideo", buffer: big },
   ]);
   await expect(page.locator("#upload-transcode-btn")).toBeEnabled({ timeout: 30_000 });
+  // Keeping the source is opt-in (off by default) and lives in the settings
+  // panel, which transcoding hides; this spec covers it, so tick it first.
+  await page.locator("#upload-keep-source").check();
   await page.locator("#upload-transcode-btn").click();
   await expect(page.locator("#upload-progress-detail")).not.toContainText("NaN");
   await expect(page.locator("#upload-progress-detail")).toContainText("5.0s");
@@ -201,7 +204,7 @@ test("several AVIs become one AV1 MKV with each file's own size", async ({ page 
   expect(uploaded).not.toBeNull();
 
   // ── The capture is kept beside the rendition ────────────────────────
-  // On by default: one presign per part, signed as `video/x-msvideo` with
+  // Opted in above: one presign per part, signed as `video/x-msvideo` with
   // `kind: 'source'`, then one PUT of the original bytes each — in join order
   // (a-big before b-small), which is what a later re-encode feeds on.
   const sourceGrants = presigns.filter((b) => b.content_type === "video/x-msvideo");

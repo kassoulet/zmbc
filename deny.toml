@@ -42,6 +42,10 @@ ignore = [
     { id = "RUSTSEC-2026-0370", reason = "unmaintained notice; zvariant 5 pinned by accesskit_unix 0.24.1 (latest), no zbus 6 port exists" },
     { id = "RUSTSEC-2026-0371", reason = "unmaintained notice; zbus_names 4 pinned by accesskit_unix 0.24.1 (latest), no zbus 6 port exists" },
     { id = "RUSTSEC-2026-0372", reason = "unmaintained notice; zvariant_derive 5 pinned by accesskit_unix 0.24.1 (latest), no zbus 6 port exists" },
+    # heapless 0.8 (via flacenc 0.5.1, the latest release) has an advisory on
+    # SortedLinkedList::zeroize. flacenc uses neither; no flacenc release
+    # accepts heapless 0.9 yet.
+    { id = "RUSTSEC-2026-0578", reason = "SortedLinkedList::zeroize unused by flacenc 0.5.1 (latest), which pins heapless 0.8" },
 ]
 
 [licenses]

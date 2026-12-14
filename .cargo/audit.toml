@@ -20,4 +20,7 @@ ignore = [
     "RUSTSEC-2026-0370",
     "RUSTSEC-2026-0371",
     "RUSTSEC-2026-0372",
+    # heapless 0.8 SortedLinkedList::zeroize, via flacenc 0.5.1 (latest),
+    # which uses neither SortedLinkedList nor zeroize.
+    "RUSTSEC-2026-0578",
 ]
