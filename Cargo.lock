@@ -5829,7 +5829,7 @@ checksum = "aa76918995d776d9dd34d371030be228d021137449771493d56e29f77e4148ac"
 
 [[package]]
 name = "zmbc-avi"
-version = "0.4.0"
+version = "0.4.1"
 dependencies = [
  "byteorder",
  "flate2",
@@ -5838,7 +5838,7 @@ dependencies = [
 
 [[package]]
 name = "zmbc-core"
-version = "0.4.0"
+version = "0.4.1"
 dependencies = [
  "byteorder",
  "claxon",
@@ -5851,7 +5851,7 @@ dependencies = [
 
 [[package]]
 name = "zmbc-decoder-wasm"
-version = "0.4.0"
+version = "0.4.1"
 dependencies = [
  "console_error_panic_hook",
  "flate2",
@@ -5865,7 +5865,7 @@ dependencies = [
 
 [[package]]
 name = "zmbc-encoder"
-version = "0.4.0"
+version = "0.4.1"
 dependencies = [
  "base64",
  "byteorder",
@@ -5890,7 +5890,7 @@ dependencies = [
 
 [[package]]
 name = "zmbc-inspect"
-version = "0.4.0"
+version = "0.4.1"
 dependencies = [
  "base64",
  "byteorder",
@@ -5906,7 +5906,7 @@ dependencies = [
 
 [[package]]
 name = "zmbc-integer-zoom"
-version = "0.4.0"
+version = "0.4.1"
 dependencies = [
  "anyhow",
  "clap",
@@ -5918,7 +5918,7 @@ dependencies = [
 
 [[package]]
 name = "zmbc-player"
-version = "0.4.0"
+version = "0.4.1"
 dependencies = [
  "claxon",
  "cpal",
@@ -5935,7 +5935,7 @@ dependencies = [
 
 [[package]]
 name = "zmbv-decoder"
-version = "0.4.0"
+version = "0.4.1"
 dependencies = [
  "flate2",
  "zmbc-core",

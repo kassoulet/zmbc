@@ -11,6 +11,8 @@ written by an older release may need to be re-encoded.
 
 ## [Unreleased]
 
+## [0.4.1] - 2026-12-14
+
 ### Security
 - Updated Rust and npm dependencies (hono) to clear known advisories; added `npm audit` and `pip-audit` to CI and pre-commit.
 
@@ -113,6 +115,9 @@ written by an older release may need to be re-encoded.
   grid was never redrawn.
 
 ### Changed
+
+- **Dependencies updated:** eframe/egui 0.38, serde 1.0.230, byteorder 1.5.1,
+  and the pinned CI actions.
 
 - **The API's origin allowlist is configuration, not code.** List your site's
   origins, comma-separated, in the Worker's `ALLOWED_ORIGINS` variable
