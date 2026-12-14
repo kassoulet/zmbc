@@ -307,8 +307,8 @@ test.describe("AV1 rendition in /player", () => {
   });
 
   // 4:4:4 (profile 1) is what every rendition we encode uses. Chromium decodes
-  // it natively; Firefox's WebCodecs rejects it, so there the player must switch
-  // to the wasm dav1d decoder instead of handing the file to <video>.
+  // it natively; where WebCodecs rejects it (Firefox, Linux WebKit) the player
+  // must switch to the wasm dav1d decoder instead of handing the file to <video>.
   test("plays a 4:4:4 rendition, in software where WebCodecs cannot @matrix", async ({
     page,
     browserName,
@@ -319,8 +319,22 @@ test.describe("AV1 rendition in /player", () => {
 
     await expect(page.locator("#res-info")).toContainText("av01.1.");
     await expect(page.locator("#av1-fallback")).toBeHidden();
+    // Ask the browser the same question the player asks, so the expected
+    // decoder follows the engine and platform rather than the browser's name.
+    const codec = /av01\.[0-9A-Za-z.]+/.exec((await page.locator("#res-info").textContent()) ?? "")![0];
+    const native = await page.evaluate(async (c) => {
+      const vd = (globalThis as any).VideoDecoder;
+      if (typeof vd?.isConfigSupported !== "function") return false;
+      try {
+        const r = await vd.isConfigSupported({ codec: c, codedWidth: 160, codedHeight: 120 });
+        return r?.supported !== false;
+      } catch {
+        return false;
+      }
+    }, codec);
+    if (browserName === "chromium") expect(native).toBe(true);
     await expect(page.locator("#status-text")).toContainText(
-      browserName === "firefox" ? "AV1 in dav1d (wasm)" : "AV1 in WebCodecs",
+      native ? "AV1 in WebCodecs" : "AV1 in dav1d (wasm)",
     );
 
     const blank = await page.locator("#canvas").screenshot();

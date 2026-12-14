@@ -103,7 +103,12 @@ export default defineConfig({
     },
     {
       name: "firefox",
-      use: { ...devices["Desktop Firefox"] },
+      use: {
+        ...devices["Desktop Firefox"],
+        // CI runners have no GPU, and Firefox blocklists the software
+        // (llvmpipe) GL driver, so WebGL2 would be null and nothing renders.
+        launchOptions: { firefoxUserPrefs: { "webgl.force-enabled": true } },
+      },
       grep: /@matrix/,
     },
     ...(process.env.PW_WEBKIT

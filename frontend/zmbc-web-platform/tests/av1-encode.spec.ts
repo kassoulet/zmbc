@@ -244,10 +244,12 @@ async function runOverBudgetUpload(page: Page, wasmAv1: boolean) {
   expect(video.flatMap((s, i) => (s.keyframe ? [i] : []))).toEqual([0, 20]);
 
   // Two GOPs are two units of work, so the WebCodecs path hands them to its
-  // worker pool when the machine has a core to spare (a 1-core runner keeps
-  // the single encoder); the wasm (rav1e) path always encodes in one worker.
+  // worker pool when `av1WorkerCount()` allows more than one worker: it keeps
+  // two cores for the page and the AVI decode, so that takes 4 cores (a
+  // 2-core runner keeps the single encoder). The wasm (rav1e) path always
+  // encodes in one worker here.
   const cores = await page.evaluate(() => navigator.hardwareConcurrency ?? 1);
-  if (wasmAv1 || cores < 2) expect(av1Workers.length).toBe(0);
+  if (wasmAv1 || Math.floor(cores) - 2 < 2) expect(av1Workers.length).toBe(0);
   else expect(av1Workers.length).toBeGreaterThan(0);
 
   // 4 s of Opus: 200 packets of 20 ms, give or take the encoder's lookahead.
