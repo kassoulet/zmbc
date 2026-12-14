@@ -354,6 +354,17 @@ jobs:
         # (libmanette et al); a plain `install` leaves webkit unable to launch.
         run: npx playwright install --with-deps chromium firefox webkit
 
+      - name: Start a null audio sink for Firefox
+        # The runner has no sound server. Chromium and WebKit fake their
+        # audio output, but Firefox renders silence without a real output
+        # device, so the Opus matrix test would read peakRMS 0. A PulseAudio
+        # null sink gives it one.
+        run: |
+          sudo apt-get install -y --no-install-recommends pulseaudio
+          pulseaudio --start --exit-idle-time=-1
+          pactl load-module module-null-sink sink_name=ci
+          pactl set-default-sink ci
+
       - name: Run Playwright browser E2E tests
         # The Vite dev server is started by Playwright's `webServer` block
         # (probe: /src/main.ts). `reuseExistingServer: !CI` forces a fresh
