@@ -20,7 +20,7 @@ zstd = "0.14"
 flacenc = "0.5.1"
 signal-hook = "0.4"
 png = "0.18"
-base64 = "0.22"
+base64 = "0.23"
 indicatif = "0.18"
 ravif = { version = "0.13", default-features = false }
 rgb = "0.8"
