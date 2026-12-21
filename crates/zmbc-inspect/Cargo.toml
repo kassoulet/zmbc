@@ -11,7 +11,7 @@ description = "Multiformat inspection tool for ZMBC files. Emits HTML reports wi
 zmbc-core = { path = "../zmbc-core" }
 clap = { version = "4", features = ["derive"] }
 png = "0.18"
-base64 = "0.22"
+base64 = "0.23"
 flate2 = "1"
 byteorder = "1.5"
 serde = { version = "1", features = ["derive"] }
