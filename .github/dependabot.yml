@@ -53,6 +53,16 @@ updates:
       timezone: Europe/Paris
     open-pull-requests-limit: 5
 
+  # ── npm (worker-ts) ───────────────────────────────────────────────────
+  - package-ecosystem: npm
+    directory: /worker-ts
+    schedule:
+      interval: weekly
+      day: monday
+      time: "09:00"
+      timezone: Europe/Paris
+    open-pull-requests-limit: 5
+
   # ── GitHub Actions ────────────────────────────────────────────────────
   - package-ecosystem: github-actions
     directory: /
