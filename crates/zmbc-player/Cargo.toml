@@ -18,7 +18,7 @@ ravif = { version = "0.13", default-features = false, features = ["threading"] }
 # rgb is re-exported by ravif, but we list it explicitly for stable import resolution
 rgb = "0.8"
 # CRT shader post-processing - matching eframe's glow backend
-glow = "0.17"
+glow = "0.18"
 egui_glow = "0.38"
 
 [dev-dependencies]
