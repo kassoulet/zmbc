@@ -3,6 +3,7 @@
 // together: a fresh database migrated 0000..NNNN must equal schema.sql.
 
 import { describe, it, expect } from 'vitest';
+import { URL } from 'node:url';
 import { readFileSync, readdirSync } from 'node:fs';
 import { createRequire } from 'node:module';
 // via require: vite 5 does not know `node:sqlite` and strips the prefix.

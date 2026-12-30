@@ -1,6 +1,7 @@
 // Regression tests for security review fixes. One focused check per finding.
 
 import { describe, it, expect } from 'vitest';
+import { URL } from 'node:url';
 // Node builtins for the admin-moderation real-SQLite test.
 import { readFileSync } from 'node:fs';
 import { createRequire } from 'node:module';
