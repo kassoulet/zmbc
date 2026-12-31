@@ -82,16 +82,80 @@ ignore = true
 registries = []
 
 [bans]
-# Warn when multiple versions of the same crate are detected,
-# but don't fail CI — some ecosystem crates unavoidably pull in duplicates
-multiple-versions = "warn"
+# Fail CI when multiple versions of the same crate are detected, so a
+# duplicate like glow 0.17 + 0.18 is caught before it breaks the build.
+# Accepted duplicates must be listed in `skip` below.
+multiple-versions = "deny"
 wildcards = "allow"
 highlight = "all"
 workspace-default-features = "allow"
 external-default-features = "allow"
 allow = []
 deny = []
-skip = []
+# Accepted duplicate versions. Pinned to exact versions: if a new version
+# of one of these crates enters the graph, it fails the check until reviewed.
+skip = [
+    # Rust 2018/2021-era crates still pulling bitflags 1 alongside 2.
+    { crate = "bitflags@1.3.2", reason = "kept by older transitive crates; 2.x cannot be selected by them" },
+    # Apple (objc2) bindings: the 0.5 line and the 0.6 line are both pulled
+    # by different dependencies (e.g. accesskit/winit vs wgpu).
+    { crate = "block2@0.5.1", reason = "objc2 0.5 and 0.6 line coexist on Apple targets" },
+    { crate = "block2@0.6.2", reason = "objc2 0.5 and 0.6 line coexist on Apple targets" },
+    { crate = "objc2@0.5.3", reason = "objc2 0.5 and 0.6 line coexist on Apple targets" },
+    { crate = "objc2@0.6.5", reason = "objc2 0.5 and 0.6 line coexist on Apple targets" },
+    { crate = "objc2-app-kit@0.2.2", reason = "objc2 0.5 and 0.6 line coexist on Apple targets" },
+    { crate = "objc2-app-kit@0.3.2", reason = "objc2 0.5 and 0.6 line coexist on Apple targets" },
+    { crate = "objc2-foundation@0.2.2", reason = "objc2 0.5 and 0.6 line coexist on Apple targets" },
+    { crate = "objc2-foundation@0.3.2", reason = "objc2 0.5 and 0.6 line coexist on Apple targets" },
+    { crate = "objc2-ui-kit@0.2.2", reason = "objc2 0.5 and 0.6 line coexist on Apple targets" },
+    { crate = "objc2-ui-kit@0.3.2", reason = "objc2 0.5 and 0.6 line coexist on Apple targets" },
+    # Cargo build-script helper and its older consumers.
+    { crate = "built@0.7.7", reason = "build-time only; pulled by older build scripts" },
+    # Wayland/winit stack: calloop 0.13 and 0.14 are both required.
+    { crate = "calloop@0.13.0", reason = "winit/smithay stack pins both calloop lines" },
+    { crate = "calloop@0.14.5", reason = "winit/smithay stack pins both calloop lines" },
+    { crate = "calloop-wayland-source@0.3.0", reason = "follows calloop 0.13/0.14 split" },
+    { crate = "calloop-wayland-source@0.4.1", reason = "follows calloop 0.13/0.14 split" },
+    { crate = "smithay-client-toolkit@0.19.2", reason = "follows calloop 0.13/0.14 split" },
+    { crate = "smithay-client-toolkit@0.20.0", reason = "follows calloop 0.13/0.14 split" },
+    # Hashing crates used by different generations of dependencies.
+    { crate = "foldhash@0.1.5", reason = "hashbrown 0.15 and 0.16+ use different foldhash lines" },
+    { crate = "foldhash@0.2.0", reason = "hashbrown 0.15 and 0.16+ use different foldhash lines" },
+    { crate = "hashbrown@0.15.5", reason = "transitive duplicates across wgpu/egui/indexmap" },
+    { crate = "hashbrown@0.16.1", reason = "transitive duplicates across wgpu/egui/indexmap" },
+    { crate = "hashbrown@0.17.2", reason = "transitive duplicates across wgpu/egui/indexmap" },
+    { crate = "rustc-hash@1.1.0", reason = "older transitive crate; upgrade blocked upstream" },
+    { crate = "rustc-hash@2.1.3", reason = "older transitive crate; upgrade blocked upstream" },
+    # Random number generation: getrandom 0.3 and 0.4 are both in the graph.
+    { crate = "getrandom@0.3.4", reason = "wasm and platform crates pin different getrandom lines" },
+    { crate = "getrandom@0.4.3", reason = "wasm and platform crates pin different getrandom lines" },
+    # Proc-macro helper crates.
+    { crate = "itertools@0.14.0", reason = "proc-macro crates pin different itertools lines" },
+    { crate = "itertools@0.15.0", reason = "proc-macro crates pin different itertools lines" },
+    { crate = "syn@2.0.119", reason = "older derive crates still use syn 2 while newer ones use syn 3" },
+    { crate = "syn@3.0.10", reason = "older derive crates still use syn 2 while newer ones use syn 3" },
+    { crate = "thiserror@1.0.69", reason = "older transitive crates; 1.x -> 2.x is a breaking change" },
+    { crate = "thiserror@2.0.21", reason = "older transitive crates; 1.x -> 2.x is a breaking change" },
+    { crate = "thiserror-impl@1.0.69", reason = "follows thiserror 1.x/2.x split" },
+    { crate = "thiserror-impl@2.0.21", reason = "follows thiserror 1.x/2.x split" },
+    # Platform-specific crates (Apple / Android / Windows / Redox / wasm).
+    { crate = "jni-sys@0.3.1", reason = "Android target only; jni 0.21 vs 0.22 line" },
+    { crate = "jni-sys@0.4.1", reason = "Android target only; jni 0.21 vs 0.22 line" },
+    { crate = "linux-raw-sys@0.4.15", reason = "tied to rustix 0.38 and 1.x split" },
+    { crate = "linux-raw-sys@0.12.1", reason = "tied to rustix 0.38 and 1.x split" },
+    { crate = "rustix@0.38.44", reason = "tied to older rustix consumers; 1.x is a breaking change" },
+    { crate = "rustix@1.1.6", reason = "tied to older rustix consumers; 1.x is a breaking change" },
+    { crate = "miniz_oxide@0.8.9", reason = "older transitive crate (flate2/png); upgrade blocked upstream" },
+    { crate = "miniz_oxide@0.9.1", reason = "older transitive crate (flate2/png); upgrade blocked upstream" },
+    { crate = "r-efi@5.3.0", reason = "UEFI target only; older transitive consumer" },
+    { crate = "r-efi@6.0.0", reason = "UEFI target only; older transitive consumer" },
+    { crate = "redox_syscall@0.4.1", reason = "Redox target only; tied to older rustix/getrandom" },
+    { crate = "redox_syscall@0.5.18", reason = "Redox target only; tied to older rustix/getrandom" },
+    { crate = "redox_syscall@0.9.5", reason = "Redox target only; tied to older rustix/getrandom" },
+    { crate = "windows-sys@0.52.0", reason = "Windows target only; older transitive crates" },
+    { crate = "windows-sys@0.59.0", reason = "Windows target only; older transitive crates" },
+    { crate = "windows-sys@0.61.2", reason = "Windows target only; older transitive crates" },
+]
 skip-tree = []
 
 [sources]

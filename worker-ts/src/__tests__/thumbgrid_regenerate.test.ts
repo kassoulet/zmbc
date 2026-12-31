@@ -8,6 +8,7 @@
 // the studio showed them.
 
 import { describe, expect, it } from 'vitest';
+import { URL } from 'node:url';
 import { readFileSync } from 'node:fs';
 import { createRequire } from 'node:module';
 const { DatabaseSync } = createRequire(import.meta.url)('node:sqlite');

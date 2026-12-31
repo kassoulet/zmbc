@@ -3,6 +3,7 @@
 // docs/schema.sql on a real SQLite database behind the D1 surface.
 
 import { describe, it, expect } from 'vitest';
+import { URL } from 'node:url';
 import { readFileSync } from 'node:fs';
 import { createRequire } from 'node:module';
 // via require: vite 5 does not know `node:sqlite` and strips the prefix.
